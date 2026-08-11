@@ -1,0 +1,17 @@
+# 模型权重(几十 G,从 scripts/ 里的下载脚本自取,不入库)
+*.safetensors
+*.pth
+*.ckpt
+models/
+
+# 产物
+output/
+films/
+*.mp4
+*.srt
+*.mp3
+
+# python
+__pycache__/
+*.pyc
+.venv/

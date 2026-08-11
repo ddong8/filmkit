@@ -1,0 +1,59 @@
+# 换片示例:草船借箭 · 全换成熊猫  (只改了 title/style/shots,其余沿用模板)
+title: caochuan_panda
+
+diffusion: pruned_int8
+encoder: int8
+width: 1344
+height: 768
+length: 124
+fps: 24
+steps: 20                 # demo 用 20 步(更快;超分会补细节)
+sampler: res_multistep
+scheduler: simple
+
+upscale_model: 7b_fp8
+upscale_res: 1080
+upscale_gpu: 0
+
+bgm: /data2/comfyui/output/bgm.mp3
+subtitle_style: "FontName=Noto Sans CJK SC,FontSize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&HDD000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=45"
+
+style: >
+  Cinematic photorealistic CG animation, anthropomorphic giant pandas in Eastern Han / Three Kingdoms
+  robes and light armor, misty Yangtze River at night, "borrowing arrows with straw boats" tale, epic
+  historical film, volumetric fog, detailed fur, shallow depth of field, 35mm cinema lens, cool moonlit
+  blue with warm lantern accents.
+
+shots:
+  - seed: 2000
+    length: 158        # 立状对话,给点时间 ~6.6s
+    subtitle: "军中戏言\n三日十万箭"
+    prompt: "Medium shot, slow dolly-in: in a war tent a calm giant-panda Zhuge Liang in a grey Taoist robe holding a white feather fan smiles and raises three claws, promising a hundred thousand arrows in three days; an orange-robed panda Zhou Yu stares in disbelief. Audio: soft murmurs, a single tea-cup set down, distant camp horn."
+  - seed: 2001
+    length: 158        # 夜里扎草船,氛围 ~6.6s
+    subtitle: "二十草船\n束草为甲"
+    prompt: "Wide night shot, gentle crane down: on a foggy riverbank pandas in light armor lash thick straw bundles along the sides of about twenty long boats by torchlight, breath misting, methodical and quiet. Audio: rope creaking, straw rustling, lapping water, muffled paws."
+  - seed: 2002
+    length: 158        # 大雾航拍,最长留白 ~6.6s(192 帧会 OOM,158 是本分辨率上限)
+    subtitle: "大雾漫江\n舟发向北"
+    prompt: "Aerial wide shot pushing forward: before dawn a dense white fog blankets the Yangtze, a line of straw-laden boats glides north into the mist, lantern glow diffusing, cliffs as faint silhouettes. Audio: deep river hush, creaking oars, low fog-drums."
+  - seed: 2003
+    length: 124        # 擂鼓佯攻,中等 ~5.2s
+    subtitle: "擂鼓呐喊\n佯攻曹营"
+    prompt: "Two-shot on a boat deck, slight handheld: the panda Zhuge Liang sits serenely sipping tea beside a nervous companion panda Lu Su while armored pandas pound war-drums and roar into the fog to feign an attack. Audio: booming war-drums, panda war-cries echoing, sloshing water."
+  - seed: 2004
+    length: 90         # 万箭齐发,动作收短 ~3.75s
+    subtitle: "曹操疑兵\n万箭齐发"
+    prompt: "Low-angle shot along a fog-shrouded palisade: a stern black-and-white panda Cao Cao in dark armor thrusts a paw forward; rows of panda archers on the ramparts loose thousands of arrows in unison into the white fog. Audio: bowstrings thrumming, a commanding roar, whistling arrow volley."
+  - seed: 2005
+    length: 90         # 箭插草束,快切 ~3.75s
+    subtitle: "箭如雨下\n尽插草束"
+    prompt: "Close tracking shot: countless arrows thud and bristle into the thick straw bundles lining the boats, sprouting like quills, fog swirling, the panda crew crouching calmly beneath. Audio: rapid thudding of arrows into straw, hissing through fog, creaking hull."
+  - seed: 2006
+    length: 124        # 掉头受箭,中等 ~5.2s
+    subtitle: "调转船身\n两面受箭"
+    prompt: "Overhead shot rotating: the straw boats slowly turn to present their other side to the unseen shore, drums still beating, arrows continuing to pepper the fresh straw flank evenly. Audio: drums, swirling water, steady rain of arrows, a calm panda command."
+  - seed: 2007
+    length: 158        # 满载而归,收尾留白 ~6.6s
+    subtitle: "满载十万\n谈笑而归"
+    prompt: "Wide shot, boats sailing away as fog lifts at dawn: the straw boats now bristling with tens of thousands of arrows glide home, the panda Zhuge Liang laughing softly with his feather fan, golden sunrise breaking over the water. Audio: gentle waves, receding drums, a light triumphant flute, morning birds."

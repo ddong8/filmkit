@@ -1,0 +1,8 @@
+# 放到 ComfyUI 根目录(/data2/comfyui/ComfyUI/extra_model_paths.yaml),让 loader 找到 /data2 上的模型。
+minimax_h3:
+  base_path: /data2/comfyui/models/
+  diffusion_models: diffusion_models/
+  text_encoders: text_encoders/
+  vae: vae/
+  upscale_models: upscale_models/
+  SEEDVR2: SEEDVR2/
