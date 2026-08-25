@@ -40,6 +40,7 @@
 - **SeedVR2 逐帧不闪**,是视频超分最优(优于逐帧 RealESRGAN 的闪烁)—— 所以 RealESRGAN 那条线已经废掉。
 - **一步扩散**:`steps=1 / cfg=1 / euler / simple`,别按普通采样去调步数。
 - **整段视频靠时序分块吃下**:`SeedVR2TemporalChunk` 的 `auto` 会按空闲显存估块大小;OOM 就改 `frames_per_chunk`(21/13/9),`chunk_overlap` 保留 2 让合并处做 Hann 交叉淡化,不然有接缝。
+- **实测(4090 D 24G)**:1344×768 / 124 帧 → 1890×1080 用 7B int8 约 **4.3 分钟**,`auto` 分块估得准没爆。显存分三段:8.9G(装 DiT + VAE 编码)→ 峰值 20.3G(分块采样)→ 7.8G(解码 + 后处理对色)。
 - **超分保留原生音轨**:`GetVideoComponents` 取出的 audio 直接喂回 `CreateVideo`,不然 H3 生成的立体声在超分这步就丢了。
 - **单卡机换阶段要 `/free`**:H3 的 20G 不卸掉,SeedVR2 根本上不去。`free_vram_between_stages: true`(默认)会在生成↔超分之间自动调。双卡时代那套「超分放另一张卡」的做法已经不需要了。
 

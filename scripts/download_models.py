@@ -44,6 +44,12 @@ SEEDVR2_DIT = {
 }
 
 
+def say(*args, **kwargs):
+    """下大文件常被重定向到日志(`> dl.log &`),不 flush 的话半天看不到一行。"""
+    kwargs.setdefault("flush", True)
+    print(*args, **kwargs)
+
+
 def human(n):
     for unit in ("B", "K", "M", "G"):
         if abs(n) < 1024 or unit == "G":
@@ -106,17 +112,17 @@ def download(url, dest, retries=3):
                         if time.time() - last > 5:
                             last = time.time()
                             pct = f"{done / total * 100:5.1f}%" if total else "  ?  "
-                            print(f"\r    {pct}  {human(done)}/{human(total) if total else '?'}",
-                                  end="", flush=True)
-            print(f"\r    完成 {human(dest.stat().st_size)}                    ")
+                            say(f"\r    {pct}  {human(done)}/{human(total) if total else '?'}",
+                                end="")
+            say(f"\r    完成 {human(dest.stat().st_size)}                    ")
             return dest
         except urllib.error.HTTPError as e:
             if e.code == 416:  # 已经下完了
-                print(f"\r    已完整 {human(dest.stat().st_size)}")
+                say(f"\r    已完整 {human(dest.stat().st_size)}")
                 return dest
-            print(f"\r    HTTP {e.code}(第 {attempt}/{retries} 次)")
+            say(f"\r    HTTP {e.code}(第 {attempt}/{retries} 次)")
         except (urllib.error.URLError, OSError) as e:
-            print(f"\r    断了: {e}(第 {attempt}/{retries} 次)")
+            say(f"\r    断了: {e}(第 {attempt}/{retries} 次)")
         if attempt < retries:
             time.sleep(3)
     raise SystemExit(f"下载失败: {url}")
@@ -164,18 +170,18 @@ def main():
             dest_root = detect_models_dir(args.host)
         except ComfyError as e:
             raise SystemExit(f"{e}\n(也可以直接 --dest /路径/到/ComfyUI/models)")
-        print(f"目标目录(问 ComfyUI 要到的): {dest_root}")
+        say(f"目标目录(问 ComfyUI 要到的): {dest_root}")
 
     template = SOURCES[args.source]
     for repo, path in items:
         url = template.format(repo=repo, path=path)
         dest = dest_root / path
-        print(f"  {path}")
+        say(f"  {path}")
         if args.dry_run:
-            print(f"    <- {url}")
+            say(f"    <- {url}")
             continue
         download(url, dest)
-    print("全部完成。ComfyUI 会在下次列模型时看到它们(必要时刷新页面)。")
+    say("全部完成。ComfyUI 会在下次列模型时看到它们(必要时刷新页面)。")
 
 
 if __name__ == "__main__":
