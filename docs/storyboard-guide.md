@@ -10,17 +10,23 @@
 |---|---|---|
 | `title` | 成片名 → `films/<title>/<title>_final.mp4` | 英文/拼音,无空格 |
 | `diffusion` | 扩散权重 | `pruned_int8`(稳/推荐) \| `int8`(更高精但吃显存,易 OOM) |
-| `encoder` | 文本编码器 | `int8`(高精) \| `nvfp4`(省显存) |
-| `width` / `height` | 分辨率 | `1344`×`768`(H3 本地原生上限) |
+| `encoder` | 文本编码器 | `nvfp4`(省显存/推荐) \| `int8`(高精,+16G) |
+| `width` / `height` | 分辨率 | `1344`×`768`(H3 本地原生上限;24G 卡实测也扛得住) |
 | `length` | 全局默认帧数 | 见下方「帧数」;每镜可覆盖 |
 | `fps` | 帧率 | `24` |
 | `steps` | 采样步数 | `30`(精) / `20`(快,demo,超分补细节) |
 | `sampler` / `scheduler` | 采样器 | `res_multistep` / `simple` |
-| `upscale_model` | SeedVR2 模型 | `7b_fp8`(最优) \| `3b_fp16`(快) |
+| `upscale` | 是否超分 | `true`;`false` 等价于 `--no-upscale` |
+| `upscale_model` | SeedVR2 权重 | `7b_int8`(最优) \| `3b_int8`(省显存) \| `7b_sharp_int8`(更锐) |
 | `upscale_res` | 超分目标短边 | `1080` / `1440` / `2160` |
-| `upscale_gpu` | 超分用哪张卡 | `0`(与生成的 GPU1 分开,不打架) |
+| `color_correction` | 与原片对色 | `lab`(最忠实) \| `wavelet` \| `adain` \| `none` |
+| `frames_per_chunk` | 时序分块大小(4n+1) | 不写=auto 按显存估;OOM 就 `21`/`13`/`9` |
 | `bgm` | 背景乐文件路径 | 留空则无 BGM |
-| `subtitle_style` | ASS force_style | 见模板(Noto Sans CJK) |
+| `audio_mode` | 音轨 | `mix`(原生音效+BGM) \| `native` \| `bgm` \| `none` |
+| `bgm_volume` | 混音时 BGM 音量 | `0.35`(原生音效保持 1.0) |
+| `subtitle_style` | ASS force_style | 不写就按平台自动选中文字体 |
+
+> 权重名写「友好名」即可 —— 脚本会问 ComfyUI 实际装了哪些文件再对上,指定的没装就自动退到同族的另一个并打印提示。所以同一份配置在不同机器上都能跑。
 
 ## 帧数(重要)
 
@@ -32,7 +38,8 @@
 | 124 | 5.17s | 中段镜 |
 | 158 | 6.6s | 对话/氛围/收尾长镜 |
 
-> ⚠ **上限:1344×768 在单张 48G 上生成最多约 158 帧;192 帧会 OOM。**
+> ⚠ **上限:1344×768 生成最多约 158 帧(48G 实测);192 帧会 OOM。**
+> 24G 卡实测 124 帧稳(采样时余 ~4.3G),再往上没试过。
 > 要更长的镜头,只能降分辨率或分段生成。
 
 ## 分镜(shots)

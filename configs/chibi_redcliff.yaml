@@ -1,27 +1,34 @@
-# ===== 一键出片配置模板 =====  改这些变量即可换片。 用法: make_film.py chibi_redcliff.yaml
+# ===== 一键出片配置模板 =====  改这些变量即可换片。 用法: make_film.py configs/chibi_redcliff.yaml
 title: chibi_redcliff              # 成片名 -> films/<title>/<title>_final.mp4
 
 # ---- 全局参数 ----
+# 权重名写「友好名」即可,脚本会问 ComfyUI 实际装了哪些文件再对上;
+# 指定的那个没装就自动退到同族的另一个(会打印提示),所以同一份配置换机器也能跑。
 diffusion: pruned_int8            # 扩散权重: pruned_int8(稳/推荐) | int8(更高画质但吃显存)
-encoder: int8                     # 文本编码器: int8(高精度) | nvfp4(省显存)
+encoder: nvfp4                    # 文本编码器: nvfp4(省显存/推荐) | int8(更高精度,+16G)
 width: 1344
 height: 768
 length: 124                       # 全局默认帧数(24fps: 124≈5.17s)。每镜可在 shots 里单独写 length 覆盖(见下方注释)
                                   # 有效帧数须落在 17k+5 网格: 90≈3.75s / 124≈5.17s / 158≈6.6s(脚本会自动就近取整)
-                                  # ⚠上限: 1344×768 在单张 48G 上生成最多 ~158 帧;192 帧会 OOM。要更长的镜头需降分辨率或分段生成。
+                                  # ⚠上限: 1344×768 最多 ~158 帧(48G 实测),192 帧 OOM;24G 卡实测 124 帧稳。要更长的镜头需降分辨率或分段生成。
 fps: 24
 steps: 30                         # 采样步数(越高越细、越慢)
 sampler: res_multistep
 scheduler: simple
 
-# ---- 超分 ----
-upscale_model: 7b_fp8             # 7b_fp8(最优) | 3b_fp16(更快)
+# ---- 超分(SeedVR2,跑在 ComfyUI 里)----
+upscale: true                     # false 或 --no-upscale 可跳过,直接拿生成片拼
+upscale_model: 7b_int8            # 7b_int8(画质最好) | 3b_int8(显存紧张) | 7b_sharp_int8(更锐)
 upscale_res: 1080                 # 目标短边分辨率(1080/1440/2160)
-upscale_gpu: 0                    # SeedVR2 跑哪张卡(0=GPU0空闲;生成在 GPU1,分开不打架)
+color_correction: lab             # 与原片对色: lab(最忠实) | wavelet | adain | none
+# frames_per_chunk: 21            # 时序分块大小(4n+1)。不写=auto,按空闲显存自己估;OOM 就写小
+# chunk_overlap: 2                # 相邻块重叠的潜帧数,合并时做 Hann 交叉淡化,防接缝
 
 # ---- 配乐 / 字幕 ----
-bgm: /data2/comfyui/output/bgm.mp3   # 背景乐文件(留空则无 BGM);署名: Imperial China Cinematic by Shane Ivers
-subtitle_style: "FontName=Noto Sans CJK SC,FontSize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&HDD000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=45"
+bgm:                              # 背景乐文件路径(留空则无 BGM);署名: Imperial China Cinematic by Shane Ivers
+audio_mode: mix                   # mix(H3 原生音效 + BGM) | native(只要原生) | bgm(只要配乐) | none
+bgm_volume: 0.35                  # 混音时 BGM 的音量(原生音效保持 1.0)
+# subtitle_style: "FontName=..."  # 不写就按平台自动选中文字体(Win 微软雅黑 / mac 苹方 / Linux Noto CJK)
 
 # ---- 风格前缀(每镜自动加在最前,锁定画风+题材)----
 style: >

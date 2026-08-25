@@ -1,9 +1,6 @@
 #!/bin/bash
-# 下载 SeedVR2 时序超分模型(字节跳动,扩散式、视频超分最优、不逐帧闪)到 /data2/comfyui/models/SEEDVR2。
-# 走 hf-mirror(hf-mirror 大文件曾 429 限流→本脚本已用它;若再限流改用户代理直连 huggingface.co)。
-cd /data2/comfyui/models/SEEDVR2
-echo "=== VAE $(date +%H:%M:%S) ==="
-wget -c -O ema_vae_fp16.safetensors "https://hf-mirror.com/numz/SeedVR2_comfyUI/resolve/main/ema_vae_fp16.safetensors" 2>&1 | tail -1
-echo "=== 7B fp8 $(date +%H:%M:%S) ==="
-wget -c -O seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors "https://hf-mirror.com/AInVFX/SeedVR2_comfyUI/resolve/main/seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors" 2>&1 | tail -1
-echo "SEEDVR2_DL_DONE $(date +%H:%M:%S)"
+# 下载 SeedVR2 时序超分权重(~9G:7B int8 DiT + VAE)。
+# 注意:现在用的是 ComfyUI **内置** SeedVR2 节点,权重要 Comfy-Org 重打包版(seedvr2_7b_int8_convrot),
+# 不是以前 ComfyUI-SeedVR2_VideoUpscaler 自定义节点那套社区打包件 —— 两者不通用。
+# 显存紧张就 --dit 3b_int8。
+exec python3 "$(dirname "$0")/download_models.py" --models seedvr2 "$@"

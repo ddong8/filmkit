@@ -1,0 +1,221 @@
+"""ComfyUI HTTP 客户端(只用标准库,Windows / Linux / macOS 通用)。
+
+编排器不碰 ComfyUI 的文件系统:提交图、等结果、下载产物、上传素材全走 HTTP,
+所以 ComfyUI 跑在本机还是另一台机器都一样。
+"""
+import json
+import mimetypes
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+DEFAULT_PORTS = (8188, 8189, 8000)
+
+
+class ComfyError(RuntimeError):
+    """ComfyUI 侧的错误(连不上 / HTTP 错误 / 任务失败)。"""
+
+
+class ComfyClient:
+    def __init__(self, host, client_id=None, timeout=60):
+        self.host = host.rstrip("/")
+        self.client_id = client_id or f"filmkit-{uuid.uuid4().hex[:8]}"
+        self.timeout = timeout
+        self._object_info = {}
+
+    # ---------- 底层 ----------
+    def _request(self, path, data=None, headers=None, method=None, timeout=None, raw=False):
+        req = urllib.request.Request(self.host + path, data=data, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")
+            raise ComfyError(f"{method or 'GET'} {path} -> HTTP {e.code}\n{detail[:4000]}") from None
+        except (urllib.error.URLError, OSError) as e:
+            raise ComfyError(f"{method or 'GET'} {path} 连接失败: {e}") from None
+        if raw:
+            return body
+        return json.loads(body) if body else None
+
+    def get(self, path, **kw):
+        return self._request(path, **kw)
+
+    def post(self, path, obj, **kw):
+        return self._request(path, data=json.dumps(obj).encode("utf-8"),
+                             headers={"Content-Type": "application/json"}, method="POST", **kw)
+
+    # ---------- 发现 ----------
+    @classmethod
+    def discover(cls, host=None, timeout=4):
+        """按 显式指定 -> $COMFY_HOST -> 本机常用端口 的顺序找一个活着的 ComfyUI。"""
+        candidates = []
+        for h in (host, os.environ.get("COMFY_HOST")):
+            if h:
+                candidates.append(h if "://" in h else "http://" + h)
+        if not candidates:
+            candidates = [f"http://127.0.0.1:{p}" for p in DEFAULT_PORTS]
+        errors = []
+        for cand in candidates:
+            client = cls(cand, timeout=timeout)
+            try:
+                client.system_stats()
+            except ComfyError as e:
+                errors.append(f"  {cand}: {e}")
+                continue
+            client.timeout = 60
+            return client
+        raise ComfyError("找不到可用的 ComfyUI,试过:\n" + "\n".join(errors) +
+                         "\n用 --host http://<ip>:<port> 指定,或先把 ComfyUI 起起来。")
+
+    # ---------- 元信息 ----------
+    def system_stats(self):
+        return self.get("/system_stats")
+
+    def object_info(self, node=None):
+        """取节点定义。整表很大(>1MB),所以按节点缓存着取。"""
+        if node is None:
+            return self.get("/object_info")
+        if node not in self._object_info:
+            try:
+                info = self.get(f"/object_info/{urllib.parse.quote(node)}")
+            except ComfyError:
+                info = None
+            self._object_info[node] = (info or {}).get(node) if info else None
+        return self._object_info[node]
+
+    def has_node(self, node):
+        return self.object_info(node) is not None
+
+    def combo_options(self, node, input_name):
+        """某个 COMBO 输入的可选值 —— 用来发现服务端实际装了哪些权重。"""
+        info = self.object_info(node)
+        if not info:
+            return []
+        for section in ("required", "optional"):
+            spec = info.get("input", {}).get(section, {}).get(input_name)
+            if spec and isinstance(spec[0], list):
+                return list(spec[0])
+        return []
+
+    # ---------- 文件进出 ----------
+    def upload(self, path, subfolder="", overwrite=True):
+        """把本地文件塞进 ComfyUI 的 input 目录(LoadVideo 只认 input 根目录)。"""
+        path = Path(path)
+        boundary = "----filmkit" + uuid.uuid4().hex
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        parts = []
+        for key, value in (("type", "input"), ("subfolder", subfolder),
+                           ("overwrite", "true" if overwrite else "false")):
+            parts.append((f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n').encode())
+        parts.append((f"--{boundary}\r\n"
+                      f'Content-Disposition: form-data; name="image"; filename="{path.name}"\r\n'
+                      f"Content-Type: {mime}\r\n\r\n").encode())
+        parts.append(path.read_bytes())
+        parts.append(f"\r\n--{boundary}--\r\n".encode())
+        body = b"".join(parts)
+        return self._request("/upload/image", data=body,
+                             headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                                      "Content-Length": str(len(body))},
+                             method="POST", timeout=600)
+
+    def download(self, ref, dest):
+        """按 history 里的 {filename, subfolder, type} 引用下载产物。"""
+        query = urllib.parse.urlencode({"filename": ref["filename"],
+                                        "subfolder": ref.get("subfolder", ""),
+                                        "type": ref.get("type", "output")})
+        data = self._request("/view?" + query, timeout=1800, raw=True)
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+        return dest
+
+    # ---------- 跑图 ----------
+    def submit(self, graph):
+        resp = self.post("/prompt", {"prompt": graph, "client_id": self.client_id})
+        if "prompt_id" not in resp:
+            raise ComfyError(f"/prompt 没返回 prompt_id: {json.dumps(resp, ensure_ascii=False)[:2000]}")
+        return resp["prompt_id"]
+
+    def history(self, prompt_id):
+        return self.get(f"/history/{prompt_id}") or {}
+
+    def in_queue(self, prompt_id):
+        queue = self.get("/queue") or {}
+        for key in ("queue_running", "queue_pending"):
+            for item in queue.get(key, []):
+                if len(item) > 1 and item[1] == prompt_id:
+                    return True
+        return False
+
+    def wait(self, prompt_id, timeout=7200, poll=3.0, on_tick=None):
+        """等一个 prompt 跑完。返回 history 里那条记录;失败/超时抛 ComfyError。"""
+        start = time.time()
+        # ComfyUI 在开始执行时就建 history 条目,完成前 completed 还是 false;
+        # 而它离开队列到写完 history 之间有个空隙。所以「不在队列又没完成」要连着看到几次才算数,
+        # 否则跑了半小时的镜头会在最后一秒被误判成失败。
+        limbo = 0
+        while time.time() - start < timeout:
+            entry = self.history(prompt_id).get(prompt_id)
+            status = (entry or {}).get("status", {})
+            if status.get("status_str") == "error":
+                raise ComfyError("任务失败:\n" + self._error_detail(status))
+            if status.get("completed"):
+                return entry
+            if self.in_queue(prompt_id):
+                limbo = 0
+            else:
+                limbo += 1
+                if limbo >= 3:
+                    if entry:
+                        raise ComfyError("任务既没完成也不在队列里(多半被中断了):\n"
+                                         + self._error_detail(status))
+                    raise ComfyError("任务从队列里消失了,也没有 history —— ComfyUI 多半重启或崩了。")
+            if on_tick:
+                on_tick(time.time() - start)
+            time.sleep(poll)
+        raise ComfyError(f"等待超时({timeout}s)。")
+
+    @staticmethod
+    def _error_detail(status):
+        lines = []
+        for message in status.get("messages", []):
+            if len(message) > 1 and message[0] in ("execution_error", "execution_interrupted"):
+                info = message[1]
+                lines.append(f"  节点 {info.get('node_type')} ({info.get('node_id')}): "
+                             f"{info.get('exception_message')}")
+                for frame in (info.get("traceback") or [])[-3:]:
+                    lines.append("    " + str(frame).strip())
+        return "\n".join(lines) or f"  {json.dumps(status, ensure_ascii=False)[:1500]}"
+
+    @staticmethod
+    def outputs(entry, kinds=("videos", "images", "gifs", "audio")):
+        """把 history 记录里所有产物文件引用摊平成一个列表。"""
+        found = []
+        for node_output in (entry.get("outputs") or {}).values():
+            for kind in kinds:
+                for ref in node_output.get(kind, []) or []:
+                    found.append(ref)
+        return found
+
+    # ---------- 显存 ----------
+    def free(self, unload_models=True, free_memory=True):
+        """让 ComfyUI 卸模型放显存。单卡机上生成/超分换阶段时很关键。"""
+        try:
+            self.post("/free", {"unload_models": unload_models, "free_memory": free_memory}, timeout=120)
+            return True
+        except ComfyError:
+            return False
+
+    def interrupt(self):
+        try:
+            self.post("/interrupt", {}, timeout=30)
+        except ComfyError:
+            pass

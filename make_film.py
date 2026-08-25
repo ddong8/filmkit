@@ -1,138 +1,285 @@
 #!/usr/bin/env python3
-# 配置驱动的一键出片:make_film.py <config.yaml>
-#  流程: [每镜] H3 生成 -> SeedVR2 超分  ->  拼接 + BGM + 烧字幕 -> 成片
-#  可断点续跑(产物已存则跳过);单镜失败不影响其它。
-import sys, os, json, time, glob, subprocess, urllib.request
-try:
-    import yaml
-except ImportError:
-    print("需要 pyyaml"); sys.exit(1)
+"""配置驱动的一键出片:make_film.py <config.yaml>
 
-HOST='http://127.0.0.1:8188'
-PY='/home/top/expand/anaconda3/envs/comfyui/bin/python'
-SEEDVR2_ND='/data2/comfyui/ComfyUI/custom_nodes/ComfyUI-SeedVR2_VideoUpscaler'
-SEEDVR2_DIR='/data2/comfyui/models/SEEDVR2'
-FONTS='/usr/share/fonts/opentype/noto'
+流程:[每镜] H3 生成 -> SeedVR2 超分(都在 ComfyUI 里跑) -> 拼接 + 混音 + 烧字幕 -> 成片
 
-# 友好名 -> 实际权重文件
-DIFFUSION={'pruned_int8':'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
-           'int8':'minimax_h3_fl2va_int8_convrot.safetensors'}
-ENCODER={'int8':'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-         'nvfp4':'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors'}
-UPSCALE={'7b_fp8':'seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors',
-         '3b_fp16':'seedvr2_ema_3b_fp16.safetensors'}
-VVAE='minimax_h3_video_vae_fp16.safetensors'; AVAE='minimax_h3_audio_vae_fp32.safetensors'
+编排器是个纯 HTTP 客户端:只跟 ComfyUI 的 API 说话,不碰它的文件系统、不 shell 到本地路径,
+所以 Windows / Linux / macOS 都能跑,ComfyUI 在本机还是局域网另一台机器也都一样
+(--host http://192.168.1.50:8188)。
 
-def log(m): print(time.strftime('%H:%M:%S'), m, flush=True)
+断点续跑:产物已存在就跳过;单镜失败不影响其它,重跑即补。
+"""
+import argparse
+import sys
+import time
+from pathlib import Path
 
-def snap_len(n):   # H3 帧数须落在 17k+5 网格(124=17*7+5)
-    k=round((n-5)/17); return max(5, 5+k*17)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-def h3_prompt(text, seed, prefix, cfg, length):
-    return {
-      "1":{"class_type":"UNETLoader","inputs":{"unet_name":DIFFUSION[cfg['diffusion']],"weight_dtype":"default"}},
-      "2":{"class_type":"CLIPLoader","inputs":{"clip_name":ENCODER[cfg['encoder']],"type":"minimax","device":"default"}},
-      "3":{"class_type":"VAELoader","inputs":{"vae_name":VVAE}},
-      "4":{"class_type":"VAELoader","inputs":{"vae_name":AVAE}},
-      "5":{"class_type":"MiniMaxH3ImageToVideo","inputs":{"clip":["2",0],"vae":["3",0],"prompt":text,
-            "width":cfg['width'],"height":cfg['height'],"length":length}},
-      "6":{"class_type":"RandomNoise","inputs":{"noise_seed":seed}},
-      "7":{"class_type":"KSamplerSelect","inputs":{"sampler_name":cfg.get('sampler','res_multistep')}},
-      "8":{"class_type":"BasicScheduler","inputs":{"model":["1",0],"scheduler":cfg.get('scheduler','simple'),"steps":cfg['steps'],"denoise":1.0}},
-      "9":{"class_type":"BasicGuider","inputs":{"model":["1",0],"conditioning":["5",0]}},
-      "10":{"class_type":"SamplerCustomAdvanced","inputs":{"noise":["6",0],"guider":["9",0],"sampler":["7",0],"sigmas":["8",0],"latent_image":["5",1]}},
-      "11":{"class_type":"VAEDecode","inputs":{"samples":["10",0],"vae":["3",0]}},
-      "12":{"class_type":"VAEDecodeAudio","inputs":{"samples":["10",0],"vae":["4",0]}},
-      "13":{"class_type":"CreateVideo","inputs":{"images":["11",0],"fps":cfg['fps'],"audio":["12",0],"bit_depth":8}},
-      "14":{"class_type":"SaveVideo","inputs":{"video":["13",0],"filename_prefix":prefix,"format":"auto","codec":"h264"}},
-    }
+from filmkit import graphs, video as vid          # noqa: E402
+from filmkit.comfy import ComfyClient, ComfyError  # noqa: E402
 
-def submit(p):
-    data=json.dumps({"prompt":p,"client_id":"makefilm"}).encode()
-    r=urllib.request.urlopen(urllib.request.Request(HOST+"/prompt",data=data,headers={"Content-Type":"application/json"}))
-    return json.load(r)["prompt_id"]
+DEFAULTS = {
+    "width": 1344, "height": 768, "length": 124, "fps": 24, "steps": 30,
+    "sampler": "res_multistep", "scheduler": "simple",
+    "diffusion": "pruned_int8", "encoder": "nvfp4",
+    "upscale": True, "upscale_model": "7b_int8", "upscale_res": 1080,
+    "color_correction": "lab", "keep_native_audio": True,
+    "audio_mode": "mix", "bgm_volume": 0.35, "fade_out": 2.5,
+    "crf": 18, "preset": "medium",
+    "free_vram_between_stages": True,
+    "timeout_generate": 3600, "timeout_upscale": 5400,
+}
+# 只用来认「空/坏文件」,别设高:低分辨率短镜本来就小(832x480/39 帧 ≈ 160KB)。
+# 下载是原子的(.part -> replace),所以不会有半截文件。
+MIN_BYTES = 20_000
 
-def wait(pid,timeout=2400):
-    t0=time.time()
-    while time.time()-t0<timeout:
-        try: h=json.load(urllib.request.urlopen(HOST+"/history/"+pid))
-        except Exception: h={}
-        if pid in h:
-            st=h[pid].get("status",{})
-            if st.get("completed"): return True
-            if st.get("status_str")=="error": return False
-        time.sleep(6)
-    return False
 
-def srt_ts(sec):
-    ms=int(round(sec*1000)); h=ms//3600000; ms%=3600000; m=ms//60000; ms%=60000; s=ms//1000; ms%=1000
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+def log(message):
+    print(time.strftime("%H:%M:%S"), message, flush=True)
 
-def run(ff, cfg, W):
-    shots=cfg['shots']; style=cfg.get('style','')
-    genp=lambda i: f"{W}/video/{cfg['title']}_shot{i:02d}"
-    upf=lambda i: f"{W}/up/{cfg['title']}_shot{i:02d}_up.mp4"
-    os.makedirs(f"{W}/video",exist_ok=True); os.makedirs(f"{W}/up",exist_ok=True)
-    # 每镜可单独设 length(不写则用全局);snap 到 17k+5 网格。durs=各镜时长,starts=累计起点
-    lengths=[snap_len(s.get('length', cfg['length'])) for s in shots]
-    durs=[L/cfg['fps'] for L in lengths]
-    starts=[sum(durs[:i]) for i in range(len(durs))]
-    # 每镜: 生成 + 超分
-    for i,shot in enumerate(shots,1):
-        if os.path.exists(upf(i)) and os.path.getsize(upf(i))>500000:
-            log(f"shot{i:02d}: 已有超分,跳过"); continue
-        g=sorted(glob.glob(genp(i)+"_*.mp4"))
-        if not g:
-            log(f"shot{i:02d}: 生成中...")
-            pid=submit(h3_prompt(style+shot['prompt'], shot.get('seed',1000+i), f"{cfg['title']}_shot{i:02d}", cfg, lengths[i-1]))
-            # SaveVideo 存到 ComfyUI output 根;移动到 W/video
-            if not wait(pid): log(f"shot{i:02d}: 生成失败"); continue
-            src=sorted(glob.glob(f"/data2/comfyui/output/{cfg['title']}_shot{i:02d}_*.mp4"))
-            if src: os.replace(src[-1], genp(i)+"_gen.mp4")
-            g=sorted(glob.glob(genp(i)+"_*.mp4"))
-        gen=g[-1]; log(f"shot{i:02d}: 超分中...")
-        cmd=(f'cd {SEEDVR2_ND}; CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES={cfg.get("upscale_gpu",0)} {PY} inference_cli.py "{gen}" '
-             f'--dit_model {UPSCALE[cfg["upscale_model"]]} --model_dir {SEEDVR2_DIR} --resolution {cfg["upscale_res"]} '
-             f'--batch_size 8 --blocks_to_swap 0 --vae_encode_tiled --vae_decode_tiled --output_format mp4 --output "{upf(i)}"')
-        subprocess.run(['bash','-c',cmd],capture_output=True,text=True)
-        if os.path.exists(upf(i)) and os.path.getsize(upf(i))>500000:   # SeedVR2 输出 mp4v -> 转 h264 让中间片也能播
-            t=upf(i)+".h264.mp4"
-            subprocess.run(['bash','-c',f'{ff} -y -i "{upf(i)}" -c:v libx264 -crf 18 -preset veryfast -pix_fmt yuv420p -movflags +faststart "{t}"'],capture_output=True)
-            if os.path.exists(t) and os.path.getsize(t)>100000: os.replace(t, upf(i))
-        log(f"shot{i:02d}: 超分{'完成' if os.path.exists(upf(i)) else '失败'}")
-    # 字幕 SRT
-    srt=f"{W}/{cfg['title']}.srt"
-    with open(srt,'w') as f:
-        for i,shot in enumerate(shots,1):
-            if not shot.get('subtitle'): continue
-            f.write(f"{i}\n{srt_ts(starts[i-1]+0.1)} --> {srt_ts(starts[i-1]+durs[i-1]-0.1)}\n{shot['subtitle']}\n\n")
-    # 拼接 + BGM + 烧字幕
-    ups=[upf(i) for i in range(1,len(shots)+1) if os.path.exists(upf(i))]
-    if not ups: log("无可拼接片段"); return
-    lst=f"{W}/_list.txt"; open(lst,'w').write("".join(f"file '{u}'\n" for u in ups))
-    tmp=f"{W}/_cat.mp4"
-    subprocess.run(['bash','-c',f'{ff} -y -f concat -safe 0 -i {lst} -an -c:v copy {tmp}'],capture_output=True)
-    out=f"{W}/{cfg['title']}_final.mp4"
-    vf=(f"subtitles={srt}:fontsdir={FONTS}:force_style='{cfg.get('subtitle_style','FontName=Noto Sans CJK SC,FontSize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&HDD000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=45')}'")
-    total=sum(durs[i-1] for i in range(1,len(shots)+1) if os.path.exists(upf(i))); fo=max(0,total-2.5)
-    bgm=cfg.get('bgm')
-    if bgm and os.path.exists(bgm):
-        cmd=[ff,'-y','-i',tmp,'-i',bgm,'-map','0:v','-map','1:a','-vf',vf,'-c:v','libx264','-crf','18','-preset','medium','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-shortest','-af',f'afade=t=out:st={fo}:d=2.5','-movflags','+faststart',out]
-    else:
-        cmd=[ff,'-y','-i',tmp,'-vf',vf,'-c:v','libx264','-crf','18','-preset','medium','-pix_fmt','yuv420p','-movflags','+faststart','-an',out]
-    subprocess.run(cmd,capture_output=True)
-    for p in (lst,tmp):
-        try: os.remove(p)
-        except: pass
-    ok=os.path.exists(out)
-    log(f"{'✅ 成片' if ok else '❌ 拼接失败'} -> {out}" + (f" ({os.path.getsize(out)//1024//1024}M)" if ok else ""))
 
-if __name__=="__main__":
-    if len(sys.argv)<2: print("用法: make_film.py <config.yaml>"); sys.exit(1)
-    cfg=yaml.safe_load(open(sys.argv[1]))
-    ff='/usr/local/bin/ffmpeg'
-    W=cfg.get('workdir', f"/data2/comfyui/output/films/{cfg['title']}")
-    os.makedirs(W,exist_ok=True)
-    log(f"=== 开始出片: {cfg['title']} ({len(cfg['shots'])} 镜) ===")
-    run(ff,cfg,W)
+def load_config(path):
+    try:
+        import yaml
+    except ImportError:
+        sys.exit("需要 pyyaml:pip install pyyaml")
+    cfg = dict(DEFAULTS)
+    cfg.update(yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {})
+    if not cfg.get("title") or not cfg.get("shots"):
+        sys.exit(f"{path} 里必须有 title 和 shots。")
+    return cfg
+
+
+def parse_shot_filter(spec, count):
+    """--shots 1,3-5 -> {1,3,4,5};不给就是全部。"""
+    if not spec:
+        return set(range(1, count + 1))
+    picked = set()
+    for chunk in spec.split(","):
+        chunk = chunk.strip()
+        if "-" in chunk:
+            lo, hi = chunk.split("-", 1)
+            picked.update(range(int(lo), int(hi) + 1))
+        elif chunk:
+            picked.add(int(chunk))
+    return {i for i in picked if 1 <= i <= count}
+
+
+def banner(client):
+    stats = client.system_stats() or {}
+    system = stats.get("system", {})
+    log(f"ComfyUI {system.get('comfyui_version', '?')} @ {client.host} "
+        f"({system.get('os', '?')}, torch {system.get('pytorch_version', '?')})")
+    total_vram = free_vram = 0
+    for device in stats.get("devices", []):
+        total_gb = device.get("vram_total", 0) / 1024 ** 3
+        free_gb = device.get("vram_free", 0) / 1024 ** 3
+        if total_gb > total_vram:
+            total_vram, free_vram = total_gb, free_gb
+        log(f"  {device.get('name', '?')} — 显存 {total_gb:.1f}G(空闲 {free_gb:.1f}G)")
+    return total_vram, free_vram
+
+
+def preflight(client, cfg, do_upscale):
+    """节点、权重、ffmpeg 一次性查清楚,别跑到第三镜才发现缺东西。"""
+    needed = list(graphs.H3_NODES) + (list(graphs.UPSCALE_NODES) if do_upscale else [])
+    missing = [n for n in dict.fromkeys(needed) if not client.has_node(n)]
+    if missing:
+        raise SystemExit(
+            "ComfyUI 缺这些节点:" + ", ".join(missing)
+            + "\n  H3 和 SeedVR2 都是 ComfyUI 内置的(H3 需 >=0.30,SeedVR2 需 >=0.33),升级 ComfyUI 即可。")
+
+    models, notes = graphs.resolve_all(client, cfg, with_upscale=do_upscale)
+    for note in notes:
+        log("  ! " + note)
+    log(f"  权重: {models['diffusion']} + {models['encoder']}")
+    if do_upscale:
+        log(f"  超分: {models['upscale']} + {models['upscale_vae']}")
+
+    ffmpeg = vid.find_ffmpeg(cfg.get("ffmpeg"))
+    ffprobe = vid.find_ffprobe(ffmpeg)
+    log(f"  ffmpeg: {ffmpeg}" + ("" if ffprobe else "  (没有 ffprobe,用 ffmpeg 探流,不影响)"))
+    return models, ffmpeg, ffprobe
+
+
+def ticker(label):
+    state = {"last": 0.0}
+
+    def on_tick(elapsed):
+        if elapsed - state["last"] >= 30:
+            state["last"] = elapsed
+            log(f"    {label} 进行中… {int(elapsed)}s")
+    return on_tick
+
+
+def run_graph(client, graph, dest, timeout, label):
+    """提交 -> 等 -> 把产物下载到本地。返回落地的文件路径。"""
+    prompt_id = client.submit(graph)
+    entry = client.wait(prompt_id, timeout=timeout, on_tick=ticker(label))
+    videos = client.outputs(entry, kinds=("videos", "gifs", "images"))
+    if not videos:
+        raise ComfyError(f"{label} 跑完了但没有产物(SaveVideo 没输出?)")
+    return client.download(videos[-1], dest)
+
+
+def generate_shot(client, cfg, models, index, shot, length, dest):
+    text = (cfg.get("style", "") or "") + shot["prompt"]
+    graph = graphs.h3_graph(cfg, models, text, shot.get("seed", 1000 + index), length,
+                            f"filmkit/{cfg['title']}_shot{index:02d}")
+    log(f"shot{index:02d}: 生成中({cfg['width']}x{cfg['height']}, {length} 帧)…")
+    run_graph(client, graph, dest, cfg["timeout_generate"], f"shot{index:02d} 生成")
+
+
+def upscale_shot(client, cfg, models, index, source, dest):
+    uploaded = client.upload(source)
+    graph = graphs.seedvr2_graph(cfg, models, uploaded["name"],
+                                 f"filmkit/{cfg['title']}_shot{index:02d}_up")
+    log(f"shot{index:02d}: 超分中(短边 -> {cfg['upscale_res']})…")
+    run_graph(client, graph, dest, cfg["timeout_upscale"], f"shot{index:02d} 超分")
+
+
+def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles):
+    """拼接 + 混音 + 烧字幕。segments 是相对 workdir 的路径。"""
+    total = sum(durations)
+    style = cfg.get("subtitle_style") or (
+        f"FontName={vid.default_font()},FontSize=24,PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&HDD000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=45")
+
+    subtitle_filter = None
+    if subtitles:
+        srt_name = f"{cfg['title']}.srt"   # 留着,想单独发字幕文件时能直接用
+        vid.write_srt(workdir / srt_name, subtitles)
+        subtitle_filter = vid.build_subtitle_filter(srt_name, style, cfg.get("fontsdir"))
+
+    log(f"拼接 {len(segments)} 镜({total:.1f}s)…")
+    vid.concat_video(ffmpeg, workdir, segments, "_cat.mp4")
+
+    mode = cfg.get("audio_mode", "mix")
+    native = None
+    if mode in ("mix", "native"):
+        native = vid.concat_audio(ffmpeg, workdir, segments, durations, "_cat_audio.m4a", ffprobe)
+        if native:
+            log("  原生音效已提取")
+    bgm = cfg.get("bgm") if mode in ("mix", "bgm") else None
+    if bgm and not Path(bgm).is_file():
+        log(f"  ! 找不到 BGM {bgm},跳过")
+        bgm = None
+
+    out_name = f"{cfg['title']}_final.mp4"
+    out = vid.finalize(ffmpeg, workdir, "_cat.mp4", out_name,
+                       subtitle_filter=subtitle_filter, native_audio=native, bgm=bgm,
+                       bgm_volume=cfg.get("bgm_volume", 0.35), fade_out=cfg.get("fade_out", 2.5),
+                       total=total, crf=cfg.get("crf", 18), preset=cfg.get("preset", "medium"))
+    vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a"]
+                + [f"_a{i:02d}.m4a" for i in range(len(segments))])
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description="H3 + SeedVR2 一键出片(全程走 ComfyUI API)")
+    parser.add_argument("config", help="分镜配置 yaml")
+    parser.add_argument("--host", help="ComfyUI 地址,默认自动找本机 8188/8189/8000(也可用 $COMFY_HOST)")
+    parser.add_argument("--workdir", help="产物目录,默认 films/<title>")
+    parser.add_argument("--shots", help="只跑指定镜号,如 1,3-5")
+    parser.add_argument("--no-upscale", action="store_true", help="跳过超分,直接拿生成片拼")
+    parser.add_argument("--force", action="store_true", help="已有产物也重跑")
+    parser.add_argument("--check", action="store_true", help="只做连通性/权重/ffmpeg 预检,不出片")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    do_upscale = bool(cfg.get("upscale", True)) and not args.no_upscale
+
+    log(f"=== {cfg['title']} ({len(cfg['shots'])} 镜) ===")
+    try:
+        client = ComfyClient.discover(args.host)
+    except ComfyError as e:
+        sys.exit(str(e))
+    total_vram, free_vram = banner(client)
+    try:
+        models, ffmpeg, ffprobe = preflight(client, cfg, do_upscale)
+    except (ComfyError, graphs.ModelMissing, vid.FFmpegError) as e:
+        sys.exit(str(e))
+
+    # 量化权重常驻约 19.5G(编码器和扩散是先后加载的,不同时占)。真正卡人的是**空闲**显存:
+    # ComfyUI 会缓着上次跑图的模型,不放掉的话 24G 卡看着就没地方了。
+    if total_vram and total_vram < 22:
+        log(f"  ! 显存只有 {total_vram:.0f}G,H3 量化权重常驻就要 ~19.5G,基本跑不动 —— "
+            "先降 width/height/length 用 --shots 1 试一镜。")
+    elif free_vram and total_vram and free_vram < total_vram * 0.5:
+        log(f"  空闲显存只有 {free_vram:.1f}G / {total_vram:.1f}G,先让 ComfyUI 卸掉缓存的模型…")
+        log("    " + ("已释放" if client.free() else "释放失败,继续试"))
+    if cfg["width"] * cfg["height"] * cfg["length"] > 1344 * 768 * 158:
+        log("  ! 分辨率×帧数超过实测上限(1344x768 / 158 帧 @48G),留意 OOM。")
+
+    if args.check:
+        log("=== 预检通过 ===")
+        return
+
+    workdir = Path(args.workdir or cfg.get("workdir") or Path("films") / cfg["title"]).resolve()
+    (workdir / "video").mkdir(parents=True, exist_ok=True)
+    (workdir / "up").mkdir(parents=True, exist_ok=True)
+
+    shots = cfg["shots"]
+    wanted = parse_shot_filter(args.shots, len(shots))
+    lengths = [graphs.snap_len(s.get("length", cfg["length"])) for s in shots]
+    durations = [length / cfg["fps"] for length in lengths]
+
+    def ready(path):
+        return path.is_file() and path.stat().st_size > MIN_BYTES
+
+    stage = None
+    for index, shot in enumerate(shots, 1):
+        if index not in wanted:
+            continue
+        gen = workdir / "video" / f"{cfg['title']}_shot{index:02d}_gen.mp4"
+        up = workdir / "up" / f"{cfg['title']}_shot{index:02d}_up.mp4"
+        target = up if do_upscale else gen
+        if ready(target) and not args.force:
+            log(f"shot{index:02d}: 已有产物,跳过")
+            continue
+        try:
+            if not ready(gen) or args.force:
+                if stage == "upscale" and cfg.get("free_vram_between_stages"):
+                    client.free()
+                stage = "generate"
+                generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen)
+            if do_upscale:
+                if stage == "generate" and cfg.get("free_vram_between_stages"):
+                    client.free()   # 单卡:先把 H3 的 20G 卸掉再上 SeedVR2
+                stage = "upscale"
+                upscale_shot(client, cfg, models, index, gen, up)
+            log(f"shot{index:02d}: 完成 -> {target.name}")
+        except ComfyError as e:
+            log(f"shot{index:02d}: 失败,跳过 —— {e}")
+        except KeyboardInterrupt:
+            client.interrupt()
+            sys.exit("\n已中断(ComfyUI 队列也已通知取消)。重跑会从断点接着来。")
+
+    segments, kept_durations, subtitles, clock = [], [], [], 0.0
+    for index, shot in enumerate(shots, 1):
+        path = workdir / ("up" if do_upscale else "video") / (
+            f"{cfg['title']}_shot{index:02d}_{'up' if do_upscale else 'gen'}.mp4")
+        if not ready(path):
+            continue
+        segments.append(path.relative_to(workdir).as_posix())
+        kept_durations.append(durations[index - 1])
+        if shot.get("subtitle"):
+            subtitles.append((clock + 0.1, clock + durations[index - 1] - 0.1, shot["subtitle"]))
+        clock += durations[index - 1]
+
+    if not segments:
+        sys.exit("没有可拼接的片段。")
+    if len(segments) < len(shots):
+        log(f"  ! 只有 {len(segments)}/{len(shots)} 镜可用,先出个残片;补跑缺的镜后再跑一次即可。")
+
+    try:
+        out = assemble(cfg, workdir, ffmpeg, ffprobe, segments, kept_durations, subtitles)
+    except vid.FFmpegError as e:
+        sys.exit(str(e))
+    log(f"成片 -> {out}  ({out.stat().st_size // 1024 // 1024}M)")
     log("=== 完成 ===")
+
+
+if __name__ == "__main__":
+    main()

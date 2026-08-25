@@ -2,7 +2,7 @@
 title: caochuan_panda
 
 diffusion: pruned_int8
-encoder: int8
+encoder: nvfp4
 width: 1344
 height: 768
 length: 124
@@ -11,12 +11,11 @@ steps: 20                 # demo 用 20 步(更快;超分会补细节)
 sampler: res_multistep
 scheduler: simple
 
-upscale_model: 7b_fp8
+upscale_model: 7b_int8
 upscale_res: 1080
-upscale_gpu: 0
 
-bgm: /data2/comfyui/output/bgm.mp3
-subtitle_style: "FontName=Noto Sans CJK SC,FontSize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&HDD000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=45"
+bgm:
+audio_mode: mix
 
 style: >
   Cinematic photorealistic CG animation, anthropomorphic giant pandas in Eastern Han / Three Kingdoms

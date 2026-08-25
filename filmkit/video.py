@@ -1,0 +1,208 @@
+"""出片阶段:ffmpeg 拼接 + 原生音效/BGM 混音 + 烧中文字幕。跨平台。
+
+Windows 的坑集中在两处,这里统一绕开:
+  * 所有 ffmpeg 调用都用参数列表(不经 shell),cwd 设成 workdir、路径一律用相对名 ——
+    这样 `subtitles=` 滤镜和 concat 列表都不用处理盘符冒号转义。
+  * 字体按平台给默认值(Windows 微软雅黑 / macOS 苹方 / Linux Noto CJK)。
+"""
+import platform
+import shutil
+import subprocess
+from pathlib import Path
+
+FFMPEG_HINTS = {
+    "Windows": "winget install Gyan.FFmpeg  (或 scoop install ffmpeg)",
+    "Darwin": "brew install ffmpeg",
+    "Linux": "apt install ffmpeg  /  dnf install ffmpeg",
+}
+COMMON_FFMPEG_DIRS = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/snap/bin"]
+
+DEFAULT_FONTS = {"Windows": "Microsoft YaHei", "Darwin": "PingFang SC"}
+DEFAULT_FONT = "Noto Sans CJK SC"
+
+
+class FFmpegError(RuntimeError):
+    pass
+
+
+def default_font():
+    return DEFAULT_FONTS.get(platform.system(), DEFAULT_FONT)
+
+
+def find_ffmpeg(explicit=None):
+    for candidate in [explicit, "ffmpeg"]:
+        if not candidate:
+            continue
+        found = shutil.which(candidate) or (candidate if Path(candidate).is_file() else None)
+        if found:
+            return found
+    for directory in COMMON_FFMPEG_DIRS:
+        candidate = Path(directory) / "ffmpeg"
+        if candidate.is_file():
+            return str(candidate)
+    raise FFmpegError("找不到 ffmpeg。装一个:" + FFMPEG_HINTS.get(platform.system(), "见 ffmpeg.org")
+                      + "\n或在配置里写 ffmpeg: /路径/到/ffmpeg")
+
+
+def find_ffprobe(ffmpeg_path):
+    sibling = Path(ffmpeg_path).with_name("ffprobe" + Path(ffmpeg_path).suffix)
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which("ffprobe")
+
+
+def run(args, cwd=None, timeout=None):
+    proc = subprocess.run([str(a) for a in args], cwd=str(cwd) if cwd else None,
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or "").strip().splitlines()[-15:])
+        raise FFmpegError(f"ffmpeg 失败({proc.returncode}):\n{tail}")
+    return proc
+
+
+def has_audio(path, ffmpeg, ffprobe=None):
+    """有 ffprobe 用 ffprobe,没有就从 `ffmpeg -i` 的 stderr 里认 —— 有些精简环境只装了 ffmpeg。"""
+    if ffprobe:
+        proc = subprocess.run([ffprobe, "-v", "error", "-select_streams", "a",
+                               "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+                              capture_output=True, text=True, errors="replace")
+        return "audio" in (proc.stdout or "")
+    proc = subprocess.run([ffmpeg, "-hide_banner", "-i", str(path)],
+                          capture_output=True, text=True, errors="replace")
+    return "Audio:" in (proc.stderr or "")
+
+
+def srt_timestamp(seconds):
+    ms = int(round(seconds * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def write_srt(path, entries):
+    """entries: [(start, end, text)],text 里的 \\n 就是换行。"""
+    lines = []
+    for index, (start, end, text) in enumerate(entries, 1):
+        lines.append(f"{index}\n{srt_timestamp(start)} --> {srt_timestamp(end)}\n{text}\n")
+    Path(path).write_text("\n".join(lines), encoding="utf-8")
+
+
+def escape_filter_path(path):
+    """滤镜参数里的路径:反斜杠转正斜杠,再转义冒号和单引号(Windows 盘符必须这么处理)。"""
+    return str(path).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+
+
+def build_subtitle_filter(srt_name, style, fontsdir=None):
+    parts = [f"subtitles={escape_filter_path(srt_name)}"]
+    if fontsdir:
+        parts.append(f"fontsdir={escape_filter_path(fontsdir)}")
+    if style:
+        parts.append("force_style='" + style.replace("'", "") + "'")
+    return ":".join(parts)
+
+
+def write_concat_list(workdir, segments, list_name):
+    """concat demuxer 的列表文件。路径相对**列表文件所在目录**解析,所以写相对名最稳。"""
+    (Path(workdir) / list_name).write_text(
+        "".join(f"file '{Path(s).as_posix()}'\n" for s in segments), encoding="utf-8")
+    return list_name
+
+
+def concat_video(ffmpeg, workdir, segments, out_name):
+    """按 concat demuxer 拼视频轨。"""
+    list_name = write_concat_list(workdir, segments, "_list.txt")
+    run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", list_name,
+         "-an", "-c:v", "copy", "-movflags", "+faststart", out_name], cwd=workdir)
+    return list_name
+
+
+def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
+    """拼原生音轨。缺音轨的镜头补等长静音,保证音画不错位。返回 out_name 或 None。"""
+    workdir = Path(workdir)
+    flags = [has_audio(workdir / s, ffmpeg, ffprobe) for s in segments]
+    if not any(flags):
+        return None
+    if all(flags):
+        write_concat_list(workdir, segments, "_list.txt")
+        run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_list.txt",
+             "-vn", "-c:a", "aac", "-b:a", "192k", out_name], cwd=workdir)
+        return out_name
+    pieces = []
+    for index, (segment, duration, ok) in enumerate(zip(segments, durations, flags)):
+        piece = f"_a{index:02d}.m4a"
+        if ok:
+            run([ffmpeg, "-y", "-i", segment, "-vn", "-c:a", "aac", "-b:a", "192k", piece], cwd=workdir)
+        else:
+            run([ffmpeg, "-y", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                 "-t", f"{duration:.3f}", "-c:a", "aac", "-b:a", "192k", piece], cwd=workdir)
+        pieces.append(piece)
+    (workdir / "_alist.txt").write_text("".join(f"file '{p}'\n" for p in pieces), encoding="utf-8")
+    run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_alist.txt", "-c", "copy", out_name], cwd=workdir)
+    return out_name
+
+
+def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, native_audio=None,
+             bgm=None, bgm_volume=0.35, fade_out=2.5, total=None, crf=18, preset="medium"):
+    """最后一道:烧字幕 + 混音 + h264/faststart。
+
+    音轨三种情况:原生+BGM 混音 / 只要一个 / 都没有。BGM 用 apad 补到片长,
+    短 BGM 不会把片子截断(-shortest 的老坑)。
+    """
+    args = [ffmpeg, "-y", "-i", video_name]
+    audio_inputs = []
+    if bgm:
+        args += ["-i", str(bgm)]
+        audio_inputs.append(("bgm", len(audio_inputs) + 1))
+    if native_audio:
+        args += ["-i", native_audio]
+        audio_inputs.append(("native", len(audio_inputs) + 1))
+
+    chains, video_label = [], "0:v"
+    if subtitle_filter:
+        chains.append(f"[0:v]{subtitle_filter}[v]")
+        video_label = "[v]"
+
+    audio_label = None
+    fade_start = max(0.0, (total or 0) - fade_out) if total else None
+    labels = []
+    for kind, index in audio_inputs:
+        if kind == "bgm":
+            chain = f"[{index}:a]volume={bgm_volume}"
+            if fade_start is not None:
+                chain += f",afade=t=out:st={fade_start:.3f}:d={fade_out}"
+            chain += ",apad[bg]"
+            chains.append(chain)
+            labels.append("[bg]")
+        else:
+            chains.append(f"[{index}:a]volume=1.0[na]")
+            labels.append("[na]")
+    if len(labels) == 2:
+        chains.append(f"{labels[0]}{labels[1]}amix=inputs=2:duration=shortest:normalize=0[a]")
+        audio_label = "[a]"
+    elif len(labels) == 1:
+        audio_label = labels[0]
+
+    if chains:
+        args += ["-filter_complex", ";".join(chains)]
+    args += ["-map", video_label]
+    if audio_label:
+        args += ["-map", audio_label]
+        args += ["-c:a", "aac", "-b:a", "192k"]
+        if len(labels) == 1 and labels[0] == "[bg]":
+            args += ["-shortest"]
+    else:
+        args += ["-an"]
+    args += ["-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+             "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_name]
+    run(args, cwd=workdir)
+    return Path(workdir) / out_name
+
+
+def cleanup(workdir, names):
+    for name in names:
+        try:
+            (Path(workdir) / name).unlink()
+        except OSError:
+            pass

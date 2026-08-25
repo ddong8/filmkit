@@ -1,34 +1,57 @@
 # 踩坑记录(血泪版)
 
-按「环境 / 生成 / 超分 / 拼接出片 / GPU」分类,都是实测出来的。
+按「架构 / 环境 / 生成 / 超分 / 拼接出片 / GPU」分类,都是实测出来的。
+
+## 架构(为什么编排器只走 HTTP)
+
+- **别 shell 到本地路径。** 第一版把 conda python、SeedVR2 目录、字体目录、ComfyUI 的 output 目录全写死成 Linux 绝对路径,还用 `bash -c` 拼命令 —— 换台机器(尤其 Windows)整个跑不起来。现在生成和超分都提交给 ComfyUI 的 `/prompt`,产物用 `/view` 下载,素材用 `/upload/image` 上传,编排器一行本地路径都不需要知道,顺带还能指到局域网另一台机器。
+- **权重名别写死。** 各机器装的量化版本不一样(有的只有 nvfp4,有的只有 int8)。现在向 `/object_info/UNETLoader` 之类问服务端**实际**有哪些文件,再把配置里的友好名匹配上去,缺了就退到同族的另一个并打印提示。
+- **不走子图工作流。** ComfyUI 自带模板里 SeedVR2 是个 subgraph(节点 type 是一串 UUID),API 格式不认。`filmkit/graphs.py` 把它展开成扁平的 API prompt。
+- **ComfyUI 重启会清空 history**,所以不能靠复用历史 prompt_id 拿产物 —— 每次都是提交、等、立刻下载。
+- **调试图结构不用真跑:** 故意把权重名写成不存在的值提交,`/prompt` 的校验器会把**所有**输入问题一次报全。报错只落在 `UNETLoader/VAELoader` 上就说明其余接线是对的,全程不加载模型、不吃显存。
+
+## ComfyUI API 格式的两个坑
+
+- **DynamicCombo 在 API 里是「点号扁平键」**,不是嵌套对象。比如 `ResizeImageMaskNode`:
+  ```json
+  {"resize_type": "scale shorter dimension", "resize_type.shorter_size": 1080}
+  ```
+  `SeedVR2TemporalChunk` 的 `chunking_mode` / `chunking_mode.frames_per_chunk`、`SaveVideo` 的 `codec` 同理。
+- **列表输出会自动扇出**:`SeedVR2TemporalChunk` 的 latents 是 `is_output_list`,下游 `SeedVR2Conditioning` 和 `KSampler` 会按块各跑一次,再由 `is_input_list` 的 `SeedVR2TemporalMerge` 收回来。API 图里只要**直连**就行,不用自己循环。
 
 ## 环境
 
 - **千万别对 comfyui env `pip install -U`。** 一次 `-U -r requirements.txt` 把 torch 升到 2.13+cu130,留下 cu12/cu13 混装的 nvidia 包;卸 cu13 时把共享的 `libcudnn.so.9` 删了 → H3 报 `CUDNN_STATUS_NOT_INITIALIZED`。修法:重装 `nvidia-cudnn-cu12==9.1.0.70`。**教训:torch 要 pin,别 -U。**
 - **SageAttention 必须用 CUDA 12.8 toolkit 编译**(单独 `cuda128` env),用 12.4 编出来 kernel 起不动。见 `scripts/build_sage.sh`。
-- **国内拉包**:torch 官方 wheel 走 HTTP 代理 `192.168.1.131:10808`;pip 依赖走清华源;模型走 ModelScope resolve URL 或 hf-mirror。系统自带的 `modelscope` CLI 在 py3.8 下缺 `zoneinfo` 会崩 → 直接 `wget -c` resolve URL。
+- **国内拉包**:torch 官方 wheel 走 HTTP 代理 `192.168.1.131:10808`;pip 依赖走清华源;模型走 ModelScope(`scripts/download_models.py --source modelscope`,默认)。系统自带的 `modelscope` CLI 在 py3.8 下缺 `zoneinfo` 会崩 → 所以下载脚本自己用 urllib 带 Range 续传,不依赖任何 CLI。
 
 ## 生成(H3)
 
 - **显存/帧数上限**:1344×768 单张 48G 生成**最多约 158 帧**,192 帧 OOM(报 `Got an OOM, unloading all loaded models`)。要更长镜头须降分辨率或分段。
+- **24G 卡也能跑正片规格**(实测 RTX 4090 D 24G / Windows:1344×768 / 124 帧 / 30 步跑通,约 11 分钟一镜,采样时稳定占 19.7G、余 4.3G)。原先「必须 48G」的判断是错的 —— 量化权重常驻只有 19.5GiB,且**编码器和扩散是先后加载不同时在显存里的**,4G 激活空间对 124 帧够用。前提:`pruned_int8` + `nvfp4`,而且跑之前显存得是干净的。
+- **判断「显存被别的进程占了」之前先查是不是 ComfyUI 自己缓着的。** `cudaMallocAsync` 后端下 `/system_stats` 里的 `torch_vram_total` 会低报成几十 MB(torch 的 `memory_reserved()` 不覆盖 async 内存池),看着像外部进程占了 16G,实际调一次 `/free` 就全放出来了。要看真实归属用 `Get-Counter '\GPU Process Memory(*)\Local Usage'`(Windows),`nvidia-smi --query-compute-apps` 在普通权限下会报 Insufficient Permissions。
 - **权重选择**:非剪枝 int8 扩散 34G + 124 帧 AV 会 OOM → 用 `pruned_int8`(21G)稳。
-- **有效帧数**须落在 `17k+5` 网格(90/124/158…),`make_film.py` 的 `snap_len()` 自动就近取整。
-- **不走子图工作流**:`make_film.py` 自建扁平 API prompt 打 ComfyUI `/prompt`(ComfyUI 重启会清空 history,不能复用历史 prompt)。
+- **有效帧数**须落在 `17k+5` 网格(90/124/158…),`snap_len()` 自动就近取整。
 
 ## 超分(SeedVR2)
 
-- **SeedVR2 逐帧不闪**,是视频超分最优(优于逐帧 RealESRGAN 的闪烁)。
-- **超分单独进程 + 放空闲 GPU0**:ComfyUI 的缓存分配器占着 GPU1 且 `/free` 不释放 → 超分放另一张卡(`upscale_gpu: 0`)+ `--vae_encode_tiled --vae_decode_tiled --batch_size 8`,避免和生成抢显存。
-- **SeedVR2 输出是 mpeg4/mp4v**(浏览器不能播)→ 见下「出片」。
+- **现在用 ComfyUI 内置的 SeedVR2 节点**(≥0.33),不再需要 `ComfyUI-SeedVR2_VideoUpscaler` 自定义节点和它的 `inference_cli.py`。
+- **权重不通用**:内置节点要 Comfy-Org 重打包版(`seedvr2_7b_int8_convrot.safetensors` + `ema_vae_fp16.safetensors`),社区那套 `seedvr2_ema_7b_fp8_..._block35_fp16` 是给旧自定义节点的,别混。
+- **SeedVR2 逐帧不闪**,是视频超分最优(优于逐帧 RealESRGAN 的闪烁)—— 所以 RealESRGAN 那条线已经废掉。
+- **一步扩散**:`steps=1 / cfg=1 / euler / simple`,别按普通采样去调步数。
+- **整段视频靠时序分块吃下**:`SeedVR2TemporalChunk` 的 `auto` 会按空闲显存估块大小;OOM 就改 `frames_per_chunk`(21/13/9),`chunk_overlap` 保留 2 让合并处做 Hann 交叉淡化,不然有接缝。
+- **超分保留原生音轨**:`GetVideoComponents` 取出的 audio 直接喂回 `CreateVideo`,不然 H3 生成的立体声在超分这步就丢了。
+- **单卡机换阶段要 `/free`**:H3 的 20G 不卸掉,SeedVR2 根本上不去。`free_vram_between_stages: true`(默认)会在生成↔超分之间自动调。双卡时代那套「超分放另一张卡」的做法已经不需要了。
 
 ## 拼接 / 出片(ffmpeg)
 
-- **视频「点不开」两大主因**:①SeedVR2 超分输出 mp4v 编码浏览器不认;②成片缺 `moov` 前置(faststart)。
-  `make_film.py` 已内置:每镜超分后 **mp4v→h264(libx264 crf18)**、最终拼接两分支都加 **`-movflags +faststart`**(顶层 atom 应为 `ftyp→moov→…→mdat`)。
-- **混编码拼接会碎**:`concat -c copy` 要求所有片段同编码;若一部分 mp4v 一部分 h264,拼出来是坏的 → 补跑单镜前先把已有 mp4v 中间片统一转 h264。
-- **concat 路径**:list.txt 里必须用**绝对路径**(ffmpeg 会相对 list 所在目录 / /tmp 解析)。
-- **字幕**:`force_style` 里的逗号要用单引号包(否则被当滤镜分隔符);中文需 CJK 字体(Noto Sans CJK,`/usr/share/fonts/opentype/noto`)+ `fontsdir`。
-- **144 没装 ffprobe**(只有 `ffmpeg`)→ 探编码/时长用 `ffmpeg -i f 2>&1 | grep Video/Duration`。
+- **视频「点不开」两大主因**:①超分输出编码浏览器不认;②成片缺 `moov` 前置(faststart)。现在 `SaveVideo` 直接出 h264,拼接和成片两处都加 `-movflags +faststart`(顶层 atom 应为 `ftyp→moov→…→mdat`)。
+- **混编码拼接会碎**:`concat -c copy` 要求所有片段同编码。全流程统一 h264 之后不再有这问题,但手工塞进来的片段仍需先转。
+- **路径转义(Windows 重灾区)**:`subtitles=` 滤镜里 `D:\x\y.srt` 的盘符冒号会被当参数分隔符。解法是**所有 ffmpeg 调用都 `cwd=workdir` + 只用相对文件名**,一次性绕开;真要写绝对路径就 `\` 换 `/` 再把 `:` 转义成 `\:`。
+- **concat 列表路径**相对于**列表文件所在目录**解析(不是 CWD),所以列表和片段放一起、写相对名最稳。
+- **字幕**:`force_style` 里的逗号要用单引号包(否则被当滤镜分隔符);中文字体按平台自动选(Win 微软雅黑 / mac 苹方 / Linux Noto Sans CJK),Linux 上还要 `fontsdir`。
+- **BGM 比片子短会截断成片**:老写法 `-shortest` 直接把片尾砍了。现在 BGM 先 `apad` 补静音再 `amix=duration=shortest`,并且 `normalize=0` 保证原生音效不被混音自动压低。
+- **有的机器只装了 ffmpeg 没有 ffprobe**(144 就是)→ 探音轨时自动退回解析 `ffmpeg -i` 的 stderr。
 
 ## GPU(节点 144)
 
