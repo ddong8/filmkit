@@ -144,7 +144,8 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
 
 
 def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, native_audio=None,
-             bgm=None, bgm_volume=0.35, fade_out=2.5, total=None, crf=18, preset="medium"):
+             bgm=None, bgm_volume=0.35, fade_out=2.5, total=None, crf=18, preset="medium",
+             threads=1):
     """最后一道:烧字幕 + 混音 + h264/faststart。
 
     音轨三种情况:原生+BGM 混音 / 只要一个 / 都没有。BGM 用 apad 补到片长,
@@ -194,8 +195,13 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             args += ["-shortest"]
     else:
         args += ["-an"]
+    # -threads 默认 1:x264 多线程在高分辨率下会段错误(0xc0000005)。同一台机器上
+    # PyAV 自带的 libx264 和 WinGet 装的 ffmpeg 两个独立构建都复现:1890x1080 多线程
+    # 必崩、单线程 5/5 通过,1344x768 多线程则正常 —— 是线程竞态,与具体构建无关。
+    # 代价是慢(2520x1440 约 10 分钟/40 秒片)。机器没这毛病就在配置里调大 encode_threads。
     args += ["-c:v", "libx264", "-crf", str(crf), "-preset", preset,
-             "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_name]
+             "-threads", str(threads), "-pix_fmt", "yuv420p",
+             "-movflags", "+faststart", out_name]
     run(args, cwd=workdir)
     return Path(workdir) / out_name
 

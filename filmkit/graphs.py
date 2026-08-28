@@ -15,6 +15,22 @@ UPSCALE_NODES = ["LoadVideo", "GetVideoComponents", "ResizeImageMaskNode", "Seed
                  "SeedVR2TemporalMerge", "VAEDecodeTiled", "SeedVR2PostProcessing",
                  "CreateVideo", "SaveVideo"]
 
+LTX25_NODES = ["UNETLoader", "CLIPLoader", "VAELoader", "LatentUpscaleModelLoader",
+               "CLIPTextEncode", "LTXVConditioning", "EmptyLTXVLatentVideo",
+               "LTXVEmptyLatentAudio", "LTXVConcatAVLatent", "LTXVSeparateAVLatent",
+               "LTXVLatentUpsampler", "LTXVDualCFGGuider", "KSamplerSelect", "RandomNoise",
+               "ManualSigmas", "SamplerCustomAdvanced", "VAEDecodeTiled",
+               "LTXVAudioVAEDecode", "CreateVideo", "SaveVideo"]
+
+# LTX-2.5 是蒸馏模型:两段采样共 11 步(8 + 3),sigma 表照搬官方模板,别自己编。
+# 第一段在目标分辨率的一半上跑,LTXVLatentUpsampler 做 x2 latent 上采样后再精修。
+LTX_SIGMAS_COARSE = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+LTX_SIGMAS_REFINE = "0.85, 0.7250, 0.4219, 0.0"
+LTX_NEGATIVE = "pc game, console game, video game, cartoon, childish, ugly"
+
+# 每个引擎要哪些节点
+ENGINE_NODES = {"h3": H3_NODES, "ltx25": LTX25_NODES}
+
 # 友好名 -> 文件名里的特征串
 ALIASES = {
     "diffusion": {"pruned_int8": "fl2va_pruned_int8", "int8": "fl2va_int8",
@@ -24,6 +40,8 @@ ALIASES = {
                 "7b_sharp": "seedvr2_7b_sharp_int8", "7b_fp8": "seedvr2_7b_fp8",
                 "3b_fp8": "seedvr2_3b_fp8", "7b_fp16": "seedvr2_7b_fp16",
                 "3b_fp16": "seedvr2_3b_fp16"},
+    "ltx_diffusion": {"22b_int8": "22b-distilled", "distilled": "22b-distilled"},
+    "ltx_encoder": {"gemma4_12b": "gemma4-12b-with-proj"},
 }
 
 # 找不到指定的就在同族里退一个,按这个顺序挑
@@ -34,12 +52,21 @@ FAMILIES = {
     "audio_vae": (r"minimax_h3_audio_vae", [""]),
     "upscale": (r"seedvr2", ["7b_int8", "3b_int8", "7b_fp8", "3b_fp8", "7b_fp16", "3b_fp16", ""]),
     "upscale_vae": (r"ema_vae", [""]),
+    # LTX-2.5。注意编码器要挑 with-proj 那个 12b,gemma4_e2b 是模板里做提示词扩写用的,不是主编码器。
+    "ltx_diffusion": (r"ltx.*2[._-]?5.*transformer", ["22b-distilled", "int8", ""]),
+    "ltx_encoder": (r"gemma4.*with[_-]proj.*ltx", ["int8", ""]),
+    "ltx_video_vae": (r"ltx.*video[_-]vae", [""]),
+    "ltx_audio_vae": (r"ltx.*audio[_-]vae", [""]),
+    "ltx_upsampler": (r"ltx.*upscaler", [""]),
 }
 
 WHERE = {  # 每类权重该放到 ComfyUI 的哪个模型目录(报错时提示用)
     "diffusion": "models/diffusion_models", "encoder": "models/text_encoders",
     "video_vae": "models/vae", "audio_vae": "models/vae",
     "upscale": "models/diffusion_models", "upscale_vae": "models/vae",
+    "ltx_diffusion": "models/diffusion_models", "ltx_encoder": "models/text_encoders",
+    "ltx_video_vae": "models/vae", "ltx_audio_vae": "models/vae",
+    "ltx_upsampler": "models/latent_upscale_models",
 }
 
 
@@ -82,10 +109,20 @@ def resolve_all(client, cfg, with_upscale=True):
     clips = client.combo_options("CLIPLoader", "clip_name")
     vaes = client.combo_options("VAELoader", "vae_name")
     models, notes = {}, []
-    wanted = [("diffusion", cfg.get("diffusion"), unets),
-              ("encoder", cfg.get("encoder"), clips),
-              ("video_vae", cfg.get("video_vae"), vaes),
-              ("audio_vae", cfg.get("audio_vae"), vaes)]
+    if cfg.get("engine", "h3") == "ltx25":
+        # LTX 用自己的一组配置键,免得和 H3 的 diffusion/encoder 默认值串味。
+        # 全都可以不写:留空就按文件名族自动挑。
+        wanted = [("ltx_diffusion", cfg.get("ltx_diffusion"), unets),
+                  ("ltx_encoder", cfg.get("ltx_encoder"), clips),
+                  ("ltx_video_vae", cfg.get("ltx_video_vae"), vaes),
+                  ("ltx_audio_vae", cfg.get("ltx_audio_vae"), vaes),
+                  ("ltx_upsampler", cfg.get("ltx_upsampler"),
+                   client.combo_options("LatentUpscaleModelLoader", "model_name"))]
+    else:
+        wanted = [("diffusion", cfg.get("diffusion"), unets),
+                  ("encoder", cfg.get("encoder"), clips),
+                  ("video_vae", cfg.get("video_vae"), vaes),
+                  ("audio_vae", cfg.get("audio_vae"), vaes)]
     if with_upscale:
         wanted += [("upscale", cfg.get("upscale_model"), unets),
                    ("upscale_vae", cfg.get("upscale_vae"), vaes)]
@@ -96,10 +133,24 @@ def resolve_all(client, cfg, with_upscale=True):
     return models, notes
 
 
-def snap_len(frames):
-    """H3 的有效帧数必须落在 17k+5 网格(90 / 124 / 158 ...),就近取整。"""
+def snap_len(frames, engine="h3"):
+    """把帧数对齐到引擎的有效网格,就近取整。
+
+    H3 要 17k+5(90 / 124 / 158 ...);LTX-2.5 的时序压缩是 8,要 8k+1(97 / 121 / 129 ...)。
+    """
+    if engine == "ltx25":
+        return max(9, 1 + round((frames - 1) / 8) * 8)
     k = round((frames - 5) / 17)
     return max(5, 5 + k * 17)
+
+
+def snap_dim(value, engine="h3"):
+    """LTX-2.5 的宽高要能被 64 整除:VAE 空间压缩是 32,而第一段还要先在一半分辨率上跑。
+    不合规会在 EmptyLTXVLatentVideo 那里悄悄取整、导致上采样后尺寸对不上。H3 不受此限。
+    """
+    if engine != "ltx25":
+        return int(value)
+    return max(64, int(round(value / 64)) * 64)
 
 
 def _save_video(video, prefix, crf=None):
@@ -150,6 +201,79 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix):
     })
     return graph
 
+
+def ltx25_graph(cfg, models, prompt_text, seed, length, filename_prefix):
+    """LTX-2.5 文生视频(带原生音轨)。接线照 ComfyUI 自带模板 video_ltx2_5_t2v。
+
+    两段式:先在目标分辨率的**一半**上粗采样(8 步),LTXVLatentUpsampler 做 x2 latent
+    空间上采样,再精修(3 步)。音频 latent 全程和视频 latent 拼在一起走,最后分开各自解码。
+    蒸馏模型,所以 CFG 是 1/1、步数固定由 sigma 表给出 —— 别套 H3 那套 steps/scheduler。
+    """
+    fps = float(cfg["fps"])
+    width = snap_dim(cfg["width"], "ltx25")
+    height = snap_dim(cfg["height"], "ltx25")
+    graph = {
+        "1": {"class_type": "UNETLoader",
+              "inputs": {"unet_name": models["ltx_diffusion"],
+                         "weight_dtype": cfg.get("weight_dtype", "default")}},
+        "2": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": models["ltx_encoder"], "type": "ltxv", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": models["ltx_video_vae"]}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": models["ltx_audio_vae"]}},
+        "5": {"class_type": "LatentUpscaleModelLoader",
+              "inputs": {"model_name": models["ltx_upsampler"]}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt_text}},
+        "7": {"class_type": "CLIPTextEncode",
+              "inputs": {"clip": ["2", 0], "text": cfg.get("negative_prompt", LTX_NEGATIVE)}},
+        "8": {"class_type": "LTXVConditioning",
+              "inputs": {"positive": ["6", 0], "negative": ["7", 0], "frame_rate": fps}},
+        # ---- 第一段:半分辨率 ----
+        "9": {"class_type": "EmptyLTXVLatentVideo",
+              "inputs": {"width": width // 2, "height": height // 2,
+                         "length": length, "batch_size": 1}},
+        "10": {"class_type": "LTXVEmptyLatentAudio",
+               "inputs": {"frames_number": length, "frame_rate": fps,
+                          "batch_size": 1, "audio_vae": ["4", 0]}},
+        "11": {"class_type": "LTXVConcatAVLatent",
+               "inputs": {"video_latent": ["9", 0], "audio_latent": ["10", 0]}},
+        "12": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "13": {"class_type": "KSamplerSelect",
+               "inputs": {"sampler_name": cfg.get("ltx_sampler", "euler_ancestral")}},
+        "14": {"class_type": "ManualSigmas",
+               "inputs": {"sigmas": cfg.get("ltx_sigmas_coarse", LTX_SIGMAS_COARSE)}},
+        "15": {"class_type": "LTXVDualCFGGuider",
+               "inputs": {"model": ["1", 0], "positive": ["8", 0], "negative": ["8", 1],
+                          "video_cfg": float(cfg.get("ltx_video_cfg", 1.0)),
+                          "audio_cfg": float(cfg.get("ltx_audio_cfg", 1.0))}},
+        "16": {"class_type": "SamplerCustomAdvanced",
+               "inputs": {"noise": ["12", 0], "guider": ["15", 0], "sampler": ["13", 0],
+                          "sigmas": ["14", 0], "latent_image": ["11", 0]}},
+        # ---- x2 latent 上采样,再拼回音频 ----
+        "17": {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["16", 0]}},
+        "18": {"class_type": "LTXVLatentUpsampler",
+               "inputs": {"samples": ["17", 0], "upscale_model": ["5", 0], "vae": ["3", 0]}},
+        "19": {"class_type": "LTXVConcatAVLatent",
+               "inputs": {"video_latent": ["18", 0], "audio_latent": ["17", 1]}},
+        # ---- 第二段:目标分辨率上精修。模板这里用固定噪声种子,保持可复现 ----
+        "20": {"class_type": "RandomNoise",
+               "inputs": {"noise_seed": int(cfg.get("ltx_refine_seed", 42))}},
+        "21": {"class_type": "ManualSigmas",
+               "inputs": {"sigmas": cfg.get("ltx_sigmas_refine", LTX_SIGMAS_REFINE)}},
+        "22": {"class_type": "SamplerCustomAdvanced",
+               "inputs": {"noise": ["20", 0], "guider": ["15", 0], "sampler": ["13", 0],
+                          "sigmas": ["21", 0], "latent_image": ["19", 0]}},
+        # ---- 解码 ----
+        "23": {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["22", 0]}},
+        "24": {"class_type": "VAEDecodeTiled",
+               "inputs": {"samples": ["23", 0], "vae": ["3", 0], "tile_size": 512,
+                          "overlap": 64, "temporal_size": 64, "temporal_overlap": 16}},
+        "25": {"class_type": "LTXVAudioVAEDecode",
+               "inputs": {"samples": ["23", 1], "audio_vae": ["4", 0]}},
+        "26": {"class_type": "CreateVideo",
+               "inputs": {"images": ["24", 0], "fps": fps, "audio": ["25", 0], "bit_depth": 8}},
+        "27": _save_video(["26", 0], filename_prefix, cfg.get("gen_crf")),
+    }
+    return graph
 
 def seedvr2_graph(cfg, models, video_filename, filename_prefix):
     """SeedVR2 时序超分:整段视频进 ComfyUI,按显存切时序块采样再合回来。

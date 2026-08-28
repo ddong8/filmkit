@@ -1,0 +1,73 @@
+# ===== 一键出片配置模板 =====  改这些变量即可换片。 用法: make_film.py configs/chibi_redcliff_ltx.yaml
+title: chibi_redcliff_ltx          # 成片名 -> films/<title>/<title>_final.mp4
+
+# ---- 引擎 ----
+engine: ltx25                     # h3 | ltx25。ltx25 = LTX-2.5(蒸馏,两段共 11 步,自带 x2 latent 上采样)
+# LTX 的权重键都可以不写,留空就按文件名族自动挑;要指定就用下面这几个(别用 H3 的 diffusion/encoder):
+# ltx_diffusion: 22b_int8
+# ltx_encoder: gemma4_12b
+# ltx_upsampler:
+
+# ---- 全局参数 ----
+width: 1344                       # ⚠ LTX 的宽高必须能被 64 整除(VAE 压缩 32,且第一段跑半分辨率)
+height: 768                       #   不合规会被自动就近对齐并打印提示
+length: 121                       # 全局默认帧数。LTX 的有效帧数是 8k+1 网格: 97≈4.0s / 121≈5.0s / 129≈5.3s
+                                  # (脚本会自动就近取整;H3 那套 17k+5 在这里不适用)
+fps: 24
+# LTX-2.5 是蒸馏模型:步数由下面两张 sigma 表固定(8 步 + 3 步),不用 steps/scheduler。
+# 这两张表照抄官方模板,别自己编 —— 改坏了画面会糊或直接崩。
+# ltx_sigmas_coarse: "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+# ltx_sigmas_refine: "0.85, 0.7250, 0.4219, 0.0"
+# ltx_sampler: euler_ancestral
+# ltx_video_cfg: 1.0              # 蒸馏模型走 CFG 1,不是节点默认的 3.0/7.0
+# ltx_audio_cfg: 1.0
+# ltx_refine_seed: 42             # 第二段精修用固定噪声(官方模板如此),保证可复现
+# negative_prompt: "pc game, console game, video game, cartoon, childish, ugly"
+
+# ---- 超分(SeedVR2,跑在 ComfyUI 里)----
+upscale: true                     # false 或 --no-upscale 可跳过,直接拿生成片拼
+upscale_model: 7b_int8            # 7b_int8(画质最好) | 3b_int8(显存紧张) | 7b_sharp_int8(更锐)
+upscale_res: 1080                 # 目标短边分辨率(1080/1440/2160)
+color_correction: lab             # 与原片对色: lab(最忠实) | wavelet | adain | none
+# frames_per_chunk: 21            # 时序分块大小(4n+1)。不写=auto,按空闲显存自己估;OOM 就写小
+# chunk_overlap: 2                # 相邻块重叠的潜帧数,合并时做 Hann 交叉淡化,防接缝
+
+# ---- 配乐 / 字幕 ----
+bgm:                              # 背景乐文件路径(留空则无 BGM);署名: Imperial China Cinematic by Shane Ivers
+audio_mode: mix                   # mix(H3 原生音效 + BGM) | native(只要原生) | bgm(只要配乐) | none
+bgm_volume: 0.35                  # 混音时 BGM 的音量(原生音效保持 1.0)
+# subtitle_style: "FontName=..."  # 不写就按平台自动选中文字体(Win 微软雅黑 / mac 苹方 / Linux Noto CJK)
+
+# ---- 风格前缀(每镜自动加在最前,锁定画风+题材)----
+style: >
+  Cinematic photorealistic CG animation, anthropomorphic warrior cats in Eastern Han / Three Kingdoms
+  armor and robes, Battle of Red Cliffs on the Yangtze River, epic historical war film, volumetric lighting,
+  detailed fur, shallow depth of field, 35mm cinema lens, warm amber vs cold blue color grade.
+
+# ---- 分镜(每镜: 英文prompt / 中文字幕 / 随机种子)----
+shots:
+  - seed: 1000
+    length: 124                    # 原为 158(长镜)。24G 卡实测:158 帧采样能过,但 VAE 解码时进程崩(access violation);48G 卡可改回 158
+    subtitle: "建安十三年 赤壁夜\n曹军战船 铁索连环"
+    prompt: "Aerial wide shot slowly pushing in: deep night on the Yangtze, sheer cliffs of Red Cliff rising, hundreds of Cao's warships chained bow-to-stern into a single mass, lanterns glowing like stars, cold mist, ominous stillness. Audio: river lapping, distant low war-drums, wind."
+  - seed: 1001
+    subtitle: "诸葛孔明筑坛\n呼来东风"
+    prompt: "Low-angle medium orbiting shot: atop a Seven-Star altar the snow-white long-haired cat Zhuge Liang in a grey-blue Taoist robe raises a white feather fan into a gale, fur and sleeves whipping, storm clouds churning as the east wind suddenly rises. Audio: howling wind, ritual bells, low chanting meow."
+  - seed: 1002
+    subtitle: "周瑜 黄盖\n密定火攻之计"
+    prompt: "Two-shot close handheld: in a dim war tent, an orange cat Zhou Yu in silver-red armor and a grey-white old cat Huang Gai whisper a plan, candlelight flickering on armor, Huang Gai resolute with a paw-salute, Zhou Yu nodding gravely. Audio: crackling candle, hushed cat murmurs, night drum."
+  - seed: 1003
+    subtitle: "黄盖率火船\n顺风直扑曹营"
+    prompt: "Side tracking fast lateral shot: the old cat Huang Gai stands at the prow of the lead fire-ship, leading a dozen ships laden with kindling and oil racing on the east wind, black sails full, cleaving night waves toward Cao's fleet. Audio: crashing waves, snapping sails, urgent drums, a war-roar."
+  - seed: 1004
+    subtitle: "火起 烈焰顺铁索\n连船尽燃"
+    prompt: "Low-angle impact fast push-in: fire-ships slam into Cao's chained fleet, torches hurled, flames erupt with a roar and race along iron chains and masts, the whole armada igniting at once, fire climbing to the sky. Audio: huge combustion, ships bursting, roaring flames."
+  - seed: 1005
+    subtitle: "曹营大乱 曹操仓皇"
+    prompt: "Handheld chaotic shaky shot: Cao's burning deck a sea of fire, armored cat soldiers fleeing and leaping into the river, the black tabby cat Cao Cao wide-eyed with fury amid the blaze, cape scorched by embers, staggering back. Audio: panicked cat cries, splashes, collapsing timber, a shriek."
+  - seed: 1006
+    subtitle: "赤壁一炬 江海成火"
+    prompt: "Ultra-high aerial rising shot: the entire Red Cliff river a churning sea of fire, chained warships burning like a long dragon, thick smoke blotting the night sky, red glow mirrored on water and cliffs. Audio: distant firestorm roar, wind feeding flames, mournful strings."
+  - seed: 1007
+    subtitle: "曹操败走 遁入华容"
+    prompt: "Backlit follow shot receding: near dawn the black cat Cao Cao with a few surviving riders flees into a muddy dark narrow mountain path, fire-glow fading behind, glancing back once with terror in his eyes, cold fog drifting. Audio: hooves in mud, panting, distant embers, winter crows."

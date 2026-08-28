@@ -98,8 +98,13 @@ class ComfyClient:
             return []
         for section in ("required", "optional"):
             spec = info.get("input", {}).get(section, {}).get(input_name)
-            if spec and isinstance(spec[0], list):
+            if not spec:
+                continue
+            # 老格式: [[选项...], {...}];新格式(如 LatentUpscaleModelLoader): ["COMBO", {"options": [...]}]
+            if isinstance(spec[0], list):
                 return list(spec[0])
+            if len(spec) > 1 and isinstance(spec[1], dict) and isinstance(spec[1].get("options"), list):
+                return list(spec[1]["options"])
         return []
 
     # ---------- 文件进出 ----------

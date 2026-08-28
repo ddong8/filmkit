@@ -41,6 +41,12 @@ SEEDVR2_DIT = {
     "7b_sharp_int8": "seedvr2_7b_sharp_int8_convrot.safetensors",
     "7b_fp8": "seedvr2_7b_fp8_e4m3fn.safetensors",
     "3b_fp8": "seedvr2_3b_fp8_e4m3fn.safetensors",
+    # fp16 是画质最优档,但权重 16.5G(int8 的两倍)。24G 卡装不下(超分峰值会到 ~28G),
+    # 48G 卡才跑得动 —— 节点 144 实测可用。sharp 变体细节更狠,风景好、人脸可能发塑料感。
+    "7b_fp16": "seedvr2_7b_fp16.safetensors",
+    "3b_fp16": "seedvr2_3b_fp16.safetensors",
+    "7b_sharp_fp16": "seedvr2_7b_sharp_fp16.safetensors",
+    "7b_sharp_fp8": "seedvr2_7b_sharp_fp8_e4m3fn.safetensors",
 }
 
 

@@ -20,6 +20,7 @@ from filmkit import graphs, video as vid          # noqa: E402
 from filmkit.comfy import ComfyClient, ComfyError  # noqa: E402
 
 DEFAULTS = {
+    "engine": "h3",                                # h3 | ltx25
     "width": 1344, "height": 768, "length": 124, "fps": 24, "steps": 30,
     "sampler": "res_multistep", "scheduler": "simple",
     "diffusion": "pruned_int8", "encoder": "nvfp4",
@@ -27,6 +28,7 @@ DEFAULTS = {
     "color_correction": "lab", "keep_native_audio": True,
     "audio_mode": "mix", "bgm_volume": 0.35, "fade_out": 2.5,
     "crf": 18, "preset": "medium",
+    "encode_threads": 1,        # x264 多线程在高分辨率下会段错误,默认单线程。见 video.py 注释
     "free_vram_between_stages": True,
     "timeout_generate": 3600, "timeout_upscale": 5400,
 }
@@ -83,20 +85,30 @@ def banner(client):
 
 def preflight(client, cfg, do_upscale):
     """节点、权重、ffmpeg 一次性查清楚,别跑到第三镜才发现缺东西。"""
-    needed = list(graphs.H3_NODES) + (list(graphs.UPSCALE_NODES) if do_upscale else [])
+    engine = cfg.get("engine", "h3")
+    if engine not in graphs.ENGINE_NODES:
+        raise SystemExit(f"engine 只能是 {' / '.join(graphs.ENGINE_NODES)},配置里写的是 {engine!r}。")
+    needed = list(graphs.ENGINE_NODES[engine]) + (list(graphs.UPSCALE_NODES) if do_upscale else [])
     missing = [n for n in dict.fromkeys(needed) if not client.has_node(n)]
     if missing:
         raise SystemExit(
             "ComfyUI 缺这些节点:" + ", ".join(missing)
-            + "\n  H3 和 SeedVR2 都是 ComfyUI 内置的(H3 需 >=0.30,SeedVR2 需 >=0.33),升级 ComfyUI 即可。")
+            + "\n  H3 / LTX-2.5 / SeedVR2 都是 ComfyUI 内置的(H3 需 >=0.30,SeedVR2 和 LTX-2.5 需 >=0.33),升级 ComfyUI 即可。")
 
     models, notes = graphs.resolve_all(client, cfg, with_upscale=do_upscale)
     for note in notes:
         log("  ! " + note)
-    log(f"  权重: {models['diffusion']} + {models['encoder']}")
+    if engine == "ltx25":
+        log(f"  权重: {models['ltx_diffusion']} + {models['ltx_encoder']}")
+        log(f"  latent 上采样: {models['ltx_upsampler']}")
+        w, h = graphs.snap_dim(cfg["width"], engine), graphs.snap_dim(cfg["height"], engine)
+        if (w, h) != (int(cfg["width"]), int(cfg["height"])):
+            log(f"  ! LTX-2.5 的宽高要能被 64 整除(VAE 压缩 32 且第一段跑半分辨率),"
+                f"已从 {cfg['width']}x{cfg['height']} 调到 {w}x{h}")
+    else:
+        log(f"  权重: {models['diffusion']} + {models['encoder']}")
     if do_upscale:
         log(f"  超分: {models['upscale']} + {models['upscale_vae']}")
-
     ffmpeg = vid.find_ffmpeg(cfg.get("ffmpeg"))
     ffprobe = vid.find_ffprobe(ffmpeg)
     log(f"  ffmpeg: {ffmpeg}" + ("" if ffprobe else "  (没有 ffprobe,用 ffmpeg 探流,不影响)"))
@@ -125,9 +137,13 @@ def run_graph(client, graph, dest, timeout, label):
 
 def generate_shot(client, cfg, models, index, shot, length, dest):
     text = (cfg.get("style", "") or "") + shot["prompt"]
-    graph = graphs.h3_graph(cfg, models, text, shot.get("seed", 1000 + index), length,
-                            f"filmkit/{cfg['title']}_shot{index:02d}")
-    log(f"shot{index:02d}: 生成中({cfg['width']}x{cfg['height']}, {length} 帧)…")
+    engine = cfg.get("engine", "h3")
+    build = graphs.ltx25_graph if engine == "ltx25" else graphs.h3_graph
+    graph = build(cfg, models, text, shot.get("seed", 1000 + index), length,
+                  f"filmkit/{cfg['title']}_shot{index:02d}")
+    width = graphs.snap_dim(cfg["width"], engine)
+    height = graphs.snap_dim(cfg["height"], engine)
+    log(f"shot{index:02d}: 生成中({engine}, {width}x{height}, {length} 帧)…")
     run_graph(client, graph, dest, cfg["timeout_generate"], f"shot{index:02d} 生成")
 
 
@@ -170,7 +186,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles):
     out = vid.finalize(ffmpeg, workdir, "_cat.mp4", out_name,
                        subtitle_filter=subtitle_filter, native_audio=native, bgm=bgm,
                        bgm_volume=cfg.get("bgm_volume", 0.35), fade_out=cfg.get("fade_out", 2.5),
-                       total=total, crf=cfg.get("crf", 18), preset=cfg.get("preset", "medium"))
+                       total=total, crf=cfg.get("crf", 18), preset=cfg.get("preset", "medium"),
+                       threads=int(cfg.get("encode_threads", 1)))
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a"]
                 + [f"_a{i:02d}.m4a" for i in range(len(segments))])
     return out
@@ -204,12 +221,12 @@ def main():
     # 量化权重常驻约 19.5G(编码器和扩散是先后加载的,不同时占)。真正卡人的是**空闲**显存:
     # ComfyUI 会缓着上次跑图的模型,不放掉的话 24G 卡看着就没地方了。
     if total_vram and total_vram < 22:
-        log(f"  ! 显存只有 {total_vram:.0f}G,H3 量化权重常驻就要 ~19.5G,基本跑不动 —— "
+        log(f"  ! 显存只有 {total_vram:.0f}G,量化扩散权重常驻就要 ~20G(H3 19.5G / LTX-2.5 21G),基本跑不动 —— "
             "先降 width/height/length 用 --shots 1 试一镜。")
     elif free_vram and total_vram and free_vram < total_vram * 0.5:
         log(f"  空闲显存只有 {free_vram:.1f}G / {total_vram:.1f}G,先让 ComfyUI 卸掉缓存的模型…")
         log("    " + ("已释放" if client.free() else "释放失败,继续试"))
-    if cfg["width"] * cfg["height"] * cfg["length"] > 1344 * 768 * 158:
+    if cfg.get("engine", "h3") == "h3" and cfg["width"] * cfg["height"] * cfg["length"] > 1344 * 768 * 158:
         log("  ! 分辨率×帧数超过实测上限(1344x768 / 158 帧 @48G),留意 OOM。")
 
     if args.check:
@@ -222,7 +239,8 @@ def main():
 
     shots = cfg["shots"]
     wanted = parse_shot_filter(args.shots, len(shots))
-    lengths = [graphs.snap_len(s.get("length", cfg["length"])) for s in shots]
+    lengths = [graphs.snap_len(s.get("length", cfg["length"]), cfg.get("engine", "h3"))
+               for s in shots]
     durations = [length / cfg["fps"] for length in lengths]
 
     def ready(path):

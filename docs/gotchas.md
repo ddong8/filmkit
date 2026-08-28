@@ -33,6 +33,15 @@
 - **权重选择**:非剪枝 int8 扩散 34G + 124 帧 AV 会 OOM → 用 `pruned_int8`(21G)稳。
 - **有效帧数**须落在 `17k+5` 网格(90/124/158…),`snap_len()` 自动就近取整。
 
+## 生成(LTX-2.5)
+
+- **和 H3 是两套网格,别串**:H3 的有效帧数是 `17k+5`(90/124/158),**LTX 是 `8k+1`**(97/121/129);`snap_len(frames, engine)` 按引擎取整。
+- **宽高必须能被 64 整除**:VAE 空间压缩 32,而官方管线第一段在**目标分辨率的一半**上采样 → 半分辨率也得是 32 的倍数。1344×768(21×12)和 1792×1024(28×16)都合规且同为 1.75 比例。⚠官方模板 subgraph 里那个 `PrimitiveInt 720` 是**没被使用的默认值**(真实分辨率来自外层 `ResolutionSelector`,按 32 对齐),照抄会得到不合规的尺寸。
+- **蒸馏模型:CFG 走 1/1**,不是 `LTXVDualCFGGuider` 节点默认的 3.0/7.0;步数由两张 sigma 表固定(粗采样 8 步 + 精修 3 步,共 11 步),**不吃 `steps`/`scheduler`**。两张表照抄官方模板,别自己编。
+- **编码器要挑对**:主编码器是 `gemma4-12b-with-proj-ltx-2.5-*`;模板里还有个 `gemma4_e2b_it_*` 是给 `TextGenerateLTX2Prompt`(提示词扩写)用的,选错就跑偏。filmkit 默认**不启用**扩写 —— 分镜提示词是写好的,再被 LLM 改写会失控。
+- **权重是 gated**:全部来自 HF `Lightricks/LTX-2.5`,要先申请访问权限,ModelScope 上没有镜像。给别的机器补权重时,从已有机器走局域网拷比重新下载省事。
+- **实测(4090 D)**:1344×768/121 帧生成 **74 秒**、1792×1024/121 帧 **110~116 秒** —— 比 H3 的 30 步(约 11 分钟)快近 9 倍。24G 卡上 1792×1024 生成峰值 **23.5G、只余 692MB**,是极限;48G 卡宽松。
+
 ## 超分(SeedVR2)
 
 - **现在用 ComfyUI 内置的 SeedVR2 节点**(≥0.33),不再需要 `ComfyUI-SeedVR2_VideoUpscaler` 自定义节点和它的 `inference_cli.py`。
@@ -53,6 +62,12 @@
 - **字幕**:`force_style` 里的逗号要用单引号包(否则被当滤镜分隔符);中文字体按平台自动选(Win 微软雅黑 / mac 苹方 / Linux Noto Sans CJK),Linux 上还要 `fontsdir`。
 - **BGM 比片子短会截断成片**:老写法 `-shortest` 直接把片尾砍了。现在 BGM 先 `apad` 补静音再 `amix=duration=shortest`,并且 `normalize=0` 保证原生音效不被混音自动压低。
 - **有的机器只装了 ffmpeg 没有 ffprobe**(144 就是)→ 探音轨时自动退回解析 `ffmpeg -i` 的 stderr。
+- **x264 多线程在高分辨率下段错误(排查代价最大的一个坑)**:表现是**整个进程消失** —— ComfyUI 后端直接死、客户端只看到 `WinError 10054/10061`;或者最后出片的 ffmpeg 崩掉,只留一个 48 字节的空成片。异常码 `0xc0000005`(access violation),**不是 OOM、和显存无关**。
+  独立复现器(几十秒一次,不碰 ComfyUI):1890×1080 多线程**第一帧就崩**、单线程 **5/5 通过**;1344×768 多线程正常 —— 是**线程竞态**,分辨率越高越容易触发,所以生成(1344×768)大多能过、超分(1890×1080 以上)必崩。
+  **同一台机器上两个互相独立的 x264 构建都会犯**(ComfyUI venv 里 PyAV 18.0.0 自带的 `av.libs/libx264-165-*.dll`,以及 WinGet 装的 `ffmpeg.exe`)→ 不是坏 DLL,是机器特性。
+  **两处都要修**:①ComfyUI 侧放一个 `custom_nodes/x264_singlethread_fix.py`,猴补丁 `av.container.OutputContainer.add_stream` 把 h264 流的 `thread_count` 设成 1(ComfyUI 的 `SaveVideo` 调的是 `add_stream("h264", ...)`);②filmkit 侧 `video.py` 的 libx264 编码加 `-threads`,由 `encode_threads` 配置,默认 1。
+  **代价**:1890×1080/124 帧单线程 38 秒(多线程约 10 秒);2520×1440 的 40 秒成片约 3 分钟。机器没这毛病就把 `encode_threads` 调大。
+  **误诊警告**:崩溃点前最后一条日志往往是 VAE 加载(`Requested to load ...VAE` / `loaded completely`),极易误判成显存或 VAE 的问题 —— 真正在跑的是紧随其后的 mp4 编码。**认准 Windows 事件日志里的「错误模块」**才是决定性证据。
 
 ## GPU(节点 144)
 
