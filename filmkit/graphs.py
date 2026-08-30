@@ -19,7 +19,7 @@ LTX25_NODES = ["UNETLoader", "CLIPLoader", "VAELoader", "LatentUpscaleModelLoade
                "CLIPTextEncode", "LTXVConditioning", "EmptyLTXVLatentVideo",
                "LTXVEmptyLatentAudio", "LTXVConcatAVLatent", "LTXVSeparateAVLatent",
                "LTXVLatentUpsampler", "LTXVDualCFGGuider", "KSamplerSelect", "RandomNoise",
-               "ManualSigmas", "SamplerCustomAdvanced", "VAEDecodeTiled",
+               "ManualSigmas", "SamplerCustomAdvanced", "VAEDecodeTiled", "LTXVContextWindows",
                "LTXVAudioVAEDecode", "CreateVideo", "SaveVideo"]
 
 # LTX-2.5 是蒸馏模型:两段采样共 11 步(8 + 3),sigma 表照搬官方模板,别自己编。
@@ -273,6 +273,24 @@ def ltx25_graph(cfg, models, prompt_text, seed, length, filename_prefix):
                "inputs": {"images": ["24", 0], "fps": fps, "audio": ["25", 0], "bit_depth": 8}},
         "27": _save_video(["26", 0], filename_prefix, cfg.get("gen_crf")),
     }
+    # 长镜头:LTXVContextWindows 给 model 打滑动窗口补丁,采样显存由窗口大小决定、
+    # 与总帧数无关(否则 361 帧的注意力开销是 121 帧的 3 倍多,24G 卡必爆)。
+    # 不设 ltx_context_length 就不插这个节点,保持原来的整段一次性采样。
+    model_out = ["1", 0]
+    if cfg.get("ltx_context_length"):
+        graph["28"] = {"class_type": "LTXVContextWindows",
+                       "inputs": {"model": ["1", 0],
+                                  "context_length": int(cfg["ltx_context_length"]),
+                                  "context_overlap": int(cfg.get("ltx_context_overlap", 40)),
+                                  "context_schedule": cfg.get("ltx_context_schedule", "standard_uniform"),
+                                  "context_stride": int(cfg.get("ltx_context_stride", 1)),
+                                  "closed_loop": bool(cfg.get("ltx_closed_loop", False)),
+                                  "fuse_method": cfg.get("ltx_fuse_method", "pyramid"),
+                                  "freenoise": bool(cfg.get("ltx_freenoise", True)),
+                                  "retain_first_frame": bool(cfg.get("ltx_retain_first_frame", False)),
+                                  "split_conds_to_windows": bool(cfg.get("ltx_split_conds", False))}}
+        model_out = ["28", 0]
+    graph["15"]["inputs"]["model"] = model_out
     return graph
 
 def seedvr2_graph(cfg, models, video_filename, filename_prefix):
