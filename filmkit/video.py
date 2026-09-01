@@ -299,6 +299,57 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     return Path(workdir) / out_name
 
 
+def split_by_frames(ffmpeg, src, workdir, prefix, seg_frames, fps, crf=12, threads=1):
+    """把视频按帧数切成若干段(只切画面,丢音轨),返回相对 workdir 的段文件名列表。
+
+    为什么要切:超分的 VAEDecodeTiled 虽然分块解码,最后仍要把整段结果拼成一个
+    **连续张量**搬到 CPU,大小只由「总帧数 x 目标分辨率」决定,分块救不了。实测
+    481 帧超到 1080 需要 11.13 GB 连续内存,32G 机器直接 DefaultCPUAllocator 失败。
+    切成 ~121 帧一段后峰值降到四分之一。
+
+    为什么丢音轨:逐段重编码音频会在接缝处产生咔哒声。改成拼完画面后,从原片
+    整体接回音轨(见 mux_audio_from),音频全程没有被切过。
+
+    crf 12 是近乎无损:这些段是喂给超分模型的中间产物,压缩痕迹会被它放大,
+    所以宁可文件大一点。
+    """
+    # 输入在 workdir 之外,必须用绝对路径:run() 是 cwd=workdir 跑的,相对路径会找不到。
+    # (盘符冒号只在 subtitles= 滤镜里是问题,-i 的参数不受影响)
+    src = Path(src).resolve()
+    total = int(round(probe_duration(src, ffmpeg) * fps))
+    names = []
+    for i, start in enumerate(range(0, total, seg_frames)):
+        n = min(seg_frames, total - start)
+        if n <= 0:
+            break
+        name = f"{prefix}_seg{i:02d}.mp4"
+        run([ffmpeg, "-y", "-v", "error",
+             "-ss", f"{start / fps:.6f}", "-i", str(src),
+             "-frames:v", str(n), "-an",
+             "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
+             "-threads", str(threads), "-pix_fmt", "yuv420p",
+             "-movflags", "+faststart", name], cwd=workdir)
+        names.append(name)
+    return names, total
+
+
+def mux_audio_from(ffmpeg, workdir, video_name, audio_src, out_name, threads=1):
+    """把 audio_src 的音轨接到 video_name 上(画面 -c copy 不重编码)。
+
+    audio_src 没有音轨时退化成直接改名 —— 不报错,因为有些镜本来就是静音的。
+    """
+    audio_src = Path(audio_src)
+    if not audio_src.is_absolute():
+        audio_src = Path(workdir) / audio_src
+    if not has_audio(audio_src, ffmpeg):
+        run([ffmpeg, "-y", "-v", "error", "-i", video_name,
+             "-c", "copy", "-movflags", "+faststart", out_name], cwd=workdir)
+        return Path(workdir) / out_name
+    run([ffmpeg, "-y", "-v", "error", "-i", video_name, "-i", str(audio_src),
+         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+         "-shortest", "-movflags", "+faststart", out_name], cwd=workdir)
+    return Path(workdir) / out_name
+
 def cleanup(workdir, names):
     for name in names:
         try:

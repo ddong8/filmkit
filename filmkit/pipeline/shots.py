@@ -125,12 +125,66 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
     run_graph(client, graph, dest, cfg["timeout_generate"], f"shot{index:02d} 生成", ffmpeg=ffmpeg)
 
 
-def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
+def _upscale_once(client, cfg, models, index, source, dest, ffmpeg, tag=""):
     uploaded = client.upload(source)
     graph = graphs.seedvr2_graph(cfg, models, uploaded["name"],
-                                 f"filmkit/{cfg['title']}_shot{index:02d}_up")
-    log(f"shot{index:02d}: 超分中(短边 -> {cfg['upscale_res']})…")
-    run_graph(client, graph, dest, cfg["timeout_upscale"], f"shot{index:02d} 超分", ffmpeg=ffmpeg)
+                                 f"filmkit/{cfg['title']}_shot{index:02d}_up{tag}")
+    run_graph(client, graph, dest, cfg["timeout_upscale"],
+              f"shot{index:02d} 超分{tag}", ffmpeg=ffmpeg)
+
+
+def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
+    """超分一镜。帧数超过 upscale_segment_frames 就自动切段跑,再拼回去。
+
+    分段的原因见 video.split_by_frames:超分末尾要把整段结果拼成一个连续张量搬到
+    CPU,内存需求 = 总帧数 x 目标分辨率 x 通道 x dtype,分块解码救不了。实测 481 帧
+    超到 1080 要 11.13 GB 连续内存,32G 机器过不去;切成 121 帧一段后峰值降到四分之一。
+
+    ⚠ 那块缓冲的 dtype 由 ComfyUI 的 vae_output_dtype() 决定、**不固定**(见过 fp16
+    也见过 fp32),所以别按固定字节数外推来定阈值 —— 默认值取的是实测跑通过的帧数。
+
+    代价:段与段之间 SeedVR2 是独立推理的,接缝处可能有轻微亮度/纹理跳变。
+    """
+    if ffmpeg is None:
+        ffmpeg = vid.find_ffmpeg(None)
+    seg_frames = int(cfg.get("upscale_segment_frames", 121) or 0)
+    fps = float(cfg.get("fps", 24))
+    dest = Path(dest)
+    workdir = dest.parent
+
+    total = 0
+    if seg_frames > 0:
+        try:
+            total = int(round(vid.probe_duration(source, ffmpeg) * fps))
+        except vid.FFmpegError:
+            total = 0        # 探不出来就按整段跑,行为和以前一致
+
+    if seg_frames <= 0 or total <= seg_frames:
+        log(f"shot{index:02d}: 超分中(短边 -> {cfg['upscale_res']})…")
+        _upscale_once(client, cfg, models, index, source, dest, ffmpeg)
+        return
+
+    prefix = f"{cfg['title']}_shot{index:02d}"
+    n_seg = (total + seg_frames - 1) // seg_frames
+    log(f"shot{index:02d}: 超分中(短边 -> {cfg['upscale_res']},{total} 帧切 {n_seg} 段"
+        f"每段 {seg_frames} 帧)…")
+    parts, _ = vid.split_by_frames(ffmpeg, source, workdir, prefix, seg_frames, fps,
+                                   threads=int(cfg.get("encode_threads", 1)))
+    ups = []
+    try:
+        for i, part in enumerate(parts):
+            up_name = f"{prefix}_seg{i:02d}_up.mp4"
+            _upscale_once(client, cfg, models, index, workdir / part,
+                          workdir / up_name, ffmpeg, tag=f" 第{i + 1}/{n_seg}段")
+            ups.append(up_name)
+        merged = f"{prefix}_upcat.mp4"
+        vid.concat_video(ffmpeg, workdir, ups, merged)
+        # 音轨从原片整体接回:逐段重编码音频会在接缝处爆音,整体接就全程没被切过
+        vid.mux_audio_from(ffmpeg, workdir, merged, Path(source).resolve(), dest.name,
+                           threads=int(cfg.get("encode_threads", 1)))
+    finally:
+        # _list.txt 是 concat_video 固定写的临时列表(在 up/ 目录下,不会和成片那个撞)
+        vid.cleanup(workdir, parts + ups + [f"{prefix}_upcat.mp4", "_list.txt"])
 
 
 def refresh_link_frame(client, ffmpeg, workdir, title, index, gen, force=False):

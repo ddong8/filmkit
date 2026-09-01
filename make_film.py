@@ -221,58 +221,91 @@ def main():
 
     prev_first = None   # 上一镜尾帧在 ComfyUI input 里的文件名,喂给下一镜 first_frame
     stage = None
-    for index, shot in enumerate(shots, 1):
-        if index not in wanted:
-            continue
-        gen = workdir / "video" / f"{cfg['title']}_shot{index:02d}_gen.mp4"
-        lips = workdir / "video" / f"{cfg['title']}_shot{index:02d}_lips.mp4"
-        up = workdir / "up" / f"{cfg['title']}_shot{index:02d}_up.mp4"
-        lip = is_lip(shot)
-        # 该镜最终画面:超分 > 口型 > 原始生成(口型镜若再超分,超分的是口型片)
-        source_for_up = lips if lip else gen
-        target = up if do_upscale else (lips if lip else gen)
-        if ready(target) and not args.force:
-            log(f"shot{index:02d}: 已有产物,跳过")
-            actual_dur[index - 1] = shot_duration(target)
-            if link_frames:
-                prev_first = refresh_link_frame(client, ffmpeg, workdir, cfg["title"],
-                                                index, gen) or prev_first
-            continue
-        try:
-            if not ready(gen) or args.force:
-                if stage and stage != "generate" and cfg.get("free_vram_between_stages"):
-                    client.free()
-                stage = "generate"
-                generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
-                              ref_names=ref_names, first_frame=prev_first, ffmpeg=ffmpeg)
-            if lip:
-                if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
-                    client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B
-                stage = "lips"
-                lip_audio, _ = shot_dialogue_audio(workdir, index, dial_lines, dial_files,
-                                                   ffmpeg, ffprobe)
-                if lip_audio:
-                    lips_shot(client, cfg, shot, index, gen, lip_audio, lips, ffmpeg, ffprobe)
-                else:
-                    log(f"  ! shot{index:02d} 取不到对白音频,跳过口型,用原 gen")
-                    lip = False
-                    source_for_up = gen
-                    target = up if do_upscale else gen
-            if do_upscale:
-                if stage and stage != "upscale" and cfg.get("free_vram_between_stages"):
-                    client.free()
-                stage = "upscale"
-                upscale_shot(client, cfg, models, index, source_for_up, up, ffmpeg=ffmpeg)
-            actual_dur[index - 1] = shot_duration(target)
-            log(f"shot{index:02d}: 完成 -> {target.name}({actual_dur[index - 1]:.2f}s)")
-            if link_frames:
-                prev_first = refresh_link_frame(client, ffmpeg, workdir, cfg["title"],
-                                                index, gen, force=args.force)
-        except ComfyError as e:
-            log(f"shot{index:02d}: 失败,跳过 —— {e}")
-        except KeyboardInterrupt:
-            client.interrupt()
-            sys.exit("\n已中断(ComfyUI 队列也已通知取消)。重跑会从断点接着来。")
+
+    def _run_phase(phase):
+        """跑一趟镜头循环。phase=None 表示每镜把三个阶段一次做完(老行为);
+        否则本趟只做该阶段,其余阶段留给别的趟 —— 这样每个模型只需加载一次。"""
+        nonlocal prev_first, stage
+
+        def want(name):
+            return phase is None or phase == name
+
+        # 注意:stage 不在这里重置。它要跨趟保持,否则从生成趟切到超分趟时
+        # stage 是 None、不会触发 client.free(),两个模型会同时驻留 —— 正好
+        # 违背按阶段跑的初衷。
+        for index, shot in enumerate(shots, 1):
+            if index not in wanted:
+                continue
+            gen = workdir / "video" / f"{cfg['title']}_shot{index:02d}_gen.mp4"
+            lips = workdir / "video" / f"{cfg['title']}_shot{index:02d}_lips.mp4"
+            up = workdir / "up" / f"{cfg['title']}_shot{index:02d}_up.mp4"
+            lip = is_lip(shot)
+            # 该镜最终画面:超分 > 口型 > 原始生成(口型镜若再超分,超分的是口型片)
+            source_for_up = lips if lip else gen
+            target = up if do_upscale else (lips if lip else gen)
+            if ready(target) and not args.force:
+                log(f"shot{index:02d}: 已有产物,跳过")
+                actual_dur[index - 1] = shot_duration(target)
+                if link_frames:
+                    prev_first = refresh_link_frame(client, ffmpeg, workdir, cfg["title"],
+                                                    index, gen) or prev_first
+                continue
+            try:
+                if want("generate") and (not ready(gen) or args.force):
+                    if stage and stage != "generate" and cfg.get("free_vram_between_stages"):
+                        client.free()
+                    stage = "generate"
+                    generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
+                                  ref_names=ref_names, first_frame=prev_first, ffmpeg=ffmpeg)
+                if lip and want("lips"):
+                    if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
+                        client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B
+                    stage = "lips"
+                    lip_audio, _ = shot_dialogue_audio(workdir, index, dial_lines, dial_files,
+                                                       ffmpeg, ffprobe)
+                    if lip_audio:
+                        lips_shot(client, cfg, shot, index, gen, lip_audio, lips, ffmpeg, ffprobe)
+                    else:
+                        log(f"  ! shot{index:02d} 取不到对白音频,跳过口型,用原 gen")
+                        lip = False
+                        source_for_up = gen
+                        target = up if do_upscale else gen
+                if do_upscale and want("upscale"):
+                    if stage and stage != "upscale" and cfg.get("free_vram_between_stages"):
+                        client.free()
+                    stage = "upscale"
+                    upscale_shot(client, cfg, models, index, source_for_up, up, ffmpeg=ffmpeg)
+                # 只有本趟确实把该镜推到最终产物了才算"完成"。按阶段跑时,
+                # 生成趟结束时 target(up) 还不存在,不能在这里报完成、也不能记时长。
+                if ready(target):
+                    actual_dur[index - 1] = shot_duration(target)
+                    log(f"shot{index:02d}: 完成 -> {target.name}({actual_dur[index - 1]:.2f}s)")
+                elif phase:
+                    log(f"shot{index:02d}: {phase} 完成")
+                if link_frames and want("generate"):
+                    prev_first = refresh_link_frame(client, ffmpeg, workdir, cfg["title"],
+                                                    index, gen, force=args.force)
+            except ComfyError as e:
+                log(f"shot{index:02d}: 失败,跳过 —— {e}")
+            except KeyboardInterrupt:
+                client.interrupt()
+                sys.exit("\n已中断(ComfyUI 队列也已通知取消)。重跑会从断点接着来。")
+
+    # 按阶段各扫一趟:先把所有镜生成完,再统一口型,最后统一超分。
+    # 单卡上每次换阶段都要卸一个模型再从盘读另一个,实测生成耗时逐镜递增
+    # 74s -> 112s -> 137s(8 镜要付 7 次 21G 重载)。按阶段跑只各加载一次。
+    # 语义等价、断点续跑不受影响;stage_major: false 回到按镜顺序。
+    if cfg.get("stage_major", True):
+        for ph in ("generate", "lips", "upscale"):
+            if ph == "lips" and not do_lips:
+                continue
+            if ph == "upscale" and not do_upscale:
+                continue
+            log(f"=== 阶段:{ph} ===")
+            prev_first = None       # 每趟重新累积首尾帧衔接
+            _run_phase(ph)
+    else:
+        _run_phase(None)
 
     segments, kept_durations, kept_shot_indices, subtitles, clock = [], [], [], [], 0.0
     for index, shot in enumerate(shots, 1):
