@@ -142,6 +142,22 @@ lip_sync: true        # 开启口型(需 ComfyUI 装好 InfiniteTalk 权重,跑 
 
 `malang_lips.yaml` 是口型 + CosyVoice 配音的完整范例(骂王朗 3 镜)。
 
+### 出片队列(多任务 / 多实例并发)
+
+命令行一次只能烧一片。要**排队出多片**、或**多台机器同时出**,起一个队列服务 + Web 面板:
+
+```bash
+python make_film.py serve --port 8765 --workers 2
+# 浏览器开 http://127.0.0.1:8765
+```
+
+- **任务 = 一份 config**:面板里贴 yaml(或从 `configs/` 直接选),提交入队。状态机 `queued→running→succeeded/failed/canceled`,存 SQLite(`.filmkit_serve/queue.db`),**重启不丢**——没跑完的自动回收重跑(已存盘的镜头会跳过,不白烧)。
+- **多实例并发**:核心硬规则是**同一 ComfyUI 实例(同卡)最多 1 个任务并行**(否则会互踩显存 OOM),不同实例(`--host` 不同)可并行。`--workers N` 封顶同时跑的任务数。**双实例即可 2 路并行,天然多 GPU**。
+- **实时日志 / 成片预览**:点任务看 SSE 实时日志、在线播成片 mp4、取消 / 重跑 / 删记录。
+- **不改出片逻辑**:队列把整条 `make_film.py` 当子进程跑,命令行能跑的全能跑,断点续跑 / 超分 / 口型 / 配音 / 出片自检全部继承。
+
+面板是纯标准库(`http.server` + SSE),不引任何 web 框架。
+
 ### 显存实测(RTX 4090 D 24G,Windows)
 
 | 阶段 | 规格 | 结果 | 单镜耗时 | 显存 |
@@ -167,11 +183,23 @@ lip_sync: true        # 开启口型(需 ComfyUI 装好 InfiniteTalk 权重,跑 
 
 ```
 filmkit/
-├── make_film.py                 # 主编排器:CLI + 逐镜调度 + 出片
+├── make_film.py                 # 主编排器:CLI + 逐镜调度 + 出片 + serve 入口
 ├── filmkit/
 │   ├── comfy.py                 #   ComfyUI HTTP 客户端(发现/提交/等待/上传/下载/free)
 │   ├── graphs.py                #   API 图构造 + 权重名自动解析
-│   └── video.py                 #   ffmpeg:拼接 / 混音 / 烧字幕(跨平台路径处理)
+│   ├── video.py                 #   ffmpeg:拼接 / 混音 / 烧字幕(跨平台路径处理)
+│   ├── models.yaml              #   模型清单(setup 自检按它逐项核权重)
+│   ├── setup.py                 #   环境/权重/插件自检
+│   ├── pipeline/                #   出片各阶段(从 make_film.py 拆出)
+│   │   ├── preflight.py shots.py lips.py dialogue.py assemble.py
+│   │   ├── verify.py            #     成片质量自检(音轨截断/结尾人声)
+│   │   └── budget.py            #     出片前显存/时长预估
+│   └── serve/                   #   出片队列(多任务/多实例并发/Web 面板)
+│       ├── store.py             #     SQLite 任务库(状态机/重启回收)
+│       ├── worker.py            #     子进程执行器(日志/取消)
+│       ├── scheduler.py         #     并发调度(同实例互斥 + 全局上限)
+│       ├── server.py            #     Web 面板(http.server + SSE)
+│       └── ui.html              #     面板前端(原生 JS)
 ├── configs/                     # 分镜配置(改这里换片)
 │   ├── chibi_redcliff.yaml      #   模板 + 示例:火烧赤壁·猫
 │   └── caochuan_panda.yaml      #   示例:草船借箭·熊猫(节奏版)

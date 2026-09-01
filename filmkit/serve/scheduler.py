@@ -1,0 +1,179 @@
+"""调度器:把 queued 任务派给 worker 子进程跑。
+
+并发规则(核心):
+- **同一个 ComfyUI 实例(同 host)最多 1 个任务并行** —— 同一张卡不能同时跑两个
+  出片任务,否则显存互踩 OOM。不同 host(不同机器/实例)可并行。
+- `--workers N` 封顶同时跑的 worker 总数(N 默认 2,足够双实例)。
+
+调度循环是后台线程,轮询 store:按 优先级/提交时间 取 queued 任务,满足上面两条
+才 claim + 起 worker。worker 结束释放 host 槽。纯逻辑可单测(用假 worker)。
+
+解释器:worker 子进程需要一个**装有 pyyaml** 的 python(出片链路依赖它)。
+`pick_python()` 优先用当前解释器,缺 pyyaml 时自动找候选(如 anaconda)。
+"""
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from filmkit.serve import SERVE_BASE
+from filmkit.serve.worker import Worker
+
+# 找备用解释器时优先试这些常见位置(按序)
+_FALLBACK_PYTHONS = [
+    os.path.expanduser(r"~\anaconda3\python.exe"),
+    os.path.expanduser(r"~\miniconda3\python.exe"),
+    "python", "python3",
+]
+
+
+def _has_yaml(py):
+    try:
+        subprocess.run([py, "-c", "import yaml"], capture_output=True, timeout=15)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def pick_python(prefer=None, log=None):
+    """挑一个装有 pyyaml 的解释器给 worker 子进程用。"""
+    def ok(py):
+        if not py:
+            return False
+        if Path(py).name == "python" or not Path(py).suffix:
+            path = shutil.which(py)
+            if not path:
+                return False
+            return _has_yaml(path)
+        return Path(py).is_file() and _has_yaml(py)
+
+    candidates = list(dict.fromkeys([prefer, sys.executable, *_FALLBACK_PYTHONS]))
+    for py in candidates:
+        if ok(py):
+            if log and py != sys.executable:
+                log(f"  worker 解释器: {py}(当前解释器缺 pyyaml,已自动切换)")
+            return py
+    if log:
+        log("  ! 没找到带 pyyaml 的解释器,worker 用当前解释器(出片时若报缺 yaml 请换)")
+    return sys.executable
+
+
+class Scheduler:
+    def __init__(self, store, root, python=None, workers=2, log=None):
+        self.store = store
+        self.root = Path(root)
+        self.python = python or pick_python(log=log)
+        self.workers = max(1, int(workers))
+        self.log = log or (lambda *a, **k: None)
+        self._active = {}          # task_id -> {"worker": Worker, "thread": Thread, "host": str}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+
+    # ---------- 生命周期 ----------
+    def start(self):
+        recovered = self.store.recover()
+        if recovered:
+            self.log(f"  重启回收: {len(recovered)} 个任务回到排队,重新跑")
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+    # ---------- 对外 ----------
+    def submit(self, title, config_text, host, workdir, priority=0):
+        return self.store.add_task(title, config_text, host, workdir, priority)
+
+    def cancel(self, tid):
+        """取消任务。running 的让 worker 优雅终止(它自己 finish 成 canceled);
+        queued 的直接置 canceled。返回更新后的 task,或 None(没有/状态不符)。"""
+        task = self.store.get(tid)
+        if not task:
+            return None
+        with self._lock:
+            active = self._active.get(tid)
+        if task["status"] == "running":
+            if active:
+                active["worker"].request_cancel()
+                return self.store.get(tid)   # worker 会把它置为 canceled
+            # worker 已收尾,直接落终态
+            self.store.finish(tid, "canceled", error="canceled by user")
+            return self.store.get(tid)
+        if task["status"] == "queued":
+            if self.store.cancel(tid):
+                return self.store.get(tid)
+        return None
+
+    def running_tasks(self):
+        with self._lock:
+            return list(self._active.keys())
+
+    def active_host_count(self):
+        with self._lock:
+            hosts = {a["host"] for a in self._active.values()}
+        return len(hosts)
+
+    # ---------- 调度循环 ----------
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                self._dispatch_once()
+            except Exception as e:   # 循环不能因一次异常死掉
+                self.log(f"  ! 调度异常(已忽略,继续): {e}")
+            self._stop.wait(1.5)
+
+    def _dispatch_once(self):
+        with self._lock:
+            n_active = len(self._active)
+            busy_hosts = {a["host"] for a in self._active.values()}
+        if n_active >= self.workers:
+            return
+        queued = self.store.list_tasks(status="queued")
+        for task in queued:
+            if n_active >= self.workers:
+                break
+            if task["host"] in busy_hosts:
+                continue        # 同实例已有任务在跑,跳过
+            if not self.store.claim(task["id"]):
+                continue        # 被别处抢了
+            lp = self.store.log_file(task["id"], str(self.root / SERVE_BASE / "logs"))
+            self.store.set_log_path(task["id"], lp)
+            self._spawn(task["id"], lp)
+            busy_hosts.add(task["host"])
+            n_active += 1
+
+    def _spawn(self, tid, log_path):
+        task = self.store.get(tid)
+        worker = Worker(task, self.root, self._broadcast, python=self.python)
+        self.store.set_running_pid(tid, None)
+
+        def run():
+            try:
+                result = worker.run()
+            except Exception as e:
+                result = {"status": "failed", "exit_code": -1, "final_output": None,
+                          "error": f"worker 崩溃: {e}"}
+            self.store.finish(tid, result["status"], result["exit_code"],
+                              result["final_output"], result["error"])
+            self.log(f"  task {tid[:8]} -> {result['status']}"
+                     + (f" | {result['final_output']}" if result.get("final_output") else ""))
+            with self._lock:
+                self._active.pop(tid, None)
+
+        thread = threading.Thread(target=run, daemon=True)
+        with self._lock:
+            self._active[tid] = {"worker": worker, "thread": thread, "host": task["host"]}
+        thread.start()
+
+    def _broadcast(self, task_id, text):
+        """worker 的日志行 -> 给 server 的回调(转 SSE)。"""
+        if getattr(self, "_sse", None):
+            try:
+                self._sse(task_id, text)
+            except Exception:
+                pass

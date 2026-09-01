@@ -20,3 +20,7 @@ __pycache__/
 # 工具/会话数据
 .workbuddy/
 .claude/
+
+# 出片队列(serve)的运行时数据:队列库 + 任务日志
+.filmkit_serve/
+logs/
