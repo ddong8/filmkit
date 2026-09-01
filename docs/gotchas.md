@@ -86,6 +86,7 @@
 - **字幕**:`force_style` 里的逗号要用单引号包(否则被当滤镜分隔符);中文字体按平台自动选(Win 微软雅黑 / mac 苹方 / Linux Noto Sans CJK),Linux 上还要 `fontsdir`。
 - **BGM 比片子短会截断成片**:老写法 `-shortest` 直接把片尾砍了。现在 BGM 先 `apad` 补静音再 `amix=duration=shortest`,并且 `normalize=0` 保证原生音效不被混音自动压低。
 - **有的机器只装了 ffmpeg 没有 ffprobe**(144 就是)→ 探音轨时自动退回解析 `ffmpeg -i` 的 stderr。
+- **`ffprobe -of csv` 的列序别信。** 指定 `-show_entries stream=duration,sample_rate,channels` 时,ffmpeg 8.1 吐出的 csv 列序和文档对不上(实测 audio 行把 `sample_rate` 放到了 `duration` 该在的位置)——按位置取值会全错位,而且**静默**(不报错,只是数值离谱,比如 `duration` 拿到 32000)。**用 `-of default=noprint_wrappers=1` 按 `key=value` 解析**,或 `-of json` 按字段名取,别按列序。`filmkit/pipeline/verify.py` 的 `_probe` 就是按 key 解析的。
 - **x264 多线程在高分辨率下段错误(排查代价最大的一个坑)**:表现是**整个进程消失** —— ComfyUI 后端直接死、客户端只看到 `WinError 10054/10061`;或者最后出片的 ffmpeg 崩掉,只留一个 48 字节的空成片。异常码 `0xc0000005`(access violation),**不是 OOM、和显存无关**。
   独立复现器(几十秒一次,不碰 ComfyUI):1890×1080 多线程**第一帧就崩**、单线程 **5/5 通过**;1344×768 多线程正常 —— 是**线程竞态**,分辨率越高越容易触发,所以生成(1344×768)大多能过、超分(1890×1080 以上)必崩。
   **同一台机器上两个互相独立的 x264 构建都会犯**(ComfyUI venv 里 PyAV 18.0.0 自带的 `av.libs/libx264-165-*.dll`,以及 WinGet 装的 `ffmpeg.exe`)→ 不是坏 DLL,是机器特性。

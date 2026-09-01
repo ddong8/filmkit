@@ -103,7 +103,8 @@ from filmkit.pipeline.assemble import assemble                            # noqa
 
 def main():
     parser = argparse.ArgumentParser(description="H3 + SeedVR2 一键出片(全程走 ComfyUI API)")
-    parser.add_argument("config", nargs="?", help="分镜配置 yaml;传 setup 则做环境/权重自检,不出片")
+    parser.add_argument("config", nargs="?", help="分镜配置 yaml;传 setup 做环境自检 / verify <成片> 做质量自检")
+    parser.add_argument("target", nargs="?", help="verify 时的成片 mp4 路径")
     parser.add_argument("--host", help="ComfyUI 地址,默认自动找本机 8188/8189/8000(也可用 $COMFY_HOST)")
     parser.add_argument("--workdir", help="产物目录,默认 films/<title>")
     parser.add_argument("--shots", help="只跑指定镜号,如 1,3-5")
@@ -116,6 +117,13 @@ def main():
     if args.config == "setup":
         from filmkit import setup as _setup
         sys.exit(_setup.run_setup(args.host))
+
+    # verify:单查任意成片质量(音轨完整性/结尾截断),不碰 ComfyUI
+    if args.config == "verify":
+        from filmkit.pipeline.verify import run_check
+        if not args.target:
+            parser.error("verify 需要成片路径,如:python make_film.py verify films/x/x_final.mp4")
+        sys.exit(run_check(args.target))
 
     if not args.config:
         parser.error("需要分镜配置 yaml,或传 setup 做环境自检")
@@ -280,6 +288,17 @@ def main():
         sys.exit(str(e))
     log(f"成片 -> {out}  ({out.stat().st_size // 1024 // 1024}M)")
     log("=== 完成 ===")
+
+    # 出片后自动质量自检:音轨完整性(对白是否被切)+ 结尾人声截断
+    from filmkit.pipeline.verify import verify
+    ok, errors, warnings = verify(out, ffmpeg, ffprobe)
+    for w in warnings:
+        log(f"  ! 自检 warning: {w}")
+    if errors:
+        for e in errors:
+            log(f"  ! 自检 FAIL: {e}")
+        sys.exit("成片自检未通过,修复后重跑(镜头产物都在,只重做拼接)。")
+    log("  自检通过:可播放、音轨完整" + ("(有 warning,见上)" if warnings else ""))
 
 
 if __name__ == "__main__":
