@@ -17,6 +17,40 @@ from filmkit.serve.store import TaskStore
 _ID = re.compile(r"^[0-9a-f]{8,}$")
 
 
+def _split_configs(text):
+    """把一份 yaml 文本(可含 --- 分隔的多文档)拆成 [(title, config_text), ...]。
+
+    每个文档都要有 title 和 shots;title 缺了用文档序号兜底。
+    返回 (docs, error):error 非空则 docs 为 None(yaml 本身解析失败)。
+    """
+    import yaml
+    try:
+        raw_docs = list(yaml.safe_load_all(text))
+    except yaml.YAMLError as e:
+        return None, f"config 不是合法 yaml: {e}"
+    docs, empty = [], 0
+    for d in raw_docs:
+        if not d or not isinstance(d, dict):
+            continue
+        shots = d.get("shots")
+        if not shots:
+            return None, "config 里必须有非空的 shots 列表"
+        title = str(d.get("title") or "").strip()
+        empty += 1
+        if not title:
+            return None, f"第 {empty} 份配置缺 title"
+        docs.append((title, d))
+    if not docs:
+        return None, "config 为空或没有有效的 shots"
+    return docs, None
+
+
+def _doc_config_text(doc):
+    """把解析后的文档重新序列化成 config 文本(批量拆分时每个任务存自己的那份)。"""
+    import yaml
+    return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+
+
 class SSEHub:
     """每个 task_id 一组订阅者;广播某任务的日志行给它的订阅者。"""
 
@@ -147,6 +181,8 @@ def _make_handler(srv: "FilmServer"):
             try:
                 if path == "/api/tasks":
                     return self._submit()
+                if path == "/api/tasks/batch":
+                    return self._submit_batch()
                 if path == "/api/cancel":
                     return self._action(self._tid(), "cancel")
                 if path == "/api/retry":
@@ -182,22 +218,38 @@ def _make_handler(srv: "FilmServer"):
 
         def _submit(self):
             body = self._body_json()
-            title = (body.get("title") or "").strip()
-            config_text = body.get("config_text") or ""
             host = (body.get("host") or "").strip() or "http://127.0.0.1:8188"
-            workdir = (body.get("workdir") or "").strip() or f"films/{title or 'task'}"
             priority = int(body.get("priority") or 0)
-            if not title or not config_text.strip():
-                return self._json(400, {"error": "title 和 config 都不能空"})
-            try:
-                import yaml
-                parsed = yaml.safe_load(config_text) or {}
-            except Exception as e:
-                return self._json(400, {"error": f"config 不是合法 yaml: {e}"})
-            if not parsed.get("title") or not parsed.get("shots"):
-                return self._json(400, {"error": "config 里必须有 title 和 shots"})
-            task = srv.scheduler.submit(title, config_text, host, workdir, priority)
-            return self._json(201, {"task": srv.public_task(task)})
+            config_text = body.get("config_text") or ""
+            if not config_text.strip():
+                return self._json(400, {"error": "config 不能空"})
+            docs, err = _split_configs(config_text)
+            if err:
+                return self._json(400, {"error": err})
+            workdir = (body.get("workdir") or "").strip()
+            # 单份:沿用旧行为(返回 task);多份(--- 分隔):批量入队(返回 tasks)
+            if len(docs) == 1:
+                title = docs[0][0]
+                wd = workdir or f"films/{title}"
+                task = srv.scheduler.submit(title, config_text, host, wd, priority)
+                return self._json(201, {"task": srv.public_task(task)})
+            created, failed = srv.scheduler.submit_many(
+                [{"title": t, "config_text": _doc_config_text(d), "host": host,
+                  "workdir": workdir or f"films/{t}", "priority": priority}
+                 for t, d in docs])
+            return self._json(201, {"tasks": [srv.public_task(t) for t in created],
+                                    "failed": failed,
+                                    "created": len(created), "total": len(docs)})
+
+        def _submit_batch(self):
+            body = self._body_json()
+            items = body.get("items")
+            if not isinstance(items, list) or not items:
+                return self._json(400, {"error": "items 必须是非空数组"})
+            created, failed = srv.scheduler.submit_many(items)
+            return self._json(201, {"tasks": [srv.public_task(t) for t in created],
+                                    "failed": failed,
+                                    "created": len(created), "total": len(items)})
 
         def _action(self, tid, kind):
             if not tid:

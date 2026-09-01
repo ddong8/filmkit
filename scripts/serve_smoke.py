@@ -7,7 +7,7 @@
   A. store 状态机      add/claim 幂等/cancel/retry/finish/recover/delete
   B. 调度并发规则      同实例互斥 + 全局上限 + 优先级
   C. 失败自动重试      失败后成功即停 / 一直失败到上限落 failed
-  D. HTTP API          首页/tasks/configs/submit/无效 submit 400/cancel
+  D. HTTP API          首页/tasks/configs/submit/批量提交/无效 submit 400/cancel
   E. SSE 广播          订阅/发布/退订
 
 全标准库 + 临时目录,退出码 0 = 全过。
@@ -206,6 +206,40 @@ def test_http():
                   (cj.get("task") or {}).get("status") == "canceled", str(cj)[:100])
     except urllib.error.HTTPError as e:
         check("POST cancel -> 200", False, f"{e.code} {e.read().decode()[:120]}")
+
+    # ---- 批量提交 ----
+    def post(path, body):
+        req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode() or "{}")
+
+    single = ("title: a1\nshots:\n  - {seed:1,length:39,prompt: x}\n")
+    code, j = post("/api/tasks", {"host": "http://h:1", "config_text": single})
+    check("单份 submit 仍返回 task(向后兼容)", code == 201 and "task" in j, f"{code}")
+    multi = ("title: m1\nshots:\n  - {seed:1,length:39,prompt: a}\n---\n"
+             "title: m2\nshots:\n  - {seed:2,length:39,prompt: b}\n---\n"
+             "title: m3\nshots:\n  - {seed:3,length:39,prompt: c}\n")
+    code, j = post("/api/tasks", {"host": "http://h:1", "priority": 5, "config_text": multi})
+    check("多份(--- 分隔)submit -> created=3", code == 201 and j.get("created") == 3, f"{code} {j.get('created')}")
+    check("多份返回 3 个 task 且标题对", [t["title"] for t in j.get("tasks", [])] == ["m1", "m2", "m3"],
+          str([t.get("title") for t in j.get("tasks", [])]))
+    code, j = post("/api/tasks/batch", {"items": [
+        {"title": "b1", "config_text": single, "host": "http://h:2"},
+        {"title": "b2", "config_text": single, "host": "http://h:3"},
+    ]})
+    check("/api/tasks/batch -> created=2 且 host 独立",
+          code == 201 and j.get("created") == 2 and
+          [t["host"] for t in j.get("tasks", [])] == ["http://h:2", "http://h:3"], f"{code}")
+    code, j = post("/api/tasks", {"host": "h", "config_text": "   "})
+    check("空 config -> 400", code == 400, f"{code}")
+    code, j = post("/api/tasks", {"host": "h", "config_text": "shots:\n  - {seed:1,length:39,prompt:a}\n---\ntitle:ok\nshots:\n  - {seed:2,length:39,prompt:b}\n"})
+    check("多份缺 title -> 400", code == 400, f"{code}")
+    code, j = post("/api/tasks/batch", {"items": []})
+    check("batch 空 items -> 400", code == 400, f"{code}")
 
     # SSE 广播
     h = srv.hub

@@ -90,6 +90,24 @@ class Scheduler:
     def submit(self, title, config_text, host, workdir, priority=0):
         return self.store.add_task(title, config_text, host, workdir, priority)
 
+    def submit_many(self, items):
+        """批量入队。items=[{title, config_text, host, workdir, priority}, ...]。
+        返回 (created, failed):failed 带原因,一份坏不拖累其余(部分成功)。"""
+        created, failed = [], []
+        for i, it in enumerate(items, 1):
+            title = (it.get("title") or "").strip()
+            config_text = it.get("config_text") or ""
+            host = (it.get("host") or "").strip() or "http://127.0.0.1:8188"
+            workdir = (it.get("workdir") or "").strip() or f"films/{title or f'task{i}'}"
+            priority = int(it.get("priority") or 0)
+            if not title or not config_text.strip():
+                failed.append({"index": i, "title": title or f"#{i}",
+                               "error": "title 和 config 都不能空"})
+                continue
+            task = self.store.add_task(title, config_text, host, workdir, priority)
+            created.append(task)
+        return created, failed
+
     def cancel(self, tid):
         """取消任务。running 的让 worker 优雅终止(它自己 finish 成 canceled);
         queued 的直接置 canceled。返回更新后的 task,或 None(没有/状态不符)。"""
