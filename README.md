@@ -66,11 +66,16 @@ python make_film.py configs/chibi_redcliff.yaml
 # 1) 下模型 —— 目标目录会自动问 ComfyUI 要
 python scripts/download_models.py --models h3,seedvr2
 #    显存紧张: --dit 3b_int8 ;走 HF: --source hf ;别的机器: --dest /path/to/ComfyUI/models
+#    口型: python scripts/download_infinitetalk_ms.py
 
-# 2) 预检:连通性 / 节点 / 权重 / ffmpeg 一次查清,不出片
+# 2) 环境自检:ffmpeg / ComfyUI 版本 / 插件 / 全部权重清单(models.yaml)一次查清
+python make_film.py setup
+#    换机器/装完模型先跑这个;缺什么会直接告诉你去哪下
+
+# 3) 预检:连通性 / 节点 / 权重 / ffmpeg 一次查清,不出片
 python make_film.py configs/chibi_redcliff.yaml --check
 
-# 3) 出片
+# 4) 出片
 python make_film.py configs/chibi_redcliff.yaml
 # → films/chibi_redcliff/chibi_redcliff_final.mp4
 ```
