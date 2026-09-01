@@ -1,0 +1,36 @@
+# 骂王朗(角色表版)—— 和 malang.yaml 同一部戏,改用角色表写法对照
+#
+# 对比 malang.yaml:定妆图和音色不再各写一处,prompt 里也不用记 <Picture 1> 是谁。
+# 换一集只要换 shots,角色表原样引用。
+title: malang_cast
+engine: h3
+width: 1344
+height: 768
+length: 90
+fps: 24
+upscale: false
+
+audio_mode: mix
+bgm_volume: 0.3
+native_volume: 0.6
+
+characters_file: ../characters/sanguo_cats.yaml
+
+style: >
+  Cinematic photorealistic CG animation, anthropomorphic cats in the Three Kingdoms era of
+  ancient China, two opposing armies on a dusty open plain at dusk, war chariots and banners,
+  volumetric golden-hour light, 35mm cinema lens, warm amber vs cold blue color grade.
+
+shots:
+  - seed: 3000
+    prompt: "Aerial wide establishing shot slowly descending: a vast dusty plain at dusk, two armies facing off under banners. Audio: rolling war-drums, wind across the plain."
+
+  - seed: 3001
+    cast: [王朗]
+    dialogue: "王朗: 孔明!当年我救你性命,你今日,竟要杀我?"
+    prompt: "Close-up on {王朗}, voice trembling, eyes full of betrayal, dust and dry grass whipping in the wind. Audio: creaking chariot wheels, dry wind."
+
+  - seed: 3002
+    cast: [诸葛亮]
+    dialogue: "诸葛亮: 老匹夫!你助曹贼,欺我孤寡,今日休怪我无情!"
+    prompt: "Medium shot slowly pushing in: {诸葛亮}, face cold and fierce, the fan snapping open, cloak rippling in a sudden gust. He must look exactly like the reference. Audio: the sharp crack of a fan, rising wind."

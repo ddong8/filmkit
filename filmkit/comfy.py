@@ -221,6 +221,14 @@ class ComfyClient:
         return found
 
     # ---------- 显存 ----------
+    def busy(self):
+        """后端是否正在跑或排着任务。查不到就当它忙(宁可不释放,也别打断别人)。"""
+        try:
+            q = self.get("/queue") or {}
+        except ComfyError:
+            return True
+        return bool(q.get("queue_running") or q.get("queue_pending"))
+
     def free(self, unload_models=True, free_memory=True):
         """让 ComfyUI 卸模型放显存。单卡机上生成/超分换阶段时很关键。"""
         try:

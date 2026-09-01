@@ -1,0 +1,14 @@
+# 三国·猫 角色表 —— 多集共享。配置里写 characters_file: ../characters/sanguo_cats.yaml
+#
+# 每个角色三样东西:
+#   reference  定妆图(可选)。有图才能锁脸,prompt 里 {名字} 会自动带上 <Picture N>
+#   voice      TTS 音色(可选)。会自动并进 voices,配置里显式写的优先
+#   look       外观描述。{名字} 展开成这段文字,所以只需在这里改一次
+characters:
+  诸葛亮:
+    reference: ../references/test_cat.png
+    voice: zh-CN-YunjianNeural
+    look: "the white tiger-cat Zhuge Liang in white Taoist robes holding a feather fan"
+  王朗:
+    voice: zh-CN-YunyangNeural
+    look: "an old white-bearded cat general Wang Lang in ornate armor, standing in a war chariot"

@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from filmkit import graphs, video as vid          # noqa: E402
+from filmkit import graphs, video as vid, characters          # noqa: E402
 from filmkit.comfy import ComfyClient, ComfyError  # noqa: E402
 
 DEFAULTS = {
@@ -167,7 +167,12 @@ def main():
             "先降 width/height/length 用 --shots 1 试一镜。")
     elif free_vram and total_vram and free_vram < total_vram * 0.5:
         log(f"  空闲显存只有 {free_vram:.1f}G / {total_vram:.1f}G,先让 ComfyUI 卸掉缓存的模型…")
-        log("    " + ("已释放" if client.free() else "释放失败,继续试"))
+        # 别对正在干活的后端 /free:同一台机器上另一个出片任务(或别人)可能正跑着,
+        # 释放会让它的产物残缺、白白触发重试。实测踩过两次。
+        if client.busy():
+            log("    ! 后端正忙(有任务在跑/排队),跳过释放 —— 不打断正在跑的活")
+        else:
+            log("    " + ("已释放" if client.free() else "释放失败,继续试"))
     if cfg.get("engine", "h3") == "h3" and cfg["width"] * cfg["height"] * cfg["length"] > 1344 * 768 * 158:
         log("  ! 分辨率×帧数超过实测上限(1344x768 / 158 帧 @48G),留意 OOM。")
 
@@ -184,18 +189,35 @@ def main():
     (workdir / "video").mkdir(parents=True, exist_ok=True)
     (workdir / "up").mkdir(parents=True, exist_ok=True)
 
-    # 角色参考图:一次性上传到 ComfyUI input 目录,之后每镜 LoadImage 复用
-    ref_names = None
-    if cfg.get("reference_images"):
-        local_refs = load_reference_images(cfg, args.config)
-        ref_names = []
-        for path, label in local_refs:
-            name = client.upload(path)["name"]
-            ref_names.append(name)
-            log(f"  参考图 {name}{'(' + label + ')' if label else ''}")
-        log(f"  ! 每镜 prompt 里用 <Picture N> 引用第 N 张参考图,让画面里的角色「认脸」")
+    # 角色资产库:名字 -> 定妆图 + 音色 + 外观描述,可用 characters_file 多集共享
+    chars = characters.load_characters(cfg, args.config)
+    if chars:
+        cfg["voices"] = characters.derive_voices(chars, cfg.get("voices"))
+        log(f"  角色表 {len(chars)} 人:" + "、".join(chars))
+
+    # 参考图:显式 reference_images(老写法)+ 角色定妆图,一次性上传后每镜按出场取用
+    explicit_refs = [p for p, _ in load_reference_images(cfg, args.config)]         if cfg.get("reference_images") else []
+    uploaded = {}
+    for path in explicit_refs + [c["reference"] for c in chars.values() if c.get("reference")]:
+        if path not in uploaded:
+            uploaded[path] = client.upload(path)["name"]
+            log(f"  参考图 {uploaded[path]}  <- {path.name}")
 
     shots = cfg["shots"]
+
+    # 每镜:算出场角色 -> 本镜参考图与下标 -> 展开 prompt 里的 {名字}
+    # 下标按**本镜实际用到的图**算,所以新增角色不会打乱别人的 <Picture N>
+    per_shot_refs = []
+    for shot in shots:
+        cast = characters.shot_cast(shot, chars) if chars else []
+        paths, index = characters.plan_shot_references(cast, chars, explicit_refs)
+        if chars:
+            shot["prompt"] = characters.expand_prompt(shot.get("prompt", ""), cast, chars, index)
+        per_shot_refs.append([uploaded[p] for p in paths] or None)
+    ref_names = per_shot_refs[0] if per_shot_refs else None   # 供 link_frames 判断用
+    if uploaded:
+        log("  ! prompt 里用 {角色名} 引用角色(自动展开外观+定妆图),"
+            "老写法的 <Picture N> 仍然可用")
     wanted = parse_shot_filter(args.shots, len(shots))
     lengths = [graphs.snap_len(s.get("length", cfg["length"]), cfg.get("engine", "h3"))
                for s in shots]
@@ -256,7 +278,8 @@ def main():
                         client.free()
                     stage = "generate"
                     generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
-                                  ref_names=ref_names, first_frame=prev_first, ffmpeg=ffmpeg)
+                                  ref_names=per_shot_refs[index - 1],
+                                  first_frame=prev_first, ffmpeg=ffmpeg)
                 if lip and want("lips"):
                     if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
                         client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B
