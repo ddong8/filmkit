@@ -100,6 +100,7 @@ from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa
                                        shot_dialogue_audio, build_dialogue_track,
                                        _dialogue_subtitle_text)
 from filmkit.pipeline.assemble import assemble                            # noqa: E402
+from filmkit.pipeline.budget import report as budget_report              # noqa: E402
 
 def main():
     parser = argparse.ArgumentParser(description="H3 + SeedVR2 一键出片(全程走 ComfyUI API)")
@@ -153,6 +154,11 @@ def main():
         log("    " + ("已释放" if client.free() else "释放失败,继续试"))
     if cfg.get("engine", "h3") == "h3" and cfg["width"] * cfg["height"] * cfg["length"] > 1344 * 768 * 158:
         log("  ! 分辨率×帧数超过实测上限(1344x768 / 158 帧 @48G),留意 OOM。")
+
+    # 出片前预估:跑之前就知道 ETA 和显存峰值,别跑到第三镜才 OOM / 等 40 分钟才发现写错
+    from filmkit.pipeline.dialogue import _collect_dialogue_lines
+    n_lines = len(_collect_dialogue_lines(cfg["shots"]))
+    budget_report(cfg, do_upscale, do_lips, n_lines, total_vram)
 
     if args.check:
         log("=== 预检通过 ===")
