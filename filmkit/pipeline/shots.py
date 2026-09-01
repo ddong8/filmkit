@@ -90,20 +90,20 @@ def run_graph(client, graph, dest, timeout, label, ffmpeg=None):
             if reconnects > 3 or not wait_for_backend(client, label):
                 raise
             continue
-            videos = client.outputs(entry, kinds=("videos", "gifs", "images"))
-            if not videos:
-                raise ComfyError(f"{label} 跑完了但没有产物(SaveVideo 没输出?)")
-            # 先重试**下载**再考虑重跑:ComfyUI 标记任务完成的时刻,mp4 的 moov 可能还没
-            # 落盘(流式写,moov 在末尾)。这是个几秒级的竞态,不是采样的问题 —— 拿扰动
-            # seed 重跑一遍 4 分钟的超分去治它,既慢又治不好(实测连挂 3 次,而同一个
-            # 产物几分钟后手工取下来完全有效)。所以这里先隔几秒重取几次。
-            for wait_s in (0, 3, 6, 12):
-                if wait_s:
-                    time.sleep(wait_s)
-                client.download(videos[-1], dest)   # 下载也是网络调用,可能撞上后端刚崩
-                if vid.mp4_valid(dest, ffmpeg):
-                    return dest
-                log(f"    {label}: 产物还没写完({wait_s + 3}s 后再取)…")
+        videos = client.outputs(entry, kinds=("videos", "gifs", "images"))
+        if not videos:
+            raise ComfyError(f"{label} 跑完了但没有产物(SaveVideo 没输出?)")
+        # 先重试**下载**再考虑重跑:ComfyUI 标记任务完成的时刻,mp4 的 moov 可能还没
+        # 落盘(流式写,moov 在末尾)。这是个几秒级的竞态,不是采样的问题 —— 拿扰动
+        # seed 重跑一遍 4 分钟的超分去治它,既慢又治不好(实测连挂 3 次,而同一个
+        # 产物几分钟后手工取下来完全有效)。所以这里先隔几秒重取几次。
+        for wait_s in (0, 3, 6, 12):
+            if wait_s:
+                time.sleep(wait_s)
+            client.download(videos[-1], dest)   # 下载也是网络调用,可能撞上后端刚崩
+            if vid.mp4_valid(dest, ffmpeg):
+                return dest
+            log(f"    {label}: 产物还没写完({wait_s + 3}s 后再取)…")
         # 重取多次仍不完整,才认为是真的采样/写出坏了,扰动 seed 重跑
         log(f"    ! {label}: 重取多次产物仍缺 moov,扰动 seed 重跑…")
         attempt += 1

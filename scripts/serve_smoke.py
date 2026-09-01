@@ -184,7 +184,13 @@ def test_vram():
 def test_http():
     print("\nD. HTTP API  +  E. SSE 广播")
     port = free_port()
-    srv = FilmServer(ROOT, port=port, workers=2, vram_check=False, log=lambda *a: None)
+    # serve 根用隔离的临时目录:不能直接用 ROOT,否则会和正式 serve 共用
+    # 仓库根的 .filmkit_serve/queue.db,库里历史任务会让「队列应为空」断言挂。
+    tmp_root = tempfile.mkdtemp(prefix="filmkit_smoke_")
+    # configs 端点读 <root>/configs,把仓库的 configs 复制进来供测试用
+    import shutil
+    shutil.copytree(ROOT / "configs", Path(tmp_root) / "configs")
+    srv = FilmServer(tmp_root, port=port, workers=2, vram_check=False, log=lambda *a: None)
     # 不让真实任务起 make_film:spawn 记下来但不起进程
     spawned = []
     srv.scheduler._spawn = lambda tid, lp: spawned.append(tid)
