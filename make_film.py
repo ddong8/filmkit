@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -28,6 +29,15 @@ DEFAULTS = {
     "sampler": "res_multistep", "scheduler": "simple",
     "diffusion": "pruned_int8", "encoder": "nvfp4",
     "upscale": True, "upscale_model": "7b_int8", "upscale_res": 1080,
+    # 超分按帧数切段跑,绕开「整段结果搬到 CPU」的连续内存墙(见 shots.upscale_shot)。
+    # 121 是实测跑通的帧数;设 0 关闭切段。短镜本来就只有一段,不受影响。
+    "upscale_segment_frames": 121,
+    # 按阶段跑:先把所有镜生成完,再统一口型/超分,而不是每镜三个阶段来回切。
+    # 单卡上换阶段要卸一个模型再从盘读另一个,实测生成耗时逐镜递增 74->112->137s。
+    "stage_major": True,
+    # 一镜出几个候选。生成很便宜(LTX 74 秒/镜)而"哪个好看"只能人判断,所以自动出
+    # N 个、人挑一个:每镜写 pick: k 指定用第几个(默认 1),改 pick 不用重跑生成。
+    "candidates": 1,
     "color_correction": "lab", "keep_native_audio": True,
     "audio_mode": "mix", "bgm_volume": 0.35, "native_volume": 0.6, "fade_out": 2.5,
     "crf": 18, "preset": "medium",
@@ -111,6 +121,8 @@ def main():
     parser.add_argument("--shots", help="只跑指定镜号,如 1,3-5")
     parser.add_argument("--no-upscale", action="store_true", help="跳过超分,直接拿生成片拼")
     parser.add_argument("--force", action="store_true", help="已有产物也重跑")
+    parser.add_argument("--proxy", action="store_true",
+                        help="预览档:低分辨率+短镜+不超分,几十秒出片,用来先确认构图和运镜")
     parser.add_argument("--check", action="store_true", help="只做连通性/权重/ffmpeg 预检,不出片")
     parser.add_argument("--port", type=int, default=8765, help="serve:Web 面板端口")
     parser.add_argument("--workers", type=int, default=2, help="serve:最多同时跑几个出片任务(同实例仍最多 1 个)")
@@ -146,6 +158,20 @@ def main():
         parser.error("需要分镜配置 yaml,或传 setup 做环境自检")
 
     cfg = load_config(args.config)
+    if args.proxy:
+        # 预览档:改分镜时先花几十秒看构图/运镜对不对,别等十分钟才发现镜头错了。
+        # 分辨率降到 832x480(仍满足 LTX 的 64 整除和 H3 的要求),帧数取网格最小档,
+        # 步数减半,超分和口型全关 —— 它们对"构图对不对"这个判断没有帮助。
+        # 产物写到 <workdir>_proxy,不覆盖正片。
+        cfg = dict(cfg)
+        cfg["width"], cfg["height"] = 832, 448
+        cfg["steps"] = max(8, int(cfg.get("steps", 30)) // 2)
+        cfg["upscale"] = False
+        cfg["lip_sync"] = False
+        cfg["title"] = f"{cfg['title']}_proxy"
+        for shot in cfg["shots"]:
+            shot["length"] = min(int(shot.get("length", cfg["length"])), 61)
+        cfg["length"] = min(int(cfg.get("length", 121)), 61)
     do_upscale = bool(cfg.get("upscale", True)) and not args.no_upscale
     do_lips = bool(cfg.get("lip_sync")) and any(s.get("dialogue") for s in cfg["shots"])
 
@@ -277,9 +303,30 @@ def main():
                     if stage and stage != "generate" and cfg.get("free_vram_between_stages"):
                         client.free()
                     stage = "generate"
-                    generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
-                                  ref_names=per_shot_refs[index - 1],
-                                  first_frame=prev_first, ffmpeg=ffmpeg)
+                    n_cand = max(1, int(cfg.get("candidates", 1)))
+                    pick = max(1, min(n_cand, int(shot.get("pick", 1))))
+                    if n_cand == 1:
+                        generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
+                                      ref_names=per_shot_refs[index - 1],
+                                      first_frame=prev_first, ffmpeg=ffmpeg)
+                    else:
+                        # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
+                        # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
+                        base_seed = shot.get("seed", 1000 + index)
+                        for k in range(1, n_cand + 1):
+                            cand = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{k}.mp4")
+                            if ready(cand) and not args.force:
+                                continue
+                            variant = dict(shot, seed=base_seed + (k - 1) * 7919)
+                            generate_shot(client, cfg, models, index, variant,
+                                          lengths[index - 1], cand,
+                                          ref_names=per_shot_refs[index - 1],
+                                          first_frame=prev_first, ffmpeg=ffmpeg)
+                        chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
+                        if ready(chosen):
+                            shutil.copyfile(chosen, gen)
+                            log(f"shot{index:02d}: {n_cand} 个候选已出,选用第 {pick} 个"
+                                f"(改 pick 换一个,不用重跑生成)")
                 if lip and want("lips"):
                     if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
                         client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B

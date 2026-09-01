@@ -21,6 +21,13 @@ LTX_PEAK_GB = {                          # 实测峰值,按分辨率档
     "1792x1024": 23.5,                    # 24G 极限,只余 ~0.7G
 }
 LTX_PEAK_DEFAULT = 24.0                  # 更高分辨率按爆算,宁可提前警告
+# 没测过的分辨率按像素数插值,而不是一律取那个保守默认值 —— 否则预览档(832x448)
+# 会被报成比正片还高的 24.0G,反而误导。用两个实测点定线:
+#   1344x768(1.032 MP) -> 23.0G;1792x1024(1.835 MP) -> 23.5G
+# 斜率 ~0.62 G/MP,截距 ~22.4G。截距这么大是因为 22B 权重常驻就占掉绝大部分,
+# 激活值只随像素小幅变化 —— 所以降分辨率**省时间不省显存**,别指望靠它躲 OOM。
+LTX_PEAK_SLOPE_GB_PER_MP = (23.5 - 23.0) / (1792 * 1024 / 1e6 - 1344 * 768 / 1e6)
+LTX_PEAK_BASE_GB = 23.0 - LTX_PEAK_SLOPE_GB_PER_MP * (1344 * 768 / 1e6)
 # 超分(SeedVR2 7B int8, →1080p): 1344x768/124f ≈ 4.3 分钟,峰值 20.3G
 UPSCALE_SECONDS = 260.0
 UPSCALE_PEAK_GB = 20.3
@@ -40,7 +47,10 @@ def _est_generate(cfg, engine):
     if engine == "ltx25":
         secs = work * LTX_SECONDS_PER_MEGAPIXEL_FRAME
         key = f"{cfg['width']}x{cfg['height']}"
-        peak = LTX_PEAK_GB.get(key, LTX_PEAK_DEFAULT)
+        mp = cfg["width"] * cfg["height"] / 1e6
+        interp = LTX_PEAK_BASE_GB + LTX_PEAK_SLOPE_GB_PER_MP * mp
+        # 实测过的档直接用实测值;没测过的用插值,但不低于基线也不高于保守上限
+        peak = LTX_PEAK_GB.get(key, min(LTX_PEAK_DEFAULT, max(LTX_PEAK_BASE_GB, interp)))
         return secs, peak, "ltx25 蒸馏"
     steps = cfg.get("steps", 30)
     secs = work * H3_SECONDS_PER_MEGAPIXEL_FRAME * (steps / 30.0)
