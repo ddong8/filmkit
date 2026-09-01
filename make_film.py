@@ -67,6 +67,32 @@ def load_config(path):
     return cfg
 
 
+# 各平台画幅预设。生成分辨率的选取原则:
+#   1) 宽高都能被 64 整除 —— LTX 的硬约束(VAE 空间压缩 32,且第一段跑半分辨率)
+#   2) 像素数压在 24G 卡的安全区(实测 1.84 MP 时只剩 692MB,所以尽量待在 1.2 MP 以下)
+#   3) 超分按**短边**缩放,所以竖屏时 upscale_res 得到的是宽 —— 1080 正好是各平台标准
+# 字幕位置按画幅调:竖屏平台底部有一大片 UI(进度条/作者/话题),字幕压上去会被挡,
+# 所以 MarginV 抬到 220;竖屏画面窄,字号也要放大才看得清。
+ASPECTS = {
+    # 生成 576x1024 是精确 9:16 且 64 整除,只 0.59 MP(比横屏正片还小一半),
+    # 超分到短边 1080 就是 1080x1920 —— 抖音/快手/视频号/小红书的标准规格
+    "vertical":  {"width": 576,  "height": 1024, "font_size": 40, "margin_v": 220},
+    "square":    {"width": 768,  "height": 768,  "font_size": 34, "margin_v": 90},
+    "landscape": {"width": 1344, "height": 768,  "font_size": 24, "margin_v": 45},
+}
+
+
+def _apply_aspect(cfg, name):
+    a = ASPECTS[name]
+    cfg["width"], cfg["height"] = a["width"], a["height"]
+    if not cfg.get("subtitle_style"):     # 用户显式写了样式就别覆盖
+        cfg["subtitle_style"] = (
+            f"FontName={vid.default_font()},FontSize={a['font_size']},"
+            "PrimaryColour=&H00FFFFFF,OutlineColour=&HDD000000,BorderStyle=1,"
+            f"Outline=3,Shadow=1,Alignment=2,MarginV={a['margin_v']}")
+    return cfg
+
+
 def parse_shot_filter(spec, count):
     """--shots 1,3-5 -> {1,3,4,5};不给就是全部。"""
     if not spec:
@@ -121,6 +147,9 @@ def main():
     parser.add_argument("--shots", help="只跑指定镜号,如 1,3-5")
     parser.add_argument("--no-upscale", action="store_true", help="跳过超分,直接拿生成片拼")
     parser.add_argument("--force", action="store_true", help="已有产物也重跑")
+    parser.add_argument("--aspect", choices=["vertical", "square", "landscape"],
+                        help="改画幅:vertical=9:16 竖屏(抖音/快手/视频号/小红书),"
+                             "square=1:1,landscape=16:9。会同时调好字幕位置")
     parser.add_argument("--proxy", action="store_true",
                         help="预览档:低分辨率+短镜+不超分,几十秒出片,用来先确认构图和运镜")
     parser.add_argument("--check", action="store_true", help="只做连通性/权重/ffmpeg 预检,不出片")
@@ -158,6 +187,8 @@ def main():
         parser.error("需要分镜配置 yaml,或传 setup 做环境自检")
 
     cfg = load_config(args.config)
+    if args.aspect:
+        cfg = _apply_aspect(dict(cfg), args.aspect)
     if args.proxy:
         # 预览档:改分镜时先花几十秒看构图/运镜对不对,别等十分钟才发现镜头错了。
         # 分辨率降到 832x480(仍满足 LTX 的 64 整除和 H3 的要求),帧数取网格最小档,

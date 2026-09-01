@@ -307,8 +307,13 @@ def split_by_frames(ffmpeg, src, workdir, prefix, seg_frames, fps, crf=12, threa
     481 帧超到 1080 需要 11.13 GB 连续内存,32G 机器直接 DefaultCPUAllocator 失败。
     切成 ~121 帧一段后峰值降到四分之一。
 
-    为什么丢音轨:逐段重编码音频会在接缝处产生咔哒声。改成拼完画面后,从原片
-    整体接回音轨(见 mux_audio_from),音频全程没有被切过。
+    ⚠ 段里**必须保留音轨**:超分图开 keep_native_audio 时,CreateVideo 的 audio 输入
+    接的是 GetVideoComponents 的音频槽 —— 输入没音轨,这个槽是空的,写出来的 mp4 就是
+    残片(表现为"缺 moov",而且重试多少次都一样,因为输入没变)。这是实测踩出来的:
+    最初版本图省事切段时加了 -an,结果第 1 段连跑 3 次全残。
+
+    段内音频用 aac 重编码;拼完之后再从原片**整体**接回音轨(见 mux_audio_from),
+    所以最终成片的音频全程没有被切过,不会在接缝处爆音。
 
     crf 12 是近乎无损:这些段是喂给超分模型的中间产物,压缩痕迹会被它放大,
     所以宁可文件大一点。
@@ -325,8 +330,9 @@ def split_by_frames(ffmpeg, src, workdir, prefix, seg_frames, fps, crf=12, threa
         name = f"{prefix}_seg{i:02d}.mp4"
         run([ffmpeg, "-y", "-v", "error",
              "-ss", f"{start / fps:.6f}", "-i", str(src),
-             "-frames:v", str(n), "-an",
+             "-frames:v", str(n),
              "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
+             "-c:a", "aac", "-b:a", "192k",
              "-threads", str(threads), "-pix_fmt", "yuv420p",
              "-movflags", "+faststart", name], cwd=workdir)
         names.append(name)

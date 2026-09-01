@@ -93,10 +93,19 @@ def run_graph(client, graph, dest, timeout, label, ffmpeg=None):
             videos = client.outputs(entry, kinds=("videos", "gifs", "images"))
             if not videos:
                 raise ComfyError(f"{label} 跑完了但没有产物(SaveVideo 没输出?)")
-            client.download(videos[-1], dest)   # 下载也是网络调用,同样可能撞上后端刚崩
-        if vid.mp4_valid(dest, ffmpeg):
-            return dest
-        log(f"    ! {label}: 产物缺 moov(ffmpeg 收尾没写全),扰动 seed 重跑…")
+            # 先重试**下载**再考虑重跑:ComfyUI 标记任务完成的时刻,mp4 的 moov 可能还没
+            # 落盘(流式写,moov 在末尾)。这是个几秒级的竞态,不是采样的问题 —— 拿扰动
+            # seed 重跑一遍 4 分钟的超分去治它,既慢又治不好(实测连挂 3 次,而同一个
+            # 产物几分钟后手工取下来完全有效)。所以这里先隔几秒重取几次。
+            for wait_s in (0, 3, 6, 12):
+                if wait_s:
+                    time.sleep(wait_s)
+                client.download(videos[-1], dest)   # 下载也是网络调用,可能撞上后端刚崩
+                if vid.mp4_valid(dest, ffmpeg):
+                    return dest
+                log(f"    {label}: 产物还没写完({wait_s + 3}s 后再取)…")
+        # 重取多次仍不完整,才认为是真的采样/写出坏了,扰动 seed 重跑
+        log(f"    ! {label}: 重取多次产物仍缺 moov,扰动 seed 重跑…")
         attempt += 1
     raise ComfyError(f"{label}: 重跑 3 次产物仍残缺(缺 moov)。")
 
@@ -125,12 +134,20 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
     run_graph(client, graph, dest, cfg["timeout_generate"], f"shot{index:02d} 生成", ffmpeg=ffmpeg)
 
 
-def _upscale_once(client, cfg, models, index, source, dest, ffmpeg, tag=""):
+def _upscale_once(client, cfg, models, index, source, dest, ffmpeg, seg=None, label_tag=""):
+    """跑一次超分。seg 是分段序号(0 起),只用来区分**文件名**;label_tag 只进日志。
+
+    ⚠ 两者必须分开:filename_prefix 里的 "/" 会被 ComfyUI 当成子目录分隔符。
+    最初图省事把日志用的 " 第1/4段" 直接拼进了 prefix,结果产物被写进 output/…/第1/
+    子目录里,客户端按原路径取不到,判定成"产物残缺",还白白重试三次 —— 排查了很久
+    才发现是自己拼出来的路径。文件名里只放 _segNN,不放任何可能带斜杠的文案。
+    """
     uploaded = client.upload(source)
+    suffix = f"_seg{seg:02d}" if seg is not None else ""
     graph = graphs.seedvr2_graph(cfg, models, uploaded["name"],
-                                 f"filmkit/{cfg['title']}_shot{index:02d}_up{tag}")
+                                 f"filmkit/{cfg['title']}_shot{index:02d}_up{suffix}")
     run_graph(client, graph, dest, cfg["timeout_upscale"],
-              f"shot{index:02d} 超分{tag}", ffmpeg=ffmpeg)
+              f"shot{index:02d} 超分{label_tag}", ffmpeg=ffmpeg)
 
 
 def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
@@ -175,16 +192,19 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
         for i, part in enumerate(parts):
             up_name = f"{prefix}_seg{i:02d}_up.mp4"
             _upscale_once(client, cfg, models, index, workdir / part,
-                          workdir / up_name, ffmpeg, tag=f" 第{i + 1}/{n_seg}段")
+                          workdir / up_name, ffmpeg,
+                          seg=i, label_tag=f" 第{i + 1}/{n_seg}段")
             ups.append(up_name)
         merged = f"{prefix}_upcat.mp4"
         vid.concat_video(ffmpeg, workdir, ups, merged)
         # 音轨从原片整体接回:逐段重编码音频会在接缝处爆音,整体接就全程没被切过
         vid.mux_audio_from(ffmpeg, workdir, merged, Path(source).resolve(), dest.name,
                            threads=int(cfg.get("encode_threads", 1)))
-    finally:
-        # _list.txt 是 concat_video 固定写的临时列表(在 up/ 目录下,不会和成片那个撞)
+        # 只在成功后清理:失败时留着中间产物才查得了问题(否则证据被自己删光)
         vid.cleanup(workdir, parts + ups + [f"{prefix}_upcat.mp4", "_list.txt"])
+    except Exception:
+        log(f"  ! shot{index:02d} 分段超分失败,中间产物保留在 {workdir} 供排查")
+        raise
 
 
 def refresh_link_frame(client, ffmpeg, workdir, title, index, gen, force=False):
