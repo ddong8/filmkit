@@ -7,6 +7,7 @@
   A. store 状态机      add/claim 幂等/cancel/retry/finish/recover/delete
   B. 调度并发规则      同实例互斥 + 全局上限 + 优先级
   C. 失败自动重试      失败后成功即停 / 一直失败到上限落 failed
+  F. 显存感知调度      峰值估算 + 空闲显存门(fake 值)+ 不足不 spawn
   D. HTTP API          首页/tasks/configs/submit/批量提交/无效 submit 400/cancel
   E. SSE 广播          订阅/发布/退订
 
@@ -80,7 +81,7 @@ def test_sched_rules():
     print("\nB. 调度并发规则(同实例互斥 + 全局上限 + 优先级)")
     d = tempfile.mkdtemp()
     store = TaskStore(os.path.join(d, "t.db"))
-    sc = S.Scheduler(store, ROOT, workers=2)
+    sc = S.Scheduler(store, ROOT, workers=2, vram_check=False)
     sc._spawn = lambda tid, lp: None
     sc._active['A'] = {'host': 'http://h:1'}
     sc._active['B'] = {'host': 'http://h:2'}
@@ -104,7 +105,8 @@ def test_retry():
     print("\nC. 失败自动重试(max_attempts)")
     d = tempfile.mkdtemp()
     store = TaskStore(os.path.join(d, "t.db"))
-    sc = S.Scheduler(store, ROOT, workers=2, max_attempts=3, log=lambda *a: None)
+    sc = S.Scheduler(store, ROOT, workers=2, max_attempts=3, vram_check=False,
+                     log=lambda *a: None)
 
     def drive(fail_times):
         calls = {"n": 0}
@@ -140,11 +142,49 @@ def test_retry():
     store.close()
 
 
+# ---------------- 显存感知调度 ----------------
+def test_vram():
+    print("\nF. 显存感知调度(fake 显存值,不连真机)")
+    from filmkit.pipeline import budget as B
+    d = tempfile.mkdtemp()
+    store = TaskStore(os.path.join(d, "t.db"))
+    sc = S.Scheduler(store, ROOT, workers=2, vram_check=True,
+                     vram_margin_gb=2.0, log=lambda *a: None)
+    h3 = "title: x\nengine: h3\nwidth: 832\nheight: 480\nlength: 39\nupscale: false\n"
+
+    # 峰值估算(复用 budget 实测系数)
+    check("H3 峰值 19.5", abs(sc._est_peak({"config_text": h3}) - B.H3_PEAK_GB) < 0.01)
+    up = h3.replace("upscale: false", "upscale: true")
+    check("H3+超分 峰值 20.3", abs(sc._est_peak({"config_text": up}) - B.UPSCALE_PEAK_GB) < 0.01)
+
+    # 显存门(fake free):22G>=21.5 派 / 20G<21.5 暂缓 / None 暂缓
+    task = {"config_text": h3, "host": "http://h:1"}
+    sc._vram_cache = {"http://h:1": (22.0, time.time())}
+    check("空闲 22G >= 需 21.5G -> 派", sc._vram_ok(task) is True)
+    sc._vram_cache = {"http://h:1": (20.0, time.time())}
+    check("空闲 20G < 需 21.5G -> 暂缓", sc._vram_ok(task) is False)
+    sc._vram_cache = {"http://h:1": (None, time.time())}
+    check("空闲 None(不可达)-> 暂缓", sc._vram_ok(task) is False)
+
+    # 调度集成:显存不足不 spawn,够了才 spawn
+    spawned = []
+    sc._spawn = lambda tid, lp: spawned.append(tid)
+    t = store.add_task("x", h3, "http://h:1", "w")
+    sc._vram_cache = {"http://h:1": (20.0, time.time())}
+    sc._dispatch_once()
+    check("显存不足 -> 不 spawn(仍 queued)",
+          t["id"] not in spawned and store.get(t["id"])["status"] == "queued")
+    sc._vram_cache = {"http://h:1": (22.0, time.time())}
+    sc._dispatch_once()
+    check("显存够 -> spawn", t["id"] in spawned, f"spawned={spawned}")
+    store.close()
+
+
 # ---------------- D/E. HTTP API + SSE ----------------
 def test_http():
     print("\nD. HTTP API  +  E. SSE 广播")
     port = free_port()
-    srv = FilmServer(ROOT, port=port, workers=2, log=lambda *a: None)
+    srv = FilmServer(ROOT, port=port, workers=2, vram_check=False, log=lambda *a: None)
     # 不让真实任务起 make_film:spawn 记下来但不起进程
     spawned = []
     srv.scheduler._spawn = lambda tid, lp: spawned.append(tid)
@@ -258,6 +298,7 @@ def main():
     test_store()
     test_sched_rules()
     test_retry()
+    test_vram()
     test_http()
     print(f"\n{'='*40}")
     if FAILS:

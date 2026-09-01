@@ -16,10 +16,12 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from filmkit.serve import SERVE_BASE
 from filmkit.serve.worker import Worker
+from filmkit.pipeline import budget as _budget
 
 # 找备用解释器时优先试这些常见位置(按序)
 _FALLBACK_PYTHONS = [
@@ -61,12 +63,16 @@ def pick_python(prefer=None, log=None):
 
 
 class Scheduler:
-    def __init__(self, store, root, python=None, workers=2, max_attempts=3, log=None):
+    def __init__(self, store, root, python=None, workers=2, max_attempts=3,
+                 vram_check=True, vram_margin_gb=2.0, log=None):
         self.store = store
         self.root = Path(root)
         self.python = python or pick_python(log=log)
         self.workers = max(1, int(workers))
         self.max_attempts = max(1, int(max_attempts))   # 一个任务最多跑几次(含首次)
+        self.vram_check = bool(vram_check)               # 调度前探目标实例空闲显存,不够不派
+        self.vram_margin_gb = max(0.0, float(vram_margin_gb))
+        self._vram_cache = {}                            # host -> (free_gb, ts)
         self.log = log or (lambda *a, **k: None)
         self._active = {}          # task_id -> {"worker": Worker, "thread": Thread, "host": str}
         self._lock = threading.Lock()
@@ -137,6 +143,60 @@ class Scheduler:
             hosts = {a["host"] for a in self._active.values()}
         return len(hosts)
 
+    # ---------- 显存感知 ----------
+    def _probe_free_vram(self, host):
+        """查 host 实例空闲显存(GB)。实例不可达/没显卡返回 None。30s 缓存,
+        调度循环 1.5s 轮询,别每次都打一次 HTTP。"""
+        now = time.time()
+        cached = self._vram_cache.get(host)
+        if cached and now - cached[1] < 30:
+            return cached[0]
+        free = None
+        try:
+            from filmkit.comfy import ComfyClient
+            stats = ComfyClient(host, timeout=3).system_stats() or {}
+            for device in stats.get("devices", []):
+                total_gb = device.get("vram_total", 0) / 1024 ** 3
+                if total_gb > 0:
+                    free = device.get("vram_free", 0) / 1024 ** 3
+                    break
+        except Exception:
+            free = None
+        self._vram_cache[host] = (free, now)
+        return free
+
+    def _est_peak(self, task):
+        """估算一个任务整片要多少显存(峰值 GB)。解析失败按保守上限算。
+        复用 budget.py 的实测系数(H3 19.5 / 超分 20.3 / 口型 17 / LTX 按分辨率档)。"""
+        import yaml
+        try:
+            cfg = yaml.safe_load(task["config_text"]) or {}
+            shots = cfg.get("shots") or []
+            do_upscale = bool(cfg.get("upscale", True))
+            do_lips = bool(cfg.get("lip_sync", False)) and any(s.get("dialogue") for s in shots)
+            engine = cfg.get("engine", "h3")
+            peaks = [_budget.H3_PEAK_GB if engine == "h3"
+                     else _budget.LTX_PEAK_GB.get(f"{cfg.get('width')}x{cfg.get('height')}",
+                                                  _budget.LTX_PEAK_DEFAULT)]
+            if do_upscale:
+                peaks.append(_budget.UPSCALE_PEAK_GB)
+            if do_lips:
+                peaks.append(_budget.LIPS_PEAK_GB)
+            return max(peaks)
+        except Exception:
+            return _budget.LTX_PEAK_DEFAULT   # 解析不了,按最高档算,宁可暂缓
+
+    def _vram_ok(self, task):
+        """显存门:关了就放行。开则探空闲显存,peak+margin>free 暂缓(返回 False);
+        实例不可达(free is None)也暂缓 —— 派过去 worker 第一步就失败,不如等等。"""
+        if not self.vram_check:
+            return True
+        free = self._probe_free_vram(task["host"])
+        if free is None:
+            return False
+        need = self._est_peak(task) + self.vram_margin_gb
+        return free >= need
+
     # ---------- 调度循环 ----------
     def _loop(self):
         while not self._stop.is_set():
@@ -158,6 +218,8 @@ class Scheduler:
                 break
             if task["host"] in busy_hosts:
                 continue        # 同实例已有任务在跑,跳过
+            if not self._vram_ok(task):
+                continue        # 显存不够(或实例不可达),暂缓,下一轮再试
             if not self.store.claim(task["id"]):
                 continue        # 被别处抢了
             lp = self.store.log_file(task["id"], str(self.root / SERVE_BASE / "logs"))

@@ -116,13 +116,18 @@ def main():
     parser.add_argument("--workers", type=int, default=2, help="serve:最多同时跑几个出片任务(同实例仍最多 1 个)")
     parser.add_argument("--max-attempts", type=int, default=3,
                         help="serve:一个任务最多自动跑几次(含首次),失败自动重试兜瞬态故障")
+    parser.add_argument("--no-vram-check", action="store_true",
+                        help="serve:关显存感知调度(默认开:探目标实例空闲显存,不够不派)")
+    parser.add_argument("--vram-margin", type=float, default=2.0,
+                        help="serve:显存余量 GB(空闲需 >= 任务峰值+余量才派,默认 2.0)")
     args = parser.parse_args()
 
     # serve:起出片队列 + Web 面板(多任务 / 多实例并发 / 实时日志),阻塞运行
     if args.config == "serve":
         from filmkit.serve.server import serve
         root = str(Path(__file__).resolve().parent)
-        serve(root, port=args.port, workers=args.workers, max_attempts=args.max_attempts)
+        serve(root, port=args.port, workers=args.workers, max_attempts=args.max_attempts,
+              vram_check=not args.no_vram_check, vram_margin_gb=args.vram_margin)
         return
 
     # setup:环境/权重/插件一次性自检(读 filmkit/models.yaml),不需要分镜配置
