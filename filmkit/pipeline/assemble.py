@@ -18,6 +18,12 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         vid.write_srt(workdir / srt_name, subtitles)
         subtitle_filter = vid.build_subtitle_filter(srt_name, style, cfg.get("fontsdir"))
 
+    # 转场:切点做淡出/淡入(不改总时长,所以字幕和音轨时间轴不用动)
+    transition = vid.build_transition_filter(
+        durations, cfg.get("transition", "none"), float(cfg.get("transition_duration", 0.4)))
+    if transition:
+        log(f"  转场:{cfg.get('transition')} {cfg.get('transition_duration', 0.4)}s(镜间淡化)")
+
     log(f"拼接 {len(segments)} 镜({total:.1f}s)…")
     vid.concat_video(ffmpeg, workdir, segments, "_cat.mp4")
 
@@ -42,7 +48,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        native_volume=native_volume,
                        fade_out=cfg.get("fade_out", 2.5),
                        total=total, crf=cfg.get("crf", 18), preset=cfg.get("preset", "medium"),
-                       threads=int(cfg.get("encode_threads", 1)))
+                       threads=int(cfg.get("encode_threads", 1)),
+                       transition_filter=transition)
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a"]
                 + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out

@@ -230,9 +230,37 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
     return out_name
 
 
+def build_transition_filter(durations, kind="fade", dur=0.4):
+    """镜与镜之间的转场。返回可串进 -filter_complex 的滤镜串,没有转场时返回 None。
+
+    为什么是「淡出到黑再淡入」而不是交叉溶解(xfade):
+    交叉溶解让相邻两镜重叠 dur 秒,**总时长会缩短 (N-1)*dur** —— 而字幕时间轴和原生
+    音轨都是按累计时长预先算好的,一缩短就全体错位,得重算整条时间轴。淡出/淡入不改
+    时长,字幕和音轨一点都不用动;而且转黑本来就是漫剧分场最常用的转场。
+
+    dur 是**单侧**时长:上一镜末尾淡出 dur、下一镜开头淡入 dur。首镜不淡入、末镜不淡出
+    (片尾淡出交给 finalize 的 fade_out 统一处理,免得叠两次)。
+    """
+    if kind in (None, "none", "cut") or len(durations) < 2 or dur <= 0:
+        return None
+    parts = []
+    clock = 0.0
+    for i, d in enumerate(durations):
+        if d <= 0:
+            continue
+        # 转场比镜头本身还长就按镜头的三分之一缩,避免整镜都在淡
+        step = min(dur, d / 3.0)
+        if i > 0:
+            parts.append(f"fade=t=in:st={clock:.3f}:d={step:.3f}")
+        if i < len(durations) - 1:
+            parts.append(f"fade=t=out:st={clock + d - step:.3f}:d={step:.3f}")
+        clock += d
+    return ",".join(parts) if parts else None
+
 def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, native_audio=None,
              bgm=None, dialogue_audio=None, bgm_volume=0.35, native_volume=0.6,
-             fade_out=2.5, total=None, crf=18, preset="medium", threads=1):
+             fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
+             transition_filter=None):
     """最后一道:烧字幕 + 混音 + h264/faststart。
 
     三层音频(按重要性):对白/人声(1.0)> 原生音效(native_volume,默认 0.6)> BGM(bgm_volume)。
@@ -252,8 +280,11 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
         audio_inputs.append(("dialogue", len(audio_inputs) + 1))
 
     chains, video_label = [], "0:v"
-    if subtitle_filter:
-        chains.append(f"[0:v]{subtitle_filter}[v]")
+    # 转场在前、字幕在后:字幕不该跟着画面一起淡掉(淡入淡出是画面的转场,
+    # 字幕自己有起止时间)。串成一条链 [0:v]转场,字幕[v]。
+    vchain = ",".join(x for x in (transition_filter, subtitle_filter) if x)
+    if vchain:
+        chains.append(f"[0:v]{vchain}[v]")
         video_label = "[v]"
 
     audio_label = None

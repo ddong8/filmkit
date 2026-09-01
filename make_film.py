@@ -40,6 +40,10 @@ DEFAULTS = {
     "candidates": 1,
     "color_correction": "lab", "keep_native_audio": True,
     "audio_mode": "mix", "bgm_volume": 0.35, "native_volume": 0.6, "fade_out": 2.5,
+    # 镜间转场:none(硬切) | fade(淡出到黑再淡入)。用淡化而不是交叉溶解,是因为
+    # 溶解会让相邻镜重叠、总时长缩短 (N-1)*dur,而字幕和原生音轨的时间轴是按累计
+    # 时长预先算好的,一缩短就全体错位。淡化不改时长,也正是漫剧分场常用的转场。
+    "transition": "none", "transition_duration": 0.4,
     "crf": 18, "preset": "medium",
     "encode_threads": 1,        # x264 多线程在高分辨率下会段错误,默认单线程。见 video.py 注释
     "free_vram_between_stages": True,
