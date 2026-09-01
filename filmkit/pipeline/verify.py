@@ -72,6 +72,66 @@ def _rms_chunks(data, sr, ch, hop=0.25):
     return frames / sr, rms
 
 
+# 内容级自检的阈值。这些查的是「技术指标全对但片子废了」的情况 ——
+# 时长/采样率/声道都正常,画面却是黑的或卡住不动,漫剧里这两种最常见:
+# 生成失败会出全黑或全灰;某镜采样崩了会出一长段静止画面。
+BLACK_RATIO_FAIL = 0.10     # 全黑帧占比超过一成 = 有镜头没生成出来
+FREEZE_MIN_SECONDS = 2.0    # 连续静止超过 2 秒 = 画面卡住(正常运镜不会这么久)
+
+
+def _black_ratio(video, ffmpeg, total_dur):
+    """全黑画面占总时长的比例。用 blackdetect 滤镜,阈值取默认(pic_th=0.98)。
+
+    注意要把**转场的淡化**排除掉:淡到黑的瞬间本来就该是黑的。所以只统计
+    单段长于 0.5s 的黑场 —— 转场淡化默认 0.4s,不会被误判。
+    """
+    out = subprocess.run(
+        [str(ffmpeg), "-v", "info", "-i", str(video),
+         "-vf", "blackdetect=d=0.5:pic_th=0.98", "-an", "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace")
+    total = 0.0
+    for line in (out.stderr or "").splitlines():
+        if "black_start" in line and "black_duration" in line:
+            try:
+                total += float(line.split("black_duration:")[1].split()[0])
+            except (IndexError, ValueError):
+                pass
+    return (total / total_dur) if total_dur > 0 else 0.0
+
+
+def _longest_freeze(video, ffmpeg, total_dur):
+    """最长的静止片段(秒)。freezedetect 的 n 用默认噪声容限,d 设 2s。
+
+    生成模型偶发「某镜采样崩了」会输出一长段几乎不动的画面 —— 时长、编码、音轨
+    全都正常,只有看片子才发现不对。这个检查把它变成可自动发现的。
+
+    ⚠ 解析要同时看 freeze_start 和 freeze_duration:静止**一直持续到片尾**时,
+    freezedetect 只输出 start、不输出 duration(没有"结束"事件)。而这恰恰是最该抓的
+    情况(某镜崩在结尾)。所以未闭合的 start 按"到片尾"算 total_dur - start。
+    """
+    out = subprocess.run(
+        [str(ffmpeg), "-v", "info", "-i", str(video),
+         "-vf", f"freezedetect=d={FREEZE_MIN_SECONDS}", "-an", "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace")
+    longest = 0.0
+    open_start = None
+    for line in (out.stderr or "").splitlines():
+        def num(key):
+            try:
+                return float(line.split(key)[1].split()[0])
+            except (IndexError, ValueError):
+                return None
+        if "freeze_duration:" in line:
+            d = num("freeze_duration:")
+            if d is not None:
+                longest = max(longest, d)
+            open_start = None            # 这段已闭合
+        elif "freeze_start:" in line:
+            open_start = num("freeze_start:")
+    if open_start is not None and total_dur > open_start:
+        longest = max(longest, total_dur - open_start)   # 静止到片尾
+    return longest
+
 def verify(video, ffmpeg=None, ffprobe=None):
     """返回 (ok, errors, warnings)。"""
     ffmpeg = ffmpeg or vid.find_ffmpeg(None)
@@ -95,6 +155,20 @@ def verify(video, ffmpeg=None, ffprobe=None):
             # 3. 结尾人声
             if rms and rms[-1] > RMS_SPEECH:
                 warnings.append(f"片尾 0.25s 仍有人声级能量(RMS {rms[-1]:.0f}),声音可能被硬切")
+
+    # 4. 画面全黑:某镜没生成出来时常见。转场淡化(默认 0.4s)不会被算进去。
+    black = _black_ratio(video, ffmpeg, v_dur)
+    if black > BLACK_RATIO_FAIL:
+        errors.append(f"全黑画面占 {black * 100:.0f}%(>{BLACK_RATIO_FAIL * 100:.0f}%)"
+                      f"——多半有镜头没生成出来,查各镜 gen/up 产物")
+    elif black > 0.02:
+        warnings.append(f"全黑画面占 {black * 100:.0f}%,确认是不是有意的转场/留白")
+
+    # 5. 画面卡住:采样崩掉时时长编码音轨全对,只有看片才发现不动。
+    freeze = _longest_freeze(video, ffmpeg, v_dur)
+    if freeze >= FREEZE_MIN_SECONDS:
+        warnings.append(f"有一段 {freeze:.1f}s 画面几乎静止 —— 可能是某镜采样崩了,"
+                        f"用 --shots 单独重跑那一镜看看")
     return (not errors), errors, warnings
 
 
@@ -105,7 +179,7 @@ def run_check(video, ffmpeg=None, ffprobe=None):
     for w in warnings:
         print(f"  [warn] {w}")
     if ok:
-        print("  通过:可播放、音轨完整" + ("(有 warning,见上)" if warnings else ""))
+        print("  通过:可播放、音轨完整、画面无大面积黑场" + ("(有 warning,见上)" if warnings else ""))
     for e in errors:
         print(f"  [FAIL] {e}")
     if not ok:
