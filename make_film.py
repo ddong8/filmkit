@@ -114,13 +114,15 @@ def main():
     parser.add_argument("--check", action="store_true", help="只做连通性/权重/ffmpeg 预检,不出片")
     parser.add_argument("--port", type=int, default=8765, help="serve:Web 面板端口")
     parser.add_argument("--workers", type=int, default=2, help="serve:最多同时跑几个出片任务(同实例仍最多 1 个)")
+    parser.add_argument("--max-attempts", type=int, default=3,
+                        help="serve:一个任务最多自动跑几次(含首次),失败自动重试兜瞬态故障")
     args = parser.parse_args()
 
     # serve:起出片队列 + Web 面板(多任务 / 多实例并发 / 实时日志),阻塞运行
     if args.config == "serve":
         from filmkit.serve.server import serve
         root = str(Path(__file__).resolve().parent)
-        serve(root, port=args.port, workers=args.workers)
+        serve(root, port=args.port, workers=args.workers, max_attempts=args.max_attempts)
         return
 
     # setup:环境/权重/插件一次性自检(读 filmkit/models.yaml),不需要分镜配置

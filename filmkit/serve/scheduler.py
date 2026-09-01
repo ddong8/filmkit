@@ -61,11 +61,12 @@ def pick_python(prefer=None, log=None):
 
 
 class Scheduler:
-    def __init__(self, store, root, python=None, workers=2, log=None):
+    def __init__(self, store, root, python=None, workers=2, max_attempts=3, log=None):
         self.store = store
         self.root = Path(root)
         self.python = python or pick_python(log=log)
         self.workers = max(1, int(workers))
+        self.max_attempts = max(1, int(max_attempts))   # 一个任务最多跑几次(含首次)
         self.log = log or (lambda *a, **k: None)
         self._active = {}          # task_id -> {"worker": Worker, "thread": Thread, "host": str}
         self._lock = threading.Lock()
@@ -158,12 +159,20 @@ class Scheduler:
             except Exception as e:
                 result = {"status": "failed", "exit_code": -1, "final_output": None,
                           "error": f"worker 崩溃: {e}"}
+            with self._lock:
+                self._active.pop(tid, None)   # 先释放槽,重派时按正常排队走
+            if result["status"] == "failed" and not self._stop.is_set():
+                attempts = (self.store.get(tid) or {}).get("attempts", 1) or 1
+                if attempts < self.max_attempts:
+                    # 瞬态故障(0xC0000005 拼接崩 / 缺 moov / 服务抖动)重跑即愈,自动再派一次
+                    self.store.requeue(tid, error=result.get("error"))
+                    self.log(f"  task {tid[:8]} 第 {attempts} 次失败,自动重试 "
+                             f"({attempts}/{self.max_attempts})…")
+                    return
             self.store.finish(tid, result["status"], result["exit_code"],
                               result["final_output"], result["error"])
             self.log(f"  task {tid[:8]} -> {result['status']}"
                      + (f" | {result['final_output']}" if result.get("final_output") else ""))
-            with self._lock:
-                self._active.pop(tid, None)
 
         thread = threading.Thread(target=run, daemon=True)
         with self._lock:

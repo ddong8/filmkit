@@ -147,11 +147,12 @@ lip_sync: true        # 开启口型(需 ComfyUI 装好 InfiniteTalk 权重,跑 
 命令行一次只能烧一片。要**排队出多片**、或**多台机器同时出**,起一个队列服务 + Web 面板:
 
 ```bash
-python make_film.py serve --port 8765 --workers 2
+python make_film.py serve --port 8765 --workers 2 --max-attempts 3
 # 浏览器开 http://127.0.0.1:8765
 ```
 
 - **任务 = 一份 config**:面板里贴 yaml(或从 `configs/` 直接选),提交入队。状态机 `queued→running→succeeded/failed/canceled`,存 SQLite(`.filmkit_serve/queue.db`),**重启不丢**——没跑完的自动回收重跑(已存盘的镜头会跳过,不白烧)。
+- **失败自动重试**:ComfyUI 瞬态崩(0xC0000005 拼接 / 缺 moov / 服务抖动)重跑即愈,队列会**自动重派**兜底,不用手动点重跑。`--max-attempts N`(默认 3)封顶一个任务最多跑几次,真失败才落 `failed`。幂等靠 make_film 的"产物已存盘就跳过",重试不会白烧已完成的镜头。
 - **多实例并发**:核心硬规则是**同一 ComfyUI 实例(同卡)最多 1 个任务并行**(否则会互踩显存 OOM),不同实例(`--host` 不同)可并行。`--workers N` 封顶同时跑的任务数。**双实例即可 2 路并行,天然多 GPU**。
 - **实时日志 / 成片预览**:点任务看 SSE 实时日志、在线播成片 mp4、取消 / 重跑 / 删记录。
 - **不改出片逻辑**:队列把整条 `make_film.py` 当子进程跑,命令行能跑的全能跑,断点续跑 / 超分 / 口型 / 配音 / 出片自检全部继承。

@@ -124,4 +124,5 @@
 - **同一个 ComfyUI 实例别并发跑两个出片任务。** 同一张卡的两个任务会同时占 20G 显存,互相踩 OOM。调度器硬规则:**同一 `--host` 最多 1 个任务并行**,不同 host 才能并行。所以"多实例并发"的前提是**真的有多台 ComfyUI(多卡/多机)**——单实例开 `--workers 2` 不会提速,只会让第二个任务排队。
 - **cancel 一个 running 任务要走 worker 优雅终止。** 直接 `store.cancel` 只改状态,子进程还在烧。正确路径:`scheduler.cancel` → 让 worker 先 `client.interrupt()` 通知 ComfyUI 中断生成,再 `taskkill /F /T` 杀子进程树(Windows 上 `proc.terminate` 只杀直接进程,make_film 起出的 ffmpeg 会成孤儿)。返回类型必须是 **task dict 或 None**,不能返回 `store.cancel` 的 bool,否则 server 端 `dict(task)` 会 `'bool' object is not iterable` 500。
 - **重启回收靠 make_film 的断点续跑兜底。** serve 重启时把 running 任务回收成 queued 重跑,本身不保证幂等——真正幂等的是 make_film 的"产物已存盘就跳过"。所以一个跑了一半的任务重跑,已完成的镜头不会重烧,只补剩下的。这也是为什么**别在队列层做镜头级断点**,留在 make_film 即可。
+- **自动重试只兜瞬态故障,别把真 bug 也吞了。** ComfyUI 的 0xC0000005 拼接崩 / 口型缺 moov / 服务抖动都是"原样重跑即愈",队列的 `--max-attempts N`(默认 3)就是为这个兜底:失败且没到上限就 `requeue` 回队列让调度循环重派。关键细节:**requeue 前先从 `_active` 把槽位 pop 掉**,重派走正常排队(受"同实例 1 个"规则约束),否则会占着坑重派、把别的任务卡死;`attempts` 经 `claim()` 累加,到 `max_attempts` 才落 `failed`。真 bug(权重错 / 配置错)重试 N 次后照样 `failed`,不会无限烧——所以调大 `--max-attempts` 别当万能药,先确认失败是瞬态的。
 - **日志/队列库放 `.filmkit_serve/`,已 .gitignore。** 别把它提交进库;清空间时整个目录可删(任务记录没了,但 films/ 的成片不受影响)。

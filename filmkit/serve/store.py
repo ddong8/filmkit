@@ -131,6 +131,17 @@ class TaskStore:
     def set_running_pid(self, tid, pid):
         self._set(tid, pid=pid)
 
+    def requeue(self, tid, error=None):
+        """running -> queued(自动重试用)。保留 attempts(claim 时会再 +1),
+        清掉残留的 pid,把这次失败原因记到 error 里方便排查。返回是否改到。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE tasks SET status='queued', exit_code=NULL, final_output=NULL,"
+                " error=?, updated_at=?, pid=NULL WHERE id=? AND status='running'",
+                (error, time.time(), tid))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def set_log_path(self, tid, log_path):
         self._set(tid, log_path=str(log_path))
 

@@ -47,14 +47,15 @@ class SSEHub:
 
 
 class FilmServer:
-    def __init__(self, root, port=8765, workers=2, db_name="queue.db", log=None):
+    def __init__(self, root, port=8765, workers=2, max_attempts=3, db_name="queue.db", log=None):
         self.root = Path(root).resolve()
         self.port = port
         self.log = log or (lambda *a, **k: None)
         base = self.root / ".filmkit_serve"
         self.store = TaskStore(base / db_name)
         self.hub = SSEHub()
-        self.scheduler = Scheduler(self.store, self.root, workers=workers, log=self.log)
+        self.scheduler = Scheduler(self.store, self.root, workers=workers,
+                                   max_attempts=max_attempts, log=self.log)
         self.scheduler._sse = self.hub.publish
         self._httpd = None
 
@@ -287,10 +288,10 @@ def _make_handler(srv: "FilmServer"):
     return Handler
 
 
-def serve(root, port=8765, workers=2, log=print):
+def serve(root, port=8765, workers=2, max_attempts=3, log=print):
     """起服务并阻塞运行(Ctrl-C 退出)。返回 server 句柄(测试可用)。"""
-    log(f"=== filmkit 出片队列 (workers={workers}, 同实例最多 1 个并行) ===")
-    srv = FilmServer(root, port=port, workers=workers, log=log)
+    log(f"=== filmkit 出片队列 (workers={workers}, 同实例最多 1 个并行, 失败自动重试到 {max_attempts} 次) ===")
+    srv = FilmServer(root, port=port, workers=workers, max_attempts=max_attempts, log=log)
     srv.start()
     try:
         srv.run_forever()
