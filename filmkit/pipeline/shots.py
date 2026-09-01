@@ -2,7 +2,7 @@
 """
 from .. import graphs
 from .. import video as vid
-from ..comfy import ComfyClient, ComfyError
+from ..comfy import ComfyClient, ComfyError, ComfyUnreachable
 from pathlib import Path
 import copy
 import time
@@ -34,29 +34,70 @@ def _perturb_seed(graph, delta):
     return g
 
 
+def wait_for_backend(client, label, timeout=900, interval=10):
+    """后端连不上时等它回来。返回 True=回来了,False=等超时。
+
+    为什么需要:显存爆掉时 ComfyUI 是**整个进程消失**的,客户端只看到连接被拒/超时。
+    不等的话,一次抖动会让剩下所有镜在几秒内挨个"失败跳过"(实测 8 镜 16 秒全废),
+    而它们本身完全没问题。k8s 上 pod 重启约 20-60 秒,本机手动拉起更久,所以默认等 15 分钟。
+    """
+    # 按次数循环而不是只看墙钟:两者都有上限才不会在时钟异常或被打桩时失控。
+    tries = max(1, int(timeout // interval))
+    deadline = time.time() + timeout
+    log(f"    ! {label}: 后端连不上,等它回来(最多 {timeout // 60} 分钟)…")
+    for i in range(1, tries + 1):
+        time.sleep(interval)
+        try:
+            if client.system_stats():
+                log(f"    后端已恢复(约 {i * interval}s),重试本镜")
+                return True
+        except ComfyError:
+            pass
+        if i * interval % 60 == 0:
+            log(f"    仍在等待… {i * interval}s")
+        if time.time() >= deadline:
+            break
+    log(f"    ! {label}: 等了 {timeout}s 后端仍未恢复")
+    return False
+
 def run_graph(client, graph, dest, timeout, label, ffmpeg=None):
     """提交 -> 等 -> 把产物下载到本地 + 校验 mp4 完整。返回落地的文件路径。
 
     VHS_VideoCombine 流式写 mp4:moov atom 在 ffmpeg 收尾时写,偶发任务已标记完成但
     ffmpeg 没正常 finalize,文件就是「有 mdat、缺 moov」的残片(本地和 ComfyUI 端都残)。
     下载后完整解码校验;残缺就扰动 seed 重新采样(绕过 ComfyUI prompt 缓存),最多重试 2 次。
+
+    另一类失败是**后端整个没了**(显存爆掉时 ComfyUI 是进程级消失):这不是本镜的问题,
+    所以等它回来重试同一镜,不消耗上面的残缺预算 —— 不这么做的话一次抖动会让剩下
+    所有镜在几秒内挨个"失败跳过"(实测 8 镜 16 秒全废)。
     """
     if ffmpeg is None:
         ffmpeg = vid.find_ffmpeg(None)
-    for attempt in range(3):
+    attempt = 0
+    reconnects = 0
+    while attempt < 3:
         g = graph if attempt == 0 else _perturb_seed(graph, attempt * 1000)
         if attempt:
             time.sleep(2)   # 给上一次 VHS 的 ffmpeg 收尾留点时间
-        prompt_id = client.submit(g)
-        entry = client.wait(prompt_id, timeout=timeout,
-                            on_tick=ticker(label + (f" 重试{attempt}" if attempt else "")))
-        videos = client.outputs(entry, kinds=("videos", "gifs", "images"))
-        if not videos:
-            raise ComfyError(f"{label} 跑完了但没有产物(SaveVideo 没输出?)")
-        client.download(videos[-1], dest)
+        try:
+            prompt_id = client.submit(g)
+            entry = client.wait(prompt_id, timeout=timeout,
+                                on_tick=ticker(label + (f" 重试{attempt}" if attempt else "")))
+        except ComfyUnreachable:
+            # 后端崩了/在重启 —— 这不是本镜的问题,等它回来重试同一次,
+            # 不消耗上面那 3 次「产物残缺」的预算。最多重连 3 轮,避免无限循环。
+            reconnects += 1
+            if reconnects > 3 or not wait_for_backend(client, label):
+                raise
+            continue
+            videos = client.outputs(entry, kinds=("videos", "gifs", "images"))
+            if not videos:
+                raise ComfyError(f"{label} 跑完了但没有产物(SaveVideo 没输出?)")
+            client.download(videos[-1], dest)   # 下载也是网络调用,同样可能撞上后端刚崩
         if vid.mp4_valid(dest, ffmpeg):
             return dest
         log(f"    ! {label}: 产物缺 moov(ffmpeg 收尾没写全),扰动 seed 重跑…")
+        attempt += 1
     raise ComfyError(f"{label}: 重跑 3 次产物仍残缺(缺 moov)。")
 
 

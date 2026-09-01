@@ -20,6 +20,16 @@ class ComfyError(RuntimeError):
     """ComfyUI 侧的错误(连不上 / HTTP 错误 / 任务失败)。"""
 
 
+class ComfyUnreachable(ComfyError):
+    """连不上后端 —— 通常是它崩了或正在重启,而不是这一镜本身有问题。
+
+    单独分出来是因为处理方式完全不同:任务失败该跳过这一镜,连不上则应该
+    等后端回来再重试同一镜。显存爆掉时 ComfyUI 是整个进程消失的,表现就是这个
+    异常;若不区分,一次抖动会让剩下所有镜在几秒内全部"失败跳过"。
+    继承 ComfyError,所以原有的 except ComfyError 照常兜得住。
+    """
+
+
 class ComfyClient:
     def __init__(self, host, client_id=None, timeout=60):
         self.host = host.rstrip("/")
@@ -37,7 +47,7 @@ class ComfyClient:
             detail = e.read().decode("utf-8", "replace")
             raise ComfyError(f"{method or 'GET'} {path} -> HTTP {e.code}\n{detail[:4000]}") from None
         except (urllib.error.URLError, OSError) as e:
-            raise ComfyError(f"{method or 'GET'} {path} 连接失败: {e}") from None
+            raise ComfyUnreachable(f"{method or 'GET'} {path} 连接失败: {e}") from None
         if raw:
             return body
         return json.loads(body) if body else None
