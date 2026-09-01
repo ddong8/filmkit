@@ -18,12 +18,32 @@
   ```
   `SeedVR2TemporalChunk` 的 `chunking_mode` / `chunking_mode.frames_per_chunk`、`SaveVideo` 的 `codec` 同理。
 - **列表输出会自动扇出**:`SeedVR2TemporalChunk` 的 latents 是 `is_output_list`,下游 `SeedVR2Conditioning` 和 `KSampler` 会按块各跑一次,再由 `is_input_list` 的 `SeedVR2TemporalMerge` 收回来。API 图里只要**直连**就行,不用自己循环。
+- **Autogrow(可变数量输入)的 API 键要带父键前缀。** `MiniMaxH3ReferenceToVideo` 的参考图是 `COMFY_AUTOGROW_V3`,模板 `prefix="ref_image_"`、挂在输入 `ref_images` 下。API 里正确的扁平键是 **`ref_images.ref_image_0` / `ref_images.ref_image_1`**(父键 + `.` + 槽位名),不是 `ref_image_0`。执行层 `execution.py` 的 `build_nested_inputs` 按 `dynamic_paths` 把这些点号键回聚成 `ref_images={ref_image_0: ..., ref_image_1: ...}` dict 再喂给 `execute(ref_images=...)`。写成 `ref_image_0` 会绕过聚合、被当独立 kwarg 传进去,报 `unexpected keyword argument 'ref_image_0'`。**坑点:校验器对多余键宽松,假权重法验证时只报权重、不报这个错,必须真跑一次才暴露。** 来源:`comfy_api/latest/_io.py` 的 `_expand_schema_for_dynamic`(`finalize_prefix(curr_prefix, name)` 拼前缀)+ `execution.py:288`。
+- **假权重法验结构 ≠ 能执行。** 故意把权重名写成不存在的值提交,`/prompt` 校验器只查「输入类型/接线/枚举值」,不查 autogrow 这种动态键的回聚。验证动态输入(autogrow / DynamicCombo)必须小规格真跑一镜。
+- **`amix` + `apad` 会产生无限长音频,ffmpeg 会无限写入。** `make_dialogue_track` 最早写法是「各句 adelay 后 amix=duration=longest,再 apad 补满」——`apad` 把混音补成无穷长,`amix longest` 跟着它无限,结果是 DTS 一路涨到 int64 溢出(`Non-monotonic DTS; current: -9223372026602044048`),`_dialogue.m4a` 写成 40MB 还在涨、进程卡 20 分钟不返回。adelay 后各句本来就是有限长,`amix longest` 自然有限,**根本不需要 apad**;要补静音/对齐片长,用输出端 `-t {total}` 硬切,别用 apad 往流里灌。同理 `finalize` 里凡出现 apad 的混音,输出端必须带 `-t` 兜底。
+- **本机 TTS 节点全是云端。** ComfyUI 0.33 内置的 `FishAudioTextToSpeech` / `HeyGenTextToSpeechNode` / `ElevenLabsTextToSpeech` / `ByteDanceSeedAudio` 都在 `comfy_api_nodes/` 下,执行要 Comfy Org 账号/积分(`hidden` 里的 `auth_token_comfy_org` / `api_key_comfy_org`),本机没有本地 TTS 权重。离线中文 TTS 走 `edge-tts`(pip 包,零 key、音色全);口型 `KlingLipSyncAudioToVideoNode` 同样走云端,本机无本地口型权重——所以 filmkit 的对白配音管线把 TTS 放在**编排器侧**(build_dialogue_track),不依赖 ComfyUI。
 
 ## 环境
 
 - **千万别对 comfyui env `pip install -U`。** 一次 `-U -r requirements.txt` 把 torch 升到 2.13+cu130,留下 cu12/cu13 混装的 nvidia 包;卸 cu13 时把共享的 `libcudnn.so.9` 删了 → H3 报 `CUDNN_STATUS_NOT_INITIALIZED`。修法:重装 `nvidia-cudnn-cu12==9.1.0.70`。**教训:torch 要 pin,别 -U。**
 - **SageAttention 必须用 CUDA 12.8 toolkit 编译**(单独 `cuda128` env),用 12.4 编出来 kernel 起不动。见 `scripts/build_sage.sh`。
 - **国内拉包**:torch 官方 wheel 走 HTTP 代理 `192.168.1.131:10808`;pip 依赖走清华源;模型走 ModelScope(`scripts/download_models.py --source modelscope`,默认)。系统自带的 `modelscope` CLI 在 py3.8 下缺 `zoneinfo` 会崩 → 所以下载脚本自己用 urllib 带 Range 续传,不依赖任何 CLI。
+
+### CosyVoice2(独立 venv,零样本克隆配音)
+
+- **numpy 必须 1.26.4**。onnxruntime 1.18 的 wheel 是 numpy 1.x 编译的,装成 2.x 后 import 直接崩。CosyVoice 的 requirements 不带 onnxruntime 这个约束,得自己 pin。
+- **scipy 必须 1.13.1**。默认拉到的 1.18.x 在 `scipy/sparse/_sputils.py` 直接引用 `np.long`(numpy 1.24 已移除)→ transformers→sklearn→scipy 链一 import 就崩,报错点离根因很远,容易在错的包里打转。
+- **openai-whisper 要 `--no-deps` 装**,否则它会拉自己的 torch 把 CUDA 版覆盖成 CPU 版;装完补 `tiktoken`。它只被 `frontend.py` 顶层 import(只为 `log_mel_spectrogram`),不是真跑推理要用。
+- **omegaconf 2.3.1 需要 `antlr4-python3-runtime==4.9.3`**(版本必须对上,装错版本报 `No module named 'antlr4'` 的变体)。
+- **`third_party/Matcha-TTS` 是 git submodule**,clone 完仓库默认是空目录 → `No module named 'matcha'`,必须 `git submodule update --init`。
+- **matplotlib 用 3.7.5,不能拉 3.11**:matcha 链 import matplotlib 时,3.11 的小依赖(cycler/contourpy/fonttools/kiwisolver/python-dateutil)很容易装残。
+- **pip 前台跑会被 SIGTERM 掐死,只留残版**。表现:有 dist-info 没包目录 / 子目录缺顶层 `__init__.py` / `module has no attribute __version__` / `cannot import name X from Y (unknown location)`。修法:后台跑 + 清华源 + `--no-cache-dir`。阿里源这台机器上偶发 13 分钟无进展,清华源稳定。
+- **⚠️ 修残版千万别用 `--force-reinstall`——它会卡死在「卸载旧文件」阶段(实测卸一个 scipy 拖 33 分钟不返回)。** 根因:Windows Defender 实时扫描逐文件扫,pip 卸载 100+ 文件的大包极慢,但「写入新文件」很快(下载 45MB 只要 1.3s)。**正确做法**:① 手动 `rm -rf` 残版目录 + 对应 dist-info + `~` 开头垃圾(秒级,不走 pip 卸载钩子)→ ② `pip install`(纯写入,1 分钟)。**绝不在卸载阶段杀 pip**——杀了会把 pip 本体也弄残(`No module named pip.__main__`),用 `python -m ensurepip --upgrade` 离线修复。
+- **装完必做「批量 import 体检」一次暴露所有残版,别一个个修。** 一次被 SIGTERM 掐的批量安装可能连伤十几个包(实测 16 个:hyperpyyaml/librosa/onnx/conformer/x-transformers/inflect/pydantic/pyworld/soundfile/fonttools/modelscope/protobuf/rich/certifi/cloudpickle/joblib 全缺)。对照 requirements 用 `importlib.import_module` 遍历一遍,缺失/报错的包拿到列表后一条 `pip install` 装齐。
+- **传路径给 CosyVoice venv 的 Python 要用 Windows 风格**(`D:/...`),Git Bash 的 `/d/...` 它读不了(FileNotFoundError)。
+- **⚠️ `inference_instruct2` 的 instruct 必须带 `<|endofprompt|>` 结尾分隔符,否则情绪指令会被当成台词念出来。** 代码链路:`frontend_instruct2` 把 instruct 当 prompt_text 传给 `frontend_zero_shot`,`llm.py:178` `text = torch.concat([prompt_text, text])` 把指令和正文拼成一段喂 LLM——没有分隔符 LLM 分不清边界,整段照念(实测 15 字台词被念成 12.3s,正常约 5s)。官方 `example.py` 写法就是 `inference_instruct2(台词, '用四川话说这句话<|endofprompt|>', ref)`。filmkit 的 `cosyvoice_tts.py` 已加 `_norm_instruct()` 自动补标记,**yaml 里写自然语言即可,不用手填**。
+- **`instruct` 对象缺 `line`/`speaker` 字段时 CLI 会 KeyError**;yaml 里对白必须写成 `- {speaker: X, line: "...", instruct: "..."}` 三件套。
+- 全套 pin 见 `D:/dev/1229/CosyVoice/requirements-win.txt`(头部注释记录了以上每个坑)。
 
 ## 生成(H3)
 
@@ -32,6 +52,7 @@
 - **判断「显存被别的进程占了」之前先查是不是 ComfyUI 自己缓着的。** `cudaMallocAsync` 后端下 `/system_stats` 里的 `torch_vram_total` 会低报成几十 MB(torch 的 `memory_reserved()` 不覆盖 async 内存池),看着像外部进程占了 16G,实际调一次 `/free` 就全放出来了。要看真实归属用 `Get-Counter '\GPU Process Memory(*)\Local Usage'`(Windows),`nvidia-smi --query-compute-apps` 在普通权限下会报 Insufficient Permissions。
 - **权重选择**:非剪枝 int8 扩散 34G + 124 帧 AV 会 OOM → 用 `pruned_int8`(21G)稳。
 - **有效帧数**须落在 `17k+5` 网格(90/124/158…),`snap_len()` 自动就近取整。
+- **首尾帧衔接(link_frames)**:尾帧来自 `gen`(超分前)而非 `up`,抽帧上传只花几秒,不影响耗时;衔接只对同场景镜头有意义,换场景硬接只会糊。与 `reference_images` 同开时参考图优先、衔接自动禁用(两套都是「参考图喂 conditioning」,没法混用)。LTX-2.5 节点没有 `first_frame` 输入,对它无效。断点续跑时跳过已有镜头也要抽尾帧,否则下一镜衔接断掉。
 
 ## 生成(LTX-2.5)
 
@@ -71,6 +92,23 @@
   **两处都要修**:①ComfyUI 侧放一个 `custom_nodes/x264_singlethread_fix.py`,猴补丁 `av.container.OutputContainer.add_stream` 把 h264 流的 `thread_count` 设成 1(ComfyUI 的 `SaveVideo` 调的是 `add_stream("h264", ...)`);②filmkit 侧 `video.py` 的 libx264 编码加 `-threads`,由 `encode_threads` 配置,默认 1。
   **代价**:1890×1080/124 帧单线程 38 秒(多线程约 10 秒);2520×1440 的 40 秒成片约 3 分钟。机器没这毛病就把 `encode_threads` 调大。
   **误诊警告**:崩溃点前最后一条日志往往是 VAE 加载(`Requested to load ...VAE` / `loaded completely`),极易误判成显存或 VAE 的问题 —— 真正在跑的是紧随其后的 mp4 编码。**认准 Windows 事件日志里的「错误模块」**才是决定性证据。
+- **⚠️ 「撒谎容器」截断成片音轨(对白后半句丢失的真凶)。** 口型片 `_mux_video_audio` 早期写法把 3.776s 的 gen 环境音 `-c copy` 进 9.875s 的口型画面,产物是**容器时长按视频走、音频数据只有 3.776s** 的撒谎容器;三个镜头 concat 后 `_cat_audio.m4a` 声称 17.433s、实际解码只有 11.36s。这个脏轨进 `finalize` 的 `amix=duration=longest` 后,整条混音被**卡死在撒谎值 17.44s**(对白轨单独测完全正常 20.78s,d01 读到 20.5s),诸葛亮台词后半句"欺我孤寡,今日休怪我无情"整个被切。**`apad` 输入也救不回来**——撒谎容器的声称时长在 amix 输出端就生效了。诊断法:`ffmpeg -i x.m4a -f s16le -f null -` 看实际解码字节数,和 `ffprobe format=duration` 对比,对不上就是撒谎容器。修法(已落代码):①`_mux_video_audio` 环境音 `apad=whole_dur=视频时长,atrim` 补满再写(注意 ffmpeg 不能原地编辑,要临时文件+replace);②`concat_audio` 每段先解码重写成诚实的 PCM wav(不足补静音)再拼,不直接 concat m4a。
+- **拼接/出片步骤偶发同样的 `0xc0000005`,且与分辨率无关、重跑即愈。** 实测:832x480 的成片拼接(字幕 libass 渲染 + x264 + aac)跑到约 6.6s 处 ffmpeg 进程直接 access violation 崩掉(不是参数错、日志无明确报错,只留 `ffmpeg 失败(3221225477)`)。此时**画面/口型全部已就绪**,重跑 `make_film.py` 只会复用所有镜头、只重做最后拼接混音(约 1 分钟),一次就过。所以成片 ffmpeg 崩了**先原样重跑一次**,别急着改编码参数或查 DLL —— 它和上面的高分辨率 x264 段错误是同一种机器特性(多 x264 构建偶发),低分辨率也会踩,只是概率低。
+
+## 口型(InfiniteTalk V2V)
+
+对白镜头的嘴型对齐走 InfiniteTalk(美团,Wan2.1-14B 底座,Apache 2.0),经 Kijai `ComfyUI-WanVideoWrapper` 插件。真人脸和拟人动物脸一条管线通吃,`lip_sync: true` 只对写了 `dialogue` 的镜头生效。踩过的坑:
+
+- **`/object_info/{节点名}` 对不存在的节点也返回 200 + 空 dict。** 不能靠单节点查 200 判断插件加载成功 —— 必须拉全量 `/object_info` 数节点数 / 查 key 存在性。本机重启后节点数 860→1043(装 WanVideoWrapper)→1303(再装 KJNodes),据此确认。
+- **Kijai 官方 workflow 的 SetNode/GetNode 是前端 JS 节点,API 模式没有对应 Python 类。** 官方 example workflow(51 节点)直接提交必失败。但它们只是数据中转,而 **API 图里一个输出可以直接喂多个输入**,所以重构时把全部 SetNode/GetNode 砍掉、按 `/object_info` 的权威输入名直连(20 节点版)。`filmkit/graphs.py` 的 `infinitetalk_lips_graph()` 已内置。
+- **clip vision 文件格式坑(口型卡在 CLIPVisionLoader 的真因)。** `F:/ComfyUI/models/clip_vision/clip_vision_h.safetensors` 必须是 ComfyUI `comfy/clip_vision.py` 认的格式:HF transformers(`vision_model.encoder.layers.47...`,48 层=ViT-H/14→config_g)或**旧** open-clip(`visual.transformer.resblocks.0.attn.in_proj_weight`)。Kijai 的 `open-clip-...vit-huge-14` 是**新版** open-clip indexed 命名(`visual.transformer.0.attn.proj.*`),两条路都不匹配 → `load()` 返回 None → 报 "clip vision file is invalid"。**正确来源:`Comfy-Org/Wan_2.1_ComfyUI_repackaged` 的 `split_files/clip_vision/clip_vision_h.safetensors`**(HF 格式,521 tensor),modelScope 下,1.26GB。
+- **wav2vec2 目录不在 `shared_model_paths.yaml` 映射里** → `Wav2VecModelLoader: model not in []`。解法:把 `wav2vec2-chinese-base_fp16.safetensors` 复制到 ComfyUI **默认** `models/wav2vec2/`(默认目录会热更新,不用重启)。
+- **VHS_VideoCombine 偶发写出「有 mdat、缺 moov」的残缺 mp4。** 它用 `subprocess.Popen` 流式喂帧给 ffmpeg,`proc.stdin.close()` 后没有显式 `proc.wait()`,依赖 `with` 块退出的隐式收尾;mp4 的 moov atom 在文件**末尾**写,收尾没完成时文件就残了(本地和 ComfyUI 端**都残**,不是下载截断;文件常正好停在 1.25MB 缓冲边界)。单独跑(无并发)常正常,全流程里(前面刚卸 H3 的 20G)易触发。filmkit 侧兜底:`run_graph` 下载后 `video.mp4_valid()` 完整解码校验,残缺自动重跑。
+- **重跑残缺产物必须扰动 seed,否则命中 ComfyUI prompt 缓存秒回同一个坏文件。** ComfyUI 对完全相同的 graph(含 seed)会缓存结果(日志 `Prompt executed in 0.02 seconds`),直接「重跑」拿到的是上次的残片、白等 3 次。`run_graph` 重试时用 `_perturb_seed()` 给所有 `seed` 输入加偏移,让 graph hash 变化强制真采样。
+- **口型输出时长由对白音频驱动,不是原镜头帧数。** 输入 90 帧(3.75s)的镜头,对白云 5.6s 就输出 140 帧(5.83s)。所以拼接/对白轨/字幕的时间轴必须用**实际探到的片段时长**(`probe_duration`),不能假设 = `length/fps`,否则人声溢出到下一镜的脸。`make_film.py` 里对白拆成「合成」(口型前跑,拿音频驱动嘴)+「排轨」(拼接前,用实际时长定位)。
+- **口型阶段要接回原镜头的环境音。** 口型视频只有画面没声音,而 H3 的 gen 镜带立体声环境音(战鼓/风声)。`lips_shot` 跑完用 `_mux_video_audio` 把 gen 的音轨 copy 回口型视频(`-map 1:a:0?` 可选流),不然说话镜会「哑」。
+- **480P 口型输出可接 SeedVR2 超分。** 管线顺序 gen→lip→up,口型片喂超分;24G 卡口型采样峰值 ~17G(lightx2v 4 步蒸馏 steps=4/cfg=1.0/shift=11.0 + block_swap=20 防 OOM)。
+- **权重走 modelScope 国内源,比 HF 代理快约 25 倍。** URL 模式 `https://modelscope.cn/models/{owner}/{repo}/resolve/master/{path}`,302 跳 CDN 需跟随。InfiniteTalk 全套 32GB 约 18 分钟(同规格 HF 要 2.5 小时)。注意 HF 上会下到**缺 `_scaled_KJ` 后缀**的错文件,和 Kijai workflow 对不上 —— modelScope 的 Kijai 镜像仓库(`Kijai/WanVideo_comfy_fp8_scaled` 等)文件名才是 workflow 要的 `_scaled_KJ` 版。`scripts/download_infinitetalk_ms.py` 已固化清单。
 
 ## GPU(节点 144)
 

@@ -22,6 +22,9 @@ LTX25_NODES = ["UNETLoader", "CLIPLoader", "VAELoader", "LatentUpscaleModelLoade
                "ManualSigmas", "SamplerCustomAdvanced", "VAEDecodeTiled", "LTXVContextWindows",
                "LTXVAudioVAEDecode", "CreateVideo", "SaveVideo"]
 
+# 角色参考图模式(ref2va)额外需要的节点。LoadImage 各引擎都会用到。
+REFERENCE_NODES = ["MiniMaxH3ReferenceToVideo", "LoadImage"]
+
 # LTX-2.5 是蒸馏模型:两段采样共 11 步(8 + 3),sigma 表照搬官方模板,别自己编。
 # 第一段在目标分辨率的一半上跑,LTXVLatentUpsampler 做 x2 latent 上采样后再精修。
 LTX_SIGMAS_COARSE = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
@@ -162,8 +165,13 @@ def _save_video(video, prefix, crf=None):
     return {"class_type": "SaveVideo", "inputs": inputs}
 
 
-def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix):
-    """文生视频(带原生立体声):H3 扩散 + 视频/音频双 VAE 解码 -> SaveVideo。"""
+def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_frame=None):
+    """文生视频(带原生立体声):H3 扩散 + 视频/音频双 VAE 解码 -> SaveVideo。
+
+    first_frame:上一镜尾帧(已上传 ComfyUI input 的文件名)。给了就接 LoadImage
+    进 MiniMaxH3ImageToVideo 的 first_frame,把上一镜的结束画面锚定为本镜开头,
+    镜与镜之间画面连续(link_frames)。
+    """
     model_out = ["1", 0]
     graph = {
         "1": {"class_type": "UNETLoader",
@@ -179,6 +187,9 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix):
         "7": {"class_type": "KSamplerSelect",
               "inputs": {"sampler_name": cfg.get("sampler", "res_multistep")}},
     }
+    if first_frame:
+        graph["50"] = {"class_type": "LoadImage", "inputs": {"image": first_frame}}
+        graph["5"]["inputs"]["first_frame"] = ["50", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["15"] = {"class_type": "MiniMaxH3SigmaShift",
                        "inputs": {"model": ["1", 0],
@@ -198,6 +209,63 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix):
         "13": {"class_type": "CreateVideo",
                "inputs": {"images": ["11", 0], "fps": float(cfg["fps"]), "audio": ["12", 0], "bit_depth": 8}},
         "14": _save_video(["13", 0], filename_prefix, cfg.get("gen_crf")),
+    })
+    return graph
+
+
+def h3_reference_graph(cfg, models, prompt_text, seed, length, ref_image_names, filename_prefix):
+    """ref2va 参考图版:角色定妆图锁形象。
+
+    与 h3_graph 的唯一区别是 conditioning 换成 MiniMaxH3ReferenceToVideo:
+    参考图经 LoadImage 接进 ref_image_N 槽位,提示词里用 <Picture N>(N=槽位号+1)引用。
+    参考图在每一步采样都作为 token 参与,所以同一张定妆图能让角色跨镜头不「变脸」。
+    """
+    graph = {
+        "1": {"class_type": "UNETLoader",
+              "inputs": {"unet_name": models["diffusion"], "weight_dtype": cfg.get("weight_dtype", "default")}},
+        "2": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": models["encoder"], "type": "minimax", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": models["video_vae"]}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": models["audio_vae"]}},
+    }
+    # 每张参考图一个 LoadImage,占一个 ref_image_N 槽
+    for i, name in enumerate(ref_image_names):
+        graph[str(10 + i)] = {"class_type": "LoadImage", "inputs": {"image": name}}
+    ref_inputs = {}
+    for i in range(len(ref_image_names)):
+        # autogrow 的 API 扁平键带父键前缀(ref_images.ref_image_N),
+        # 执行层 build_nested_inputs 按这个回聚成 ref_images={ref_image_N: ...} dict。
+        ref_inputs[f"ref_images.ref_image_{i}"] = [str(10 + i), 0]
+    cond_inputs = {
+        "clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0],
+        "prompt": prompt_text, "width": cfg["width"], "height": cfg["height"], "length": length,
+        "ref_image_size": cfg.get("ref_image_size", "match"),
+    }
+    cond_inputs.update(ref_inputs)
+    graph["5"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond_inputs}
+    model_out = ["1", 0]
+    if cfg.get("shift_video") or cfg.get("shift_audio"):
+        graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
+                       "inputs": {"model": ["1", 0],
+                                  "shift_video": float(cfg.get("shift_video", 1.0)),
+                                  "shift_audio": float(cfg.get("shift_audio", 1.0))}}
+        model_out = ["16", 0]
+    graph.update({
+        "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "8": {"class_type": "KSamplerSelect",
+              "inputs": {"sampler_name": cfg.get("sampler", "res_multistep")}},
+        "9": {"class_type": "BasicScheduler",
+              "inputs": {"model": model_out, "scheduler": cfg.get("scheduler", "simple"),
+                         "steps": cfg["steps"], "denoise": 1.0}},
+        "11": {"class_type": "BasicGuider", "inputs": {"model": model_out, "conditioning": ["5", 0]}},
+        "12": {"class_type": "SamplerCustomAdvanced",
+               "inputs": {"noise": ["7", 0], "guider": ["11", 0], "sampler": ["8", 0],
+                          "sigmas": ["9", 0], "latent_image": ["5", 1]}},
+        "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}},
+        "14": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}},
+        "17": {"class_type": "CreateVideo",
+               "inputs": {"images": ["13", 0], "fps": float(cfg["fps"]), "audio": ["14", 0], "bit_depth": 8}},
+        "18": _save_video(["17", 0], filename_prefix, cfg.get("gen_crf")),
     })
     return graph
 
@@ -348,3 +416,142 @@ def seedvr2_graph(cfg, models, video_filename, filename_prefix):
                           else {"images": ["13", 0], "fps": ["2", 2], "bit_depth": 8})},
         "15": _save_video(["14", 0], filename_prefix, cfg.get("upscale_crf")),
     }
+
+
+# InfiniteTalk 口型(Wan2.1-14B)需要哪些节点(预检时逐个查)
+INFINITETALK_NODES = ["VHS_LoadVideo", "ImageResizeKJv2", "GetImageSizeAndCount", "WanVideoVAELoader",
+                      "CLIPVisionLoader", "WanVideoClipVisionEncode", "WanVideoEncode", "LoadAudio",
+                      "Wav2VecModelLoader", "MultiTalkWav2VecEmbeds", "WanVideoModelLoader",
+                      "WanVideoLoraSelect", "WanVideoBlockSwap", "MultiTalkModelLoader",
+                      "WanVideoTextEncodeCached", "WanVideoImageToVideoMultiTalk", "WanVideoSampler",
+                      "WanVideoDecode", "VHS_VideoCombine"]
+
+# 口型权重(文件名写死,Kijai fp8_scaled_KJ,由 download_infinitetalk_ms.py 下到 F:/ComfyUI/models)。
+# 与 h3/seedvr2 的自动解析不同:这些是口型专用,配置里不必填,缺了报错时提示去下载。
+INFINITETALK_MODELS = {
+    "base": "Wan2_1-I2V-14B-480P_fp8_e4m3fn_scaled_KJ.safetensors",
+    "talk": "Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors",
+    "vae": "Wan2_1_VAE_bf16.safetensors",
+    "clip": "clip_vision_h.safetensors",
+    "t5": "umt5-xxl-enc-bf16.safetensors",
+    "lora": "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors",
+    "wav2vec": "wav2vec2-chinese-base_fp16.safetensors",
+}
+
+# 正向提示词(口型阶段不重画画面内容,用中性短语即可;真正内容来自输入视频)
+LIPS_POS = "a realistic, natural person speaking, subtle natural facial movements, clear lip articulation"
+# 负向提示词:照搬 Kijai 官方 InfiniteTalk workflow 的
+LIPS_NEG = ("bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, "
+            "static, overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, "
+            "extra fingers, poorly drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, "
+            "fused fingers, still picture, messy background, three legs, many people in the background, "
+            "walking backwards")
+
+
+def _inf_frames_to_window(frames):
+    """InfiniteTalk 的 frame_window_size 必须能被 4 整除(VAE 时间维 x4)。
+    向下取整到 4 的倍数,返回 (window, 需裁掉的帧数)。"""
+    window = max(4, (int(frames) // 4) * 4)
+    return window, int(frames) - window
+
+
+def infinitetalk_lips_graph(cfg, video_name, audio_name, seed, filename_prefix, fps,
+                            frames=None, motion_frame=None):
+    """InfiniteTalk V2V 口型:镜头视频 + 对白音频 -> 嘴型跟台词的视频(保留原运镜)。
+
+    基于 Kijai WanVideoWrapper 官方 V2V InfiniteTalk workflow 重构:
+    - 去掉全部 SetNode/GetNode(那是前端 JS 节点,API 模式没有对应 Python 类;
+      API 图里一个输出可直接喂多个输入,中转节点全砍掉)。
+    - 去掉 MelBandRoFormer 声码分离(对白是干净 TTS 人声,没人声/背景分离需求)。
+    - 保留 WanVideoEncode:V2V 模式下原镜头的 latent 作为采样底,口型阶段
+      「在原画面上重画嘴」,镜头运镜/构图/色调尽量保留。
+    - 所有连线按**输入名**连(/object_info 的权威名),不用官方 example 里对不齐的 UI slot 顺序。
+
+    video_name / audio_name:已上传到 ComfyUI input 目录的文件名(LoadVideo/LoadAudio 只认 input 根)。
+    frames:镜头帧数(用于 frame_window_size,必须 4 的倍数)。
+    返回 (graph, trim_frames):graph 是 /prompt 图,trim_frames 是要裁掉的多余帧(window 取整产生)。
+    """
+    fps = float(fps)
+    width = int(cfg.get("width", 832))
+    height = int(cfg["height"])
+    frames = int(frames) if frames else int(cfg.get("length", 81))
+    motion = int(motion_frame if motion_frame is not None else cfg.get("lip_motion_frame", 9))
+    window, trim = _inf_frames_to_window(frames)
+    seed = int(seed)
+    m = INFINITETALK_MODELS
+    block_swap = int(cfg.get("lip_block_swap", 20))  # 24G 卡换 20 块到 CPU 防 OOM
+    graph = {
+        # 输入:镜头视频 + 对白音频
+        "1": {"class_type": "VHS_LoadVideo",
+              "inputs": {"video": video_name, "force_rate": fps, "custom_width": 0,
+                         "custom_height": 0, "frame_load_cap": 0, "skip_first_frames": 0,
+                         "select_every_nth": 1}},
+        "2": {"class_type": "ImageResizeKJv2",
+              "inputs": {"image": ["1", 0], "width": width, "height": height,
+                         "upscale_method": "lanczos", "keep_proportion": "crop",
+                         "pad_color": "0, 0, 0", "crop_position": "center", "divisible_by": 16}},
+        # VAE 同时喂:编码原镜头(latent 底) + 采样后解码
+        "3": {"class_type": "WanVideoVAELoader",
+              "inputs": {"model_name": m["vae"], "precision": "bf16"}},
+        "4": {"class_type": "WanVideoEncode",
+              "inputs": {"vae": ["3", 0], "image": ["2", 0], "enable_vae_tiling": True,
+                         "tile_x": 272, "tile_y": 272, "tile_stride_x": 144, "tile_stride_y": 128}},
+        # 取首帧 + 真实宽高(给 clip 视觉编码和 talk 节点)
+        "5": {"class_type": "GetImageRangeFromBatch",
+              "inputs": {"start_index": 0, "num_frames": 1, "images": ["2", 0]}},
+        "6": {"class_type": "GetImageSizeAndCount", "inputs": {"image": ["5", 0]}},
+        "7": {"class_type": "CLIPVisionLoader", "inputs": {"clip_name": m["clip"]}},
+        "8": {"class_type": "WanVideoClipVisionEncode",
+              "inputs": {"clip_vision": ["7", 0], "image_1": ["6", 0], "strength_1": 1.0,
+                         "strength_2": 1.0, "crop": "center", "combine_embeds": "average",
+                         "force_offload": False}},
+        # 音频 -> wav2vec 语义嵌入(口型的「驱动信号」)
+        "9": {"class_type": "LoadAudio", "inputs": {"audio": audio_name}},
+        "10": {"class_type": "Wav2VecModelLoader",
+               "inputs": {"model": m["wav2vec"], "base_precision": "fp16", "load_device": "main_device"}},
+        "11": {"class_type": "MultiTalkWav2VecEmbeds",
+               "inputs": {"wav2vec_model": ["10", 0], "audio_1": ["9", 0], "normalize_loudness": True,
+                          "num_frames": 400, "fps": 25, "audio_scale": 1.5,
+                          "audio_cfg_scale": 1.0, "multi_audio_type": "para"}},
+        # 模型组装:14B 底座 + InfiniteTalk 权重 + lightx2v 4步蒸馏 LoRA + 显存换块
+        "12": {"class_type": "WanVideoLoraSelect",
+               "inputs": {"lora": m["lora"], "strength": 1.0, "low_mem_load": False,
+                          "merge_loras": False}},
+        "13": {"class_type": "WanVideoBlockSwap",
+               "inputs": {"blocks_to_swap": block_swap, "offload_img_emb": False,
+                          "offload_txt_emb": False, "use_non_blocking": True,
+                          "prefetch_blocks": 0, "block_swap_debug": False}},
+        "14": {"class_type": "MultiTalkModelLoader", "inputs": {"model": m["talk"]}},
+        "15": {"class_type": "WanVideoModelLoader",
+               "inputs": {"model": m["base"], "base_precision": "fp16_fast", "quantization": "disabled",
+                          "load_device": "offload_device", "attention_mode": "sdpa",
+                          "block_swap_args": ["13", 0], "lora": ["12", 0], "multitalk_model": ["14", 0]}},
+        # 文本条件(内容来自输入视频,这里只是中性短语)
+        "16": {"class_type": "WanVideoTextEncodeCached",
+               "inputs": {"model_name": m["t5"], "precision": "bf16", "positive_prompt": LIPS_POS,
+                          "negative_prompt": LIPS_NEG, "quantization": "disabled",
+                          "use_disk_cache": False, "device": "gpu"}},
+        # talk 条件:首帧 + 原镜头宽高 + 运动帧
+        "17": {"class_type": "WanVideoImageToVideoMultiTalk",
+               "inputs": {"vae": ["3", 0], "width": ["6", 1], "height": ["6", 2],
+                          "frame_window_size": window, "motion_frame": motion,
+                          "force_offload": False, "colormatch": "disabled",
+                          "start_image": ["6", 0], "clip_embeds": ["8", 0], "mode": "infinitetalk"}},
+        # 采样:lightx2v 4步蒸馏参数(steps=4 / cfg=1.0 / shift=11.0)
+        "18": {"class_type": "WanVideoSampler",
+               "inputs": {"model": ["15", 0], "image_embeds": ["17", 0], "steps": int(cfg.get("lip_steps", 4)),
+                          "cfg": float(cfg.get("lip_cfg", 1.0)), "shift": float(cfg.get("lip_shift", 11.0)),
+                          "seed": seed, "force_offload": False, "scheduler": "dpm++_sde",
+                          "riflex_freq_index": 0, "text_embeds": ["16", 0], "samples": ["4", 0],
+                          "multitalk_embeds": ["11", 0]}},
+        # 解码回像素
+        "19": {"class_type": "WanVideoDecode",
+               "inputs": {"vae": ["3", 0], "samples": ["18", 0], "enable_vae_tiling": True,
+                          "tile_x": 272, "tile_y": 272, "tile_stride_x": 144, "tile_stride_y": 128}},
+        # 存盘(输出到 Shared/output,run_graph 再按 history 下载)
+        "20": {"class_type": "VHS_VideoCombine",
+               "inputs": {"images": ["19", 0], "frame_rate": fps, "loop_count": 0,
+                          "filename_prefix": filename_prefix, "format": "video/h264-mp4",
+                          "pingpong": False, "save_output": True}},
+    }
+    return graph, trim

@@ -7,6 +7,7 @@ models/
 # 产物
 output/
 films/
+tmp/
 *.mp4
 *.srt
 *.mp3
@@ -15,3 +16,7 @@ films/
 __pycache__/
 *.pyc
 .venv/
+
+# 工具/会话数据
+.workbuddy/
+.claude/

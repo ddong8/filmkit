@@ -1,0 +1,32 @@
+# 首尾帧衔接(link_frames)· 端到端测试:2 镜同场景,shot02 以 shot01 尾帧为开头
+title: link_test
+engine: h3
+diffusion: pruned_int8
+encoder: nvfp4
+width: 832
+height: 480
+length: 90
+fps: 24
+steps: 20
+sampler: res_multistep
+scheduler: simple
+upscale: false
+
+# 开首尾帧衔接:shot01 的最后一帧上传后喂给 shot02 当 first_frame
+link_frames: true
+
+style: >
+  Cinematic photorealistic CG animation, a misty mountain pass at dusk with an old stone
+  bridge over a river, lone traveler in a straw raincoat crossing it, volumetric light,
+  falling leaves, 35mm cinema lens, warm amber vs cold teal color grade.
+
+shots:
+  - seed: 1000
+    length: 90
+    subtitle: "暮色山道\n旅人过桥"
+    prompt: "Wide establishing shot slowly dolly-in: a stone bridge over a river at dusk, mist rolling off the water, a lone traveler in a straw raincoat walks onto the bridge from the left, leaves drifting down. Camera settles on the traveler mid-bridge. Audio: river, wind, soft footsteps on stone."
+
+  - seed: 1001
+    length: 90
+    subtitle: "旅人驻足\n望向远山"
+    prompt: "Continuing seamlessly from the previous shot: the traveler in the straw raincoat stands mid-bridge, then pauses and turns his head to gaze at the distant mountains, camera slowly pushing into a close-up of his hooded face, mist and falling leaves. Audio: river below, wind, his breath."

@@ -30,6 +30,10 @@ python make_film.py configs/chibi_redcliff.yaml
 ```
 
 - **自动对接 ComfyUI**:自己找服务(`127.0.0.1:8188/8189/8000` 或 `$COMFY_HOST`),自己问它装了哪些权重再把配置里的友好名对上;指定的没装就退到同族的另一个并打印提示。
+- **参考图锁角色**(H3):`reference_images` 给角色定妆图,每镜 prompt 里 `<Picture N>` 引用,同一角色跨镜头不「变脸」(见 [docs/storyboard-guide.md](docs/storyboard-guide.md))。
+- **首尾帧衔接**(H3):`link_frames: true` 自动把上一镜尾帧喂给下一镜当 first_frame,同场景镜头之间画面不「跳」。
+- **对白配音**:分镜加 `dialogue` 即合成角色台词,按 **人声>原生音效>BGM** 三层混音,零 API key。两个后端可选:默认 **edge-tts**(在线音色,零安装);`tts: cosyvoice` 切 **CosyVoice2 零样本克隆**(喂 3s~1min 参考音频复刻任意角色音色,还能用自然语言下情绪指令,效果最好,需独立 CosyVoice 环境,见下节)。
+- **口型同步**:`lip_sync: true` 让有对白的镜头跑 InfiniteTalk V2V 口型,嘴部随台词动且**保留原运镜**,真人/拟人动物脸通吃(见下节)。
 - **断点续跑**:产物已存则跳过,单镜失败不影响其它,重跑即补。
 - **每镜可变时长**:做「长镜铺陈 + 短镜爆发」的节奏感。
 - **成片直接可播**:全程 h264 + `+faststart`(踩过 mp4v/moov 的坑,已内置修复)。
@@ -40,6 +44,7 @@ python make_film.py configs/chibi_redcliff.yaml
 |---|---|---|
 | 火烧赤壁·猫 | [`configs/chibi_redcliff.yaml`](configs/chibi_redcliff.yaml) | 8 镜,三国角色全换猫,41s 1080p |
 | 草船借箭·熊猫 | [`configs/caochuan_panda.yaml`](configs/caochuan_panda.yaml) | 8 镜节奏版(158/124/90 错落),44s 1080p |
+| 骂王朗(漫剧验证) | [`configs/malang.yaml`](configs/malang.yaml) | 3 镜,参考图锁脸 + 双角色对白配音 + 对白自动字幕,三件套合流 |
 
 ## 前置
 
@@ -82,6 +87,55 @@ python make_film.py <config> --no-upscale         # 跳过超分,先看生成效
 python make_film.py <config> --force              # 已有产物也重跑
 python make_film.py <config> --workdir D:/films/x # 换产物目录(默认 films/<title>)
 ```
+
+### 对白配音与口型
+
+**对白配音**有两个后端,分镜写 `dialogue` 即可触发,混音固定按 **人声 > 原生音效 > BGM** 三层:
+
+```yaml
+# 后端 A:edge-tts(默认,零安装,在线音色)
+tts: edge-tts            # 或不写,默认就是它
+voices:
+  王朗: zh-CN-YunyangNeural
+  诸葛亮: zh-CN-YunjianNeural
+
+# 后端 B:CosyVoice2 零样本克隆(效果最好)
+tts: cosyvoice
+cosyvoice_dir: D:/dev/1229/CosyVoice   # 独立 venv + 模型所在目录
+voices:                                 # 值是参考音频路径(3s~1min 干净人声,相对配置文件目录)
+  王朗: ../voices/ref_wanglang.wav
+  诸葛亮: ../voices/ref_zhugeliang.wav
+```
+
+CosyVoice2 后端额外支持**情绪指令**:对白写成对象格式,`instruct` 用自然语言描述语气(走 `inference_instruct2`):
+
+```yaml
+dialogue:
+  - speaker: 王朗
+    line: 孔明!当年我救你性命,你今日,竟要杀我?
+    instruct: 用苍老激动、声带颤抖、近乎哀求的语气读
+```
+
+> CosyVoice 是独立 venv(依赖和 ComfyUI/filmkit 隔离,torch 版本不同),filmkit 用 subprocess 调它。
+> 依赖坑很多(版本 pin、Windows Defender 拖慢 pip 卸载等),全套见 `D:/dev/1229/CosyVoice/requirements-win.txt`
+> 和 `docs/gotchas.md` 的 CosyVoice 专章。**参考音频要单声道干净人声**,克隆像不像全看这段音频。
+> **`instruct` 只需写自然语言**:CLI 会自动补上 CosyVoice2 要求的 `<|endofprompt|>` 结尾分隔符(缺了它情绪指令会被当成台词念出来,详见 gotchas)。
+
+**口型同步**:`lip_sync: true` 时,每个有 `dialogue` 的镜头会跑 InfiniteTalk V2V(Wan2.1-14B fp8 + lightx2v 4 步蒸馏),
+在原镜头画面上**只重画嘴**让嘴部跟台词动,运镜/构图/色调保留,真人脸和拟人动物脸都通吃。
+
+```yaml
+lip_sync: true        # 开启口型(需 ComfyUI 装好 InfiniteTalk 权重,跑 scripts/download_infinitetalk_ms.py)
+```
+
+口型要点:
+- **时长由对白音频驱动**——90 帧(3.75s)镜头配 5.6s 对白会输出 140 帧(5.83s),拼接/对白轨/字幕时间轴全按实测时长算,不再用固定 `length/fps`。
+- **对白音频先行合成**:口型阶段先拿该镜的对白音频去驱动嘴型,所以 TTS 在镜头生成前跑。
+- 输出会自动把原镜头的**环境音接回**(口型过程只重画嘴,音轨是干净的)。
+- 口型一镜约 7 分钟(4090 D);已有完好口型片重跑时自动复用,改了对白要先删旧片。
+- 口型出片偶发"缺 moov"残片,脚本内置完整解码校验 + 扰动 seed 自动重跑,不用手动管。
+
+`malang_lips.yaml` 是口型 + CosyVoice 配音的完整范例(骂王朗 3 镜)。
 
 ### 显存实测(RTX 4090 D 24G,Windows)
 

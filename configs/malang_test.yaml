@@ -1,0 +1,39 @@
+# 对白配音测试:骂王朗(双角色、双音色、三层混音)
+# 验证:edge-tts 对白轨 + 人声>原生音效>BGM 混音 + 对白当字幕
+title: malang_test
+engine: h3
+diffusion: pruned_int8
+encoder: nvfp4
+width: 832
+height: 480
+length: 90
+fps: 24
+steps: 20
+sampler: res_multistep
+scheduler: simple
+upscale: false
+audio_mode: mix
+bgm_volume: 0.3
+native_volume: 0.6
+
+# 角色音色(edge-tts 中文音色):王朗=浑厚老年,诸葛亮=沉稳青年
+voices:
+  王朗: zh-CN-YunyangNeural
+  诸葛亮: zh-CN-YunjianNeural
+
+style: >
+  Cinematic photorealistic CG animation, anthropomorphic cats in Three Kingdoms,
+  ancient China chariot on a dusty road, volumetric light, 35mm cinema lens,
+  warm amber vs cold blue color grade.
+
+shots:
+  - seed: 2000
+    length: 90
+    subtitle: "王朗:丞相!当年我救你性命\n你今日要杀我?"
+    dialogue: "王朗: 孔明!当年我救你性命,你今日,要杀我?"
+    prompt: "Close-up on an old white-bearded cat Wang Lang in a wooden chariot, voice trembling, eyes full of betrayal, dust and dry grass whipping in the wind. Audio: creaking wheels, dry wind, a faint war-drum in the distance."
+  - seed: 2001
+    length: 90
+    subtitle: "诸葛亮:老匹夫!你助曹贼\n欺我孤寡,今日休怪我无情!"
+    dialogue: "诸葛亮: 老匹夫!你助曹贼,欺我孤寡,今日休怪我无情!"
+    prompt: "Medium shot of a white tiger-cat Zhuge Liang in white Taoist robes holding a feather fan, face cold and fierce, the fan snapping open, cloak and fur rippling in a sudden gust. Audio: the sharp crack of a fan, rising wind, a low rumble of thunder."

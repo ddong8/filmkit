@@ -1,0 +1,47 @@
+# 完整漫剧验证:骂王朗(参考图锁脸 + 双角色对白配音 + 对白自动字幕,三件套合流)
+# 不开 link_frames(参考图优先,且三镜换机位,衔接意义不大)
+title: malang
+engine: h3
+diffusion: pruned_int8
+encoder: nvfp4
+width: 832
+height: 480
+length: 90
+fps: 24
+steps: 20
+sampler: res_multistep
+scheduler: simple
+upscale: false
+audio_mode: mix
+bgm_volume: 0.3
+native_volume: 0.6
+
+# 主角定妆图:白虎猫诸葛亮,镜3 用 <Picture 1> 引用锁脸
+reference_images:
+  - path: ../references/test_cat.png
+    label: 白虎猫诸葛亮
+
+# 角色音色:王朗=浑厚苍老,诸葛亮=沉稳青年
+voices:
+  王朗: zh-CN-YunyangNeural
+  诸葛亮: zh-CN-YunjianNeural
+
+style: >
+  Cinematic photorealistic CG animation, anthropomorphic cats in the Three Kingdoms era of
+  ancient China, two opposing armies on a dusty open plain at dusk, war chariots and banners,
+  volumetric golden-hour light, 35mm cinema lens, warm amber vs cold blue color grade.
+
+shots:
+  - seed: 3000
+    length: 90
+    prompt: "Aerial wide establishing shot slowly descending: a vast dusty plain at dusk, two armies facing off under banners and war chariots, dust hanging in the golden light, distant war-drums. Audio: rolling war-drums, wind across the plain, distant horse hooves."
+
+  - seed: 3001
+    length: 90
+    dialogue: "王朗: 孔明!当年我救你性命,你今日,竟要杀我?"
+    prompt: "Close-up on an old white-bearded cat general Wang Lang standing in a wooden war chariot, voice trembling, eyes full of betrayal, dust and dry grass whipping in the wind, his tattered robe flapping. Audio: creaking chariot wheels, dry wind, a man's agitated voice."
+
+  - seed: 3002
+    length: 90
+    dialogue: "诸葛亮: 老匹夫!你助曹贼,欺我孤寡,今日休怪我无情!"
+    prompt: "Medium shot slowly pushing in: the white tiger-cat Zhuge Liang from <Picture 1>, in white Taoist robes holding a feather fan, face cold and fierce, the fan snapping open, cloak and fur rippling in a sudden gust of wind. He must look exactly like the reference. Audio: the sharp crack of a fan, rising wind, a low rumble of thunder."

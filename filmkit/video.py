@@ -73,6 +73,45 @@ def has_audio(path, ffmpeg, ffprobe=None):
     return "Audio:" in (proc.stderr or "")
 
 
+def probe_duration(path, ffmpeg, ffprobe=None):
+    """读媒体时长(秒)。有 ffprobe 用它,没有就解析 `ffmpeg -i` 的 Duration 行。"""
+    if ffprobe:
+        proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration",
+                               "-of", "csv=p=0", str(path)],
+                              capture_output=True, text=True, errors="replace")
+        try:
+            return float((proc.stdout or "").strip())
+        except ValueError:
+            return 0.0
+    proc = subprocess.run([ffmpeg, "-hide_banner", "-i", str(path)],
+                          capture_output=True, text=True, errors="replace")
+    for line in (proc.stderr or "").splitlines():
+        if "Duration:" in line:
+            hms = line.split("Duration:")[1].split(",")[0].strip()
+            parts = [float(x) for x in hms.split(":")]
+            while len(parts) < 3:
+                parts.insert(0, 0.0)
+            return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return 0.0
+
+
+def mp4_valid(path, ffmpeg, ffprobe=None):
+    """mp4 是否完整可解码(有 moov atom)。
+
+    VHS_VideoCombine 用 ffmpeg 流式写 mp4:moov atom 在文件**末尾**写,若 ffmpeg
+    收尾没完成(任务却已标记完成),文件就是「有 mdat、缺 moov」的残片。ComfyUI 端
+    和 download 之后都要验一下,避免拿残片去拼。
+    """
+    if not Path(path).is_file():
+        return False
+    cmd = [ffmpeg, "-v", "error", "-i", str(path), "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120)
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def srt_timestamp(seconds):
     ms = int(round(seconds * 1000))
     h, ms = divmod(ms, 3600000)
@@ -103,6 +142,47 @@ def build_subtitle_filter(srt_name, style, fontsdir=None):
     return ":".join(parts)
 
 
+def extract_last_frame(ffmpeg, src, dst):
+    """抽视频**最后一帧**存成图片,给下一镜当 first_frame(link_frames 衔接)。
+
+    用 -sseof 从片尾往前定位,只解码尾部,快。src/dst 相对调用方 cwd 解析。
+    失败抛 FFmpegError。
+    """
+    run([ffmpeg, "-y", "-sseof", "-0.1", "-i", str(src),
+         "-update", "1", "-frames:v", "1", "-q:v", "2", str(dst)],
+        cwd=Path(src).parent)
+    return dst
+
+
+def make_dialogue_track(ffmpeg, workdir, items, out_name, total=None):
+    """把每句已合成的台词音频按时间轴摆到整轨上,混成一条 dialogue 音轨。
+
+    items: [(start_seconds, wav_relpath), ...] —— start 是该句在**整片**里的起点。
+    实现:每句 adelay 到对应毫秒再 amix(normalize=0 不压人声)。
+    注意:**不要 apad** —— adelay 后各句是有限长,amix=longest 自然有限;
+    apad 会把混音补成无限长,DTS 溢出 int64、ffmpeg 无限写入。
+    total 给的话再加 -t 硬切兜底。无内容返回 None。
+    """
+    if not items:
+        return None
+    workdir = Path(workdir)
+    inputs = []
+    chains = []
+    for i, (start, wav) in enumerate(items):
+        inputs += ["-i", wav]
+        ms = max(0, int(round(start * 1000)))
+        chains.append(f"[{i}]adelay={ms}|{ms}[d{i}]")
+    labels = "".join(f"[d{i}]" for i in range(len(items)))
+    chains.append(f"{labels}amix=inputs={len(items)}:duration=longest:normalize=0[mix]")
+    args = [ffmpeg, "-y"] + inputs + ["-filter_complex", ";".join(chains),
+                                      "-map", "[mix]", "-c:a", "aac", "-b:a", "192k"]
+    if total:
+        args += ["-t", f"{float(total):.3f}"]
+    args.append(out_name)
+    run(args, cwd=workdir)
+    return out_name
+
+
 def write_concat_list(workdir, segments, list_name):
     """concat demuxer 的列表文件。路径相对**列表文件所在目录**解析,所以写相对名最稳。"""
     (Path(workdir) / list_name).write_text(
@@ -119,36 +199,44 @@ def concat_video(ffmpeg, workdir, segments, out_name):
 
 
 def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
-    """拼原生音轨。缺音轨的镜头补等长静音,保证音画不错位。返回 out_name 或 None。"""
+    """拼原生音轨。每段先解码重写成**诚实的 PCM wav**(不足视频时长的补齐静音),
+    再拼接。返回 out_name 或 None。
+
+    为什么不能直接 concat m4a:口型片这类「容器时长=视频长、音频数据更短」的
+    撒谎容器,concat 出来仍是声称长/数据短的脏轨,下游 amix 会被卡死在它的
+    声称时长(实测成片音轨被截断、对白后半句丢失)。解码+apad 到 durations[i]
+    后每段时长诚实,拼接才可靠。
+    """
     workdir = Path(workdir)
     flags = [has_audio(workdir / s, ffmpeg, ffprobe) for s in segments]
     if not any(flags):
         return None
-    if all(flags):
-        write_concat_list(workdir, segments, "_list.txt")
-        run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_list.txt",
-             "-vn", "-c:a", "aac", "-b:a", "192k", out_name], cwd=workdir)
-        return out_name
     pieces = []
     for index, (segment, duration, ok) in enumerate(zip(segments, durations, flags)):
-        piece = f"_a{index:02d}.m4a"
+        piece = f"_a{index:02d}.wav"
+        args = [ffmpeg, "-y"]
         if ok:
-            run([ffmpeg, "-y", "-i", segment, "-vn", "-c:a", "aac", "-b:a", "192k", piece], cwd=workdir)
+            args += ["-i", segment, "-vn",
+                     "-af", f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}"]
         else:
-            run([ffmpeg, "-y", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                 "-t", f"{duration:.3f}", "-c:a", "aac", "-b:a", "192k", piece], cwd=workdir)
+            args += ["-f", "lavfi", "-t", f"{duration:.3f}",
+                     "-i", "anullsrc=channel_layout=stereo:sample_rate=32000"]
+        args += ["-ar", "32000", "-ac", "2", "-c:a", "pcm_s16le", piece]
+        run(args, cwd=workdir)
         pieces.append(piece)
     (workdir / "_alist.txt").write_text("".join(f"file '{p}'\n" for p in pieces), encoding="utf-8")
-    run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_alist.txt", "-c", "copy", out_name], cwd=workdir)
+    run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_alist.txt",
+         "-c:a", "aac", "-b:a", "192k", out_name], cwd=workdir)
     return out_name
 
 
 def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, native_audio=None,
-             bgm=None, bgm_volume=0.35, fade_out=2.5, total=None, crf=18, preset="medium",
-             threads=1):
+             bgm=None, dialogue_audio=None, bgm_volume=0.35, native_volume=0.6,
+             fade_out=2.5, total=None, crf=18, preset="medium", threads=1):
     """最后一道:烧字幕 + 混音 + h264/faststart。
 
-    音轨三种情况:原生+BGM 混音 / 只要一个 / 都没有。BGM 用 apad 补到片长,
+    三层音频(按重要性):对白/人声(1.0)> 原生音效(native_volume,默认 0.6)> BGM(bgm_volume)。
+    对白轨是逐句 adelay 拼好的完整人声轨,apad 补满、不参与淡出;BGM 用 apad 补到片长,
     短 BGM 不会把片子截断(-shortest 的老坑)。
     """
     args = [ffmpeg, "-y", "-i", video_name]
@@ -159,6 +247,9 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     if native_audio:
         args += ["-i", native_audio]
         audio_inputs.append(("native", len(audio_inputs) + 1))
+    if dialogue_audio:
+        args += ["-i", dialogue_audio]
+        audio_inputs.append(("dialogue", len(audio_inputs) + 1))
 
     chains, video_label = [], "0:v"
     if subtitle_filter:
@@ -176,14 +267,15 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             chain += ",apad[bg]"
             chains.append(chain)
             labels.append("[bg]")
-        else:
-            chains.append(f"[{index}:a]volume=1.0[na]")
+        elif kind == "native":
+            chains.append(f"[{index}:a]volume={native_volume}[na]")
             labels.append("[na]")
-    if len(labels) == 2:
-        chains.append(f"{labels[0]}{labels[1]}amix=inputs=2:duration=shortest:normalize=0[a]")
+        else:  # dialogue:人声最大,不淡出(长度由 -t total 兜底,无需 apad)
+            chains.append(f"[{index}:a]volume=1.0[dl]")
+            labels.append("[dl]")
+    if labels:
+        chains.append(f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0[a]")
         audio_label = "[a]"
-    elif len(labels) == 1:
-        audio_label = labels[0]
 
     if chains:
         args += ["-filter_complex", ";".join(chains)]
@@ -191,10 +283,11 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     if audio_label:
         args += ["-map", audio_label]
         args += ["-c:a", "aac", "-b:a", "192k"]
-        if len(labels) == 1 and labels[0] == "[bg]":
-            args += ["-shortest"]
     else:
         args += ["-an"]
+    # apad 会把人声/BGM 补成无限长,必须用 -t 把成片硬切到总时长,否则输出无限长。
+    if total:
+        args += ["-t", f"{float(total):.3f}"]
     # -threads 默认 1:x264 多线程在高分辨率下会段错误(0xc0000005)。同一台机器上
     # PyAV 自带的 libx264 和 WinGet 装的 ffmpeg 两个独立构建都复现:1890x1080 多线程
     # 必崩、单线程 5/5 通过,1344x768 多线程则正常 —— 是线程竞态,与具体构建无关。

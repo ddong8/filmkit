@@ -1,0 +1,29 @@
+# 参考图锁角色 · 端到端测试(小规格,快速验证管线)
+title: ref_test
+engine: h3
+diffusion: pruned_int8
+encoder: nvfp4
+width: 832
+height: 480
+length: 90
+fps: 24
+steps: 20
+sampler: res_multistep
+scheduler: simple
+upscale: false
+
+# 角色定妆图:每镜用 <Picture 1> 引用,让画面里的猫「认脸」
+reference_images:
+  - path: ../references/test_cat.png
+    label: 白虎猫将军
+
+style: >
+  Cinematic photorealistic CG animation, an anthropomorphic white tiger-cat general in red
+  Eastern Han / Three Kingdoms armor, night on a warship, volumetric lighting, detailed fur,
+  35mm cinema lens, warm amber vs cold blue color grade.
+
+shots:
+  - seed: 1000
+    length: 90
+    subtitle: "白虎猫将军\n立于船头"
+    prompt: "Medium shot slowly pushing in: the white tiger-cat general from <Picture 1>, in red armor with gold clasps, stands at the prow of a warship at night, wind whipping his fur and cape, lanterns glowing on the deck, cold mist. He must look exactly like the reference. Audio: wind, waves, distant low war-drums."
