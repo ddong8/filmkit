@@ -362,7 +362,7 @@ def _build_setup_code(
     need_wan_nodes = any(k in ("infinitetalk", "wan22_i2v") for k in model_keys)
     gdrive_dir_json = json.dumps((gdrive_cache_dir or "/content/drive/MyDrive/filmkit_models").strip())
     patch_helper_json = json.dumps(_WAV2VEC2_PATCH_HELPER)
-    return f"""import concurrent.futures, json, os, shutil, struct, subprocess, time
+    return f"""import concurrent.futures, json, os, shutil, signal, struct, subprocess, time
 from pathlib import Path
 
 def sh(cmd):
@@ -373,15 +373,23 @@ comfy_dir = Path("/content/ComfyUI")
 if not comfy_dir.exists():
     sh("git clone --depth 1 https://github.com/Comfy-Org/ComfyUI.git /content/ComfyUI")
 
-# 1. 可选挂载 Google Drive 持久化模型缓存（未授权或失败时自动降级到本地临时盘，绝不中断）
+# 1. 可选挂载 Google Drive 持久化模型缓存（若需浏览器点授权且 25s 未点则自动降级本地盘，绝不卡死启动）
 use_gdrive = {bool(use_gdrive_cache)!r}
 gdrive_cache_root = None
 gdrive_mounted = False
 if use_gdrive:
     try:
         if not Path("/content/drive/MyDrive").exists():
-            from google.colab import drive
-            drive.mount("/content/drive", force_remount=False)
+            def _on_drive_timeout(_s, _f):
+                raise TimeoutError("drive.mount waiting for browser OAuth click")
+            _old_h = signal.signal(signal.SIGALRM, _on_drive_timeout)
+            signal.alarm(25)
+            try:
+                from google.colab import drive
+                drive.mount("/content/drive", force_remount=False)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, _old_h)
         if Path("/content/drive/MyDrive").exists():
             gdrive_cache_root = Path({gdrive_dir_json})
             gdrive_cache_root.mkdir(parents=True, exist_ok=True)

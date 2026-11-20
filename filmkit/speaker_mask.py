@@ -240,28 +240,57 @@ def detect_persons_and_speaker(
                 {"text": prompt},
             ],
         }],
-        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "persons": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "box_2d": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                                "is_speaker": {"type": "BOOLEAN"},
+                                "label": {"type": "STRING"},
+                            },
+                            "required": ["box_2d", "is_speaker", "label"],
+                        },
+                    }
+                },
+                "required": ["persons"],
+            },
+        },
     }
 
-    # 优先使用稳定 Flash 视觉模型（通过 GEMINI_API_BASE / gemini-gw 路由）
+    # 动态查询可用 Flash/文本视觉模型（绝不硬编码已下线旧模型名，通过 GEMINI_API_BASE 路由）
     models_to_try: list[str] = []
     try:
         ranked = gs.rank_gemini_models(key)
-        models_to_try = [m for m in ranked if "flash" in m.lower()][:2] or ranked[:2]
+        flash_models = [m for m in ranked if "flash" in m.lower()][:4]
+        models_to_try = flash_models or ranked[:4]
     except Exception:
-        models_to_try = ["gemini-2.5-flash"]
-    if "gemini-2.5-flash" not in models_to_try:
-        models_to_try.append("gemini-2.5-flash")
+        models_to_try = []
 
     data = None
     last_err = None
     for model in models_to_try:
         url = f"{gs.API_ROOT}/models/{model}:generateContent"
-        try:
-            data = gs._request_json(url, key, payload=payload, timeout=timeout)
+        for attempt in range(2):
+            try:
+                data = gs._request_json(url, key, payload=payload, timeout=timeout)
+                break
+            except Exception as e:
+                last_err = e
+                code = getattr(e, "status_code", None)
+                if code in (429, 500, 503) and attempt == 0:
+                    import time
+                    time.sleep(1.5)
+                    continue
+                break
+        if data:
             break
-        except Exception as e:
-            last_err = e
     if not data:
         return {
             "person_count": 0, "multi_person": False, "persons": [],

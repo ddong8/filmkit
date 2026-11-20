@@ -616,6 +616,8 @@ def infinitetalk_i2v_graph(
     steps: int = 4,
     shift: float = 11.0,
     block_swap: int = 0,
+    load_device: str = "main_device",
+    enable_vae_tiling: bool = False,
     silent_audio_name: str | None = None,
     speaker_mask_name: str | None = None,
     others_mask_name: str | None = None,
@@ -664,7 +666,7 @@ def infinitetalk_i2v_graph(
         "14": {"class_type": "MultiTalkModelLoader", "inputs": {"model": m["talk"]}},
         "15": {"class_type": "WanVideoModelLoader", "inputs": {
             "model": m["base"], "base_precision": "bf16", "quantization": "disabled",
-            "load_device": "main_device", "attention_mode": "sdpa",
+            "load_device": load_device, "attention_mode": "sdpa",
             "block_swap_args": ["13", 0], "lora": ["12", 0], "multitalk_model": ["14", 0],
         }},
         "16": {"class_type": "WanVideoTextEncodeCached", "inputs": {
@@ -685,7 +687,7 @@ def infinitetalk_i2v_graph(
             "text_embeds": ["16", 0], "multitalk_embeds": ["11", 0],
         }},
         "19": {"class_type": "WanVideoDecode", "inputs": {
-            "vae": ["3", 0], "samples": ["18", 0], "enable_vae_tiling": False,
+            "vae": ["3", 0], "samples": ["18", 0], "enable_vae_tiling": bool(enable_vae_tiling),
             "tile_x": 272, "tile_y": 272, "tile_stride_x": 144, "tile_stride_y": 128,
         }},
         "20": {"class_type": "VHS_VideoCombine", "inputs": {
