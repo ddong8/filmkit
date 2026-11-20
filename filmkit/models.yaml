@@ -78,6 +78,11 @@ groups:
       - dir: diffusion_models
         name: Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors
         size_gb: 2.6
+      - dir: diffusion_models
+        name: Wan2_1-InfiniteTalk-Multi_fp8_e4m3fn_scaled_KJ.safetensors
+        size_gb: 2.6
+        optional: true
+        note: 多人同框精准说话人隔离(配合 ref_target_masks + 静音轨，防止非说话人跟着张嘴)
       - dir: vae
         name: Wan2_1_VAE_bf16.safetensors
       - dir: clip_vision

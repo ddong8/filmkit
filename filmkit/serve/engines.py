@@ -619,6 +619,8 @@ def lipsync_shot_video(
     *,
     is_image: bool = False,
     seed: int = 1001,
+    speaker: str = "",
+    speaker_look: str = "",
 ) -> tuple[Path, str]:
     """单镜音画对口型 (InfiniteTalk V2V): 支持对动态视频或静帧特写驱动精准嘴型，保留原运镜与人脸一致性。"""
     from filmkit import video as vid
@@ -661,7 +663,12 @@ def lipsync_shot_video(
             "height": dims[1],
             "timeout_lips": 1800,
         }
-        lips_shot(client, cfg, {"seed": seed}, 1, gen_video, audio_path, out_path, ffmpeg, ffprobe)
+        lips_shot(
+            client, cfg, {"seed": seed}, 1, gen_video, audio_path, out_path, ffmpeg, ffprobe,
+            speaker=speaker,
+            speaker_look=speaker_look,
+            first_frame_path=media_path if is_image else None,
+        )
     finally:
         if tmp_clip and tmp_clip.is_file():
             tmp_clip.unlink(missing_ok=True)

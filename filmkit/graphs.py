@@ -437,6 +437,7 @@ INFINITETALK_NODES = ["VHS_LoadVideo", "ImageResizeKJv2", "GetImageSizeAndCount"
 INFINITETALK_MODELS = {
     "base": "Wan2_1-I2V-14B-480P_fp8_e4m3fn_scaled_KJ.safetensors",
     "talk": "Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors",
+    "talk_multi": "Wan2_1-InfiniteTalk-Multi_fp8_e4m3fn_scaled_KJ.safetensors",
     "vae": "Wan2_1_VAE_bf16.safetensors",
     "clip": "clip_vision_h.safetensors",
     "t5": "umt5-xxl-enc-bf16.safetensors",
@@ -461,17 +462,52 @@ def _inf_frames_to_window(frames):
     return window, int(frames) - window
 
 
-def infinitetalk_lips_graph(cfg, video_name, audio_name, seed, filename_prefix, fps,
-                            frames=None, motion_frame=None):
+def _attach_multi_speaker_nodes(
+    graph: dict,
+    silent_audio_name: str,
+    speaker_mask_name: str,
+    others_mask_name: str,
+    bg_mask_name: str | None = None,
+) -> None:
+    """将多人镜头说话人隔离所需的静音轨 (audio_2) 与空间掩码批次 (ref_target_masks) 接入 InfiniteTalk 图。
+
+    原理 (对齐 ComfyUI-WanVideoWrapper/multitalk/multitalk.py):
+    - 仅当 human_num >= 2 时 SingleStreamMultiAttention 才会启用 rotary speaker buckets；
+      传入 audio_1=说话人语音、audio_2=纯静音、ref_target_masks=[speaker, others, bg] 后，
+      说话人区域绑定到 audio_1，其余人物绑定到静音 audio_2（闭嘴），背景归入 neutral bucket。
+    - 仅依赖 ComfyUI 核心内置节点 LoadAudio / LoadImage / ImageBatch / ImageToMask，零额外自定义节点风险。
+    """
+    graph["9b"] = {"class_type": "LoadAudio", "inputs": {"audio": silent_audio_name}}
+    graph["21"] = {"class_type": "LoadImage", "inputs": {"image": speaker_mask_name}}
+    graph["22"] = {"class_type": "LoadImage", "inputs": {"image": others_mask_name}}
+    graph["24"] = {"class_type": "ImageBatch", "inputs": {"image1": ["21", 0], "image2": ["22", 0]}}
+    mask_batch_ref = ["24", 0]
+    if bg_mask_name:
+        graph["23"] = {"class_type": "LoadImage", "inputs": {"image": bg_mask_name}}
+        graph["25"] = {"class_type": "ImageBatch", "inputs": {"image1": ["24", 0], "image2": ["23", 0]}}
+        mask_batch_ref = ["25", 0]
+    graph["26"] = {"class_type": "ImageToMask", "inputs": {"image": mask_batch_ref, "channel": "red"}}
+    graph["11"]["inputs"]["audio_2"] = ["9b", 0]
+    graph["11"]["inputs"]["ref_target_masks"] = ["26", 0]
+    graph["11"]["inputs"]["multi_audio_type"] = "para"
+    graph["14"]["inputs"]["model"] = INFINITETALK_MODELS["talk_multi"]
+
+
+def infinitetalk_lips_graph(
+    cfg, video_name, audio_name, seed, filename_prefix, fps,
+    frames=None, motion_frame=None,
+    *,
+    silent_audio_name=None,
+    speaker_mask_name=None,
+    others_mask_name=None,
+    bg_mask_name=None,
+):
     """InfiniteTalk V2V 口型:镜头视频 + 对白音频 -> 嘴型跟台词的视频(保留原运镜)。
 
-    基于 Kijai WanVideoWrapper 官方 V2V InfiniteTalk workflow 重构:
-    - 去掉全部 SetNode/GetNode(那是前端 JS 节点,API 模式没有对应 Python 类;
-      API 图里一个输出可直接喂多个输入,中转节点全砍掉)。
-    - 去掉 MelBandRoFormer 声码分离(对白是干净 TTS 人声,没人声/背景分离需求)。
-    - 保留 WanVideoEncode:V2V 模式下原镜头的 latent 作为采样底,口型阶段
-      「在原画面上重画嘴」,镜头运镜/构图/色调尽量保留。
-    - 所有连线按**输入名**连(/object_info 的权威名),不用官方 example 里对不齐的 UI slot 顺序。
+    支持两种模式:
+    - 单人镜头 (默认): InfiniteTalk-Single 直驱。
+    - 多人同框隔离 (提供 silent_audio_name + speaker_mask_name + others_mask_name):
+      自动切换 InfiniteTalk-Multi + audio_2 纯静音 + ref_target_masks，仅说话人张嘴，其他人保持闭嘴。
 
     video_name / audio_name:已上传到 ComfyUI input 目录的文件名(LoadVideo/LoadAudio 只认 input 根)。
     frames:镜头帧数(用于 frame_window_size,必须 4 的倍数)。
@@ -560,4 +596,106 @@ def infinitetalk_lips_graph(cfg, video_name, audio_name, seed, filename_prefix, 
                           "filename_prefix": filename_prefix, "format": "video/h264-mp4",
                           "pingpong": False, "save_output": True}},
     }
+    if silent_audio_name and speaker_mask_name and others_mask_name:
+        _attach_multi_speaker_nodes(graph, silent_audio_name, speaker_mask_name, others_mask_name, bg_mask_name)
     return graph, trim
+
+
+def infinitetalk_i2v_graph(
+    img_name: str,
+    audio_name: str,
+    prompt: str,
+    num_frames: int,
+    fps: int,
+    seed: int,
+    filename_prefix: str,
+    *,
+    width: int = 480,
+    height: int = 832,
+    audio_scale: float = 1.35,
+    steps: int = 4,
+    shift: float = 11.0,
+    block_swap: int = 0,
+    silent_audio_name: str | None = None,
+    speaker_mask_name: str | None = None,
+    others_mask_name: str | None = None,
+    bg_mask_name: str | None = None,
+) -> dict:
+    """InfiniteTalk I2V 直出全动态对口型图 (首帧图 + 语音 -> 全动态表演与精准口型)。
+
+    当传入 silent_audio_name + speaker_mask_name + others_mask_name 时，
+    自动启用 InfiniteTalk-Multi + ref_target_masks，确保多人同框下只有说话人张嘴。
+    """
+    m = INFINITETALK_MODELS
+    aligned_frames = max(25, ((int(num_frames) - 1 + 3) // 4) * 4 + 1)
+    graph = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": img_name}},
+        "2": {"class_type": "ImageResizeKJv2", "inputs": {
+            "image": ["1", 0], "width": int(width), "height": int(height),
+            "upscale_method": "lanczos", "keep_proportion": "crop",
+            "pad_color": "0, 0, 0", "crop_position": "center", "divisible_by": 16,
+        }},
+        "3": {"class_type": "WanVideoVAELoader", "inputs": {
+            "model_name": m["vae"], "precision": "bf16",
+        }},
+        "7": {"class_type": "CLIPVisionLoader", "inputs": {"clip_name": m["clip"]}},
+        "8": {"class_type": "WanVideoClipVisionEncode", "inputs": {
+            "clip_vision": ["7", 0], "image_1": ["2", 0],
+            "strength_1": 1.0, "strength_2": 1.0, "crop": "center",
+            "combine_embeds": "average", "force_offload": True,
+        }},
+        "9": {"class_type": "LoadAudio", "inputs": {"audio": audio_name}},
+        "10": {"class_type": "Wav2VecModelLoader", "inputs": {
+            "model": m["wav2vec"], "base_precision": "fp16", "load_device": "main_device",
+        }},
+        "11": {"class_type": "MultiTalkWav2VecEmbeds", "inputs": {
+            "wav2vec_model": ["10", 0], "audio_1": ["9", 0],
+            "normalize_loudness": True, "num_frames": aligned_frames,
+            "fps": float(fps), "audio_scale": float(audio_scale), "audio_cfg_scale": 1.0,
+            "multi_audio_type": "para",
+        }},
+        "12": {"class_type": "WanVideoLoraSelect", "inputs": {
+            "lora": m["lora"], "strength": 1.0, "low_mem_load": False, "merge_loras": False,
+        }},
+        "13": {"class_type": "WanVideoBlockSwap", "inputs": {
+            "blocks_to_swap": int(block_swap), "offload_img_emb": False, "offload_txt_emb": False,
+            "use_non_blocking": True, "prefetch_blocks": 0, "block_swap_debug": False,
+        }},
+        "14": {"class_type": "MultiTalkModelLoader", "inputs": {"model": m["talk"]}},
+        "15": {"class_type": "WanVideoModelLoader", "inputs": {
+            "model": m["base"], "base_precision": "bf16", "quantization": "disabled",
+            "load_device": "main_device", "attention_mode": "sdpa",
+            "block_swap_args": ["13", 0], "lora": ["12", 0], "multitalk_model": ["14", 0],
+        }},
+        "16": {"class_type": "WanVideoTextEncodeCached", "inputs": {
+            "model_name": m["t5"], "precision": "bf16",
+            "positive_prompt": prompt or LIPS_POS, "negative_prompt": LIPS_NEG,
+            "quantization": "disabled", "use_disk_cache": False, "device": "gpu",
+        }},
+        "17": {"class_type": "WanVideoImageToVideoMultiTalk", "inputs": {
+            "vae": ["3", 0], "width": int(width), "height": int(height),
+            "frame_window_size": 81, "motion_frame": 9,
+            "force_offload": False, "colormatch": "mkl",
+            "start_image": ["2", 0], "clip_embeds": ["8", 0], "mode": "infinitetalk",
+        }},
+        "18": {"class_type": "WanVideoSampler", "inputs": {
+            "model": ["15", 0], "image_embeds": ["17", 0],
+            "steps": int(steps), "cfg": 1.0, "shift": float(shift), "seed": int(seed),
+            "force_offload": False, "scheduler": "dpm++_sde", "riflex_freq_index": 0,
+            "text_embeds": ["16", 0], "multitalk_embeds": ["11", 0],
+        }},
+        "19": {"class_type": "WanVideoDecode", "inputs": {
+            "vae": ["3", 0], "samples": ["18", 0], "enable_vae_tiling": False,
+            "tile_x": 272, "tile_y": 272, "tile_stride_x": 144, "tile_stride_y": 128,
+        }},
+        "20": {"class_type": "VHS_VideoCombine", "inputs": {
+            "images": ["19", 0], "audio": ["9", 0],
+            "frame_rate": float(fps), "loop_count": 0,
+            "filename_prefix": filename_prefix, "format": "video/h264-mp4",
+            "pix_fmt": "yuv420p", "crf": 18, "save_metadata": False,
+            "pingpong": False, "save_output": True,
+        }},
+    }
+    if silent_audio_name and speaker_mask_name and others_mask_name:
+        _attach_multi_speaker_nodes(graph, silent_audio_name, speaker_mask_name, others_mask_name, bg_mask_name)
+    return graph

@@ -298,16 +298,40 @@ export function SettingsView({ onUnauthorized }: Props) {
           <div>
             <label className="mb-1 block text-xs text-slate-400">云算力默认模型包</label>
             <select
-              value={form.compute_models || "h3,seedvr2_fp16"}
+              value={form.compute_models || "infinitetalk,seedvr2_fp16"}
               onChange={(e) => setForm({ ...form, compute_models: e.target.value })}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
+              <option value="infinitetalk,seedvr2_fp16">InfiniteTalk 单/多人对口型 + Wan 2.1 I2V + SeedVR2 7B FP16（A100 推荐）</option>
+              <option value="infinitetalk">仅 InfiniteTalk 单/多人对口型 + Wan 2.1 I2V</option>
               <option value="h3,seedvr2_fp16">H3 生成 + SeedVR2 7B FP16 最高画质（A100）</option>
               <option value="seedvr2_fp16">仅 SeedVR2 7B FP16 最高画质超分</option>
               <option value="wan22_i2v,seedvr2_fp16">Wan 2.2 I2V + SeedVR2 7B FP16（A100）</option>
               <option value="h3,seedvr2">H3 生成 + SeedVR2 7B INT8（24G L4）</option>
               <option value="seedvr2">仅 SeedVR2 7B INT8 超分</option>
             </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Colab Google Drive 模型缓存目录</label>
+            <div className="flex items-center gap-2">
+              <label className="inline-flex shrink-0 items-center gap-1.5 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={form.compute_gdrive_cache ?? true}
+                  onChange={(e) => setForm({ ...form, compute_gdrive_cache: e.target.checked })}
+                  className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-500"
+                />
+                启用缓存
+              </label>
+              <input
+                type="text"
+                value={form.compute_gdrive_dir || "/content/drive/MyDrive/filmkit_models"}
+                onChange={(e) => setForm({ ...form, compute_gdrive_dir: e.target.value })}
+                disabled={!(form.compute_gdrive_cache ?? true)}
+                placeholder="/content/drive/MyDrive/filmkit_models"
+                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
+              />
+            </div>
           </div>
           <div>
             <label className="mb-1 block text-xs text-slate-400">云算力调度方式</label>

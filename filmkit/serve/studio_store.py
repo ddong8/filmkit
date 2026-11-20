@@ -124,7 +124,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "comfy_host": "http://127.0.0.1:8188",
     "compute_provider": "colab_mcp",         # colab_mcp | manual
     "compute_colab_mcp_bin": "",
-    "compute_models": "h3,seedvr2_fp16",     # h3,seedvr2_fp16 | seedvr2_fp16 | wan22_i2v,seedvr2_fp16 | h3,seedvr2 | seedvr2 | h3
+    "compute_models": "infinitetalk,seedvr2_fp16",  # infinitetalk,seedvr2_fp16 | h3,seedvr2_fp16 | seedvr2_fp16 | wan22_i2v,seedvr2_fp16 | h3,seedvr2 | seedvr2
+    "compute_gdrive_cache": True,            # 默认开启 Colab Google Drive 模型缓存，下次免重下
+    "compute_gdrive_dir": "/content/drive/MyDrive/filmkit_models",
     "compute_auto_start": False,
     "compute_auto_shutdown_min": 15,
     "compute_hourly_cu_rate": 12.0,

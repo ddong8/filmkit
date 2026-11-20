@@ -172,6 +172,8 @@ class SettingsPatchReq(BaseModel):
     compute_provider: str | None = None
     compute_colab_mcp_bin: str | None = None
     compute_models: str | None = None
+    compute_gdrive_cache: bool | None = None
+    compute_gdrive_dir: str | None = None
     compute_auto_start: bool | None = None
     compute_auto_shutdown_min: int | None = None
     compute_hourly_cu_rate: float | None = None
@@ -1097,6 +1099,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 out_abs,
                 is_image=(active.get("kind") != "clip"),
                 seed=1000 + int(shot.get("sort_order") or 1),
+                speaker=speaker,
+                speaker_look=(c_info.get("look") or "").strip(),
             )
         except Exception as e:
             studio.record_usage(

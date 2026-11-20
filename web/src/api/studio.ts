@@ -121,6 +121,8 @@ export interface StudioSettings {
   compute_provider?: "colab_mcp" | "manual";
   compute_colab_mcp_bin?: string;
   compute_models?: string;
+  compute_gdrive_cache?: boolean;
+  compute_gdrive_dir?: string;
   compute_auto_start?: boolean;
   compute_auto_shutdown_min?: number;
   compute_hourly_cu_rate?: number;

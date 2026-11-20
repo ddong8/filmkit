@@ -20,8 +20,21 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-# 允许下载的模型清单 (对齐 scripts/download_models.py，新增 FP16 最高画质超分与 Wan 2.2 I2V)
-MODEL_BUNDLES: dict[str, list[tuple[str, str]]] = {
+# 允许下载的模型清单 (支持 2 元组 (repo, remote_rel) 或 3 元组 (repo, remote_rel, local_rel))
+MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
+    "infinitetalk": [
+        # Wan 2.1 14B I2V 底座 (本地保存为大写 480P 对齐 filmkit/graphs.py)
+        ("Kijai/WanVideo_comfy_fp8_scaled", "I2V/Wan2_1-I2V-14B-480p_fp8_e4m3fn_scaled_KJ.safetensors", "diffusion_models/Wan2_1-I2V-14B-480P_fp8_e4m3fn_scaled_KJ.safetensors"),
+        # InfiniteTalk 单人 + 多人空间隔离双权重
+        ("Kijai/WanVideo_comfy_fp8_scaled", "InfiniteTalk/Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors", "diffusion_models/Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors"),
+        ("Kijai/WanVideo_comfy_fp8_scaled", "InfiniteTalk/Wan2_1-InfiniteTalk-Multi_fp8_e4m3fn_scaled_KJ.safetensors", "diffusion_models/Wan2_1-InfiniteTalk-Multi_fp8_e4m3fn_scaled_KJ.safetensors"),
+        # VAE / 标准 HF 格式 CLIP Vision / T5 / LightX2V 4步蒸馏 LoRA / 中文 wav2vec2
+        ("Kijai/WanVideo_comfy", "Wan2_1_VAE_bf16.safetensors", "vae/Wan2_1_VAE_bf16.safetensors"),
+        ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/clip_vision/clip_vision_h.safetensors", "clip_vision/clip_vision_h.safetensors"),
+        ("Kijai/WanVideo_comfy", "umt5-xxl-enc-bf16.safetensors", "text_encoders/umt5-xxl-enc-bf16.safetensors"),
+        ("Kijai/WanVideo_comfy", "Lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors", "loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"),
+        ("Kijai/wav2vec2_safetensors", "wav2vec2-chinese-base_fp16.safetensors", "wav2vec2/wav2vec2-chinese-base_fp16.safetensors"),
+    ],
     "h3": [
         ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
         ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
@@ -47,6 +60,24 @@ MODEL_BUNDLES: dict[str, list[tuple[str, str]]] = {
         ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan_2.1_vae.safetensors"),
     ],
 }
+
+
+def resolve_bundle_items(model_keys: list[str]) -> list[tuple[str, str, str]]:
+    """将模型套餐解析并去重为 [(repo, remote_rel, local_rel), ...]。"""
+    seen: set[str] = set()
+    resolved: list[tuple[str, str, str]] = []
+    for k in model_keys:
+        for entry in MODEL_BUNDLES.get(k, []):
+            if len(entry) == 3:
+                repo, remote_rel, local_rel = entry
+            else:
+                repo, remote_rel = entry[0], entry[1]
+                local_rel = remote_rel[len("split_files/"):] if remote_rel.startswith("split_files/") else remote_rel
+            if local_rel in seen:
+                continue
+            seen.add(local_rel)
+            resolved.append((repo, remote_rel, local_rel))
+    return resolved
 
 
 def resolve_colab_mcp_cmd(configured: str = "") -> list[str]:
@@ -279,12 +310,59 @@ print("FILMKIT_ENV:" + json.dumps(info, ensure_ascii=False))
 """
 
 
-def _build_setup_code(model_keys: list[str]) -> str:
-    items: list[tuple[str, str]] = []
-    for k in model_keys:
-        items.extend(MODEL_BUNDLES.get(k, []))
+# 经过实战验证的 ComfyUI-WanVideoWrapper/multitalk/wav2vec2.py 补丁：
+# 兼容 transformers 5.x 中 Wav2Vec2Encoder 忽略 output_hidden_states=True 返回 hidden_states=None 的问题
+_WAV2VEC2_PATCH_HELPER = """
+def _run_encoder_with_hidden_states(encoder, hidden_states, attention_mask=None, output_attentions=False, output_hidden_states=True, return_dict=True):
+    out = encoder(
+        hidden_states,
+        attention_mask=attention_mask,
+        output_attentions=output_attentions,
+        output_hidden_states=output_hidden_states,
+        return_dict=True,
+    )
+    if getattr(out, "hidden_states", None) is not None or not output_hidden_states:
+        return out
+    captured = [hidden_states]
+    hooks = []
+    def _make_hook():
+        def _hook(_mod, _inp, o):
+            h = o[0] if isinstance(o, tuple) else o
+            captured.append(h)
+        return _hook
+    for layer in encoder.layers:
+        hooks.append(layer.register_forward_hook(_make_hook()))
+    try:
+        out2 = encoder(
+            hidden_states,
+            attention_mask=attention_mask,
+            output_attentions=output_attentions,
+            output_hidden_states=False,
+            return_dict=True,
+        )
+    finally:
+        for hk in hooks:
+            hk.remove()
+    return BaseModelOutput(
+        last_hidden_state=out2.last_hidden_state,
+        hidden_states=tuple(captured),
+        attentions=getattr(out2, "attentions", None),
+    )
+"""
+
+
+def _build_setup_code(
+    model_keys: list[str],
+    *,
+    use_gdrive_cache: bool = True,
+    gdrive_cache_dir: str = "/content/drive/MyDrive/filmkit_models",
+) -> str:
+    items = resolve_bundle_items(model_keys)
     items_json = json.dumps(items, ensure_ascii=False)
-    return f"""import json, shutil, subprocess, time
+    need_wan_nodes = any(k in ("infinitetalk", "wan22_i2v") for k in model_keys)
+    gdrive_dir_json = json.dumps((gdrive_cache_dir or "/content/drive/MyDrive/filmkit_models").strip())
+    patch_helper_json = json.dumps(_WAV2VEC2_PATCH_HELPER)
+    return f"""import concurrent.futures, json, os, shutil, struct, subprocess, time
 from pathlib import Path
 
 def sh(cmd):
@@ -295,6 +373,23 @@ comfy_dir = Path("/content/ComfyUI")
 if not comfy_dir.exists():
     sh("git clone --depth 1 https://github.com/Comfy-Org/ComfyUI.git /content/ComfyUI")
 
+# 1. 可选挂载 Google Drive 持久化模型缓存（未授权或失败时自动降级到本地临时盘，绝不中断）
+use_gdrive = {bool(use_gdrive_cache)!r}
+gdrive_cache_root = None
+gdrive_mounted = False
+if use_gdrive:
+    try:
+        if not Path("/content/drive/MyDrive").exists():
+            from google.colab import drive
+            drive.mount("/content/drive", force_remount=False)
+        if Path("/content/drive/MyDrive").exists():
+            gdrive_cache_root = Path({gdrive_dir_json})
+            gdrive_cache_root.mkdir(parents=True, exist_ok=True)
+            gdrive_mounted = True
+    except Exception as _ge:
+        print("GDRIVE_CACHE_SKIP:", _ge, flush=True)
+
+# 2. 安装系统工具与 ComfyUI 依赖（保留 Colab 原生 CUDA PyTorch）
 marker = Path("/content/.filmkit_deps_ok")
 if not marker.exists():
     req_in = (comfy_dir / "requirements.txt").read_text().splitlines()
@@ -305,33 +400,137 @@ if not marker.exists():
         and line.strip().lower() != "torch"
     ]
     Path("/tmp/comfy_req.txt").write_text("\\n".join(req_filtered) + "\\n")
-    sh("pip install -q -r /tmp/comfy_req.txt")
+    sh("pip install -q -r /tmp/comfy_req.txt ftfy accelerate einops soundfile librosa imageio-ffmpeg pyloudnorm")
     if not shutil.which("aria2c"):
-        sh("apt-get update -qq && apt-get install -y -qq aria2")
+        sh("apt-get update -qq && apt-get install -y -qq aria2 ffmpeg")
     if not shutil.which("cloudflared"):
         sh("curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared")
     marker.write_text("ok")
 
+# 3. 安装 InfiniteTalk / WanVideoWrapper 生态节点并自动打通环境补丁
+patches_applied = []
+if {bool(need_wan_nodes)!r}:
+    cn = comfy_dir / "custom_nodes"
+    for name, url in [
+        ("ComfyUI-WanVideoWrapper", "https://github.com/kijai/ComfyUI-WanVideoWrapper.git"),
+        ("ComfyUI-VideoHelperSuite", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"),
+        ("ComfyUI-KJNodes", "https://github.com/kijai/ComfyUI-KJNodes.git"),
+    ]:
+        d = cn / name
+        if not d.exists():
+            sh(f"git clone --depth 1 {{url}} {{d}}")
+            req = d / "requirements.txt"
+            if req.exists():
+                lines = [
+                    l for l in req.read_text().splitlines()
+                    if l.strip() and not l.strip().startswith("#")
+                    and not any(l.strip().lower().startswith(p) for p in ("torch", "triton", "sageattention"))
+                ]
+                if lines:
+                    tmp = f"/tmp/req_{{name}}.txt"
+                    Path(tmp).write_text("\\n".join(lines) + "\\n")
+                    subprocess.run(f"pip install -q -r {{tmp}}", shell=True)
+
+    # 固化补丁 1: ComfyUI-WanVideoWrapper/multitalk/wav2vec2.py 适配 transformers 5.x hidden_states=None
+    w2v_path = cn / "ComfyUI-WanVideoWrapper" / "multitalk" / "wav2vec2.py"
+    if w2v_path.is_file():
+        w2v_txt = w2v_path.read_text(encoding="utf-8")
+        if "_run_encoder_with_hidden_states" not in w2v_txt and "encoder_outputs = self.encoder(" in w2v_txt:
+            helper_code = {patch_helper_json}
+            w2v_txt = w2v_txt.replace("class Wav2Vec2Model(Wav2Vec2Model):", helper_code + "\\nclass Wav2Vec2Model(Wav2Vec2Model):", 1)
+            w2v_txt = w2v_txt.replace("encoder_outputs = self.encoder(", "encoder_outputs = _run_encoder_with_hidden_states(self.encoder, ", 1)
+            w2v_path.write_text(w2v_txt, encoding="utf-8")
+            patches_applied.append("wav2vec2_hidden_states_hook")
+
+# 4. 固化补丁 2: 校验 clip_vision_h.safetensors 为标准 Comfy-Org HF 格式（非 Kijai open-clip 格式）
+def _is_valid_model_file(path: Path, local_rel: str) -> bool:
+    if not path.is_file() or path.stat().st_size <= 10 * 1024 * 1024:
+        return False
+    if local_rel.endswith("clip_vision_h.safetensors"):
+        try:
+            with open(path, "rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(min(hdr_len, 2 * 1024 * 1024)).decode("utf-8", errors="ignore"))
+            if not any(k.startswith("vision_model.") for k in hdr.keys()):
+                return False
+        except Exception:
+            return False
+    return True
+
+def _link_file(dest: Path, target: Path) -> None:
+    if dest.is_symlink() or dest.exists():
+        dest.unlink()
+    dest.symlink_to(target)
+
 models_root = comfy_dir / "models"
 items = {items_json}
-downloaded = []
-for repo, rel in items:
-    local_rel = rel[len("split_files/"):] if rel.startswith("split_files/") else rel
+
+def _sync_one(entry):
+    repo, remote_rel, local_rel = entry
     dest = models_root / local_rel
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size > 10 * 1024 * 1024:
-        downloaded.append({{"file": dest.name, "gb": round(dest.stat().st_size / (1024**3), 2), "cached": True}})
-        continue
-    url = f"https://huggingface.co/{{repo}}/resolve/main/{{rel}}"
+    cache_file = (gdrive_cache_root / local_rel) if gdrive_cache_root else None
+
+    # 优先命中 Google Drive 持久化缓存（秒级软链接，免重下）
+    if cache_file and _is_valid_model_file(cache_file, local_rel):
+        _link_file(dest, cache_file)
+        return {{"file": dest.name, "gb": round(cache_file.stat().st_size / (1024**3), 2), "cached": True, "source": "gdrive"}}
+
+    # 若缓存里存在旧版坏文件（例如 open-clip 格式 clip_vision_h），清理重下
+    if cache_file and cache_file.exists() and not _is_valid_model_file(cache_file, local_rel):
+        try:
+            cache_file.unlink()
+            patches_applied.append("replaced_invalid_" + dest.name)
+        except Exception:
+            pass
+
+    if _is_valid_model_file(dest, local_rel):
+        return {{"file": dest.name, "gb": round(dest.stat().st_size / (1024**3), 2), "cached": True, "source": "local"}}
+    if dest.is_symlink() or dest.exists():
+        dest.unlink()
+
+    url = f"https://huggingface.co/{{repo}}/resolve/main/{{remote_rel}}"
     subprocess.run([
         "aria2c", "-x", "16", "-s", "16", "-k", "4M",
         "--continue=true", "--auto-file-renaming=false",
         "--summary-interval=0", "--console-log-level=warn",
         "-d", str(dest.parent), "-o", dest.name, url
     ], check=True)
-    downloaded.append({{"file": dest.name, "gb": round(dest.stat().st_size / (1024**3), 2), "cached": False}})
+    size_bytes = dest.stat().st_size
 
-print("FILMKIT_SETUP:" + json.dumps({{"elapsed_s": round(time.time() - t0, 1), "models": downloaded}}, ensure_ascii=False))
+    # 下载完成后原子回写到 Google Drive 缓存并切换软链接（空间不足时安全跳过）
+    persisted = False
+    if cache_file:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            _, _, drive_free = shutil.disk_usage(str(cache_file.parent))
+            if drive_free > size_bytes + 5 * (1024**3):
+                tmp_cache = cache_file.with_suffix(cache_file.suffix + ".tmp")
+                shutil.copy2(dest, tmp_cache)
+                os.replace(tmp_cache, cache_file)
+                _link_file(dest, cache_file)
+                persisted = True
+        except Exception as _pe:
+            print("GDRIVE_SAVE_SKIP:", dest.name, _pe, flush=True)
+
+    return {{
+        "file": dest.name,
+        "gb": round(size_bytes / (1024**3), 2),
+        "cached": False,
+        "source": "gdrive_saved" if persisted else "hf_local",
+    }}
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+    downloaded = list(ex.map(_sync_one, items))
+
+cache_hits = sum(1 for m in downloaded if m.get("cached"))
+print("FILMKIT_SETUP:" + json.dumps({{
+    "elapsed_s": round(time.time() - t0, 1),
+    "gdrive_mounted": gdrive_mounted,
+    "cache_hits": cache_hits,
+    "patches_applied": patches_applied,
+    "models": downloaded,
+}}, ensure_ascii=False))
 """
 
 
@@ -950,14 +1149,28 @@ class ColabComputeManager:
             f"检测到云端 GPU: {env_info['gpu']} ({env_info['vram_total_gb']} GB 显存 / {env_info['ram_gb']} GB 内存)"
         )
 
-        # 阶段 1 & 2: 安装 ComfyUI + 并发下载所选模型
-        self._set_stage("booting", f"正在云端安装 ComfyUI 并高速拉取模型 ({', '.join(model_keys)})…")
-        setup_cid = self._add_cell(mcp, 1, _build_setup_code(model_keys))
+        # 阶段 1 & 2: 安装 ComfyUI + Google Drive 缓存复用 / 并发拉取所选模型 + 自动环境补丁
+        use_gdrive = bool(st_cfg.get("compute_gdrive_cache", True))
+        gdrive_dir = (st_cfg.get("compute_gdrive_dir") or "/content/drive/MyDrive/filmkit_models").strip()
+        self._set_stage(
+            "booting",
+            f"正在云端安装 ComfyUI 并复用 Google Drive 缓存 / 拉取模型 ({', '.join(model_keys)})…"
+            if use_gdrive else f"正在云端安装 ComfyUI 并高速拉取模型 ({', '.join(model_keys)})…",
+        )
+        setup_cid = self._add_cell(
+            mcp, 1,
+            _build_setup_code(model_keys, use_gdrive_cache=use_gdrive, gdrive_cache_dir=gdrive_dir),
+        )
         setup_info = self._run_and_parse(mcp, setup_cid, "FILMKIT_SETUP:", timeout=900.0)
         if self._cancel_boot.is_set():
             return
+        cache_hits = int(setup_info.get("cache_hits") or 0)
+        total_models = len(setup_info.get("models") or [])
+        patches = setup_info.get("patches_applied") or []
+        gd_tag = "Google Drive 缓存已挂载" if setup_info.get("gdrive_mounted") else "本地临时盘模式"
+        patch_tag = f"，已应用补丁: {', '.join(patches)}" if patches else ""
         self._append_log(
-            f"ComfyUI 与 {len(setup_info.get('models') or [])} 个模型权重就绪 (耗时 {setup_info.get('elapsed_s', 0)}s)"
+            f"ComfyUI 与 {total_models} 个模型权重就绪 (命中缓存 {cache_hits}/{total_models}，{gd_tag}{patch_tag}，耗时 {setup_info.get('elapsed_s', 0)}s)"
         )
 
         # 阶段 3: 拉起 ComfyUI + 安全控制通道 + 双 Cloudflare 隧道

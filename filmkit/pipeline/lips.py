@@ -1,10 +1,39 @@
 """filmkit pipeline: lips 段(从 make_film.py 拆出,行为不变)。
 """
 from .. import graphs
+from .. import speaker_mask
 from .. import video as vid
 from .shots import run_graph
 from pathlib import Path
 from .common import log, MIN_BYTES
+import tempfile
+
+
+def _has_multitalk_multi_model(client) -> bool:
+    """探测远端 ComfyUI 是否已安装 InfiniteTalk-Multi 权重（带异常容错）。"""
+    target = graphs.INFINITETALK_MODELS["talk_multi"]
+    try:
+        info = client.object_info("MultiTalkModelLoader") or {}
+        node_def = info.get("MultiTalkModelLoader") or info
+        req = (node_def.get("input") or {}).get("required") or {}
+        model_spec = req.get("model") or []
+        choices = model_spec[0] if (isinstance(model_spec, list) and model_spec and isinstance(model_spec[0], list)) else []
+        return any(Path(str(c)).name == target or str(c) == target for c in choices)
+    except Exception:
+        return False
+
+
+def _extract_speaker_hint(shot: dict) -> str:
+    dial = shot.get("dialogue")
+    if isinstance(dial, list) and dial:
+        dial = dial[0]
+    if isinstance(dial, dict):
+        return (dial.get("speaker") or "").strip()
+    if isinstance(dial, str):
+        for sep in ("：", ":"):
+            if sep in dial:
+                return dial.split(sep, 1)[0].strip()
+    return (shot.get("speaker") or "").strip()
 
 def _mux_video_audio(ffmpeg, video, audio_src, dest, ffprobe=None):
     """把 audio_src 的音轨接到 video 上(视频流 copy)。
@@ -26,12 +55,17 @@ def _mux_video_audio(ffmpeg, video, audio_src, dest, ffprobe=None):
     tmp.replace(dest)
 
 
-def lips_shot(client, cfg, shot, index, gen, audio, dest, ffmpeg, ffprobe):
+def lips_shot(
+    client, cfg, shot, index, gen, audio, dest, ffmpeg, ffprobe,
+    *, speaker: str = "", speaker_look: str = "", first_frame_path: Path | None = None,
+):
     """对白镜头口型:gen 视频 + 该镜对白音频 -> 嘴型跟台词的视频(保留原运镜)。
 
-    InfiniteTalk V2V 模式:在原镜头画面上只重画嘴,运镜/构图/色调尽量保留,
-    所以真人脸和拟人动物脸都通吃。输出时长由对白音频驱动(可能比 gen 长),
-    跑完把 gen 的环境音接回,返回输出视频实际时长。
+    支持多人同框说话人隔离:
+    - 当画面存在 >= 2 名可见人物且远端具备 InfiniteTalk-Multi 权重时，
+      自动用 Gemini Vision 识别说话人与其余人物，生成空间掩码 + 等长纯静音 audio_2，
+      切换 InfiniteTalk-Multi 仅驱动说话人张嘴、保持其他角色自然闭嘴。
+    - 单人镜头直接走 InfiniteTalk-Single 高速通道。
     dest 已存在且完好时直接复用(对白音频变了会导致时长对不上,重跑前先删掉旧片)。
     """
     if dest.is_file() and vid.mp4_valid(dest, ffmpeg):
@@ -39,11 +73,70 @@ def lips_shot(client, cfg, shot, index, gen, audio, dest, ffmpeg, ffprobe):
         return vid.probe_duration(dest, ffmpeg, ffprobe)
     up_gen = client.upload(gen)
     up_aud = client.upload(audio)
+
+    multi_kwargs: dict = {}
+    isolate_enabled = bool(cfg.get("multi_speaker_isolate", True))
+    if isolate_enabled:
+        sp_name = (speaker or _extract_speaker_hint(shot)).strip()
+        sp_look = (speaker_look or (shot.get("speaker_look") or "")).strip()
+        with tempfile.TemporaryDirectory(prefix="filmkit_mask_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            frame_img = Path(first_frame_path) if (first_frame_path and Path(first_frame_path).is_file()) else None
+            if frame_img is None:
+                extracted = tmp_root / "frame0.png"
+                try:
+                    vid.run([ffmpeg, "-y", "-v", "error", "-i", str(gen), "-frames:v", "1", str(extracted)])
+                    if extracted.is_file() and extracted.stat().st_size > 1024:
+                        frame_img = extracted
+                except Exception:
+                    frame_img = None
+            if frame_img is not None:
+                aud_dur = max(1.0, vid.probe_duration(audio, ffmpeg, ffprobe))
+                width = int(cfg.get("width", 832))
+                height = int(cfg["height"])
+                assets = speaker_mask.prepare_multi_speaker_assets(
+                    frame_img,
+                    aud_dur,
+                    width,
+                    height,
+                    tmp_root,
+                    f"shot{index:02d}",
+                    speaker_name=sp_name,
+                    speaker_look=sp_look,
+                    manual_speaker_box=shot.get("speaker_box"),
+                    manual_other_boxes=shot.get("other_boxes"),
+                )
+                if assets:
+                    if _has_multitalk_multi_model(client):
+                        up_sil = client.upload(assets["silence_wav"])
+                        up_sp = client.upload(assets["speaker_mask"])
+                        up_ot = client.upload(assets["others_mask"])
+                        up_bg = client.upload(assets["bg_mask"])
+                        multi_kwargs = {
+                            "silent_audio_name": up_sil["name"],
+                            "speaker_mask_name": up_sp["name"],
+                            "others_mask_name": up_ot["name"],
+                            "bg_mask_name": up_bg["name"],
+                        }
+                        det = assets["detection"]
+                        log(
+                            f"shot{index:02d}: 检测到多人同框 ({det['person_count']}人, 说话人: {sp_name or '主说话人'})，"
+                            f"自动启用 InfiniteTalk-Multi 空间掩码隔离非说话人口型"
+                        )
+                    else:
+                        log(
+                            f"shot{index:02d}: 检测到多人同框，但远端缺少 {graphs.INFINITETALK_MODELS['talk_multi']}，"
+                            f"降级使用 InfiniteTalk-Single（建议在算力模型包启用 infinitetalk）"
+                        )
+
     graph, _ = graphs.infinitetalk_lips_graph(
         cfg, up_gen["name"], up_aud["name"],
         int(shot.get("seed", 1000 + index)),
-        f"filmkit/{cfg['title']}_shot{index:02d}_lips", cfg["fps"])
-    log(f"shot{index:02d}: 口型中(InfiniteTalk V2V, 对白驱动嘴型, 保留运镜)…")
+        f"filmkit/{cfg['title']}_shot{index:02d}_lips", cfg["fps"],
+        **multi_kwargs,
+    )
+    mode_tag = "InfiniteTalk-Multi 多人隔离" if multi_kwargs else "InfiniteTalk-Single"
+    log(f"shot{index:02d}: 口型中({mode_tag} V2V, 对白驱动嘴型, 保留运镜)…")
     raw = dest.with_name(dest.name + ".raw.mp4")
     run_graph(client, graph, raw, cfg.get("timeout_lips", 3600), f"shot{index:02d} 口型",
               ffmpeg=ffmpeg)
