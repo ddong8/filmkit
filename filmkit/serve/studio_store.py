@@ -158,6 +158,7 @@ class StudioStore:
     def _migrate(self):
         """对历史库做安全增量迁移，避免旧数据丢失。"""
         migrations = [
+            ("projects", "preset", "TEXT NOT NULL DEFAULT 'suspense_anime'"),
             ("characters", "rate", "TEXT NOT NULL DEFAULT '+0%'"),
             ("characters", "pitch", "TEXT NOT NULL DEFAULT '+0Hz'"),
             ("characters", "voice_ref_path", "TEXT NOT NULL DEFAULT ''"),
@@ -172,6 +173,10 @@ class StudioStore:
             ("shots", "acting", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "voice_space", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "overlay_text", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "shot_scale", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "camera_angle", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "lip_sync", "INTEGER NOT NULL DEFAULT 0"),
+            ("shots", "link_prev", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for table, col, spec in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -235,7 +240,7 @@ class StudioStore:
             return dict(row) if row else None
 
     def create_project(self, name: str, slug: str = "", style: str = "", aspect: str = "vertical",
-                       default_engine: str = "external") -> dict[str, Any]:
+                       default_engine: str = "external", preset: str = "suspense_anime") -> dict[str, Any]:
         now = time.time()
         pid = uuid.uuid4().hex[:10]
         base_slug = make_slug(slug or name, "proj")
@@ -246,15 +251,15 @@ class StudioStore:
                 suffix += 1
                 final_slug = f"{base_slug}_{suffix}"
             self._conn.execute(
-                "INSERT INTO projects(id,name,slug,style,aspect,default_engine,bgm_path,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (pid, name.strip(), final_slug, style.strip(), aspect, default_engine, "", now, now),
+                "INSERT INTO projects(id,name,slug,style,aspect,default_engine,bgm_path,preset,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (pid, name.strip(), final_slug, style.strip(), aspect, default_engine, "", (preset or "suspense_anime").strip(), now, now),
             )
             self._conn.commit()
         return self.get_project(pid)
 
     def update_project(self, pid: str, **fields) -> dict[str, Any] | None:
-        allowed = {"name", "style", "aspect", "default_engine", "bgm_path"}
+        allowed = {"name", "style", "aspect", "default_engine", "bgm_path", "preset"}
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if not updates:
             return self.get_project(pid)
@@ -399,6 +404,8 @@ class StudioStore:
         d = dict(row)
         d["cast"] = json.loads(d.pop("cast_json", "[]") or "[]")
         d["candidates"] = json.loads(d.pop("candidates_json", "[]") or "[]")
+        d["lip_sync"] = bool(d.get("lip_sync", 0))
+        d["link_prev"] = bool(d.get("link_prev", 0))
         active = next((c for c in d["candidates"] if c["id"] == d["active_candidate_id"]), None)
         if active is None and d["candidates"]:
             active = d["candidates"][-1]
@@ -425,8 +432,9 @@ class StudioStore:
                 sid = uuid.uuid4().hex[:10]
                 self._conn.execute(
                     "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
-                    "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,"
+                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         sid, episode_id, idx,
                         s.get("shot_type", "image"),
@@ -436,7 +444,18 @@ class StudioStore:
                         s.get("dialogue") or "",
                         s.get("subtitle") or "",
                         s.get("prompt") or "",
-                        "", "[]", "", now,
+                        "", "[]", "",
+                        s.get("transition") or "",
+                        s.get("sfx") or "",
+                        s.get("fx") or "",
+                        s.get("acting") or "",
+                        s.get("voice_space") or "",
+                        s.get("overlay_text") or "",
+                        s.get("shot_scale") or "",
+                        s.get("camera_angle") or "",
+                        1 if s.get("lip_sync") else 0,
+                        1 if s.get("link_prev") else 0,
+                        now,
                     ),
                 )
             self._conn.commit()
@@ -473,10 +492,14 @@ class StudioStore:
         updates: dict[str, Any] = {}
         for k in ("shot_type", "duration", "motion", "transition", "sfx", "fx",
                   "acting", "voice_space", "overlay_text",
+                  "shot_scale", "camera_angle",
                   "dialogue", "subtitle", "prompt",
                   "active_candidate_id", "tts_preview_path", "sort_order"):
             if k in fields and fields[k] is not None:
                 updates[k] = fields[k]
+        for bk in ("lip_sync", "link_prev"):
+            if bk in fields and fields[bk] is not None:
+                updates[bk] = 1 if fields[bk] else 0
         if "cast" in fields and fields["cast"] is not None:
             updates["cast_json"] = json.dumps(fields["cast"], ensure_ascii=False)
         if not updates:
@@ -666,6 +689,14 @@ class StudioStore:
                 item["voice_space"] = s["voice_space"]
             if s.get("overlay_text"):
                 item["overlay_text"] = s["overlay_text"]
+            if s.get("shot_scale"):
+                item["shot_scale"] = s["shot_scale"]
+            if s.get("camera_angle"):
+                item["camera_angle"] = s["camera_angle"]
+            if s.get("lip_sync"):
+                item["lip_sync"] = True
+            if s.get("link_prev"):
+                item["link_prev"] = True
             if s.get("cast"):
                 item["cast"] = s["cast"]
             if s.get("dialogue"):

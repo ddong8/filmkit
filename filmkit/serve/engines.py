@@ -233,6 +233,56 @@ def _call_openai_compat_storyboard(prompt: str, settings: dict[str, Any]) -> tup
     return model, _extract_json_block(msg)
 
 
+PROJECT_PRESETS: dict[str, dict[str, str]] = {
+    "live_action_drama": {
+        "label": "真人写实短剧（35mm 电影级）",
+        "style": "cinematic live-action Chinese short drama, shot on 35mm anamorphic lens, natural human skin texture, realistic practical lighting, shallow depth of field, film color grading, photorealistic, 8k",
+        "subtitle_preset": "cinema_sub",
+    },
+    "urban_romance": {
+        "label": "都市情感爽剧（高端影视）",
+        "style": "high-budget modern Chinese urban television drama, realistic cinematography, soft key lighting, sleek metropolitan interiors, expressive human facial micro-expressions, shallow depth of field, photorealistic",
+        "subtitle_preset": "manga_gold",
+    },
+    "costume_drama": {
+        "label": "古装仙侠短剧（电影实拍感）",
+        "style": "cinematic Chinese historical costume wuxia drama, realistic silk hanfu embroidery, misty courtyard lighting, 35mm film grain, epic dramatic composition, photorealistic live-action",
+        "subtitle_preset": "manga_gold",
+    },
+    "suspense_anime": {
+        "label": "悬疑暗黑国漫（爆款漫剧）",
+        "style": "dark Chinese supernatural anime comic style, moody volumetric lighting, crisp ink linework, cinematic suspense framing, rich shadows, masterpiece",
+        "subtitle_preset": "manga_gold",
+    },
+}
+
+_SCALE_PROMPT_MAP = {
+    "wide": "wide establishing shot, full environment visible",
+    "medium": "medium waist-up shot, clear body language",
+    "closeup": "tight close-up portrait, expressive eyes and facial emotion",
+    "extreme_closeup": "extreme macro close-up detail shot, intense dramatic focus",
+    "ots": "over-the-shoulder shot-reverse-shot framing, cinematic dialogue angle",
+}
+
+_ANGLE_PROMPT_MAP = {
+    "eye_level": "eye-level camera angle",
+    "low_angle": "dramatic low-angle camera looking up",
+    "high_angle": "high-angle camera looking down",
+    "dutch": "tilted Dutch angle for psychological tension",
+}
+
+
+def compose_shot_prompt(style: str, prompt: str, shot_scale: str = "", camera_angle: str = "") -> str:
+    """把项目全局画风、景别、机位角度与单镜描述拼成高一致性影视级 Prompt。"""
+    parts = [
+        (style or "").strip(),
+        _SCALE_PROMPT_MAP.get((shot_scale or "").strip(), ""),
+        _ANGLE_PROMPT_MAP.get((camera_angle or "").strip(), ""),
+        (prompt or "").strip(),
+    ]
+    return ", ".join(p for p in parts if p)
+
+
 def run_ai_breakdown(
     story_text: str,
     num_shots: int,
@@ -240,10 +290,25 @@ def run_ai_breakdown(
     engine: str,
     aspect: str,
     settings: dict[str, Any],
+    preset: str = "",
 ) -> tuple[str, dict[str, Any]]:
-    """调用 Gemini 或 OpenAI 兼容网关（oneapi / Claude / DeepSeek / Qwen）把故事拆成结构化分镜 JSON。"""
+    """调用 Gemini 或 OpenAI 兼容网关（oneapi / Claude / DeepSeek / Qwen）把故事拆成结构化短剧/漫剧分镜 JSON。"""
     char_dict = {c["name"]: {"look": c.get("look", ""), "voice": c.get("voice", "")} for c in characters}
     prompt = gs._build_prompt(story_text, num_shots, char_dict, engine, aspect)
+    drama_addon = (
+        "\n\n[Short-Drama Multi-Camera Directing Rules]\n"
+        f"Project genre preset: {preset or 'live_action_drama'}.\n"
+        "For EVERY shot in the JSON `shots` array, ALSO include these directorial fields:\n"
+        "- `shot_scale`: one of `wide`, `medium`, `closeup`, `extreme_closeup`, `ots` (alternate wide establishing -> OTS shot/reverse-shot -> close-up reactions for real drama pacing)\n"
+        "- `camera_angle`: one of `eye_level`, `low_angle`, `high_angle`, `dutch`\n"
+        "- `lip_sync`: boolean (`true` when a character speaks on-camera in `closeup`/`medium`/`ots`, `false` for voiceover/establishing shots)\n"
+        "- `link_prev`: boolean (`true` when this shot continues directly in the exact same location & action from the previous shot)\n"
+        "- `acting`: concise English vocal acting direction for Gemini TTS (e.g. `in a trembling hushed voice`)\n"
+        "- `voice_space`: one of `indoor_room`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry`\n"
+        "- `transition`: one of `cut`, `flash`, `fade`\n"
+        "- `sfx`: optional sound cue (`page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
+    )
+    prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
         return _call_openai_compat_storyboard(prompt, settings)
     key = gs._api_key()
@@ -537,6 +602,65 @@ def animate_shot_i2v(
     if engine == "openai_compat":
         return _animate_via_openai_compat(image_path, prompt, aspect, duration, settings, out_path)
     return _animate_via_comfy_h3(image_path, prompt, aspect, duration, settings, out_path)
+
+
+def lipsync_shot_video(
+    media_path: Path,
+    audio_path: Path,
+    aspect: str,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    is_image: bool = False,
+    seed: int = 1001,
+) -> tuple[Path, str]:
+    """单镜音画对口型 (InfiniteTalk V2V): 支持对动态视频或静帧特写驱动精准嘴型，保留原运镜与人脸一致性。"""
+    from filmkit import video as vid
+    from filmkit.comfy import ComfyClient
+    from filmkit.pipeline.lips import lips_shot
+
+    if not media_path.is_file():
+        raise RuntimeError("该分镜缺少画面素材，请先生成画面再执行对口型")
+    if not audio_path.is_file():
+        raise RuntimeError("该分镜缺少对白音频，请先填写台词")
+
+    host = (settings.get("comfy_host") or "").strip()
+    if not host:
+        raise RuntimeError("单镜对口型 (InfiniteTalk V2V) 需要 GPU 算力，请先点击顶部「按需启动 GPU」")
+    probe = probe_comfyui(host)
+    if not probe.get("ok"):
+        raise RuntimeError(f"GPU 算力节点未就绪 ({host})，请先点击顶部「按需启动 GPU」后再执行对口型")
+
+    ffmpeg = vid.find_ffmpeg(None)
+    ffprobe = vid.find_ffprobe(ffmpeg)
+    audio_dur = max(2.0, vid.probe_duration(audio_path, ffmpeg, ffprobe))
+    dims = {"vertical": (576, 1024), "square": (768, 768), "landscape": (1024, 576)}.get(aspect, (576, 1024))
+
+    gen_video = media_path
+    tmp_clip: Path | None = None
+    if is_image:
+        tmp_clip = out_path.with_suffix(".base_clip.mp4")
+        vid.image_to_clip(
+            ffmpeg, media_path, tmp_clip, dims[0], dims[1], 24, audio_dur + 0.3,
+            motion="zoom_in_handheld", crf=16, preset="fast",
+        )
+        gen_video = tmp_clip
+
+    try:
+        client = ComfyClient(host)
+        cfg = {
+            "title": out_path.stem,
+            "fps": 24,
+            "width": dims[0],
+            "height": dims[1],
+            "timeout_lips": 1800,
+        }
+        lips_shot(client, cfg, {"seed": seed}, 1, gen_video, audio_path, out_path, ffmpeg, ffprobe)
+    finally:
+        if tmp_clip and tmp_clip.is_file():
+            tmp_clip.unlink(missing_ok=True)
+
+    return out_path, "comfy_infinitetalk:v2v"
 
 
 def probe_comfyui(host: str) -> dict[str, Any]:

@@ -21,6 +21,7 @@ class ProjectCreateReq(BaseModel):
     style: str = ""
     aspect: str = "vertical"
     default_engine: str = "external"
+    preset: str = "suspense_anime"
 
 
 class ProjectPatchReq(BaseModel):
@@ -29,6 +30,7 @@ class ProjectPatchReq(BaseModel):
     aspect: str | None = None
     default_engine: str | None = None
     bgm_path: str | None = None
+    preset: str | None = None
 
 
 class CharacterCreateReq(BaseModel):
@@ -99,10 +101,25 @@ class ShotPatchReq(BaseModel):
     acting: str | None = None
     voice_space: str | None = None
     overlay_text: str | None = None
+    shot_scale: str | None = None
+    camera_angle: str | None = None
+    lip_sync: bool | None = None
+    link_prev: bool | None = None
     cast: list[str] | None = None
     dialogue: str | None = None
     subtitle: str | None = None
     prompt: str | None = None
+
+
+class BatchGenerateReq(BaseModel):
+    force: bool = False
+    max_workers: int = 3
+
+
+class BatchAnimateReq(BaseModel):
+    force: bool = False
+    chain_frames: bool = True
+    max_workers: int = 3
 
 
 class BgmGenerateReq(BaseModel):
@@ -402,6 +419,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=400, detail=str(e))
 
     # ---------- Projects ----------
+    @router.get("/presets")
+    def list_presets():
+        return {"presets": engines.PROJECT_PRESETS}
+
     @router.get("/projects")
     def list_projects():
         projects = studio.list_projects()
@@ -414,8 +435,20 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     def create_project(body: ProjectCreateReq):
         if not body.name.strip():
             raise HTTPException(status_code=400, detail="项目名称不能为空")
-        proj = studio.create_project(body.name, body.slug, body.style, body.aspect, body.default_engine)
-        ep = studio.create_episode(proj["id"], title="第1集", slug="ep01", aspect=body.aspect, engine=body.default_engine)
+        preset_key = (body.preset or "suspense_anime").strip()
+        preset_meta = engines.PROJECT_PRESETS.get(preset_key) or {}
+        resolved_style = body.style.strip() or preset_meta.get("style", "")
+        proj = studio.create_project(
+            body.name, body.slug, resolved_style, body.aspect, body.default_engine, preset=preset_key
+        )
+        ep = studio.create_episode(
+            proj["id"],
+            title="第1集",
+            slug="ep01",
+            aspect=body.aspect,
+            engine=body.default_engine,
+            subtitle_preset=preset_meta.get("subtitle_preset", ""),
+        )
         return {"project": proj, "default_episode": ep}
 
     @router.patch("/projects/{pid}")
@@ -588,7 +621,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         t0 = time.time()
         try:
             used_model, spec = engines.run_ai_breakdown(
-                body.story_text, num_shots, chars, ep["engine"], ep["aspect"], st
+                body.story_text, num_shots, chars, ep["engine"], ep["aspect"], st,
+                preset=proj.get("preset", ""),
             )
         except Exception as e:
             studio.record_usage(
@@ -602,9 +636,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             detail=f"{len(spec.get('shots') or [])} shots",
         )
 
-        if spec.get("style") and not proj.get("style"):
-            studio.update_project(proj["id"], style=str(spec["style"]).strip())
-        elif spec.get("style"):
+        # 仅在项目未设定自定义画风时回填模型生成的画风，防止真人写实短剧被覆盖成漫画风
+        if spec.get("style") and not (proj.get("style") or "").strip():
             studio.update_project(proj["id"], style=str(spec["style"]).strip())
 
         voices_spec = spec.get("voices") or {}
@@ -612,18 +645,33 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             studio.upsert_character_by_name(proj["id"], cname, voice=str(voice or ""))
 
         shots_payload = []
-        motions = ("zoom_in", "zoom_out", "pan_left", "pan_right")
+        motions = ("zoom_in", "zoom_in_handheld", "shock_zoom", "zoom_out", "pan_left", "pan_right", "static")
+        scales = ("wide", "medium", "closeup", "extreme_closeup", "ots")
+        angles = ("eye_level", "low_angle", "high_angle", "dutch")
+        default_scales = ("wide", "medium", "ots", "closeup", "ots", "closeup", "medium", "extreme_closeup")
         for idx, raw in enumerate(spec.get("shots") or [], 1):
             hero = bool(raw.get("hero"))
             cast = list(raw.get("cast") or [])
             for cname in cast:
                 studio.upsert_character_by_name(proj["id"], cname, voice=str(voices_spec.get(cname, "")))
+            scale = raw.get("shot_scale") if raw.get("shot_scale") in scales else default_scales[(idx - 1) % len(default_scales)]
+            angle = raw.get("camera_angle") if raw.get("camera_angle") in angles else "eye_level"
+            dial = str(raw.get("dialogue") or "").strip()
+            lip_sync = bool(raw.get("lip_sync")) if "lip_sync" in raw else bool(dial and scale in ("closeup", "medium", "ots"))
             shots_payload.append({
                 "shot_type": "clip" if hero else "image",
-                "duration": round(float(raw.get("duration") or 3.5), 2),
+                "duration": round(float(raw.get("duration") or 3.8), 2),
                 "motion": raw.get("motion") if raw.get("motion") in motions else motions[(idx - 1) % 4],
+                "shot_scale": scale,
+                "camera_angle": angle,
+                "lip_sync": lip_sync,
+                "link_prev": bool(raw.get("link_prev", False)),
+                "acting": str(raw.get("acting") or "").strip(),
+                "voice_space": str(raw.get("voice_space") or "indoor_room").strip(),
+                "transition": str(raw.get("transition") or ("cut" if idx > 1 else "")).strip(),
+                "sfx": str(raw.get("sfx") or "").strip(),
                 "cast": cast,
-                "dialogue": str(raw.get("dialogue") or "").strip(),
+                "dialogue": dial,
                 "subtitle": str(raw.get("subtitle") or "").strip(),
                 "prompt": str(raw.get("prompt") or "").strip(),
             })
@@ -693,7 +741,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             for name in (shot.get("cast") or [])
             if name in chars and chars[name].get("reference_path")
         ]
-        full_prompt = ", ".join(x for x in (proj.get("style"), shot.get("prompt")) if x)
+        full_prompt = engines.compose_shot_prompt(
+            proj.get("style", ""), shot.get("prompt", ""),
+            shot.get("shot_scale", ""), shot.get("camera_angle", ""),
+        )
         if not full_prompt.strip():
             raise HTTPException(status_code=400, detail="请先填写分镜英文提示词 Prompt")
 
@@ -796,7 +847,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not img_cand or not img_cand.get("path"):
             raise HTTPException(status_code=400, detail="请先为该分镜生成或上传一张静态首帧图，再执行图转动态视频")
         src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
-        full_prompt = ", ".join(x for x in (proj.get("style"), shot.get("prompt")) if x)
+        full_prompt = engines.compose_shot_prompt(
+            proj.get("style", ""), shot.get("prompt", ""),
+            shot.get("shot_scale", ""), shot.get("camera_angle", ""),
+        )
         st = studio.get_settings()
         rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_i2v_{uuid.uuid4().hex[:6]}.mp4"
         target = (srv.root / rel).resolve()
@@ -942,5 +996,316 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not cand.is_file():
             raise HTTPException(status_code=404, detail="该剧集尚未渲染出成片")
         return FileResponse(path=str(cand), media_type="video/mp4", filename=cand.name)
+
+    # ---------- Short-Drama Production Tools (首尾帧串联 / 单镜对口型 / 并发批量生图与批量 I2V) ----------
+    batch_jobs: dict[str, dict[str, Any]] = {}
+    import threading
+    batch_lock = threading.Lock()
+
+    def _extract_prev_frame_for_shot(shot: dict[str, Any], ep: dict[str, Any], proj: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        import shutil
+        from filmkit import video as vid
+
+        all_shots = studio.list_shots(ep["id"])
+        idx = next((i for i, s in enumerate(all_shots) if s["id"] == shot["id"]), -1)
+        if idx <= 0:
+            raise HTTPException(status_code=400, detail="第 1 镜没有上一镜，无法提取上一镜尾帧")
+        prev_shot = all_shots[idx - 1]
+        prev_cand = prev_shot.get("active_candidate")
+        if not prev_cand or not prev_cand.get("path"):
+            raise HTTPException(status_code=400, detail=f"第 {prev_shot['sort_order']} 镜尚无素材，请先生成上一镜")
+        src = (srv.root / prev_cand["path"].lstrip("/")).resolve()
+        if not src.is_file():
+            raise HTTPException(status_code=404, detail="上一镜素材文件不存在")
+
+        rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_linkprev_{uuid.uuid4().hex[:6]}.jpg"
+        dst = (srv.root / rel).resolve()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if prev_cand.get("kind") == "clip":
+            ffmpeg = vid.find_ffmpeg(None)
+            vid.extract_last_frame(ffmpeg, src, dst)
+        else:
+            shutil.copyfile(src, dst)
+        updated = studio.add_shot_candidate(shot["id"], path=rel, kind="image", source="prev_last_frame")
+        return updated, rel
+
+    @router.post("/shots/{sid}/use-prev-last-frame")
+    def use_prev_last_frame(sid: str):
+        """提取上一镜（视频尾帧或静帧）作为本镜首帧候选，确保相邻镜头人物站位、光影与服装连续。"""
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = studio.get_episode(shot["episode_id"])
+        proj = studio.get_project(ep["project_id"])
+        updated, rel = _extract_prev_frame_for_shot(shot, ep, proj)
+        return {"shot": updated, "url": f"/api/assets?path={rel}"}
+
+    @router.post("/shots/{sid}/lipsync")
+    async def lipsync_shot(sid: str):
+        """单镜音画对口型 (InfiniteTalk V2V): 自动合成该镜情感配音并驱动近景嘴型动作。"""
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        text = (shot.get("dialogue") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="该分镜没有台词，无法执行对口型")
+        active = shot.get("active_candidate")
+        if not active or not active.get("path"):
+            raise HTTPException(status_code=400, detail="该分镜尚未生成画面，请先生成画面再执行对口型")
+
+        ep = studio.get_episode(shot["episode_id"])
+        proj = studio.get_project(ep["project_id"])
+        st = studio.get_settings()
+        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        speaker = ""
+        for sep in ("：", ":"):
+            if sep in text:
+                speaker = text.split(sep, 1)[0].strip()
+                break
+        c_info = chars.get(speaker) or {}
+        voice = c_info.get("voice") or "zh-CN-YunxiNeural"
+        rate = c_info.get("rate") or "+0%"
+        pitch = c_info.get("pitch") or "+0Hz"
+        voice_ref_abs = (
+            (srv.root / c_info["voice_ref_path"].lstrip("/")).resolve()
+            if c_info.get("voice_ref_path") else None
+        )
+
+        # 复用已有试听音频或现合成一条配音
+        audio_rel = (shot.get("tts_preview_path") or "").strip()
+        audio_abs = (srv.root / audio_rel.lstrip("/")).resolve() if audio_rel else None
+        if not audio_abs or not audio_abs.is_file():
+            audio_rel = f"assets/{proj['slug']}_{ep['slug']}/tts_{sid}_{uuid.uuid4().hex[:6]}.mp3"
+            audio_abs = (srv.root / audio_rel).resolve()
+            await engines.synth_preview_tts(
+                text, voice, audio_abs, rate=rate, pitch=pitch, settings=st,
+                voice_ref_path=voice_ref_abs, emotion=shot.get("acting") or "",
+            )
+            studio.update_shot(sid, tts_preview_path=audio_rel)
+
+        src_media = (srv.root / active["path"].lstrip("/")).resolve()
+        out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_lipsync_{uuid.uuid4().hex[:6]}.mp4"
+        out_abs = (srv.root / out_rel).resolve()
+        t0 = time.time()
+        try:
+            _, source = await __import__("asyncio").to_thread(
+                engines.lipsync_shot_video,
+                src_media,
+                audio_abs,
+                ep["aspect"],
+                st,
+                out_abs,
+                is_image=(active.get("kind") != "clip"),
+                seed=1000 + int(shot.get("sort_order") or 1),
+            )
+        except Exception as e:
+            studio.record_usage(
+                action="shot_lipsync", engine="infinitetalk", target_id=sid,
+                duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e),
+            )
+            raise HTTPException(status_code=400, detail=str(e))
+
+        studio.record_usage(
+            action="shot_lipsync", engine="infinitetalk", model=source, target_id=sid,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.12,
+        )
+        updated = studio.add_shot_candidate(sid, path=out_rel, kind="clip", source=source)
+        return {"shot": updated, "source": source, "url": f"/api/assets?path={out_rel}"}
+
+    @router.get("/episodes/{eid}/batch-status")
+    def get_batch_status(eid: str):
+        with batch_lock:
+            st = dict(batch_jobs.get(eid) or {"running": False, "mode": "", "total": 0, "done": 0, "succeeded": 0, "failed": 0, "errors": []})
+        return {"batch": st}
+
+    @router.post("/episodes/{eid}/batch-generate")
+    def batch_generate_episode(eid: str, body: BatchGenerateReq):
+        """后台并发批量为全集缺失画面的分镜生成首帧剧照，不阻塞页面。"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        with batch_lock:
+            cur = batch_jobs.get(eid)
+            if cur and cur.get("running"):
+                raise HTTPException(status_code=409, detail="该剧集已有批量任务正在运行，请等待完成")
+            shots = studio.list_shots(eid)
+            targets = [s for s in shots if body.force or not s.get("active_candidate")]
+            state = {
+                "running": True,
+                "mode": "generate",
+                "total": len(targets),
+                "done": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "current_shot": 0,
+                "errors": [],
+                "updated_at": time.time(),
+            }
+            batch_jobs[eid] = state
+
+        if not targets:
+            with batch_lock:
+                batch_jobs[eid]["running"] = False
+            return {"batch": batch_jobs[eid]}
+
+        proj = studio.get_project(ep["project_id"])
+        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        st_cfg = studio.get_settings()
+        workers = max(1, min(4, int(body.max_workers or 3)))
+
+        def _gen_one(s: dict[str, Any]):
+            ref_paths = [
+                (srv.root / chars[name]["reference_path"]).resolve()
+                for name in (s.get("cast") or [])
+                if name in chars and chars[name].get("reference_path")
+            ]
+            full_prompt = engines.compose_shot_prompt(
+                proj.get("style", ""), s.get("prompt", ""),
+                s.get("shot_scale", ""), s.get("camera_angle", ""),
+            )
+            if not full_prompt:
+                raise RuntimeError(f"第 {s['sort_order']} 镜缺少提示词 Prompt")
+            rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_batch_{uuid.uuid4().hex[:6]}.png"
+            target = (srv.root / rel).resolve()
+            _, source = engines.generate_image_asset(full_prompt, ep["aspect"], ref_paths, st_cfg, target)
+            studio.add_shot_candidate(s["id"], path=rel, kind="image", source=source)
+
+        def _runner():
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = {pool.submit(_gen_one, s): s for s in targets}
+                    for fut in as_completed(futs):
+                        s = futs[fut]
+                        with batch_lock:
+                            state["done"] += 1
+                            state["current_shot"] = s["sort_order"]
+                            state["updated_at"] = time.time()
+                        try:
+                            fut.result()
+                            with batch_lock:
+                                state["succeeded"] += 1
+                        except Exception as e:
+                            with batch_lock:
+                                state["failed"] += 1
+                                state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+            finally:
+                with batch_lock:
+                    state["running"] = False
+                    state["updated_at"] = time.time()
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return {"batch": dict(state)}
+
+    @router.post("/episodes/{eid}/batch-animate")
+    def batch_animate_episode(eid: str, body: BatchAnimateReq):
+        """后台批量将全集分镜转为动态视频 (I2V)：商业网关支持并发加速；开启首尾帧衔接或单卡 ComfyUI 时自动顺序抽尾帧串联。"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        with batch_lock:
+            cur = batch_jobs.get(eid)
+            if cur and cur.get("running"):
+                raise HTTPException(status_code=409, detail="该剧集已有批量任务正在运行，请等待完成")
+            shots = studio.list_shots(eid)
+            targets = [
+                s for s in shots
+                if body.force or not (s.get("active_candidate") and s["active_candidate"].get("kind") == "clip")
+            ]
+            state = {
+                "running": True,
+                "mode": "animate",
+                "total": len(targets),
+                "done": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "current_shot": 0,
+                "errors": [],
+                "updated_at": time.time(),
+            }
+            batch_jobs[eid] = state
+
+        if not targets:
+            with batch_lock:
+                batch_jobs[eid]["running"] = False
+            return {"batch": batch_jobs[eid]}
+
+        proj = studio.get_project(ep["project_id"])
+        st_cfg = studio.get_settings()
+        use_chain = bool(body.chain_frames) or any(bool(s.get("link_prev")) for s in targets)
+        is_cloud_api = (st_cfg.get("video_i2v_engine") or "comfy_h3") == "openai_compat"
+        workers = 1 if (use_chain or not is_cloud_api) else max(1, min(3, int(body.max_workers or 3)))
+
+        def _anim_one(s: dict[str, Any]):
+            fresh = studio.get_shot(s["id"]) or s
+            if (body.chain_frames and fresh.get("link_prev")) and fresh["sort_order"] > 1:
+                try:
+                    fresh, _ = _extract_prev_frame_for_shot(fresh, ep, proj)
+                except Exception:
+                    pass
+            active = fresh.get("active_candidate")
+            img_cand = active if (active and active.get("kind") == "image") else next(
+                (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
+            )
+            if not img_cand or not img_cand.get("path"):
+                raise RuntimeError(f"第 {fresh['sort_order']} 镜缺少静态首帧图，请先批量生图")
+            src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
+            full_prompt = engines.compose_shot_prompt(
+                proj.get("style", ""), fresh.get("prompt", ""),
+                fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
+            )
+            out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
+            out_abs = (srv.root / out_rel).resolve()
+            _, source = engines.animate_shot_i2v(
+                src_img, full_prompt, ep["aspect"], float(fresh.get("duration") or 4.0), st_cfg, out_abs
+            )
+            studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
+
+        def _runner():
+            try:
+                if workers == 1:
+                    for s in targets:
+                        with batch_lock:
+                            state["current_shot"] = s["sort_order"]
+                            state["updated_at"] = time.time()
+                        try:
+                            _anim_one(s)
+                            with batch_lock:
+                                state["succeeded"] += 1
+                        except Exception as e:
+                            with batch_lock:
+                                state["failed"] += 1
+                                state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+                        finally:
+                            with batch_lock:
+                                state["done"] += 1
+                                state["updated_at"] = time.time()
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futs = {pool.submit(_anim_one, s): s for s in targets}
+                        for fut in as_completed(futs):
+                            s = futs[fut]
+                            with batch_lock:
+                                state["done"] += 1
+                                state["current_shot"] = s["sort_order"]
+                                state["updated_at"] = time.time()
+                            try:
+                                fut.result()
+                                with batch_lock:
+                                    state["succeeded"] += 1
+                            except Exception as e:
+                                with batch_lock:
+                                    state["failed"] += 1
+                                    state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+            finally:
+                with batch_lock:
+                    state["running"] = False
+                    state["updated_at"] = time.time()
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return {"batch": dict(state)}
 
     return router
