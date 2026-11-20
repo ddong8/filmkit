@@ -9,6 +9,7 @@ import asyncio
 import base64
 import json
 import mimetypes
+import os
 import re
 import time
 import urllib.error
@@ -121,7 +122,7 @@ async def synth_preview_tts(
                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": g_voice}}},
             },
         }
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "User-Agent": "filmkit/1.0"}
         proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
         if proxy_secret:
             headers["X-Proxy-Secret"] = proxy_secret

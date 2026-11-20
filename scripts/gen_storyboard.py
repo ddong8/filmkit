@@ -40,7 +40,7 @@ def _api_key(explicit=None):
 
 def _request_json(url, key, payload=None, timeout=120):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"x-goog-api-key": key}
+    headers = {"x-goog-api-key": key, "User-Agent": "filmkit/1.0"}
     proxy_secret = (os.getenv("GEMINI_PROXY_SECRET") or "").strip()
     if proxy_secret:
         headers["X-Proxy-Secret"] = proxy_secret

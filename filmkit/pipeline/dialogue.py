@@ -266,7 +266,7 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
         model = "gemini-3.1-flash-tts-preview"
     api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
     proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
-    req_headers = {"Content-Type": "application/json"}
+    req_headers = {"Content-Type": "application/json", "User-Agent": "filmkit/1.0"}
     if proxy_secret:
         req_headers["X-Proxy-Secret"] = proxy_secret
     url = f"{api_base}/v1beta/models/{model}:generateContent?key={api_key}"

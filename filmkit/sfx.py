@@ -202,7 +202,7 @@ def generate_lyria_bgm(prompt: str, out_path: Path, *, api_key: str = "",
         "contents": [{"parts": [{"text": clean_prompt}]}],
         "generationConfig": {"responseModalities": ["AUDIO", "TEXT"]},
     }
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "User-Agent": "filmkit/1.0"}
     proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
     if proxy_secret:
         headers["X-Proxy-Secret"] = proxy_secret
