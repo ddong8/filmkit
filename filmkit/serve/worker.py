@@ -95,7 +95,10 @@ class Worker:
         task = self.task
         config_path = self.log_path.parent / f"{task['id']}.config.yaml"
         config_path.write_text(task["config_text"], encoding="utf-8")
-        cmd = [self.python, str(self.root / "make_film.py"),
+        script_path = self.root / "make_film.py"
+        if not script_path.is_file():
+            script_path = Path(__file__).resolve().parents[2] / "make_film.py"
+        cmd = [self.python, str(script_path),
                str(config_path), "--host", task["host"], "--workdir", task["workdir"]]
         self._emit("$ " + " ".join(cmd))
         self._proc = subprocess.Popen(
