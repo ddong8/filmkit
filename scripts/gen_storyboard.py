@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
+API_ROOT = (os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/") + "/v1beta"
 MOTIONS = ("zoom_in", "zoom_out", "pan_left", "pan_right")
 SECRET_FILE = Path.home() / ".secrets" / "gemini_api_key"
 EXCLUDED_MODEL_TOKENS = (
@@ -41,6 +41,9 @@ def _api_key(explicit=None):
 def _request_json(url, key, payload=None, timeout=120):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"x-goog-api-key": key}
+    proxy_secret = (os.getenv("GEMINI_PROXY_SECRET") or "").strip()
+    if proxy_secret:
+        headers["X-Proxy-Secret"] = proxy_secret
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")

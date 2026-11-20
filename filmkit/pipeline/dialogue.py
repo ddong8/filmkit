@@ -264,7 +264,12 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
     model = (cfg.get("tts_model") or "gemini-3.1-flash-tts-preview").strip()
     if "tts" not in model.lower():
         model = "gemini-3.1-flash-tts-preview"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+    proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+    req_headers = {"Content-Type": "application/json"}
+    if proxy_secret:
+        req_headers["X-Proxy-Secret"] = proxy_secret
+    url = f"{api_base}/v1beta/models/{model}:generateContent?key={api_key}"
     voices = cfg.get("voices") or {}
     cache_file = ddir / ".gemini_tts_cache.json"
     cache = {}
@@ -307,7 +312,7 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
             (fallback_models[-1], f"Speak in an expressive Mandarin drama voice: {line}"),
         ]
         for att_i, (try_model, try_prompt) in enumerate(attempts):
-            try_url = f"https://generativelanguage.googleapis.com/v1beta/models/{try_model}:generateContent?key={api_key}"
+            try_url = f"{api_base}/v1beta/models/{try_model}:generateContent?key={api_key}"
             body = {
                 "contents": [{"parts": [{"text": try_prompt}]}],
                 "generationConfig": {
@@ -318,7 +323,7 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
             try:
                 req = urllib.request.Request(
                     try_url, data=json.dumps(body).encode("utf-8"),
-                    headers={"Content-Type": "application/json"}, method="POST",
+                    headers=req_headers, method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=75) as resp:
                     data = json.loads(resp.read().decode("utf-8"))

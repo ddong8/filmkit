@@ -196,14 +196,19 @@ def generate_lyria_bgm(prompt: str, out_path: Path, *, api_key: str = "",
     if "instrumental" not in clean_prompt.lower() and "纯音乐" not in clean_prompt:
         clean_prompt += ", purely instrumental film score, no vocals, no singing"
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+    url = f"{api_base}/v1beta/models/{model}:generateContent?key={key}"
     body = {
         "contents": [{"parts": [{"text": clean_prompt}]}],
         "generationConfig": {"responseModalities": ["AUDIO", "TEXT"]},
     }
+    headers = {"Content-Type": "application/json"}
+    proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+    if proxy_secret:
+        headers["X-Proxy-Secret"] = proxy_secret
     req = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST",
+        headers=headers, method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))

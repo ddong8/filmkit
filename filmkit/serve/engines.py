@@ -112,7 +112,8 @@ async def synth_preview_tts(
             model = "gemini-3.1-flash-tts-preview"
         g_voice = _resolve_gemini_voice(voice, "")
         prompt = f"Speak {emotion.strip()}: {clean}" if (emotion or "").strip() else f"Speak in an expressive cinematic Mandarin drama voice: {clean}"
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+        url = f"{api_base}/v1beta/models/{model}:generateContent?key={api_key}"
         body = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -120,7 +121,11 @@ async def synth_preview_tts(
                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": g_voice}}},
             },
         }
-        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+        headers = {"Content-Type": "application/json"}
+        proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+        if proxy_secret:
+            headers["X-Proxy-Secret"] = proxy_secret
+        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         pcm = b""
