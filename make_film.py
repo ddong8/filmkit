@@ -185,7 +185,7 @@ def main():
     # serve:起出片队列 + Web 面板(多任务 / 多实例并发 / 实时日志),阻塞运行
     if args.config == "serve":
         from filmkit.serve.server import serve
-        root = str(Path(__file__).resolve().parent)
+        root = (os.environ.get("FILMKIT_ROOT") or "").strip() or str(Path(__file__).resolve().parent)
         serve(root, port=args.port, workers=args.workers, max_attempts=args.max_attempts,
               vram_check=not args.no_vram_check, vram_margin_gb=args.vram_margin)
         return
