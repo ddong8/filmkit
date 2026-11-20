@@ -1,0 +1,213 @@
+title: night_gravekeeper_ep01
+engine: external
+width: 1080
+height: 1920
+fps: 24
+upscale: false
+transition: cut
+transition_duration: 0.35
+subtitle_preset: manga_gold
+subtitle_split: true
+loudnorm: true
+target_lufs: -15.0
+film_finish: true
+duck_bgm: true
+bgm_volume: 0.4
+audio_mode: mix
+style: Chinese dark folk-horror anime cel-shaded cinematic illustration, eerie misty
+  ancient hillside cemetery at midnight, cold moonlight indigo and dim crimson lantern
+  glow, rich ink linework, heavy atmospheric fog, dramatic chiaroscuro lighting, 35mm
+  film grain, ultra detailed, vertical 9:16 composition
+voices:
+  陈砚: Orus
+  老周: Algenib
+  红伞女人: Achernar
+shots:
+- image: ../assets/night_gravekeeper_ep01/shot_01_panel.jpg
+  motion: zoom_in_handheld
+  duration: 7.7
+  transition: cut
+  sfx: page_turn
+  fx: rain_mist
+  acting: in a crisp, low, magnetic young Mandarin narrator voice, calm yet ominous,
+    dropping coldly on the last six words
+  voice_space: cemetery_outdoor
+  cast:
+  - 陈砚
+  dialogue: '陈砚: 日薪三千的夜班守墓人，只要守住这七条铁律，破一条，就留下来陪葬。'
+  subtitle: '日薪三千夜班守墓
+
+    破一条铁律，留下来陪葬'
+  prompt: Extreme close-up of a weathered yellow-paged rulebook held by a young man's
+    hand, seven blood-red Chinese rules faintly visible on the page, cold moonlight
+    and flickering crimson lantern reflections, tense horror atmosphere
+- image: ../assets/night_gravekeeper_ep01/shot_02_panel.jpg
+  motion: pan_right
+  duration: 7.9
+  transition: fade
+  fx: rain_mist
+  acting: in a hushed, eerie, atmospheric young Mandarin voice, slow brooding suspense
+    in a foggy midnight cemetery
+  voice_space: cemetery_outdoor
+  dialogue: '陈砚: 荒山陵园午夜起雾，整座山头，只剩值班室门口那盏暗红灯笼还亮着。'
+  subtitle: '荒山陵园午夜起雾
+
+    只剩一盏暗红灯笼'
+  prompt: Wide cinematic shot of an ancient Chinese hillside cemetery shrouded in
+    thick midnight fog, rows of mossy stone tombstones disappearing into mist, a lone
+    concrete guardhouse with a dim glowing red paper lantern above the rusted iron
+    door
+- image: ../assets/night_gravekeeper_ep01/shot_03_panel.jpg
+  motion: zoom_in_handheld
+  duration: 5.1
+  transition: fade
+  sfx: flashlight_click
+  acting: in a gravelly, hoarse 60-year-old Chinese man voice, urgent hushed warning
+    in the dark, dropping to a tense whisper on the final four words
+  voice_space: cemetery_outdoor
+  cast:
+  - 老周
+  - 陈砚
+  dialogue: '老周: 小伙子，记住第一条：午夜十二点一过，这扇门外，绝对没有活人。'
+  subtitle: '老周：午夜十二点一过
+
+    这扇门外，绝对没有活人'
+  prompt: Medium two-shot inside a cramped dim security booth, 60-year-old weathered
+    old man Lao Zhou handing an old brass flashlight and yellow notebook to young
+    man Chen Yan, eerie red lantern light casting harsh shadows across Lao Zhou's
+    cloudy unsettling eyes
+- image: ../assets/night_gravekeeper_ep01/shot_04_panel.jpg
+  motion: shock_zoom
+  duration: 5.7
+  transition: cut
+  sfx: page_turn
+  acting: in a taut, serious, resolute young Mandarin voice, emphasizing chilling
+    dread on the final three words
+  voice_space: indoor_room
+  overlay_text: 【铁律第一条】午夜十二点后，绝不开门
+  cast:
+  - 陈砚
+  dialogue: '陈砚: 无论谁敲门，不管声音多像你认识的人，绝不开门。'
+  subtitle: '第一条铁律：
+
+    无论谁敲门，绝不开门！'
+  prompt: Overhead close-up of an old flashlight beam illuminating the first blood-red
+    line on weathered paper on a wooden desk, dusty thermos cup and rusted keys beside
+    it, stark high-contrast chiaroscuro lighting
+- image: ../assets/night_gravekeeper_ep01/shot_05_panel.jpg
+  motion: zoom_in_handheld
+  duration: 6.1
+  transition: fade
+  sfx: midnight_bell
+  fx: flicker
+  acting: in a tense, hushed young Mandarin voice, startled catch of breath as the
+    room light suddenly flickers
+  voice_space: indoor_room
+  cast:
+  - 陈砚
+  dialogue: '陈砚: 十二点整，老周刚下山没五分钟，屋里的灯突然闪了一下。'
+  subtitle: '00:00 整
+
+    屋里的灯突然闪了一下'
+  prompt: Close-up of an antique wall clock striking exactly 00:00 midnight in the
+    dark guardhouse, flickering overhead fluorescent bulb casting cold greenish-blue
+    flashes, Chen Yan's silhouette tensing in the foreground
+- clip: ../assets/night_gravekeeper_ep01/shot_06_i2v_fp16_1080p.mp4
+  transition: cut
+  sfx: bulb_buzz
+  acting: in a tight, anxious, hushed young Mandarin voice at a crisp pace, dread
+    rapidly building
+  voice_space: indoor_room
+  dialogue: '陈砚: 紧接着，厚重的铁门外，响起了三声极慢的敲门声。'
+  subtitle: '咚……咚……咚……
+
+    门外响起三声极慢的敲门声'
+  prompt: Atmospheric medium shot of a heavy rusted green iron door at night, eerie
+    white fog seeping slowly through the bottom crack of the door along with dark
+    crimson damp stains, subtle vibration on the metal surface as something knocks
+    slowly from outside
+- image: ../assets/night_gravekeeper_ep01/shot_07_v2_pro.png
+  motion: zoom_in_handheld
+  duration: 8.0
+  transition: cut
+  sfx: knock_3
+  fx: rain_mist
+  acting: in an eerie, fragile, shivering young Chinese woman voice pleading pitifully
+    from outside a door in freezing midnight rain, subtly hollow and unsettling
+  voice_space: behind_door_ghost
+  cast:
+  - 红伞女人
+  dialogue: '红伞女人: 大哥开开门吧，我上山祭祖迷路了，外面雨好冷，求你让我进去躲躲。'
+  subtitle: '红伞女人：大哥开开门吧
+
+    我迷路了，外面好冷……'
+  prompt: Eerie misty exterior shot just outside the guardhouse door, back-lit silhouette
+    of a pale Chinese woman in a rain-soaked antique dark crimson cheongsam holding
+    a tattered oiled-paper red umbrella, head tilted slightly toward the iron door,
+    dense cemetery fog swirling around her
+- image: ../assets/night_gravekeeper_ep01/shot_08_v2_pro.png
+  motion: zoom_in_handheld
+  duration: 5.7
+  transition: cut
+  sfx: heartbeat
+  acting: in a barely audible, breath-held close whisper of a terrified young Chinese
+    man creeping toward a door peephole
+  voice_space: close_whisper
+  cast:
+  - 陈砚
+  dialogue: '陈砚: 我没出声，屏住呼吸，慢慢把眼睛贴上了门上的猫眼。'
+  subtitle: '屏住呼吸
+
+    慢慢贴上铁门猫眼'
+  prompt: Tight side-profile close-up of Chen Yan pressing his eye cautiously against
+    the rusted brass peephole of the iron door, sweat bead on his temple, cold blue-indigo
+    shadows and tense focused expression
+- clip: ../assets/night_gravekeeper_ep01/shot_09_i2v_fp16_1080p.mp4
+  transition: flash
+  sfx: horror_boom
+  fx: chromatic_shock
+  acting: in a trembling, horrified young Mandarin voice at a brisk urgent pace, voice
+    cracking with sheer terror on the final eight words
+  voice_space: close_whisper
+  overlay_text: 【高能警告】红绣花鞋 · 悬空离地三寸
+  cast:
+  - 红伞女人
+  dialogue: '陈砚: 猫眼里，她正对着我笑，可我往下一看，她的两只红绣花鞋，竟然悬空离地三寸！'
+  subtitle: '她的两只红绣花鞋
+
+    竟然悬空离地三寸！'
+  prompt: Distorted fish-eye peephole POV looking outside at the pale woman in crimson
+    cheongsam smiling unnaturally wide with unblinking black eyes, camera tilting
+    sharply downward in horror to reveal her embroidered red shoes pointing backwards
+    and floating three inches above the wet stone ground
+- clip: ../assets/night_gravekeeper_ep01/shot_10_i2v_fp16_1080p.mp4
+  transition: cut
+  sfx: lock_slide,riser_cut
+  fx: riser_shake
+  acting: in a panicked, breathless, horrified young Mandarin voice at a brisk urgent
+    pace, sharp gasp of shock on the final words
+  voice_space: indoor_room
+  cast:
+  - 红伞女人
+  - 陈砚
+  dialogue: '陈砚: 她发现我看穿了，门外笑声骤停，可门内的反锁插销，却自己往回滑开了！'
+  subtitle: '她发现我看穿了……
+
+    反锁插销竟自己滑开了！'
+  prompt: 'Dramatic split-focus close-up inside the guardhouse: the heavy rusted iron
+    door bolt sliding open by itself with metallic tension, while through the tiny
+    peephole a single pale unblinking eye stares directly back inside, high-impact
+    horror cliffhanger'
+title_banner: 《夜班守墓人七条铁律》|第一集 · 午夜敲门声
+end_card: 第一集 完|门开了……下一秒谁在外面？|关注追更 · 第二集
+voice_rates:
+  陈砚: +12%
+  老周: -8%
+  红伞女人: -10%
+voice_pitches:
+  陈砚: -2Hz
+  老周: -6Hz
+  红伞女人: +3Hz
+tts: gemini_tts
+tts_model: gemini-3.1-flash-tts-preview
+bgm: /Users/haixingdong/dev/filmkit/assets/_bgm/night_gravekeeper_lyria3_pro_score.mp3

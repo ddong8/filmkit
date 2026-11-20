@@ -88,6 +88,8 @@ def _collect_dialogue_lines(shots):
         dial = shot.get("dialogue")
         if not dial:
             continue
+        shot_acting = (shot.get("acting") or shot.get("instruct") or "").strip()
+        shot_space = (shot.get("voice_space") or "").strip()
         if isinstance(dial, str):
             dial = [dial]
         for d in dial:
@@ -97,6 +99,10 @@ def _collect_dialogue_lines(shots):
             else:
                 speaker, line = d.get("speaker", ""), d.get("line", "")
                 extra = {k: v for k, v in d.items() if k not in ("speaker", "line") and v}
+            if shot_acting and not extra.get("acting") and not extra.get("instruct"):
+                extra["acting"] = shot_acting
+            if shot_space and not extra.get("voice_space"):
+                extra["voice_space"] = shot_space
             if line and line.strip():
                 lines.append((idx, line.strip(), speaker, extra))
     return lines
@@ -148,6 +154,238 @@ def _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg):
     return [ddir / f"d{i:02d}.wav" for i in range(len(items))]
 
 
+def _synth_http_tts(cfg, lines, ddir):
+    """统一 HTTP TTS 网关:支持 IndexTTS 2/2.5、CosyVoice 3、Fish Speech / OpenAudio S1 及 OpenAI /v1/audio/speech。"""
+    import base64
+    import urllib.request
+    tts_mode = (cfg.get("tts") or "openai_tts").strip()
+    base_url = (cfg.get("tts_base_url") or "").strip().rstrip("/")
+    api_key = (cfg.get("tts_api_key") or "").strip()
+    model = (cfg.get("tts_model") or ("indextts-2.5" if tts_mode == "indextts" else "cosyvoice-3.0" if tts_mode == "cosyvoice3" else "fish-speech-s1")).strip()
+    if not base_url:
+        sys.exit(f"tts: {tts_mode} 需要在配置中提供 tts_base_url")
+    if base_url.endswith(("/audio/speech", "/tts", "/synthesize", "/inference")):
+        url = base_url
+    elif base_url.endswith("/v1"):
+        url = f"{base_url}/audio/speech"
+    else:
+        url = f"{base_url}/v1/audio/speech"
+    voices = cfg.get("voices") or {}
+    voice_refs = cfg.get("voice_refs") or {}
+    files = []
+    for i, (idx, line, speaker, extra) in enumerate(lines):
+        mp3 = ddir / f"d{i:02d}.mp3"
+        voice = voices.get(speaker) or voices.get("_default") or "alloy"
+        payload = {
+            "model": model,
+            "input": line,
+            "voice": voice,
+            "response_format": "mp3",
+        }
+        if extra.get("emotion"):
+            payload["emotion"] = extra["emotion"]
+        if extra.get("instruct"):
+            payload["instructions"] = extra["instruct"]
+        if extra.get("target_duration"):
+            payload["target_duration"] = float(extra["target_duration"])
+        ref_file = voice_refs.get(speaker)
+        if ref_file and Path(ref_file).is_file():
+            payload["reference_audio_b64"] = base64.b64encode(Path(ref_file).read_bytes()).decode("ascii")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            mp3.write_bytes(resp.read())
+        files.append(mp3)
+    return files
+
+
+def _synth_openai_tts(cfg, lines, ddir):
+    return _synth_http_tts(cfg, lines, ddir)
+
+
+GEMINI_TTS_VOICES = {
+    "Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede",
+    "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba",
+    "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar",
+    "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi",
+    "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat",
+}
+
+
+def _resolve_gemini_voice(voice_name, speaker):
+    """把角色配置里的音色名映射为合法的 Gemini TTS 30 棚录音色之一。"""
+    v = (voice_name or "").strip()
+    if v in GEMINI_TTS_VOICES:
+        return v
+    low = v.lower()
+    if any(k in low for k in ("xiaoyi", "xiaoxiao", "xiaobei", "xiaoni", "female", "女")):
+        return "Achernar"
+    if any(k in low for k in ("yunyang", "old", "老")):
+        return "Algenib"
+    if any(k in low for k in ("yunjian", "yunxi", "yunxia", "male", "男")):
+        return "Orus"
+    if speaker and any(k in speaker for k in ("女", "姐", "妹", "娘", "婆", "伞")):
+        return "Achernar"
+    if speaker and any(k in speaker for k in ("老", "爷", "伯", "叔")):
+        return "Algenib"
+    return "Orus"
+
+
+def _resolve_gemini_api_key(cfg):
+    import os
+    key = (cfg.get("tts_api_key") or "").strip() or os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
+    if not key:
+        try:
+            from scripts import gen_storyboard as gs
+            if gs.SECRET_FILE.is_file():
+                key = gs.SECRET_FILE.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    return key
+
+
+def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
+    """Google Gemini 3.1 Flash TTS / 2.5 Pro TTS 情感演技配音引擎:
+    - 支持自然语言导演表演指导 (acting/instruct)，输出电影级气口、恐惧、哽咽与情绪起伏
+    - 自动缓存已合成句子的 hash，重渲时只重算改动句
+    - 24kHz PCM 封装 WAV 后用 ffmpeg 精准裁去首尾死寂并升采样至 48kHz
+    """
+    import base64
+    import hashlib
+    import urllib.request
+    import wave
+
+    api_key = _resolve_gemini_api_key(cfg)
+    if not api_key:
+        sys.exit("tts: gemini_tts 需要 Gemini API Key（可在系统设置或 .filmkit_serve/gemini_api_key.txt 中配置）")
+
+    model = (cfg.get("tts_model") or "gemini-3.1-flash-tts-preview").strip()
+    if "tts" not in model.lower():
+        model = "gemini-3.1-flash-tts-preview"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    voices = cfg.get("voices") or {}
+    cache_file = ddir / ".gemini_tts_cache.json"
+    cache = {}
+    if cache_file.is_file():
+        try:
+            cache = json.loads(cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
+
+    files = []
+    log(f"  Gemini 情感演技配音 ({model}) 合成 {len(lines)} 句…")
+    for i, (idx, line, speaker, extra) in enumerate(lines):
+        wav_out = ddir / f"d{i:02d}.wav"
+        voice = _resolve_gemini_voice(voices.get(speaker) or voices.get("_default"), speaker)
+        acting = (extra.get("acting") or extra.get("instruct") or "").strip()
+        if acting:
+            prompt = f"Speak {acting}: {line}"
+        else:
+            prompt = f"Speak in an expressive cinematic Mandarin drama voice with natural breath and pacing: {line}"
+        sig = hashlib.sha256(f"{model}|{voice}|{prompt}".encode("utf-8")).hexdigest()[:16]
+        if wav_out.is_file() and wav_out.stat().st_size > 4096 and cache.get(wav_out.name) == sig:
+            files.append(wav_out)
+            continue
+
+        pcm = b""
+        last_err = None
+        fallback_models = [model]
+        for fb in ("gemini-2.5-pro-preview-tts", "gemini-2.5-flash-preview-tts"):
+            if fb not in fallback_models:
+                fallback_models.append(fb)
+        # 逐级重试策略：
+        # 0: 首选模型 + 完整导演表演指导
+        # 1: 首选模型 + 精简短指令（规避偶发 finishReason=OTHER 空音频）
+        # 2: 切换 gemini-2.5-pro-preview-tts + 完整表演指导
+        # 3: 切换 gemini-2.5-flash-preview-tts + 精简指令
+        attempts = [
+            (fallback_models[0], prompt),
+            (fallback_models[0], f"Speak in a dramatic suspenseful Mandarin voice: {line}"),
+            (fallback_models[1], prompt),
+            (fallback_models[-1], f"Speak in an expressive Mandarin drama voice: {line}"),
+        ]
+        for att_i, (try_model, try_prompt) in enumerate(attempts):
+            try_url = f"https://generativelanguage.googleapis.com/v1beta/models/{try_model}:generateContent?key={api_key}"
+            body = {
+                "contents": [{"parts": [{"text": try_prompt}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+                },
+            }
+            try:
+                req = urllib.request.Request(
+                    try_url, data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=75) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                for p in parts:
+                    inl = p.get("inlineData") or p.get("inline_data")
+                    if inl and inl.get("data"):
+                        pcm = base64.b64decode(inl["data"])
+                        break
+                if len(pcm) > 2048:
+                    if att_i > 0:
+                        log(f"    shot{idx:02d}: Gemini TTS 经第 {att_i + 1} 级容错 ({try_model}) 合成成功")
+                    break
+                last_err = f"{try_model} finish={(data.get('candidates') or [{}])[0].get('finishReason')}"
+            except Exception as e:
+                last_err = f"{try_model}: {e}"
+            time.sleep(1.0 * (att_i + 1))
+        if len(pcm) <= 2048:
+            sys.exit(f"Gemini TTS 第 {idx} 镜合成失败: {last_err or '返回空音频'}")
+
+        raw_wav = ddir / f"d{i:02d}.raw.wav"
+        with wave.open(str(raw_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(pcm)
+        # 裁去首尾多余空白，统一为 48kHz 干净单声道母带人声（空间声学在混音轨阶段加）
+        try:
+            vid.run([
+                ffmpeg, "-y", "-v", "error", "-i", str(raw_wav),
+                "-af",
+                "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-42dB,"
+                "areverse,"
+                "silenceremove=start_periods=1:start_duration=0.06:start_threshold=-42dB,"
+                "areverse,aresample=48000",
+                "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1", str(wav_out),
+            ])
+            raw_wav.unlink(missing_ok=True)
+        except Exception:
+            raw_wav.replace(wav_out)
+        cache[wav_out.name] = sig
+        cache_file.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+        files.append(wav_out)
+    return files
+
+
+def detect_speech_pauses(ffmpeg, audio_path, *, noise_db=-34.0, min_dur=0.20):
+    """用 ffmpeg silencedetect 检测台词音频中的真实气口/停顿中点(秒)，用于精准对齐逐句字幕。"""
+    import re
+    if not audio_path or not Path(audio_path).is_file():
+        return []
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-i", str(audio_path),
+         "-af", f"silencedetect=noise={noise_db}dB:d={min_dur}",
+         "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace",
+    )
+    stderr = proc.stderr or ""
+    starts = [float(m) for m in re.findall(r"silence_start:\s*([0-9.]+)", stderr)]
+    ends = [float(m) for m in re.findall(r"silence_end:\s*([0-9.]+)", stderr)]
+    mids = []
+    for s, e in zip(starts, ends):
+        if s > 0.35 and (e - s) >= min_dur:
+            mids.append((s + e) * 0.5)
+    return mids
+
+
 def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
     """合成各镜对白音频(只合成,不排时间轴)。
 
@@ -166,14 +404,21 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
     ddir = Path(workdir) / "dialogue"
     ddir.mkdir(parents=True, exist_ok=True)
 
-    if cfg.get("tts") == "cosyvoice":
+    tts_mode = (cfg.get("tts") or "edge_tts").strip()
+    if tts_mode == "cosyvoice":
         files = _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg)
+    elif tts_mode == "gemini_tts":
+        files = _synth_gemini_tts(cfg, lines, ddir, ffmpeg)
+    elif tts_mode in ("openai_tts", "indextts", "cosyvoice3", "fish_speech"):
+        files = _synth_http_tts(cfg, lines, ddir)
     else:
         try:
             import edge_tts
         except ImportError:
             sys.exit("对白配音需要 edge-tts:pip install edge-tts")
         voices = cfg.get("voices") or {}
+        voice_rates = cfg.get("voice_rates") or {}
+        voice_pitches = cfg.get("voice_pitches") or {}
 
         def voice_for(speaker):
             v = voices.get(speaker or "")
@@ -183,7 +428,9 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
             files = []
             for i, (idx, line, speaker, extra) in enumerate(lines):
                 mp3 = ddir / f"d{i:02d}.mp3"
-                comm = edge_tts.Communicate(line, voice_for(speaker))
+                rate = extra.get("rate") or voice_rates.get(speaker or "") or "+0%"
+                pitch = extra.get("pitch") or voice_pitches.get(speaker or "") or "+0Hz"
+                comm = edge_tts.Communicate(line, voice_for(speaker), rate=rate, pitch=pitch)
                 with open(mp3, "wb") as f:
                     async for chunk in comm.stream():
                         if chunk["type"] == "audio":
@@ -193,7 +440,7 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
 
         files = asyncio.run(synth_all())
 
-    log(f"  对白 {len(files)} 句已合成")
+    log(f"  对白 {len(files)} 句已合成 ({tts_mode})")
     return lines, files
 
 
@@ -224,20 +471,22 @@ def shot_dialogue_audio(workdir, index, lines, files, ffmpeg, ffprobe):
 
 
 def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdir, ffmpeg, ffprobe):
-    """把已合成的对白音频按整片时间轴排布,混成一条对白轨。
+    """把已合成的对白音频按整片时间轴排布,混成一条带广播级精修与空间声学的对白轨。
 
     kept_durations / kept_shot_indices:成片**实际保留**的镜头时长和原始 shot 索引
     (按 kept 顺序)。用真实时长定位每句,别让声音溢出到下一镜的脸;没进成片的镜头不排。
-    每镜内对白从镜头起点 +0.2s 开始,逐句累加(句间 0.15s)。无对白返回 None。
+    每镜内对白从镜头起点 +0.18s 开始,逐句累加(句间 0.15s)。无对白返回 None。
     """
     if not lines:
         return None
     cursor = {}
-    items = []  # (整片起点秒, 音频相对路径)
+    items = []  # (整片起点秒, 音频相对路径, 空间声学标签, 本镜允许最大时长)
     kept_start = {}                      # 原始 shot 索引 -> 在 kept 里的镜头起点
+    kept_len = {}                        # 原始 shot 索引 -> 在 kept 里的镜头时长
     acc = 0.0
     for ki, idx in enumerate(kept_shot_indices):
         kept_start[idx] = acc
+        kept_len[idx] = kept_durations[ki]
         acc += kept_durations[ki]
     for i, (idx, line, speaker, extra) in enumerate(lines):
         path = files[i]
@@ -245,14 +494,39 @@ def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdi
         if idx not in kept_start:
             continue                     # 该镜头没进成片,它那句不排
         shot_start = kept_start[idx]
+        shot_dur = kept_len[idx]
         if idx not in cursor:
-            cursor[idx] = shot_start + 0.2
+            cursor[idx] = shot_start + 0.18
         start = cursor[idx]
-        cursor[idx] = start + dur + 0.15
-        items.append((start, Path(path).relative_to(workdir).as_posix()))
+        avail = max(0.8, (shot_start + shot_dur - 0.12) - start)
+        tempo = 1.0
+        if dur > avail and dur > 0.5:
+            tempo = min(1.22, max(1.0, dur / avail))
+        eff_dur = dur / tempo
+        cursor[idx] = start + eff_dur + 0.15
+        space = (extra.get("voice_space") or "indoor_room").strip()
+        items.append((start, Path(path).relative_to(workdir).as_posix(), space, tempo))
 
-    log(f"  对白 {len(items)} 句已排轨")
+    log(f"  对白 {len(items)} 句已排轨 (含广播级人声精修与空间声学)")
     total = sum(kept_durations)
     return vid.make_dialogue_track(ffmpeg, workdir, items, "_dialogue.m4a", total=total)
+
+
+def collect_shot_speech_pauses(lines, files, kept_durations, kept_shot_indices, ffmpeg, ffprobe):
+    """返回 {shot_idx: ([相对本镜起点的停顿中点秒, ...], 音频起点相对本镜偏移, 音频有效时长)}，供字幕逐句卡点对齐。"""
+    out = {}
+    kept_len = {idx: kept_durations[ki] for ki, idx in enumerate(kept_shot_indices)}
+    for i, (idx, _line, _spk, _extra) in enumerate(lines):
+        if idx not in kept_len or idx in out:
+            continue
+        p = files[i]
+        dur = vid.probe_duration(p, ffmpeg, ffprobe)
+        shot_dur = kept_len[idx]
+        avail = max(0.8, shot_dur - 0.30)
+        tempo = min(1.22, max(1.0, dur / avail)) if (dur > avail and dur > 0.5) else 1.0
+        pauses = detect_speech_pauses(ffmpeg, p)
+        scaled_pauses = [0.18 + (t / tempo) for t in pauses]
+        out[idx] = (scaled_pauses, 0.18, dur / tempo)
+    return out
 
 

@@ -110,6 +110,65 @@ def run_graph(client, graph, dest, timeout, label, ffmpeg=None):
     raise ComfyError(f"{label}: 重跑 3 次产物仍残缺(缺 moov)。")
 
 
+def is_external_shot(shot):
+    """本镜是否走外部素材(Google Flow/Veo clip 或 Nano Banana 静态分镜 image)。"""
+    return bool(shot.get("clip") or shot.get("image"))
+
+
+def resolve_shot_asset(path_str, config_path):
+    """解析分镜外部素材路径(优先相对配置文件目录,兼容 serve 临时日志目录回退到 cwd)。"""
+    p = Path(path_str)
+    if p.is_absolute():
+        return p
+    cfg_rel = (Path(config_path).resolve().parent / p).resolve()
+    if cfg_rel.is_file():
+        return cfg_rel
+    cwd_rel = (Path.cwd() / p).resolve()
+    if cwd_rel.is_file():
+        return cwd_rel
+    if len(p.parts) > 1 and p.parts[0] == "..":
+        root_rel = (Path.cwd() / Path(*p.parts[1:])).resolve()
+        if root_rel.is_file():
+            return root_rel
+    return cfg_rel
+
+
+def prepare_external_shot(cfg, config_path, index, shot, length, dest, ffmpeg, *, dialogue_dur=0.0):
+    """准备外部片段或静态分镜图运镜片段,写入 dest。"""
+    w, h, fps = int(cfg["width"]), int(cfg["height"]), int(cfg["fps"])
+    crf = cfg.get("crf", 18)
+    preset = cfg.get("preset", "medium")
+    threads = int(cfg.get("encode_threads", 1))
+
+    if shot.get("clip"):
+        src = resolve_shot_asset(shot["clip"], config_path)
+        log(f"shot{index:02d}: 外部视频接入 ({src.name} -> {w}x{h})…")
+        vid.normalize_clip(
+            ffmpeg, src, dest, w, h, fps,
+            start=shot.get("start"), duration=shot.get("duration"),
+            fx=shot.get("fx"), crf=crf, preset=preset, threads=threads,
+        )
+        return dest
+
+    src = resolve_shot_asset(shot["image"], config_path)
+    if shot.get("duration") is not None:
+        dur = float(shot["duration"])
+    elif "length" in shot:
+        dur = float(length) / float(fps)
+    else:
+        base_dur = float(length) / float(fps)
+        dur = max(base_dur, (dialogue_dur + 0.6) if dialogue_dur else 0.0)
+    if dialogue_dur and bool(cfg.get("fit_image_to_dialogue", True)):
+        dur = max(dur, round(float(dialogue_dur) + 0.55, 2))
+    motion = shot.get("motion") or ("zoom_in" if index % 2 == 1 else "pan_right")
+    log(f"shot{index:02d}: 静态图运镜 ({src.name}, {motion}, {dur:.2f}s -> {w}x{h})…")
+    vid.image_to_clip(
+        ffmpeg, src, dest, w, h, fps, dur,
+        motion=motion, fx=shot.get("fx"), crf=crf, preset=preset, threads=threads,
+    )
+    return dest
+
+
 def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None,
                   first_frame=None, ffmpeg=None):
     text = (cfg.get("style", "") or "") + shot["prompt"]

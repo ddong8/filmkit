@@ -1,0 +1,569 @@
+import { useEffect, useState } from "react";
+import { CheckCircle2, Cpu, PlugZap, RefreshCw, Save, Video } from "lucide-react";
+import { UnauthorizedError } from "../api/client";
+import { studioApi, type StudioSettings } from "../api/studio";
+
+interface Props {
+  onUnauthorized: () => void;
+}
+
+export function SettingsView({ onUnauthorized }: Props) {
+  const [form, setForm] = useState<StudioSettings | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
+  const [comfyProbe, setComfyProbe] = useState<string>("");
+  const [llmModels, setLlmModels] = useState<string[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  useEffect(() => {
+    studioApi
+      .getSettings()
+      .then((res) => setForm(res.settings))
+      .catch((err) => {
+        if (err instanceof UnauthorizedError) onUnauthorized();
+      });
+  }, [onUnauthorized]);
+
+  async function handleSave() {
+    if (!form) return;
+    setSaving(true);
+    setNotice(null);
+    try {
+      const res = await studioApi.updateSettings(form);
+      setForm(res.settings);
+      setNotice({ text: "引擎配置已保存并生效", ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "保存失败", ok: false });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleProbeComfy() {
+    if (!form) return;
+    setComfyProbe("探测中…");
+    try {
+      const res = await studioApi.probeComfy(form.comfy_host);
+      setComfyProbe(
+        res.ok
+          ? `连接成功: ${res.gpu} (空闲显存 ${res.vram_free_gb} GB)`
+          : `连接失败: ${res.error}`
+      );
+    } catch (err) {
+      setComfyProbe(err instanceof Error ? err.message : "探测异常");
+    }
+  }
+
+  async function handleFetchLlmModels() {
+    if (!form || !form.llm_base_url) return;
+    setLoadingModels(true);
+    setNotice(null);
+    try {
+      const res = await studioApi.listGatewayModels(form.llm_base_url, form.llm_api_key || "", "llm");
+      setLlmModels(res.models);
+      setNotice({ text: `已从网关拉取 ${res.models.length} 个可用模型`, ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "拉取模型失败", ok: false });
+    } finally {
+      setLoadingModels(false);
+    }
+  }
+
+  if (!form) {
+    return <div className="p-6 text-xs text-slate-400">加载系统设置中…</div>;
+  }
+
+  const ttsMode = form.tts_engine || "edge_tts";
+  const needsHttpTts = ["indextts", "cosyvoice3", "fish_speech", "openai_tts"].includes(ttsMode);
+
+  return (
+    <div className="max-w-3xl space-y-4">
+      {/* 1. 剧本与拆镜 LLM */}
+      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-100">1. 剧本与分镜拆解引擎（LLM）</h2>
+          <span
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs ${
+              form.llm_provider === "openai_compat"
+                ? form.llm_api_key_set
+                  ? "bg-emerald-950 text-emerald-400"
+                  : "bg-amber-950 text-amber-300"
+                : form.gemini_key_set
+                ? "bg-emerald-950 text-emerald-400"
+                : "bg-red-950 text-red-300"
+            }`}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            {form.llm_provider === "openai_compat"
+              ? form.llm_api_key_set
+                ? "兼容网关 Key 已就绪"
+                : "待填写网关 Key"
+              : form.gemini_key_set
+              ? "Gemini Key 已就绪"
+              : "未配置 Gemini Key"}
+          </span>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs text-slate-400">拆镜提供方</label>
+          <select
+            value={form.llm_provider || "gemini"}
+            onChange={(e) =>
+              setForm({
+                ...form,
+                llm_provider: e.target.value as StudioSettings["llm_provider"],
+              })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+          >
+            <option value="gemini">Google Gemini（自动探测最新模型，支持 429 自动顺延）</option>
+            <option value="openai_compat">OpenAI 兼容网关（如 oneapi，切换最新 Claude / DeepSeek / Qwen）</option>
+          </select>
+        </div>
+
+        {(form.llm_provider || "gemini") === "gemini" ? (
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              指定 Gemini 模型名（留空自动探测最新可用模型）
+            </label>
+            <input
+              value={form.gemini_model}
+              onChange={(e) => setForm({ ...form, gemini_model: e.target.value })}
+              placeholder="留空自动选型"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs text-slate-400">网关 Base URL</label>
+              <input
+                value={form.llm_base_url || ""}
+                onChange={(e) => setForm({ ...form, llm_base_url: e.target.value })}
+                placeholder="https://oneapi.aiphacas.com/v1"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">
+                API Key {form.llm_api_key_set ? "（已保存，留空则保持不变）" : ""}
+              </label>
+              <input
+                type="password"
+                value={form.llm_api_key || ""}
+                onChange={(e) => setForm({ ...form, llm_api_key: e.target.value })}
+                placeholder={form.llm_api_key_set ? "••••••••" : "sk-..."}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-xs text-slate-400">模型 ID</label>
+                <button
+                  type="button"
+                  disabled={loadingModels || !form.llm_base_url}
+                  onClick={handleFetchLlmModels}
+                  className="inline-flex items-center gap-1 text-[11px] text-blue-400 hover:text-blue-300 disabled:opacity-40"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  {loadingModels ? "拉取中…" : "拉取网关模型"}
+                </button>
+              </div>
+              <input
+                list="llm-gateway-models"
+                value={form.llm_model || ""}
+                onChange={(e) => setForm({ ...form, llm_model: e.target.value })}
+                placeholder="如 claude-sonnet-4-6 / deepseek-chat / qwen-max"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+              {llmModels.length > 0 && (
+                <datalist id="llm-gateway-models">
+                  {llmModels.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 2. 在线生图引擎 */}
+      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+        <h2 className="text-sm font-semibold text-slate-100">2. 在线生图引擎（故事板出图 / 角色定妆，支持多参考图锁脸）</h2>
+        <div>
+          <label className="mb-1 block text-xs text-slate-400">生图模式</label>
+          <select
+            value={form.image_engine}
+            onChange={(e) =>
+              setForm({ ...form, image_engine: e.target.value as StudioSettings["image_engine"] })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+          >
+            <option value="gemini_image">Google Nano Banana Pro（Gemini 多参考图原生锁角色）</option>
+            <option value="openai_compat">兼容生图网关（Seedream 4.5 / 5.0 / FLUX.2 Pro，自动透传参考图）</option>
+            <option value="manual">仅手动上传（搭配 Google Flow 网页版使用）</option>
+          </select>
+        </div>
+
+        {form.image_engine === "gemini_image" && (
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Nano Banana / Gemini 图像模型 ID</label>
+            <input
+              value={form.gemini_image_model}
+              onChange={(e) => setForm({ ...form, gemini_image_model: e.target.value })}
+              placeholder="gemini-nano-banana-pro"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
+          </div>
+        )}
+
+        {form.image_engine === "openai_compat" && (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs text-slate-400">生图网关 Base URL</label>
+              <input
+                value={form.openai_image_base_url}
+                onChange={(e) => setForm({ ...form, openai_image_base_url: e.target.value })}
+                placeholder="https://oneapi.aiphacas.com/v1"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">
+                API Key {form.openai_image_api_key_set ? "（已保存，留空则保持不变）" : ""}
+              </label>
+              <input
+                type="password"
+                value={form.openai_image_api_key}
+                onChange={(e) => setForm({ ...form, openai_image_api_key: e.target.value })}
+                placeholder={form.openai_image_api_key_set ? "••••••••" : "sk-..."}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">生图模型名（推荐 Seedream / FLUX.2）</label>
+              <input
+                value={form.openai_image_model}
+                onChange={(e) => setForm({ ...form, openai_image_model: e.target.value })}
+                placeholder="seedream-4.5 / seedream-5.0 / flux-2-pro"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 3. 云算力、超分最高画质与单镜 I2V 视频引擎 */}
+      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+        <div className="flex items-center gap-2">
+          <Cpu className="h-4 w-4 text-blue-400" />
+          <h2 className="text-sm font-semibold text-slate-100">3. 云算力（Colab Pro）、超分画质与单镜图生视频（I2V）</h2>
+        </div>
+
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            value={form.comfy_host}
+            onChange={(e) => setForm({ ...form, comfy_host: e.target.value })}
+            placeholder="http://comfyui-host:8188 或 Colab 隧道地址（启动云算力后自动回填）"
+            className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+          />
+          <button
+            type="button"
+            onClick={handleProbeComfy}
+            className="inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-4 py-2 text-xs font-medium text-slate-200 hover:border-blue-500"
+          >
+            <PlugZap className="h-4 w-4" />
+            测试连通性
+          </button>
+        </div>
+        {comfyProbe && <p className="text-xs text-slate-300">{comfyProbe}</p>}
+
+        <div className="grid grid-cols-1 gap-3 border-t border-slate-800 pt-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">SeedVR2 视频超分画质档位</label>
+            <select
+              value={form.upscale_model || "7b_fp16"}
+              onChange={(e) => setForm({ ...form, upscale_model: e.target.value })}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="7b_fp16">SeedVR2 7B FP16（最高画质无损，A100 40G 推荐）</option>
+              <option value="7b_sharp_fp16">SeedVR2 7B Sharp FP16（极致锐利，风景/建筑特化）</option>
+              <option value="7b_int8">SeedVR2 7B INT8（均衡高清，24G L4/4090 适用）</option>
+              <option value="3b_int8">SeedVR2 3B INT8（高速轻量）</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">云算力默认模型包</label>
+            <select
+              value={form.compute_models || "h3,seedvr2_fp16"}
+              onChange={(e) => setForm({ ...form, compute_models: e.target.value })}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="h3,seedvr2_fp16">H3 生成 + SeedVR2 7B FP16 最高画质（A100）</option>
+              <option value="seedvr2_fp16">仅 SeedVR2 7B FP16 最高画质超分</option>
+              <option value="wan22_i2v,seedvr2_fp16">Wan 2.2 I2V + SeedVR2 7B FP16（A100）</option>
+              <option value="h3,seedvr2">H3 生成 + SeedVR2 7B INT8（24G L4）</option>
+              <option value="seedvr2">仅 SeedVR2 7B INT8 超分</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">云算力调度方式</label>
+            <select
+              value={form.compute_provider || "colab_mcp"}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  compute_provider: e.target.value as StudioSettings["compute_provider"],
+                })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="colab_mcp">Colab Pro 本机 MCP 按需托管（可一键启停）</option>
+              <option value="manual">仅手动固定 ComfyUI 地址</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              队列空闲自动关机（分钟，0 表示不自动关机）
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={240}
+              value={form.compute_auto_shutdown_min ?? 15}
+              onChange={(e) =>
+                setForm({ ...form, compute_auto_shutdown_min: Math.max(0, Number(e.target.value) || 0) })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              每小时计算单元估算速率（A100 约 12 / L4 约 4）
+            </label>
+            <input
+              type="number"
+              step="0.5"
+              min={0}
+              max={100}
+              value={form.compute_hourly_cu_rate ?? 12}
+              onChange={(e) =>
+                setForm({ ...form, compute_hourly_cu_rate: Math.max(0, Number(e.target.value) || 0) })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              本机 colab-mcp 路径（留空自动查找）
+            </label>
+            <input
+              value={form.compute_colab_mcp_bin || ""}
+              onChange={(e) => setForm({ ...form, compute_colab_mcp_bin: e.target.value })}
+              placeholder="/Users/haixingdong/.local/bin/colab-mcp"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={Boolean(form.upscale_enabled)}
+              onChange={(e) => setForm({ ...form, upscale_enabled: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            出片时启用 SeedVR2 最高画质超分（默认关闭：建议先粗剪确认全剧剧情节奏无误，定稿阶段再勾选输出母版）
+          </label>
+          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={Boolean(form.compute_auto_start)}
+              onChange={(e) => setForm({ ...form, compute_auto_start: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            提交需要 ComfyUI（H3 / 超分 / 口型）的渲染任务且算力离线时，自动拉起 Colab 云算力
+          </label>
+        </div>
+
+        {/* 单镜图生视频 I2V 通道 */}
+        <div className="space-y-3 border-t border-slate-800 pt-3">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+            <Video className="h-3.5 w-3.5 text-blue-400" />
+            单镜「图转动态视频（I2V）」引擎（故事板逐镜抽动态视频）
+          </div>
+          <div>
+            <select
+              value={form.video_i2v_engine || "comfy_h3"}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  video_i2v_engine: e.target.value as StudioSettings["video_i2v_engine"],
+                })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="comfy_h3">ComfyUI 云端 MiniMax-H3 图生视频（走 Colab A100，含原生立体声）</option>
+              <option value="openai_compat">商业视频 API 网关（Kling 3.0 可灵 / Seedance 2.5 / Veo 3.1）</option>
+            </select>
+          </div>
+          {form.video_i2v_engine === "openai_compat" && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-xs text-slate-400">视频 API 网关 Base URL</label>
+                <input
+                  value={form.video_api_base_url || ""}
+                  onChange={(e) => setForm({ ...form, video_api_base_url: e.target.value })}
+                  placeholder="https://oneapi.aiphacas.com/v1"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">
+                  视频 API Key {form.video_api_key_set ? "（已保存，留空则保持不变）" : ""}
+                </label>
+                <input
+                  type="password"
+                  value={form.video_api_key || ""}
+                  onChange={(e) => setForm({ ...form, video_api_key: e.target.value })}
+                  placeholder={form.video_api_key_set ? "••••••••" : "sk-..."}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">视频模型 ID</label>
+                <input
+                  value={form.video_api_model || "kling-3.0"}
+                  onChange={(e) => setForm({ ...form, video_api_model: e.target.value })}
+                  placeholder="kling-3.0 / seedance-2.5 / veo-3.1"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 4. 配音 TTS 与字幕模板 */}
+      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+        <h2 className="text-sm font-semibold text-slate-100">4. 中文配音 TTS 引擎与默认字幕花字模板</h2>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">配音引擎</label>
+            <select
+              value={ttsMode}
+              onChange={(e) => {
+                const next = e.target.value as StudioSettings["tts_engine"];
+                const autoModel =
+                  next === "gemini_tts"
+                    ? "gemini-3.1-flash-tts-preview"
+                    : next === "indextts"
+                    ? "indextts-2.5"
+                    : next === "cosyvoice3"
+                    ? "cosyvoice-3.0"
+                    : next === "fish_speech"
+                    ? "fish-speech-s1"
+                    : form.tts_model || "tts-1";
+                setForm({ ...form, tts_engine: next, tts_model: autoModel });
+              }}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="gemini_tts">Gemini 3.1 Flash / 2.5 Pro TTS（推荐：免部署电影级情感演技配音）</option>
+              <option value="indextts">IndexTTS 2 / 2.5（B站开源：拼音防多音字 + 8维情绪 + 音色克隆）</option>
+              <option value="cosyvoice3">CosyVoice 3（Fun-CosyVoice 3.0：高自然度 + 18 方言 + 克隆）</option>
+              <option value="fish_speech">Fish Speech / OpenAudio S1（真人呼吸停顿感，旁白首选）</option>
+              <option value="openai_tts">通用 OpenAI 兼容 TTS 网关</option>
+              <option value="edge_tts">Edge-TTS（免部署免费兜底，支持语速/音调）</option>
+              <option value="cosyvoice">本地 CosyVoice2 独立 venv</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">新建剧集默认字幕模板</label>
+            <select
+              value={form.default_subtitle_preset || "manga_gold"}
+              onChange={(e) => setForm({ ...form, default_subtitle_preset: e.target.value })}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="manga_gold">国漫金边花字（ASS 动态弹入）</option>
+              <option value="cinema_sub">电影柔和白字（ASS 质感）</option>
+              <option value="cyber_neon">都市霓虹花字（ASS 赛博风）</option>
+              <option value="classic_srt">经典 SRT 字幕</option>
+            </select>
+          </div>
+        </div>
+
+        {ttsMode === "gemini_tts" && (
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              Gemini 情感配音模型（自动复用已配置的 Gemini API Key）
+            </label>
+            <select
+              value={form.tts_model || "gemini-3.1-flash-tts-preview"}
+              onChange={(e) => setForm({ ...form, tts_model: e.target.value })}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="gemini-3.1-flash-tts-preview">gemini-3.1-flash-tts-preview（最新快速演技版，推荐）</option>
+              <option value="gemini-2.5-pro-preview-tts">gemini-2.5-pro-preview-tts（高精度深沉戏剧版）</option>
+              <option value="gemini-2.5-flash-preview-tts">gemini-2.5-flash-preview-tts（均衡版）</option>
+            </select>
+          </div>
+        )}
+
+        {needsHttpTts && (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs text-slate-400">
+                TTS 服务 Base URL（未填写时试听自动回退 Edge-TTS）
+              </label>
+              <input
+                value={form.tts_base_url || ""}
+                onChange={(e) => setForm({ ...form, tts_base_url: e.target.value })}
+                placeholder="http://127.0.0.1:9880/v1 或 https://tts-gateway.example.com/v1"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">
+                TTS API Key {form.tts_api_key_set ? "（已保存，留空则保持不变）" : "（可选）"}
+              </label>
+              <input
+                type="password"
+                value={form.tts_api_key || ""}
+                onChange={(e) => setForm({ ...form, tts_api_key: e.target.value })}
+                placeholder={form.tts_api_key_set ? "••••••••" : "sk-..."}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">TTS 模型名</label>
+              <input
+                value={form.tts_model || "indextts-2.5"}
+                onChange={(e) => setForm({ ...form, tts_model: e.target.value })}
+                placeholder="indextts-2.5 / cosyvoice-3.0 / fish-speech-s1"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={handleSave}
+          className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+        >
+          <Save className="h-4 w-4" />
+          {saving ? "保存中…" : "保存系统设置"}
+        </button>
+        {notice && (
+          <span className={`text-xs ${notice.ok ? "text-emerald-400" : "text-red-400"}`}>
+            {notice.text}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}

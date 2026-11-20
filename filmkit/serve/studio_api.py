@@ -1,0 +1,946 @@
+"""FastAPI APIRouter: 商业级 AI 漫剧工作室接口 (/api/studio/*)。"""
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from filmkit.serve import engines
+from filmkit.serve.studio_store import StudioStore, make_slug
+
+_MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+_SAFE_EXT = re.compile(r"^\.[a-z0-9]{1,6}$")
+
+
+class ProjectCreateReq(BaseModel):
+    name: str
+    slug: str = ""
+    style: str = ""
+    aspect: str = "vertical"
+    default_engine: str = "external"
+
+
+class ProjectPatchReq(BaseModel):
+    name: str | None = None
+    style: str | None = None
+    aspect: str | None = None
+    default_engine: str | None = None
+    bgm_path: str | None = None
+
+
+class CharacterCreateReq(BaseModel):
+    name: str
+    role: str = ""
+    look: str = ""
+    voice: str = "zh-CN-YunxiNeural"
+    rate: str = "+0%"
+    pitch: str = "+0Hz"
+
+
+class CharacterPatchReq(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    look: str | None = None
+    voice: str | None = None
+    rate: str | None = None
+    pitch: str | None = None
+
+
+class EpisodeCreateReq(BaseModel):
+    title: str
+    slug: str = ""
+    aspect: str = "vertical"
+    engine: str = "external"
+    story_text: str = ""
+    subtitle_preset: str = ""
+    title_banner: str = ""
+
+
+class EpisodePatchReq(BaseModel):
+    title: str | None = None
+    aspect: str | None = None
+    engine: str | None = None
+    transition: str | None = None
+    transition_duration: float | None = None
+    subtitle_preset: str | None = None
+    title_banner: str | None = None
+    end_card: str | None = None
+    duck_bgm: bool | None = None
+    bgm_volume: float | None = None
+    bgm_path: str | None = None
+    story_text: str | None = None
+
+
+class BreakdownReq(BaseModel):
+    story_text: str
+    shots: int = 6
+
+
+class ShotCreateReq(BaseModel):
+    shot_type: str = "image"
+    duration: float = 3.5
+    motion: str = "zoom_in"
+    cast: list[str] = Field(default_factory=list)
+    dialogue: str = ""
+    subtitle: str = ""
+    prompt: str = ""
+
+
+class ShotPatchReq(BaseModel):
+    shot_type: str | None = None
+    duration: float | None = None
+    motion: str | None = None
+    transition: str | None = None
+    sfx: str | None = None
+    fx: str | None = None
+    acting: str | None = None
+    voice_space: str | None = None
+    overlay_text: str | None = None
+    cast: list[str] | None = None
+    dialogue: str | None = None
+    subtitle: str | None = None
+    prompt: str | None = None
+
+
+class BgmGenerateReq(BaseModel):
+    prompt: str
+    name: str = "lyria_score"
+    model: str = "lyria-3-pro-preview"
+
+
+class ReorderReq(BaseModel):
+    shot_ids: list[str]
+
+
+class PickCandidateReq(BaseModel):
+    candidate_id: str
+
+
+class GenerateShotReq(BaseModel):
+    count: int = 1
+
+
+class TtsTestReq(BaseModel):
+    text: str
+    voice: str = "zh-CN-YunxiNeural"
+    rate: str = "+0%"
+    pitch: str = "+0Hz"
+
+
+class SettingsPatchReq(BaseModel):
+    llm_provider: str | None = None
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
+    gemini_model: str | None = None
+    image_engine: str | None = None
+    gemini_image_model: str | None = None
+    openai_image_base_url: str | None = None
+    openai_image_api_key: str | None = None
+    openai_image_model: str | None = None
+    tts_engine: str | None = None
+    tts_base_url: str | None = None
+    tts_api_key: str | None = None
+    tts_model: str | None = None
+    upscale_enabled: bool | None = None
+    upscale_model: str | None = None
+    video_i2v_engine: str | None = None
+    video_api_base_url: str | None = None
+    video_api_key: str | None = None
+    video_api_model: str | None = None
+    comfy_host: str | None = None
+    compute_provider: str | None = None
+    compute_colab_mcp_bin: str | None = None
+    compute_models: str | None = None
+    compute_auto_start: bool | None = None
+    compute_auto_shutdown_min: int | None = None
+    compute_hourly_cu_rate: float | None = None
+    default_aspect: str | None = None
+    default_transition: str | None = None
+    default_subtitle_preset: str | None = None
+
+
+class ComfyProbeReq(BaseModel):
+    host: str
+
+
+class ListGatewayModelsReq(BaseModel):
+    base_url: str
+    api_key: str = ""
+    scope: str = ""  # llm | image | tts | video (留空 api_key 时可复用已保存密钥)
+
+
+class ComputeStartReq(BaseModel):
+    models: str | None = None
+
+
+class ComputeExtendReq(BaseModel):
+    minutes: int = 15
+
+
+class ComputeBindReq(BaseModel):
+    comfy_url: str
+    control_url: str = ""
+    control_token: str = ""
+
+
+async def _read_upload(request: Request) -> tuple[bytes, str]:
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        up = form.get("file")
+        if up is None or not hasattr(up, "read"):
+            raise HTTPException(status_code=400, detail="缺少上传文件字段 file")
+        data = await up.read()
+        fname = getattr(up, "filename", "") or "upload.bin"
+    else:
+        data = await request.body()
+        fname = request.query_params.get("filename") or "upload.bin"
+    if not data or len(data) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="文件大小须在 1B ~ 500MB 之间")
+    return data, fname
+
+
+def _safe_suffix(filename: str, default: str = ".png") -> str:
+    suf = Path(filename).suffix.lower()
+    return suf if _SAFE_EXT.match(suf) else default
+
+
+def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> APIRouter:
+    router = APIRouter(prefix="/api/studio", dependencies=[Depends(require_auth)])
+
+    # ---------- Voices, BGM, Analytics & Settings ----------
+    @router.get("/voices")
+    def list_voices():
+        return {"voices": engines.CURATED_VOICES}
+
+    @router.post("/voices/preview")
+    async def preview_voice(body: TtsTestReq):
+        out_rel = f"assets/_tts_preview/voice_{uuid.uuid4().hex[:8]}.mp3"
+        out_abs = (srv.root / out_rel).resolve()
+        st = studio.get_settings()
+        t0 = time.time()
+        try:
+            _, used_engine = await engines.synth_preview_tts(
+                body.text, body.voice, out_abs, rate=body.rate, pitch=body.pitch, settings=st
+            )
+        except Exception as e:
+            studio.record_usage(
+                action="tts_preview", engine=st.get("tts_engine", "edge_tts"), model=body.voice,
+                duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e)
+            )
+            raise HTTPException(status_code=400, detail=f"配音试听失败: {e}")
+        studio.record_usage(
+            action="tts_preview", engine=used_engine.split(":")[0], model=body.voice,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.0
+        )
+        return {"url": f"/api/assets?path={out_rel}&t={int(time.time())}", "path": out_rel, "engine": used_engine}
+
+    @router.get("/bgm")
+    def list_bgm():
+        bgm_dir = (srv.root / "assets" / "_bgm").resolve()
+        items = []
+        if bgm_dir.is_dir():
+            for p in sorted(bgm_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+                if p.is_file() and p.suffix.lower() in (".mp3", ".wav", ".m4a", ".flac", ".ogg"):
+                    rel = f"assets/_bgm/{p.name}"
+                    items.append({
+                        "name": p.name,
+                        "path": rel,
+                        "size": p.stat().st_size,
+                        "url": f"/api/assets?path={rel}",
+                    })
+        return {"items": items}
+
+    @router.post("/bgm/upload", status_code=201)
+    async def upload_bgm(request: Request):
+        data, fname = await _read_upload(request)
+        suf = _safe_suffix(fname, ".mp3")
+        if suf not in (".mp3", ".wav", ".m4a", ".flac", ".ogg"):
+            raise HTTPException(status_code=400, detail="BGM 仅支持 mp3 / wav / m4a / flac / ogg 音频格式")
+        stem = make_slug(Path(fname).stem, "bgm")
+        rel = f"assets/_bgm/{stem}_{uuid.uuid4().hex[:6]}{suf}"
+        target = (srv.root / rel).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return {
+            "item": {
+                "name": target.name,
+                "path": rel,
+                "size": len(data),
+                "url": f"/api/assets?path={rel}",
+            }
+        }
+
+    @router.post("/bgm/generate", status_code=201)
+    def generate_bgm(body: BgmGenerateReq):
+        from filmkit import sfx as sfx_mod
+        stem = make_slug(body.name or "lyria_score", "lyria")
+        rel = f"assets/_bgm/{stem}_{uuid.uuid4().hex[:6]}.mp3"
+        target = (srv.root / rel).resolve()
+        t0 = time.time()
+        try:
+            res = sfx_mod.generate_lyria_bgm(body.prompt, target, model=body.model or "lyria-3-pro-preview")
+        except Exception as e:
+            studio.record_usage(
+                action="bgm_generate", engine="lyria", model=body.model,
+                duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e),
+            )
+            raise HTTPException(status_code=400, detail=f"AI 电影配乐生成失败: {e}")
+        studio.record_usage(
+            action="bgm_generate", engine="lyria", model=res["model"],
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.06,
+        )
+        return {
+            "item": {
+                "name": target.name,
+                "path": rel,
+                "size": res["bytes"],
+                "url": f"/api/assets?path={rel}",
+                "model": res["model"],
+            }
+        }
+
+    @router.get("/analytics")
+    def get_analytics(limit: int = Query(default=40, ge=5, le=200)):
+        summary = studio.get_usage_summary(limit=limit)
+        tasks = srv.store.list_tasks() if hasattr(srv, "store") else []
+        task_stats = {
+            "total": len(tasks),
+            "done": sum(1 for t in tasks if t.get("status") in ("succeeded", "done")),
+            "failed": sum(1 for t in tasks if t.get("status") == "failed"),
+            "running": sum(1 for t in tasks if t.get("status") in ("running", "queued")),
+        }
+        return {**summary, "render_tasks": task_stats}
+
+    @router.get("/settings")
+    def get_settings():
+        st = studio.get_settings()
+        from scripts import gen_storyboard as gs
+        gemini_key_set = bool(
+            (gs.SECRET_FILE.is_file() and gs.SECRET_FILE.read_text(encoding="utf-8").strip())
+            or __import__("os").getenv("GEMINI_API_KEY")
+            or __import__("os").getenv("GOOGLE_API_KEY")
+        )
+        safe = dict(st)
+        for sk in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key"):
+            safe[f"{sk}_set"] = bool(safe.get(sk))
+            safe[sk] = ""
+        safe["gemini_key_set"] = gemini_key_set
+        return {"settings": safe}
+
+    @router.put("/settings")
+    def update_settings(body: SettingsPatchReq):
+        patch = {k: v for k, v in body.model_dump().items() if v is not None}
+        # 留空表示不覆盖已有密钥
+        for secret_key in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key"):
+            if patch.get(secret_key) == "":
+                patch.pop(secret_key, None)
+        studio.update_settings(patch)
+        return get_settings()
+
+    @router.post("/engines/probe-comfy")
+    def probe_comfy(body: ComfyProbeReq):
+        return engines.probe_comfyui(body.host)
+
+    @router.post("/engines/list-models")
+    def list_gateway_models(body: ListGatewayModelsReq):
+        st = studio.get_settings()
+        api_key = (body.api_key or "").strip()
+        if not api_key and body.scope:
+            key_map = {
+                "llm": "llm_api_key",
+                "image": "openai_image_api_key",
+                "tts": "tts_api_key",
+                "video": "video_api_key",
+            }
+            api_key = (st.get(key_map.get(body.scope, "")) or "").strip()
+        try:
+            models = engines.list_openai_models(body.base_url, api_key)
+            return {"models": models}
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    # ---------- On-Demand Cloud Compute (Colab Pro) ----------
+    @router.get("/compute/status")
+    def get_compute_status():
+        return {"compute": srv.compute.get_status()}
+
+    @router.post("/compute/start")
+    def start_compute(body: ComputeStartReq | None = None):
+        try:
+            models = body.models if body else None
+            return {"compute": srv.compute.start(models=models)}
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.post("/compute/stop")
+    def stop_compute():
+        return {"compute": srv.compute.stop(reason="manual")}
+
+    @router.post("/compute/check-gpu")
+    def check_compute_gpu():
+        return {"compute": srv.compute.trigger_gpu_check()}
+
+    @router.post("/compute/extend")
+    def extend_compute_idle(body: ComputeExtendReq | None = None):
+        mins = max(1, min(240, int(body.minutes if body else 15)))
+        return {"compute": srv.compute.extend_idle(minutes=mins)}
+
+    @router.post("/compute/bind")
+    def bind_compute_manual(body: ComputeBindReq):
+        try:
+            return {
+                "compute": srv.compute.bind_manual(
+                    body.comfy_url, body.control_url, body.control_token
+                )
+            }
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    # ---------- Projects ----------
+    @router.get("/projects")
+    def list_projects():
+        projects = studio.list_projects()
+        for p in projects:
+            p["episode_count"] = len(studio.list_episodes(p["id"]))
+            p["character_count"] = len(studio.list_characters(p["id"]))
+        return {"projects": projects}
+
+    @router.post("/projects", status_code=201)
+    def create_project(body: ProjectCreateReq):
+        if not body.name.strip():
+            raise HTTPException(status_code=400, detail="项目名称不能为空")
+        proj = studio.create_project(body.name, body.slug, body.style, body.aspect, body.default_engine)
+        ep = studio.create_episode(proj["id"], title="第1集", slug="ep01", aspect=body.aspect, engine=body.default_engine)
+        return {"project": proj, "default_episode": ep}
+
+    @router.patch("/projects/{pid}")
+    def patch_project(pid: str, body: ProjectPatchReq):
+        proj = studio.update_project(pid, **body.model_dump())
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        return {"project": proj}
+
+    @router.delete("/projects/{pid}")
+    def delete_project(pid: str):
+        if not studio.delete_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        return {"ok": True}
+
+    # ---------- Characters ----------
+    @router.get("/projects/{pid}/characters")
+    def list_characters(pid: str):
+        return {"characters": studio.list_characters(pid)}
+
+    @router.post("/projects/{pid}/characters", status_code=201)
+    def create_character(pid: str, body: CharacterCreateReq):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if not body.name.strip():
+            raise HTTPException(status_code=400, detail="角色名不能为空")
+        c = studio.create_character(
+            pid, body.name, body.role, body.look, body.voice, rate=body.rate, pitch=body.pitch
+        )
+        return {"character": c}
+
+    @router.patch("/characters/{cid}")
+    def patch_character(cid: str, body: CharacterPatchReq):
+        c = studio.update_character(cid, **body.model_dump())
+        if not c:
+            raise HTTPException(status_code=404, detail="角色不存在")
+        return {"character": c}
+
+    @router.delete("/characters/{cid}")
+    def delete_character(cid: str):
+        if not studio.delete_character(cid):
+            raise HTTPException(status_code=404, detail="角色不存在")
+        return {"ok": True}
+
+    @router.post("/characters/{cid}/reference")
+    async def upload_character_ref(cid: str, request: Request):
+        c = studio.get_character(cid)
+        if not c:
+            raise HTTPException(status_code=404, detail="角色不存在")
+        proj = studio.get_project(c["project_id"])
+        data, fname = await _read_upload(request)
+        suf = _safe_suffix(fname, ".png")
+        rel = f"assets/{proj['slug']}/characters/{make_slug(c['name'], cid)}_{uuid.uuid4().hex[:6]}{suf}"
+        target = (srv.root / rel).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        updated = studio.update_character(cid, reference_path=rel)
+        return {"character": updated, "url": f"/api/assets?path={rel}"}
+
+    @router.post("/characters/{cid}/voice-ref")
+    async def upload_character_voice_ref(cid: str, request: Request):
+        c = studio.get_character(cid)
+        if not c:
+            raise HTTPException(status_code=404, detail="角色不存在")
+        proj = studio.get_project(c["project_id"])
+        data, fname = await _read_upload(request)
+        suf = _safe_suffix(fname, ".wav")
+        if suf not in (".wav", ".mp3", ".m4a", ".flac", ".ogg"):
+            raise HTTPException(status_code=400, detail="参考人声仅支持 wav / mp3 / m4a / flac / ogg 格式")
+        rel = f"assets/{proj['slug']}/voices/{make_slug(c['name'], cid)}_{uuid.uuid4().hex[:6]}{suf}"
+        target = (srv.root / rel).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        updated = studio.update_character(cid, voice_ref_path=rel)
+        return {"character": updated, "url": f"/api/assets?path={rel}"}
+
+    @router.post("/characters/{cid}/generate-ref")
+    def generate_character_ref(cid: str):
+        c = studio.get_character(cid)
+        if not c:
+            raise HTTPException(status_code=404, detail="角色不存在")
+        proj = studio.get_project(c["project_id"])
+        st = studio.get_settings()
+        prompt = (
+            f"{proj['style']}, character design turnaround portrait, full body front view, clean neutral background, "
+            f"{c['look'] or c['name']}"
+        ).strip(", ")
+        rel = f"assets/{proj['slug']}/characters/{make_slug(c['name'], cid)}_{uuid.uuid4().hex[:6]}.png"
+        target = (srv.root / rel).resolve()
+        t0 = time.time()
+        try:
+            _, source = engines.generate_image_asset(prompt, "vertical", [], st, target)
+        except Exception as e:
+            studio.record_usage(
+                action="char_ref_image", engine=st.get("image_engine", ""), target_id=cid,
+                duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e)
+            )
+            raise HTTPException(status_code=400, detail=str(e))
+        studio.record_usage(
+            action="char_ref_image", engine=source.split(":")[0], model=source, target_id=cid,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.04
+        )
+        updated = studio.update_character(cid, reference_path=rel)
+        return {"character": updated, "source": source, "url": f"/api/assets?path={rel}"}
+
+    # ---------- Episodes ----------
+    @router.get("/projects/{pid}/episodes")
+    def list_episodes(pid: str):
+        eps = studio.list_episodes(pid)
+        for ep in eps:
+            shots = studio.list_shots(ep["id"])
+            ep["shot_count"] = len(shots)
+            ep["ready_count"] = sum(
+                1 for s in shots if s.get("shot_type") == "comfy" or (s.get("active_candidate") is not None)
+            )
+            ep["total_duration"] = round(sum(float(s.get("duration") or 0) for s in shots), 1)
+        return {"episodes": eps}
+
+    @router.post("/projects/{pid}/episodes", status_code=201)
+    def create_episode(pid: str, body: EpisodeCreateReq):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        ep = studio.create_episode(
+            pid, body.title, body.slug, body.aspect, body.engine, body.story_text,
+            subtitle_preset=body.subtitle_preset, title_banner=body.title_banner,
+        )
+        return {"episode": ep}
+
+    @router.get("/episodes/{eid}")
+    def get_episode_detail(eid: str):
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        chars = studio.list_characters(ep["project_id"])
+        shots = studio.list_shots(eid)
+        last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+        return {
+            "project": proj,
+            "episode": ep,
+            "characters": chars,
+            "shots": shots,
+            "last_task": srv.public_task(last_task) if last_task else None,
+        }
+
+    @router.patch("/episodes/{eid}")
+    def patch_episode(eid: str, body: EpisodePatchReq):
+        ep = studio.update_episode(eid, **body.model_dump())
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        return {"episode": ep}
+
+    @router.delete("/episodes/{eid}")
+    def delete_episode(eid: str):
+        if not studio.delete_episode(eid):
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        return {"ok": True}
+
+    @router.post("/episodes/{eid}/ai-breakdown")
+    def ai_breakdown(eid: str, body: BreakdownReq):
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        if not body.story_text.strip():
+            raise HTTPException(status_code=400, detail="请输入故事梗概或小说章节")
+        proj = studio.get_project(ep["project_id"])
+        chars = studio.list_characters(proj["id"])
+        st = studio.get_settings()
+        num_shots = max(2, min(24, int(body.shots)))
+        t0 = time.time()
+        try:
+            used_model, spec = engines.run_ai_breakdown(
+                body.story_text, num_shots, chars, ep["engine"], ep["aspect"], st
+            )
+        except Exception as e:
+            studio.record_usage(
+                action="ai_breakdown", engine="gemini", model=st.get("gemini_model") or "auto",
+                target_id=eid, duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e)
+            )
+            raise HTTPException(status_code=400, detail=f"AI 拆镜失败: {e}")
+        studio.record_usage(
+            action="ai_breakdown", engine="gemini", model=used_model, target_id=eid,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.002,
+            detail=f"{len(spec.get('shots') or [])} shots",
+        )
+
+        if spec.get("style") and not proj.get("style"):
+            studio.update_project(proj["id"], style=str(spec["style"]).strip())
+        elif spec.get("style"):
+            studio.update_project(proj["id"], style=str(spec["style"]).strip())
+
+        voices_spec = spec.get("voices") or {}
+        for cname, voice in voices_spec.items():
+            studio.upsert_character_by_name(proj["id"], cname, voice=str(voice or ""))
+
+        shots_payload = []
+        motions = ("zoom_in", "zoom_out", "pan_left", "pan_right")
+        for idx, raw in enumerate(spec.get("shots") or [], 1):
+            hero = bool(raw.get("hero"))
+            cast = list(raw.get("cast") or [])
+            for cname in cast:
+                studio.upsert_character_by_name(proj["id"], cname, voice=str(voices_spec.get(cname, "")))
+            shots_payload.append({
+                "shot_type": "clip" if hero else "image",
+                "duration": round(float(raw.get("duration") or 3.5), 2),
+                "motion": raw.get("motion") if raw.get("motion") in motions else motions[(idx - 1) % 4],
+                "cast": cast,
+                "dialogue": str(raw.get("dialogue") or "").strip(),
+                "subtitle": str(raw.get("subtitle") or "").strip(),
+                "prompt": str(raw.get("prompt") or "").strip(),
+            })
+
+        studio.update_episode(eid, story_text=body.story_text)
+        shots = studio.replace_episode_shots(eid, shots_payload)
+        return {
+            "model": used_model,
+            "project": studio.get_project(proj["id"]),
+            "characters": studio.list_characters(proj["id"]),
+            "shots": shots,
+        }
+
+    # ---------- Shots ----------
+    @router.post("/episodes/{eid}/shots", status_code=201)
+    def add_shot(eid: str, body: ShotCreateReq):
+        if not studio.get_episode(eid):
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        return {"shot": studio.add_shot(eid, **body.model_dump())}
+
+    @router.patch("/shots/{sid}")
+    def patch_shot(sid: str, body: ShotPatchReq):
+        shot = studio.update_shot(sid, **body.model_dump())
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        return {"shot": shot}
+
+    @router.delete("/shots/{sid}")
+    def delete_shot(sid: str):
+        if not studio.delete_shot(sid):
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        return {"ok": True}
+
+    @router.post("/episodes/{eid}/shots/reorder")
+    def reorder_shots(eid: str, body: ReorderReq):
+        if not studio.get_episode(eid):
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        return {"shots": studio.reorder_shots(eid, body.shot_ids)}
+
+    @router.post("/shots/{sid}/upload")
+    async def upload_shot_candidate(sid: str, request: Request):
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = studio.get_episode(shot["episode_id"])
+        proj = studio.get_project(ep["project_id"])
+        data, fname = await _read_upload(request)
+        suf = _safe_suffix(fname, ".png")
+        kind = "clip" if suf in (".mp4", ".mov", ".webm", ".mkv") else "image"
+        rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_{uuid.uuid4().hex[:6]}{suf}"
+        target = (srv.root / rel).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        updated = studio.add_shot_candidate(sid, path=rel, kind=kind, source="upload")
+        return {"shot": updated, "url": f"/api/assets?path={rel}"}
+
+    @router.post("/shots/{sid}/generate")
+    def generate_shot_candidates(sid: str, body: GenerateShotReq):
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = studio.get_episode(shot["episode_id"])
+        proj = studio.get_project(ep["project_id"])
+        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        ref_paths = [
+            (srv.root / chars[name]["reference_path"]).resolve()
+            for name in (shot.get("cast") or [])
+            if name in chars and chars[name].get("reference_path")
+        ]
+        full_prompt = ", ".join(x for x in (proj.get("style"), shot.get("prompt")) if x)
+        if not full_prompt.strip():
+            raise HTTPException(status_code=400, detail="请先填写分镜英文提示词 Prompt")
+
+        st = studio.get_settings()
+        count = max(1, min(4, int(body.count)))
+        updated = shot
+        for _ in range(count):
+            rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_ai_{uuid.uuid4().hex[:6]}.png"
+            target = (srv.root / rel).resolve()
+            t0 = time.time()
+            try:
+                _, source = engines.generate_image_asset(full_prompt, ep["aspect"], ref_paths, st, target)
+            except Exception as e:
+                studio.record_usage(
+                    action="shot_image", engine=st.get("image_engine", ""), target_id=sid,
+                    duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e)
+                )
+                raise HTTPException(status_code=400, detail=str(e))
+            studio.record_usage(
+                action="shot_image", engine=source.split(":")[0], model=source, target_id=sid,
+                duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.04
+            )
+            updated = studio.add_shot_candidate(sid, path=rel, kind="image", source=source)
+        return {"shot": updated}
+
+    @router.post("/shots/{sid}/pick")
+    def pick_shot_candidate(sid: str, body: PickCandidateReq):
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        cand = next((c for c in shot["candidates"] if c["id"] == body.candidate_id), None)
+        if not cand:
+            raise HTTPException(status_code=404, detail="候选素材不存在")
+        updated = studio.update_shot(
+            sid,
+            active_candidate_id=cand["id"],
+            shot_type="clip" if cand["kind"] == "clip" else "image",
+        )
+        return {"shot": updated}
+
+    @router.post("/shots/{sid}/tts-preview")
+    async def shot_tts_preview(sid: str):
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        text = (shot.get("dialogue") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="该分镜没有台词")
+        ep = studio.get_episode(shot["episode_id"])
+        proj = studio.get_project(ep["project_id"])
+        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        speaker = ""
+        for sep in ("：", ":"):
+            if sep in text:
+                speaker = text.split(sep, 1)[0].strip()
+                break
+        c_info = chars.get(speaker) or {}
+        voice = c_info.get("voice") or "zh-CN-YunxiNeural"
+        rate = c_info.get("rate") or "+0%"
+        pitch = c_info.get("pitch") or "+0Hz"
+        voice_ref_abs = (
+            (srv.root / c_info["voice_ref_path"].lstrip("/")).resolve()
+            if c_info.get("voice_ref_path")
+            else None
+        )
+        st = studio.get_settings()
+        rel = f"assets/{proj['slug']}_{ep['slug']}/tts_{sid}_{uuid.uuid4().hex[:6]}.mp3"
+        target = (srv.root / rel).resolve()
+        t0 = time.time()
+        try:
+            _, used_engine = await engines.synth_preview_tts(
+                text, voice, target, rate=rate, pitch=pitch, settings=st,
+                voice_ref_path=voice_ref_abs, emotion=shot.get("acting") or "",
+            )
+        except Exception as e:
+            studio.record_usage(
+                action="shot_tts", engine=st.get("tts_engine", "edge_tts"), model=voice, target_id=sid,
+                duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e)
+            )
+            raise HTTPException(status_code=400, detail=f"配音生成失败: {e}")
+        studio.record_usage(
+            action="shot_tts", engine=used_engine.split(":")[0], model=voice, target_id=sid,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.0
+        )
+        updated = studio.update_shot(sid, tts_preview_path=rel)
+        return {"shot": updated, "voice": voice, "engine": used_engine, "url": f"/api/assets?path={rel}&t={int(time.time())}"}
+
+    @router.post("/shots/{sid}/animate")
+    def animate_shot(sid: str):
+        """单镜图生视频 (I2V): 基于当前选中的静态首帧生成动态视频候选 (ComfyUI H3 I2V 或 Kling 3.0 / Seedance 2.5 / Veo 3.1)。"""
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = studio.get_episode(shot["episode_id"])
+        proj = studio.get_project(ep["project_id"])
+        active = shot.get("active_candidate")
+        img_cand = active if (active and active.get("kind") == "image") else next(
+            (c for c in reversed(shot.get("candidates") or []) if c.get("kind") == "image"), None
+        )
+        if not img_cand or not img_cand.get("path"):
+            raise HTTPException(status_code=400, detail="请先为该分镜生成或上传一张静态首帧图，再执行图转动态视频")
+        src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
+        full_prompt = ", ".join(x for x in (proj.get("style"), shot.get("prompt")) if x)
+        st = studio.get_settings()
+        rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_i2v_{uuid.uuid4().hex[:6]}.mp4"
+        target = (srv.root / rel).resolve()
+        t0 = time.time()
+        try:
+            _, source = engines.animate_shot_i2v(
+                src_img, full_prompt, ep["aspect"], float(shot.get("duration") or 4.0), st, target
+            )
+        except Exception as e:
+            studio.record_usage(
+                action="shot_i2v", engine=st.get("video_i2v_engine", "comfy_h3"), target_id=sid,
+                duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e),
+            )
+            raise HTTPException(status_code=400, detail=str(e))
+        studio.record_usage(
+            action="shot_i2v", engine=source.split(":")[0], model=source, target_id=sid,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.15,
+        )
+        updated = studio.add_shot_candidate(sid, path=rel, kind="clip", source=source)
+        return {"shot": updated, "source": source, "url": f"/api/assets?path={rel}"}
+
+    @router.post("/episodes/{eid}/sync-audio-durations")
+    async def sync_episode_audio_durations(eid: str):
+        """以声定画: 为全集有对白的镜头批量合成配音、实测人声时长，自动把镜头时长调整为 (人声时长 + 0.5s 呼吸留白)，避免片尾声音硬切。"""
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        shots = studio.list_shots(eid)
+        st = studio.get_settings()
+
+        from filmkit import video as vid
+        ffmpeg = vid.find_ffmpeg(None)
+        ffprobe = vid.find_ffprobe(ffmpeg)
+
+        adjusted = []
+        for s in shots:
+            text = (s.get("dialogue") or "").strip()
+            if not text:
+                continue
+            speaker = ""
+            for sep in ("：", ":"):
+                if sep in text:
+                    speaker = text.split(sep, 1)[0].strip()
+                    break
+            c_info = chars.get(speaker) or {}
+            voice = c_info.get("voice") or "zh-CN-YunxiNeural"
+            rate = c_info.get("rate") or "+0%"
+            pitch = c_info.get("pitch") or "+0Hz"
+            voice_ref_abs = (
+                (srv.root / c_info["voice_ref_path"].lstrip("/")).resolve()
+                if c_info.get("voice_ref_path")
+                else None
+            )
+            rel = f"assets/{proj['slug']}_{ep['slug']}/tts_{s['id']}_{uuid.uuid4().hex[:6]}.mp3"
+            target = (srv.root / rel).resolve()
+            try:
+                await engines.synth_preview_tts(
+                    text, voice, target, rate=rate, pitch=pitch, settings=st, voice_ref_path=voice_ref_abs
+                )
+                audio_sec = float(vid.probe_duration(target, ffmpeg, ffprobe))
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"第 {s['sort_order']} 镜配音失败: {e}")
+            # 开头 0.2s 缓冲 + 人声 + 尾部 0.45s 呼吸留白，至少 2.0s
+            new_dur = max(2.0, round(audio_sec + 0.65, 1))
+            studio.update_shot(s["id"], duration=new_dur, tts_preview_path=rel)
+            adjusted.append({
+                "shot_id": s["id"],
+                "sort_order": s["sort_order"],
+                "audio_sec": round(audio_sec, 2),
+                "duration": new_dur,
+            })
+        return {"adjusted": adjusted, "shots": studio.list_shots(eid)}
+
+    # ---------- Render & Export ----------
+    @router.get("/episodes/{eid}/yaml")
+    def get_episode_yaml(eid: str):
+        try:
+            cfg, yaml_text = studio.compile_episode_config(srv.root, eid)
+            return {"title": cfg["title"], "yaml": yaml_text}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.post("/episodes/{eid}/render", status_code=201)
+    def render_episode(eid: str):
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        try:
+            cfg, yaml_text = studio.compile_episode_config(srv.root, eid)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        cfg_dir = srv.root / "configs"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / f"{cfg['title']}.yaml").write_text(yaml_text, encoding="utf-8")
+
+        st = studio.get_settings()
+        needs_comfy = cfg.get("engine") != "external" or bool(cfg.get("upscale")) or bool(cfg.get("lip_sync"))
+        compute_started = False
+        if not needs_comfy:
+            host = "local"
+        else:
+            c_state = srv.compute.get_status() if hasattr(srv, "compute") else {}
+            if c_state.get("status") == "ready" and c_state.get("comfy_url"):
+                host = c_state["comfy_url"]
+            else:
+                host = st.get("comfy_host") or "http://127.0.0.1:8188"
+                if (
+                    hasattr(srv, "compute")
+                    and bool(st.get("compute_auto_start"))
+                    and c_state.get("status") == "offline"
+                    and (st.get("compute_provider") or "colab_mcp") != "manual"
+                ):
+                    try:
+                        srv.compute.start()
+                        compute_started = True
+                    except Exception:
+                        pass
+        task = srv.scheduler.submit(cfg["title"], yaml_text, host, f"films/{cfg['title']}", priority=0)
+        studio.update_episode(eid, last_task_id=task["id"])
+        studio.record_usage(
+            action="render_submit", engine=cfg.get("engine", "external"),
+            model=cfg.get("subtitle_preset", "manga_gold"), target_id=task["id"],
+            duration_ms=0, status="ok", est_cost_usd=0.0,
+            detail=f"{cfg['title']} ({len(cfg.get('shots') or [])} shots)",
+        )
+        return {"task": srv.public_task(task), "yaml": yaml_text, "compute_started": compute_started}
+
+    @router.get("/episodes/{eid}/video")
+    def episode_video(eid: str):
+        """直出该剧集最新落地母带 MP4（支持 HTTP 206 Range 拖动，兼容 CLI 与队列任务产物）。"""
+        from fastapi.responses import FileResponse
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        slug_name = f"{proj['slug']}_{ep['slug']}"
+        cand = (srv.root / "films" / slug_name / f"{slug_name}_final.mp4").resolve()
+        if not cand.is_file():
+            raise HTTPException(status_code=404, detail="该剧集尚未渲染出成片")
+        return FileResponse(path=str(cand), media_type="video/mp4", filename=cand.name)
+
+    return router

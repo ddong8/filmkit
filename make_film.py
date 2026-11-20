@@ -64,10 +64,16 @@ def load_config(path):
         import yaml
     except ImportError:
         sys.exit("需要 pyyaml:pip install pyyaml")
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     cfg = dict(DEFAULTS)
-    cfg.update(yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {})
+    cfg.update(raw)
     if not cfg.get("title") or not cfg.get("shots"):
         sys.exit(f"{path} 里必须有 title 和 shots。")
+    if cfg.get("engine") == "external":
+        if "upscale" not in raw:
+            cfg["upscale"] = False
+        if "width" not in raw and "height" not in raw:
+            cfg["width"], cfg["height"] = 1920, 1080
     return cfg
 
 
@@ -85,9 +91,16 @@ ASPECTS = {
     "landscape": {"width": 1344, "height": 768,  "font_size": 24, "margin_v": 45},
 }
 
+EXTERNAL_ASPECTS = {
+    "vertical":  {"width": 1080, "height": 1920, "font_size": 40, "margin_v": 220},
+    "square":    {"width": 1080, "height": 1080, "font_size": 34, "margin_v": 90},
+    "landscape": {"width": 1920, "height": 1080, "font_size": 24, "margin_v": 45},
+}
+
 
 def _apply_aspect(cfg, name):
-    a = ASPECTS[name]
+    table = EXTERNAL_ASPECTS if (cfg.get("engine") == "external" and not cfg.get("upscale")) else ASPECTS
+    a = table[name]
     cfg["width"], cfg["height"] = a["width"], a["height"]
     if not cfg.get("subtitle_style"):     # 用户显式写了样式就别覆盖
         cfg["subtitle_style"] = (
@@ -132,12 +145,14 @@ def load_reference_images(cfg, config_path):
 
 
 # ---- 各阶段已拆到 filmkit/pipeline/,这里 re-import 保持 main 编排不变 ----
-from filmkit.pipeline.preflight import banner, preflight                  # noqa: E402
+from filmkit.pipeline.preflight import banner, preflight, preflight_external  # noqa: E402
 from filmkit.pipeline.shots import (run_graph, generate_shot,             # noqa: E402
-                                    upscale_shot, refresh_link_frame)
+                                    upscale_shot, refresh_link_frame,
+                                    is_external_shot, prepare_external_shot)
 from filmkit.pipeline.lips import lips_shot, _mux_video_audio             # noqa: E402
 from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa: E402
                                        shot_dialogue_audio, build_dialogue_track,
+                                       collect_shot_speech_pauses,
                                        _dialogue_subtitle_text)
 from filmkit.pipeline.assemble import assemble                            # noqa: E402
 from filmkit.pipeline.budget import report as budget_report              # noqa: E402
@@ -209,24 +224,40 @@ def main():
         cfg["length"] = min(int(cfg.get("length", 121)), 61)
     do_upscale = bool(cfg.get("upscale", True)) and not args.no_upscale
     do_lips = bool(cfg.get("lip_sync")) and any(s.get("dialogue") for s in cfg["shots"])
+    wanted = parse_shot_filter(args.shots, len(cfg["shots"]))
+    has_comfy_gen = any(
+        not is_external_shot(cfg["shots"][i - 1])
+        for i in wanted
+    )
+    needs_comfy = do_upscale or do_lips or has_comfy_gen
 
     log(f"=== {cfg['title']} ({len(cfg['shots'])} 镜) ===")
-    try:
-        client = ComfyClient.discover(args.host)
-    except ComfyError as e:
-        sys.exit(str(e))
-    total_vram, free_vram = banner(client)
-    try:
-        models, ffmpeg, ffprobe = preflight(client, cfg, do_upscale, do_lips)
-    except (ComfyError, graphs.ModelMissing, vid.FFmpegError) as e:
-        sys.exit(str(e))
+    client = None
+    total_vram = free_vram = 0
+    if needs_comfy:
+        try:
+            client = ComfyClient.discover(args.host)
+        except ComfyError as e:
+            sys.exit(str(e))
+        total_vram, free_vram = banner(client)
+        try:
+            models, ffmpeg, ffprobe = preflight(
+                client, cfg, do_upscale, do_lips, config_path=args.config, wanted=wanted
+            )
+        except (ComfyError, graphs.ModelMissing, vid.FFmpegError) as e:
+            sys.exit(str(e))
+    else:
+        try:
+            models, ffmpeg, ffprobe = preflight_external(cfg, args.config, wanted=wanted)
+        except vid.FFmpegError as e:
+            sys.exit(str(e))
 
     # 量化权重常驻约 19.5G(编码器和扩散是先后加载的,不同时占)。真正卡人的是**空闲**显存:
     # ComfyUI 会缓着上次跑图的模型,不放掉的话 24G 卡看着就没地方了。
-    if total_vram and total_vram < 22:
+    if client is not None and total_vram and total_vram < 22:
         log(f"  ! 显存只有 {total_vram:.0f}G,量化扩散权重常驻就要 ~20G(H3 19.5G / LTX-2.5 21G),基本跑不动 —— "
             "先降 width/height/length 用 --shots 1 试一镜。")
-    elif free_vram and total_vram and free_vram < total_vram * 0.5:
+    elif client is not None and free_vram and total_vram and free_vram < total_vram * 0.5:
         log(f"  空闲显存只有 {free_vram:.1f}G / {total_vram:.1f}G,先让 ComfyUI 卸掉缓存的模型…")
         # 别对正在干活的后端 /free:同一台机器上另一个出片任务(或别人)可能正跑着,
         # 释放会让它的产物残缺、白白触发重试。实测踩过两次。
@@ -234,7 +265,7 @@ def main():
             log("    ! 后端正忙(有任务在跑/排队),跳过释放 —— 不打断正在跑的活")
         else:
             log("    " + ("已释放" if client.free() else "释放失败,继续试"))
-    if cfg.get("engine", "h3") == "h3" and cfg["width"] * cfg["height"] * cfg["length"] > 1344 * 768 * 158:
+    if has_comfy_gen and cfg.get("engine", "h3") == "h3" and cfg["width"] * cfg["height"] * cfg["length"] > 1344 * 768 * 158:
         log("  ! 分辨率×帧数超过实测上限(1344x768 / 158 帧 @48G),留意 OOM。")
 
     # 出片前预估:跑之前就知道 ETA 和显存峰值,别跑到第三镜才 OOM / 等 40 分钟才发现写错
@@ -259,10 +290,11 @@ def main():
     # 参考图:显式 reference_images(老写法)+ 角色定妆图,一次性上传后每镜按出场取用
     explicit_refs = [p for p, _ in load_reference_images(cfg, args.config)]         if cfg.get("reference_images") else []
     uploaded = {}
-    for path in explicit_refs + [c["reference"] for c in chars.values() if c.get("reference")]:
-        if path not in uploaded:
-            uploaded[path] = client.upload(path)["name"]
-            log(f"  参考图 {uploaded[path]}  <- {path.name}")
+    if client is not None and has_comfy_gen:
+        for path in explicit_refs + [c["reference"] for c in chars.values() if c.get("reference")]:
+            if path not in uploaded:
+                uploaded[path] = client.upload(path)["name"]
+                log(f"  参考图 {uploaded[path]}  <- {path.name}")
 
     shots = cfg["shots"]
 
@@ -272,14 +304,13 @@ def main():
     for shot in shots:
         cast = characters.shot_cast(shot, chars) if chars else []
         paths, index = characters.plan_shot_references(cast, chars, explicit_refs)
-        if chars:
+        if chars and shot.get("prompt"):
             shot["prompt"] = characters.expand_prompt(shot.get("prompt", ""), cast, chars, index)
-        per_shot_refs.append([uploaded[p] for p in paths] or None)
+        per_shot_refs.append([uploaded[p] for p in paths if p in uploaded] or None)
     ref_names = per_shot_refs[0] if per_shot_refs else None   # 供 link_frames 判断用
     if uploaded:
         log("  ! prompt 里用 {角色名} 引用角色(自动展开外观+定妆图),"
             "老写法的 <Picture N> 仍然可用")
-    wanted = parse_shot_filter(args.shots, len(shots))
     lengths = [graphs.snap_len(s.get("length", cfg["length"]), cfg.get("engine", "h3"))
                for s in shots]
     planned_durations = [length / cfg["fps"] for length in lengths]
@@ -335,33 +366,41 @@ def main():
                 continue
             try:
                 if want("generate") and (not ready(gen) or args.force):
-                    if stage and stage != "generate" and cfg.get("free_vram_between_stages"):
-                        client.free()
-                    stage = "generate"
-                    n_cand = max(1, int(cfg.get("candidates", 1)))
-                    pick = max(1, min(n_cand, int(shot.get("pick", 1))))
-                    if n_cand == 1:
-                        generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
-                                      ref_names=per_shot_refs[index - 1],
-                                      first_frame=prev_first, ffmpeg=ffmpeg)
+                    if is_external_shot(shot):
+                        _, dial_dur = shot_dialogue_audio(workdir, index, dial_lines, dial_files,
+                                                          ffmpeg, ffprobe)
+                        prepare_external_shot(
+                            cfg, args.config, index, shot, lengths[index - 1],
+                            gen, ffmpeg, dialogue_dur=dial_dur,
+                        )
                     else:
-                        # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
-                        # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
-                        base_seed = shot.get("seed", 1000 + index)
-                        for k in range(1, n_cand + 1):
-                            cand = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{k}.mp4")
-                            if ready(cand) and not args.force:
-                                continue
-                            variant = dict(shot, seed=base_seed + (k - 1) * 7919)
-                            generate_shot(client, cfg, models, index, variant,
-                                          lengths[index - 1], cand,
+                        if stage and stage != "generate" and cfg.get("free_vram_between_stages"):
+                            client.free()
+                        stage = "generate"
+                        n_cand = max(1, int(cfg.get("candidates", 1)))
+                        pick = max(1, min(n_cand, int(shot.get("pick", 1))))
+                        if n_cand == 1:
+                            generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
                                           ref_names=per_shot_refs[index - 1],
                                           first_frame=prev_first, ffmpeg=ffmpeg)
-                        chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
-                        if ready(chosen):
-                            shutil.copyfile(chosen, gen)
-                            log(f"shot{index:02d}: {n_cand} 个候选已出,选用第 {pick} 个"
-                                f"(改 pick 换一个,不用重跑生成)")
+                        else:
+                            # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
+                            # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
+                            base_seed = shot.get("seed", 1000 + index)
+                            for k in range(1, n_cand + 1):
+                                cand = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{k}.mp4")
+                                if ready(cand) and not args.force:
+                                    continue
+                                variant = dict(shot, seed=base_seed + (k - 1) * 7919)
+                                generate_shot(client, cfg, models, index, variant,
+                                              lengths[index - 1], cand,
+                                              ref_names=per_shot_refs[index - 1],
+                                              first_frame=prev_first, ffmpeg=ffmpeg)
+                            chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
+                            if ready(chosen):
+                                shutil.copyfile(chosen, gen)
+                                log(f"shot{index:02d}: {n_cand} 个候选已出,选用第 {pick} 个"
+                                    f"(改 pick 换一个,不用重跑生成)")
                 if lip and want("lips"):
                     if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
                         client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B
@@ -387,13 +426,14 @@ def main():
                     log(f"shot{index:02d}: 完成 -> {target.name}({actual_dur[index - 1]:.2f}s)")
                 elif phase:
                     log(f"shot{index:02d}: {phase} 完成")
-                if link_frames and want("generate"):
+                if link_frames and want("generate") and client is not None:
                     prev_first = refresh_link_frame(client, ffmpeg, workdir, cfg["title"],
                                                     index, gen, force=args.force)
-            except ComfyError as e:
+            except (ComfyError, vid.FFmpegError) as e:
                 log(f"shot{index:02d}: 失败,跳过 —— {e}")
             except KeyboardInterrupt:
-                client.interrupt()
+                if client is not None:
+                    client.interrupt()
                 sys.exit("\n已中断(ComfyUI 队列也已通知取消)。重跑会从断点接着来。")
 
     # 按阶段各扫一趟:先把所有镜生成完,再统一口型,最后统一超分。
@@ -412,7 +452,8 @@ def main():
     else:
         _run_phase(None)
 
-    segments, kept_durations, kept_shot_indices, subtitles, clock = [], [], [], [], 0.0
+    segments, kept_durations, kept_shot_indices, subtitles, subtitle_shot_indices, clock = [], [], [], [], [], 0.0
+    shot_starts = {}
     for index, shot in enumerate(shots, 1):
         gen = workdir / "video" / f"{cfg['title']}_shot{index:02d}_gen.mp4"
         lips = workdir / "video" / f"{cfg['title']}_shot{index:02d}_lips.mp4"
@@ -425,9 +466,11 @@ def main():
         segments.append(path.relative_to(workdir).as_posix())
         kept_durations.append(dur)
         kept_shot_indices.append(index)
+        shot_starts[index] = clock
         sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
         if sub:
-            subtitles.append((clock + 0.1, clock + dur - 0.1, sub))
+            subtitles.append((clock + 0.14, clock + dur - 0.12, sub))
+            subtitle_shot_indices.append(index)
         clock += dur
 
     if not segments:
@@ -437,13 +480,24 @@ def main():
 
     # 对白混音:用各镜**实际**时长定位每句,别让声音溢出到下一镜的脸
     dialogue_track = None
+    subtitle_pauses = None
     if dial_lines:
         dialogue_track = build_dialogue_track(dial_lines, dial_files, kept_durations,
                                               kept_shot_indices, workdir, ffmpeg, ffprobe)
+        pause_map = collect_shot_speech_pauses(dial_lines, dial_files, kept_durations,
+                                               kept_shot_indices, ffmpeg, ffprobe)
+        subtitle_pauses = []
+        for s_idx in subtitle_shot_indices:
+            info = pause_map.get(s_idx)
+            if info:
+                rel_pauses, _off, _eff = info
+                subtitle_pauses.append([shot_starts[s_idx] + t for t in rel_pauses])
+            else:
+                subtitle_pauses.append([])
 
     try:
         out = assemble(cfg, workdir, ffmpeg, ffprobe, segments, kept_durations, subtitles,
-                       dialogue_track=dialogue_track)
+                       dialogue_track=dialogue_track, subtitle_pauses=subtitle_pauses)
     except vid.FFmpegError as e:
         sys.exit(str(e))
     log(f"成片 -> {out}  ({out.stat().st_size // 1024 // 1024}M)")

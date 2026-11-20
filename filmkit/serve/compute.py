@@ -1,0 +1,1157 @@
+"""按需云算力托管层 (Colab Pro via colab-mcp + 远程控制通道 + 闲置自动关机):
+1) 通过本地 colab-mcp (Stdio JSON-RPC) 桥接本机 Chrome 登录态，自动部署 ComfyUI + 模型 + Cloudflare 隧道。
+2) 云端同进程后台线程起轻量安全控制服务 (Bearer Token 鉴权)，提供 /health 显存心跳与 /shutdown 远程释放。
+3) 双保险关机 (control_url/shutdown + colab-mcp runtime.unassign)，结合闲置自动关机守卫防止空转烧计算单元。
+4) 会话状态持久化到 .filmkit_serve/compute_state.json，Web 服务重启后可无缝接管运行中的云端实例。
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+# 允许下载的模型清单 (对齐 scripts/download_models.py，新增 FP16 最高画质超分与 Wan 2.2 I2V)
+MODEL_BUNDLES: dict[str, list[tuple[str, str]]] = {
+    "h3": [
+        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+    ],
+    "seedvr2": [
+        ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
+        ("Comfy-Org/SeedVR2", "vae/ema_vae_fp16.safetensors"),
+    ],
+    "seedvr2_fp16": [
+        ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_fp16.safetensors"),
+        ("Comfy-Org/SeedVR2", "vae/ema_vae_fp16.safetensors"),
+    ],
+    "seedvr2_sharp_fp16": [
+        ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_sharp_fp16.safetensors"),
+        ("Comfy-Org/SeedVR2", "vae/ema_vae_fp16.safetensors"),
+    ],
+    "wan22_i2v": [
+        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"),
+        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"),
+        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan_2.1_vae.safetensors"),
+    ],
+}
+
+
+def resolve_colab_mcp_cmd(configured: str = "") -> list[str]:
+    """解析本机 colab-mcp 启动命令，兼容绝对路径、~/.local/bin 和 uvx 回退。"""
+    cand = (configured or "").strip()
+    if cand:
+        p = Path(cand).expanduser()
+        if p.is_file():
+            return [str(p)]
+        found = shutil.which(cand)
+        if found:
+            return [found]
+
+    default_bin = Path.home() / ".local" / "bin" / "colab-mcp"
+    if default_bin.is_file():
+        return [str(default_bin)]
+    which_bin = shutil.which("colab-mcp")
+    if which_bin:
+        return [which_bin]
+    for uvx_cand in ("/opt/homebrew/bin/uvx", "/usr/local/bin/uvx", shutil.which("uvx") or ""):
+        if uvx_cand and Path(uvx_cand).is_file():
+            return [uvx_cand, "--from", "git+https://github.com/googlecolab/colab-mcp", "colab-mcp"]
+    raise RuntimeError(
+        "本机未找到 colab-mcp 或 uvx。请先执行: uv tool install git+https://github.com/googlecolab/colab-mcp"
+    )
+
+
+class McpStdioClient:
+    """纯标准库实现的轻量 MCP Stdio JSON-RPC 2.0 客户端，用于驱动本地 colab-mcp。"""
+
+    def __init__(self, cmd: list[str], on_log=None):
+        self.cmd = list(cmd)
+        self.on_log = on_log or (lambda msg: None)
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._pending: dict[int, queue.Queue] = {}
+        self._next_id = 1
+        self._reader: threading.Thread | None = None
+        self._closed = False
+
+    def start(self, timeout: float = 20.0) -> dict[str, Any]:
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        self._proc = subprocess.Popen(
+            self.cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+        resp = self.request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "filmkit-compute", "version": "1.0"},
+            },
+            timeout=timeout,
+        )
+        self.notify("notifications/initialized")
+        return resp
+
+    def _read_loop(self):
+        assert self._proc and self._proc.stdout
+        try:
+            for raw in self._proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "id" in msg and ("result" in msg or "error" in msg):
+                    req_id = msg["id"]
+                    with self._lock:
+                        q = self._pending.pop(req_id, None)
+                    if q is not None:
+                        q.put(msg)
+                elif msg.get("method") == "notifications/progress":
+                    p = (msg.get("params") or {}).get("message")
+                    if p:
+                        self.on_log(f"[colab-mcp] {p}")
+        finally:
+            with self._lock:
+                for q in self._pending.values():
+                    q.put({"error": {"message": "colab-mcp 进程连接已关闭"}})
+                self._pending.clear()
+
+    def notify(self, method: str, params: dict[str, Any] | None = None):
+        if not self._proc or not self._proc.stdin or self._proc.poll() is not None:
+            raise RuntimeError("colab-mcp 进程未运行")
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        with self._lock:
+            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+
+    def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 120.0) -> Any:
+        if not self._proc or not self._proc.stdin or self._proc.poll() is not None:
+            raise RuntimeError("colab-mcp 进程未运行")
+        q: queue.Queue = queue.Queue(maxsize=1)
+        with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
+            self._pending[req_id] = q
+            payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
+            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+        try:
+            msg = q.get(timeout=timeout)
+        except queue.Empty as e:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise TimeoutError(f"MCP 调用 {method} 超时 ({timeout}s)") from e
+        if "error" in msg:
+            err = msg["error"]
+            detail = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"MCP 错误 ({method}): {detail}")
+        return msg.get("result")
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 300.0) -> Any:
+        res = self.request("tools/call", {"name": name, "arguments": arguments or {}}, timeout=timeout)
+        if isinstance(res, dict) and res.get("isError"):
+            txt = _extract_mcp_text(res)
+            raise RuntimeError(f"Colab 工具 {name} 执行失败: {txt}")
+        return res
+
+    def is_alive(self) -> bool:
+        return bool(self._proc and self._proc.poll() is None and not self._closed)
+
+    def close(self):
+        self._closed = True
+        proc = self._proc
+        self._proc = None
+        if proc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def _extract_mcp_text(res: Any) -> str:
+    if isinstance(res, str):
+        return res
+    if isinstance(res, dict):
+        content = res.get("content")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("text") is not None:
+                    parts.append(str(item["text"]))
+            if parts:
+                return "\n".join(parts)
+        return json.dumps(res, ensure_ascii=False)
+    return str(res)
+
+
+def _extract_cell_stdout(res: Any) -> tuple[str, str]:
+    """解析 colab-mcp run_code_cell 的返回 JSON，提取 (stdout_text, error_text)。"""
+    raw = _extract_mcp_text(res)
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return raw, ""
+    stdout_parts: list[str] = []
+    err_parts: list[str] = []
+    for out in data.get("outputs") or []:
+        otype = out.get("output_type")
+        if otype == "stream":
+            txt = out.get("text") or ""
+            stdout_parts.append("".join(txt) if isinstance(txt, list) else str(txt))
+        elif otype == "error":
+            ename = out.get("ename") or "Error"
+            evalue = out.get("evalue") or ""
+            err_parts.append(f"{ename}: {evalue}")
+        elif otype == "execute_result":
+            plain = (out.get("data") or {}).get("text/plain")
+            if plain:
+                stdout_parts.append("".join(plain) if isinstance(plain, list) else str(plain))
+    return "".join(stdout_parts), "\n".join(err_parts)
+
+
+def _parse_marker_json(stdout: str, marker: str) -> dict[str, Any] | None:
+    for line in reversed(stdout.splitlines()):
+        if marker in line:
+            idx = line.find(marker) + len(marker)
+            try:
+                return json.loads(line[idx:].strip())
+            except Exception:
+                pass
+    return None
+
+
+def _build_env_check_code() -> str:
+    return """import json, os, shutil, subprocess
+info = {"has_gpu": False, "gpu": "", "vram_total_gb": 0.0, "vram_free_gb": 0.0, "ram_gb": 0.0, "disk_free_gb": 0.0}
+try:
+    info["ram_gb"] = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024**3), 1)
+except Exception:
+    pass
+try:
+    _, _, free = shutil.disk_usage("/")
+    info["disk_free_gb"] = round(free / (1024**3), 1)
+except Exception:
+    pass
+if shutil.which("nvidia-smi"):
+    r = subprocess.run(
+        ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True
+    )
+    if r.returncode == 0 and r.stdout.strip():
+        parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
+        info["has_gpu"] = True
+        info["gpu"] = parts[0]
+        if len(parts) >= 3:
+            info["vram_total_gb"] = round(float(parts[1]) / 1024.0, 1)
+            info["vram_free_gb"] = round(float(parts[2]) / 1024.0, 1)
+print("FILMKIT_ENV:" + json.dumps(info, ensure_ascii=False))
+"""
+
+
+def _build_setup_code(model_keys: list[str]) -> str:
+    items: list[tuple[str, str]] = []
+    for k in model_keys:
+        items.extend(MODEL_BUNDLES.get(k, []))
+    items_json = json.dumps(items, ensure_ascii=False)
+    return f"""import json, shutil, subprocess, time
+from pathlib import Path
+
+def sh(cmd):
+    subprocess.run(cmd, shell=True, check=True)
+
+t0 = time.time()
+comfy_dir = Path("/content/ComfyUI")
+if not comfy_dir.exists():
+    sh("git clone --depth 1 https://github.com/Comfy-Org/ComfyUI.git /content/ComfyUI")
+
+marker = Path("/content/.filmkit_deps_ok")
+if not marker.exists():
+    req_in = (comfy_dir / "requirements.txt").read_text().splitlines()
+    req_filtered = [
+        line for line in req_in
+        if line.strip() and not line.strip().startswith("#")
+        and not any(line.strip().lower().startswith(p) for p in ("torch==", "torch>", "torch<", "torch ", "torchvision", "torchaudio"))
+        and line.strip().lower() != "torch"
+    ]
+    Path("/tmp/comfy_req.txt").write_text("\\n".join(req_filtered) + "\\n")
+    sh("pip install -q -r /tmp/comfy_req.txt")
+    if not shutil.which("aria2c"):
+        sh("apt-get update -qq && apt-get install -y -qq aria2")
+    if not shutil.which("cloudflared"):
+        sh("curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared")
+    marker.write_text("ok")
+
+models_root = comfy_dir / "models"
+items = {items_json}
+downloaded = []
+for repo, rel in items:
+    local_rel = rel[len("split_files/"):] if rel.startswith("split_files/") else rel
+    dest = models_root / local_rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 10 * 1024 * 1024:
+        downloaded.append({{"file": dest.name, "gb": round(dest.stat().st_size / (1024**3), 2), "cached": True}})
+        continue
+    url = f"https://huggingface.co/{{repo}}/resolve/main/{{rel}}"
+    subprocess.run([
+        "aria2c", "-x", "16", "-s", "16", "-k", "4M",
+        "--continue=true", "--auto-file-renaming=false",
+        "--summary-interval=0", "--console-log-level=warn",
+        "-d", str(dest.parent), "-o", dest.name, url
+    ], check=True)
+    downloaded.append({{"file": dest.name, "gb": round(dest.stat().st_size / (1024**3), 2), "cached": False}})
+
+print("FILMKIT_SETUP:" + json.dumps({{"elapsed_s": round(time.time() - t0, 1), "models": downloaded}}, ensure_ascii=False))
+"""
+
+
+def _build_launch_code(control_token: str) -> str:
+    return f"""import http.server, json, re, shutil, socketserver, subprocess, threading, time, urllib.request
+from pathlib import Path
+
+CONTROL_TOKEN = {json.dumps(control_token)}
+STARTED_AT = time.time()
+
+# 1. 清理旧进程
+subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
+subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+time.sleep(1)
+
+# 2. 启动 ComfyUI
+comfy_log = open("/tmp/comfyui.log", "w")
+comfy_proc = subprocess.Popen(
+    ["python3", "/content/ComfyUI/main.py", "--listen", "127.0.0.1", "--port", "8188"],
+    cwd="/content/ComfyUI",
+    stdout=comfy_log,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+)
+
+stats = None
+for _ in range(90):
+    if comfy_proc.poll() is not None:
+        raise RuntimeError("ComfyUI exited early: " + Path("/tmp/comfyui.log").read_text()[-1200:])
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8188/system_stats", timeout=2) as r:
+            stats = json.loads(r.read().decode())
+            break
+    except Exception:
+        time.sleep(1)
+if not stats:
+    raise RuntimeError("ComfyUI startup timeout")
+
+# 3. 同进程守护线程起安全控制端点 (127.0.0.1:8199)，支持远程 /health 与 /shutdown (runtime.unassign)
+if getattr(globals().get("_FILMKIT_CTRL_SRV"), "shutdown", None):
+    try:
+        globals()["_FILMKIT_CTRL_SRV"].shutdown()
+        globals()["_FILMKIT_CTRL_SRV"].server_close()
+    except Exception:
+        pass
+
+class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        return
+
+    def _auth_ok(self):
+        return self.headers.get("Authorization") == f"Bearer {{CONTROL_TOKEN}}"
+
+    def _json(self, code, data):
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if not self._auth_ok():
+            return self._json(401, {{"error": "unauthorized"}})
+        if self.path.split("?", 1)[0] == "/health":
+            gpu = {{"gpu": "", "vram_total_gb": 0.0, "vram_free_gb": 0.0, "gpu_util": 0}}
+            if shutil.which("nvidia-smi"):
+                r = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True
+                )
+                if r.returncode == 0 and r.stdout.strip():
+                    p = [x.strip() for x in r.stdout.strip().splitlines()[0].split(",")]
+                    gpu["gpu"] = p[0]
+                    if len(p) >= 4:
+                        gpu["vram_total_gb"] = round(float(p[1]) / 1024.0, 1)
+                        gpu["vram_free_gb"] = round(float(p[2]) / 1024.0, 1)
+                        gpu["gpu_util"] = int(float(p[3]))
+            return self._json(200, {{
+                "ok": True,
+                "comfy_alive": comfy_proc.poll() is None,
+                "uptime_sec": round(time.time() - STARTED_AT, 1),
+                **gpu,
+            }})
+        return self._json(404, {{"error": "not found"}})
+
+    def do_POST(self):
+        if not self._auth_ok():
+            return self._json(401, {{"error": "unauthorized"}})
+        if self.path.split("?", 1)[0] == "/shutdown":
+            self._json(200, {{"ok": True, "unassigning": True}})
+            def _do_shutdown():
+                time.sleep(0.6)
+                subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
+                subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+                try:
+                    from google.colab import runtime
+                    runtime.unassign()
+                except Exception:
+                    pass
+            threading.Thread(target=_do_shutdown, daemon=True).start()
+            return
+        return self._json(404, {{"error": "not found"}})
+
+class _ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+ctrl_srv = _ReusableTCPServer(("127.0.0.1", 8199), _FilmkitCtrlHandler)
+globals()["_FILMKIT_CTRL_SRV"] = ctrl_srv
+threading.Thread(target=ctrl_srv.serve_forever, daemon=True).start()
+
+def _start_tunnel(port, log_file):
+    lp = Path(log_file)
+    fh = open(lp, "w")
+    subprocess.Popen(
+        ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{{port}}", "--no-autoupdate"],
+        stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    for _ in range(30):
+        txt = lp.read_text(errors="ignore")
+        m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", txt)
+        if m:
+            return m.group(0)
+        time.sleep(1)
+    raise RuntimeError(f"cloudflared tunnel for port {{port}} failed")
+
+comfy_url = _start_tunnel(8188, "/tmp/cloudflared_comfy.log")
+control_url = _start_tunnel(8199, "/tmp/cloudflared_ctrl.log")
+dev = (stats.get("devices") or [{{}}])[0]
+out = {{
+    "comfy_url": comfy_url,
+    "control_url": control_url,
+    "comfy_version": (stats.get("system") or {{}}).get("comfyui_version", ""),
+    "gpu": dev.get("name", ""),
+    "vram_total_gb": round(dev.get("vram_total", 0) / (1024**3), 1),
+    "vram_free_gb": round(dev.get("vram_free", 0) / (1024**3), 1),
+}}
+print("FILMKIT_READY:" + json.dumps(out, ensure_ascii=False))
+"""
+
+
+def _build_shutdown_code() -> str:
+    return """import subprocess
+subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
+subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+print("FILMKIT_STOPPED:1", flush=True)
+from google.colab import runtime
+runtime.unassign()
+"""
+
+
+class ColabComputeManager:
+    """管理按需云算力全生命周期：一键启动、GPU 检测、自动回填 comfy_host、实时监控、一键关闭与闲置自动停表。"""
+
+    def __init__(self, root: Path, studio: Any, scheduler: Any = None, log=None, driver=None):
+        self.root = Path(root)
+        self.studio = studio
+        self.scheduler = scheduler
+        self.log = log or (lambda *a, **k: None)
+        self._driver = driver  # 测试可注入假驱动
+        self._state_file = self.root / ".filmkit_serve" / "compute_state.json"
+
+        self._lock = threading.RLock()
+        self._stop_watchdog = threading.Event()
+        self._cancel_boot = threading.Event()
+        self._check_gpu_now = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._boot_thread: threading.Thread | None = None
+        self._mcp: McpStdioClient | None = None
+
+        self._state: dict[str, Any] = {
+            "status": "offline",          # offline | connecting | awaiting_gpu | booting | ready | stopping | error
+            "stage": "",
+            "provider": "colab_mcp",
+            "gpu": "",
+            "vram_total_gb": 0.0,
+            "vram_free_gb": 0.0,
+            "gpu_util": 0,
+            "ram_gb": 0.0,
+            "disk_free_gb": 0.0,
+            "comfy_version": "",
+            "comfy_url": "",
+            "control_url": "",
+            "control_token": "",
+            "models": [],
+            "started_at": 0.0,
+            "ready_at": 0.0,
+            "last_active_at": 0.0,
+            "last_health_at": 0.0,
+            "error": "",
+        }
+        self._logs: list[dict[str, Any]] = []
+        self._missed_health = 0
+
+        self._restore_persisted()
+
+    # ---------- 持久化 & 日志 ----------
+    def _append_log(self, message: str, level: str = "info"):
+        ts = time.time()
+        entry = {"ts": ts, "level": level, "message": message}
+        with self._lock:
+            self._logs.append(entry)
+            if len(self._logs) > 200:
+                self._logs = self._logs[-200:]
+        self.log(f"  [compute] {message}")
+
+    def _save_persisted(self):
+        with self._lock:
+            st = self._state
+            if st["status"] in ("ready", "booting", "stopping") and (st["comfy_url"] or st["control_url"]):
+                data = {
+                    "provider": st["provider"],
+                    "gpu": st["gpu"],
+                    "vram_total_gb": st["vram_total_gb"],
+                    "vram_free_gb": st["vram_free_gb"],
+                    "comfy_version": st["comfy_version"],
+                    "comfy_url": st["comfy_url"],
+                    "control_url": st["control_url"],
+                    "control_token": st["control_token"],
+                    "models": st["models"],
+                    "started_at": st["started_at"],
+                    "ready_at": st["ready_at"],
+                    "last_active_at": st["last_active_at"],
+                }
+                self._state_file.parent.mkdir(parents=True, exist_ok=True)
+                self._state_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            else:
+                try:
+                    if self._state_file.exists():
+                        self._state_file.unlink()
+                except OSError:
+                    pass
+
+    def _restore_persisted(self):
+        if not self._state_file.is_file():
+            return
+        try:
+            data = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        comfy_url = (data.get("comfy_url") or "").strip()
+        control_url = (data.get("control_url") or "").strip()
+        if not comfy_url and not control_url:
+            return
+        with self._lock:
+            self._state.update({
+                "status": "ready",
+                "stage": "已恢复历史云端会话，正在核验连通性",
+                "provider": data.get("provider") or "colab_mcp",
+                "gpu": data.get("gpu") or "",
+                "vram_total_gb": float(data.get("vram_total_gb") or 0.0),
+                "vram_free_gb": float(data.get("vram_free_gb") or 0.0),
+                "comfy_version": data.get("comfy_version") or "",
+                "comfy_url": comfy_url,
+                "control_url": control_url,
+                "control_token": data.get("control_token") or "",
+                "models": list(data.get("models") or []),
+                "started_at": float(data.get("started_at") or time.time()),
+                "ready_at": float(data.get("ready_at") or time.time()),
+                "last_active_at": float(data.get("last_active_at") or time.time()),
+            })
+        self._append_log(f"检测到上次未关闭的云端算力 ({comfy_url})，已接管监控")
+
+    # ---------- 生命周期 ----------
+    def start_watchdog(self):
+        if self._watchdog_thread and self._watchdog_thread.is_alive():
+            return
+        self._stop_watchdog.clear()
+        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True)
+        self._watchdog_thread.start()
+
+    def shutdown_local(self):
+        """仅停止本地守护线程，不主动误杀正在出片的云端实例（重启后自动恢复接管）。"""
+        self._stop_watchdog.set()
+        self._cancel_boot.set()
+        self._check_gpu_now.set()
+        if self._watchdog_thread:
+            self._watchdog_thread.join(timeout=2)
+        if self._mcp:
+            self._mcp.close()
+            self._mcp = None
+
+    # ---------- 对外 API ----------
+    def get_status(self) -> dict[str, Any]:
+        st_cfg = self.studio.get_settings() if self.studio else {}
+        auto_min = max(0, int(st_cfg.get("compute_auto_shutdown_min") or 0))
+        hourly_cu = float(st_cfg.get("compute_hourly_cu_rate") or 12.0)
+        now = time.time()
+        with self._lock:
+            s = dict(self._state)
+            logs = list(self._logs[-80:])
+
+        uptime_sec = max(0.0, now - s["started_at"]) if s["started_at"] > 0 and s["status"] != "offline" else 0.0
+        est_cu = round((uptime_sec / 3600.0) * hourly_cu, 2) if uptime_sec > 0 else 0.0
+        busy = self._has_active_comfy_tasks()
+        idle_sec = 0.0
+        auto_shutdown_in_sec: int | None = None
+        if s["status"] == "ready":
+            base_ts = max(s["last_active_at"], s["ready_at"], s["started_at"])
+            if busy:
+                idle_sec = 0.0
+                if auto_min > 0:
+                    auto_shutdown_in_sec = auto_min * 60
+            else:
+                idle_sec = max(0.0, now - base_ts) if base_ts > 0 else 0.0
+                if auto_min > 0:
+                    auto_shutdown_in_sec = max(0, int((base_ts + auto_min * 60) - now)) if base_ts > 0 else auto_min * 60
+
+        return {
+            "status": s["status"],
+            "stage": s["stage"],
+            "provider": s["provider"],
+            "gpu": s["gpu"],
+            "vram_total_gb": s["vram_total_gb"],
+            "vram_free_gb": s["vram_free_gb"],
+            "gpu_util": s["gpu_util"],
+            "ram_gb": s["ram_gb"],
+            "disk_free_gb": s["disk_free_gb"],
+            "comfy_version": s["comfy_version"],
+            "comfy_url": s["comfy_url"],
+            "has_control_channel": bool(s["control_url"] and s["control_token"]),
+            "models": s["models"],
+            "started_at": s["started_at"],
+            "uptime_sec": int(uptime_sec),
+            "est_cu_used": est_cu,
+            "hourly_cu_rate": hourly_cu,
+            "busy": busy,
+            "idle_sec": int(idle_sec),
+            "auto_shutdown_min": auto_min,
+            "auto_shutdown_in_sec": auto_shutdown_in_sec,
+            "error": s["error"],
+            "logs": logs,
+        }
+
+    def start(self, models: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            cur = self._state["status"]
+            if cur in ("connecting", "awaiting_gpu", "booting", "ready"):
+                return self.get_status()
+            if cur == "stopping":
+                raise RuntimeError("云算力正在关闭中，请稍候再启动")
+            st_cfg = self.studio.get_settings() if self.studio else {}
+            provider = (st_cfg.get("compute_provider") or "colab_mcp").strip()
+            if provider == "manual":
+                raise RuntimeError("当前算力模式为「手动固定 ComfyUI」，请先在引擎设置切回 Colab MCP 托管模式")
+            raw_models = (models or st_cfg.get("compute_models") or "h3,seedvr2_fp16").strip()
+            model_keys = [m.strip().lower() for m in raw_models.split(",") if m.strip().lower() in MODEL_BUNDLES]
+            if not model_keys:
+                model_keys = ["h3", "seedvr2_fp16"]
+
+            self._cancel_boot.clear()
+            self._check_gpu_now.clear()
+            self._missed_health = 0
+            now = time.time()
+            self._state.update({
+                "status": "connecting",
+                "stage": "正在通过本地 colab-mcp 拉起并连接 Chrome 中的 Colab 会话…",
+                "provider": provider,
+                "gpu": "",
+                "vram_total_gb": 0.0,
+                "vram_free_gb": 0.0,
+                "gpu_util": 0,
+                "comfy_url": "",
+                "control_url": "",
+                "control_token": "",
+                "models": model_keys,
+                "started_at": now,
+                "ready_at": 0.0,
+                "last_active_at": now,
+                "error": "",
+            })
+            self._logs = []
+
+        self._append_log(f"开始按需拉起 Colab 云算力 (模型包: {', '.join(model_keys)})")
+        self._boot_thread = threading.Thread(target=self._boot_worker, args=(model_keys,), daemon=True)
+        self._boot_thread.start()
+        return self.get_status()
+
+    def trigger_gpu_check(self) -> dict[str, Any]:
+        self._check_gpu_now.set()
+        return self.get_status()
+
+    def extend_idle(self, minutes: int = 15) -> dict[str, Any]:
+        with self._lock:
+            if self._state["status"] == "ready":
+                st_cfg = self.studio.get_settings() if self.studio else {}
+                auto_min = max(1, int(st_cfg.get("compute_auto_shutdown_min") or 15))
+                now = time.time()
+                base_ts = max(self._state["last_active_at"], self._state["ready_at"], self._state["started_at"], now)
+                cur_deadline = max(now, base_ts + auto_min * 60)
+                new_deadline = max(now + minutes * 60, cur_deadline + minutes * 60)
+                self._state["last_active_at"] = new_deadline - auto_min * 60
+                self._save_persisted()
+                self._append_log(f"已重置/顺延闲置自动关机计时 (+{minutes} 分钟)")
+        return self.get_status()
+
+    def bind_manual(self, comfy_url: str, control_url: str = "", control_token: str = "") -> dict[str, Any]:
+        url = (comfy_url or "").strip().rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("ComfyUI 地址必须以 http:// 或 https:// 开头")
+        info = self._probe_comfy_direct(url)
+        if not info.get("ok"):
+            raise RuntimeError(f"无法连接目标 ComfyUI: {info.get('error', '不可达')}")
+        now = time.time()
+        with self._lock:
+            self._state.update({
+                "status": "ready",
+                "stage": "已接入远端 ComfyUI 算力",
+                "provider": "manual",
+                "gpu": info.get("gpu", ""),
+                "vram_total_gb": float(info.get("vram_total_gb", 0.0)),
+                "vram_free_gb": float(info.get("vram_free_gb", 0.0)),
+                "comfy_version": info.get("comfy_version", ""),
+                "comfy_url": url,
+                "control_url": (control_url or "").strip().rstrip("/"),
+                "control_token": (control_token or "").strip(),
+                "started_at": now,
+                "ready_at": now,
+                "last_active_at": now,
+                "last_health_at": now,
+                "error": "",
+            })
+            self._missed_health = 0
+        self._apply_comfy_host(url)
+        self._save_persisted()
+        self._append_log(f"已绑定远端算力: {url} ({info.get('gpu', 'GPU')})")
+        return self.get_status()
+
+    def stop(self, reason: str = "manual") -> dict[str, Any]:
+        with self._lock:
+            prev_status = self._state["status"]
+            if prev_status == "offline":
+                return self.get_status()
+            self._cancel_boot.set()
+            self._check_gpu_now.set()
+            control_url = self._state["control_url"]
+            control_token = self._state["control_token"]
+            comfy_url = self._state["comfy_url"]
+            started_at = self._state["started_at"]
+            gpu_name = self._state["gpu"]
+            self._state["status"] = "stopping"
+            self._state["stage"] = "正在停止 ComfyUI 并释放 Colab 运行时…"
+
+        reason_label = "闲置超时自动关机" if reason == "idle_timeout" else "手动一键关闭"
+        self._append_log(f"触发关闭云算力 ({reason_label})…")
+
+        stopped_via = []
+        if self._driver is not None:
+            try:
+                self._driver.stop()
+                stopped_via.append("driver")
+            except Exception as e:
+                self._append_log(f"驱动关机异常: {e}", "warn")
+        else:
+            # 保险 1: 通过云端控制通道远程触发 runtime.unassign()
+            if control_url and control_token:
+                try:
+                    req = urllib.request.Request(
+                        f"{control_url}/shutdown",
+                        data=b"{}",
+                        headers={
+                            "Authorization": f"Bearer {control_token}",
+                            "Content-Type": "application/json",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        if 200 <= r.status < 300:
+                            stopped_via.append("control_channel")
+                            self._append_log("已通过云端控制通道下发 runtime.unassign() 释放指令")
+                except Exception as e:
+                    self._append_log(f"云端控制通道关闭回退: {e}", "warn")
+
+            # 保险 2: 通过仍在线的本地 colab-mcp 执行释放单元格
+            mcp = self._mcp
+            if mcp and mcp.is_alive():
+                try:
+                    added = mcp.call_tool("add_code_cell", {"cellIndex": 0, "language": "python", "code": _build_shutdown_code()}, timeout=15)
+                    cid = json.loads(_extract_mcp_text(added)).get("newCellId")
+                    if cid:
+                        mcp.call_tool("run_code_cell", {"cellId": cid}, timeout=20)
+                        stopped_via.append("colab_mcp")
+                        self._append_log("已通过 colab-mcp 调用 runtime.unassign() 释放运行时")
+                except Exception as e:
+                    self._append_log(f"colab-mcp 兜底关闭返回: {e}", "info")
+                finally:
+                    mcp.close()
+                    self._mcp = None
+
+        uptime_ms = int(max(0.0, time.time() - started_at) * 1000) if started_at else 0
+        st_cfg = self.studio.get_settings() if self.studio else {}
+        hourly_cu = float(st_cfg.get("compute_hourly_cu_rate") or 12.0)
+        est_cu = round((uptime_ms / 3600000.0) * hourly_cu, 3)
+
+        if self.studio and prev_status in ("ready", "booting"):
+            try:
+                self.studio.record_usage(
+                    action="compute_session",
+                    engine=self._state.get("provider", "colab_mcp"),
+                    model=gpu_name or "colab_gpu",
+                    target_id=comfy_url[:64],
+                    duration_ms=uptime_ms,
+                    status="ok",
+                    est_cost_usd=round(est_cu * 0.10, 4),
+                    detail=f"{reason_label} | 约 {est_cu} CU | 通道: {','.join(stopped_via) or 'local'}",
+                )
+            except Exception:
+                pass
+
+        with self._lock:
+            self._state.update({
+                "status": "offline",
+                "stage": f"已关闭并释放 ({reason_label})",
+                "gpu": "",
+                "vram_total_gb": 0.0,
+                "vram_free_gb": 0.0,
+                "gpu_util": 0,
+                "comfy_url": "",
+                "control_url": "",
+                "control_token": "",
+                "started_at": 0.0,
+                "ready_at": 0.0,
+                "last_active_at": 0.0,
+                "error": "",
+            })
+        self._save_persisted()
+        self._append_log("云算力已释放并停止计费")
+        return self.get_status()
+
+    # ---------- 后台启动工作线程 ----------
+    def _boot_worker(self, model_keys: list[str]):
+        try:
+            if self._driver is not None:
+                self._boot_via_custom_driver(model_keys)
+                return
+            self._boot_via_colab_mcp(model_keys)
+        except Exception as e:
+            if self._cancel_boot.is_set():
+                return
+            msg = str(e)
+            self._append_log(f"启动失败: {msg}", "error")
+            with self._lock:
+                self._state["status"] = "error"
+                self._state["stage"] = "启动失败"
+                self._state["error"] = msg
+            if self._mcp:
+                self._mcp.close()
+                self._mcp = None
+
+    def _boot_via_custom_driver(self, model_keys: list[str]):
+        """供单元测试或未来扩展 Provider (如 Official Colab API / RunPod) 接入的标准钩子。"""
+        info = self._driver.start(model_keys, on_stage=self._set_stage, cancel_event=self._cancel_boot)
+        if self._cancel_boot.is_set():
+            return
+        self._mark_ready(info)
+
+    def _set_stage(self, status: str, stage: str):
+        with self._lock:
+            if self._state["status"] != "stopping":
+                self._state["status"] = status
+                self._state["stage"] = stage
+        self._append_log(stage)
+
+    def _boot_via_colab_mcp(self, model_keys: list[str]):
+        st_cfg = self.studio.get_settings() if self.studio else {}
+        cmd = resolve_colab_mcp_cmd(st_cfg.get("compute_colab_mcp_bin", ""))
+        self._append_log(f"拉起本地 MCP 进程: {' '.join(cmd)}")
+        if self._mcp:
+            self._mcp.close()
+        mcp = McpStdioClient(cmd, on_log=self._append_log)
+        self._mcp = mcp
+        mcp.start(timeout=25.0)
+        if self._cancel_boot.is_set():
+            return
+
+        self._set_stage("connecting", "正在打开 Chrome 中的 Google Colab 并等待连接…")
+        conn_res = mcp.call_tool("open_colab_browser_connection", {}, timeout=75.0)
+        conn_txt = _extract_mcp_text(conn_res).strip().lower()
+        if "true" not in conn_txt:
+            raise RuntimeError("未能在 60 秒内连接到 Chrome 中的 Google Colab，请确认 Chrome 已登录 Google 账号后重试")
+        self._append_log("已成功建立 Colab 浏览器会话连接")
+
+        # 探测 GPU：若默认落在 CPU 运行时，进入 awaiting_gpu 轮询等待用户切到 A100/L4
+        env_cell_id = self._ensure_cell(mcp, 0, _build_env_check_code())
+        env_info = self._run_and_parse(mcp, env_cell_id, "FILMKIT_ENV:", timeout=60.0)
+        wait_deadline = time.time() + 600
+        while not env_info.get("has_gpu"):
+            if self._cancel_boot.is_set():
+                return
+            if time.time() > wait_deadline:
+                raise RuntimeError("等待切换 GPU 超时 (10 分钟)，请在 Colab 切换为 A100 或 L4 后重新启动")
+            with self._lock:
+                self._state["status"] = "awaiting_gpu"
+                self._state["stage"] = "已连上 Colab（当前为 CPU 运行时），请在 Chrome 切换为 A100 / L4 后系统将自动接管部署"
+                self._state["ram_gb"] = float(env_info.get("ram_gb") or 0.0)
+                self._state["disk_free_gb"] = float(env_info.get("disk_free_gb") or 0.0)
+            self._check_gpu_now.clear()
+            self._check_gpu_now.wait(timeout=3.5)
+            if self._cancel_boot.is_set():
+                return
+            try:
+                env_cell_id = self._ensure_cell(mcp, 0, _build_env_check_code())
+                env_info = self._run_and_parse(mcp, env_cell_id, "FILMKIT_ENV:", timeout=45.0)
+            except Exception:
+                # 切运行时瞬间 kernel 重启会抛短暂异常，继续等待即可
+                env_info = {"has_gpu": False}
+
+        with self._lock:
+            self._state["gpu"] = env_info.get("gpu", "")
+            self._state["vram_total_gb"] = float(env_info.get("vram_total_gb") or 0.0)
+            self._state["vram_free_gb"] = float(env_info.get("vram_free_gb") or 0.0)
+            self._state["ram_gb"] = float(env_info.get("ram_gb") or 0.0)
+            self._state["disk_free_gb"] = float(env_info.get("disk_free_gb") or 0.0)
+        self._append_log(
+            f"检测到云端 GPU: {env_info['gpu']} ({env_info['vram_total_gb']} GB 显存 / {env_info['ram_gb']} GB 内存)"
+        )
+
+        # 阶段 1 & 2: 安装 ComfyUI + 并发下载所选模型
+        self._set_stage("booting", f"正在云端安装 ComfyUI 并高速拉取模型 ({', '.join(model_keys)})…")
+        setup_cid = self._add_cell(mcp, 1, _build_setup_code(model_keys))
+        setup_info = self._run_and_parse(mcp, setup_cid, "FILMKIT_SETUP:", timeout=900.0)
+        if self._cancel_boot.is_set():
+            return
+        self._append_log(
+            f"ComfyUI 与 {len(setup_info.get('models') or [])} 个模型权重就绪 (耗时 {setup_info.get('elapsed_s', 0)}s)"
+        )
+
+        # 阶段 3: 拉起 ComfyUI + 安全控制通道 + 双 Cloudflare 隧道
+        self._set_stage("booting", "正在启动 ComfyUI 服务与 Cloudflare 加密隧道…")
+        control_token = secrets.token_urlsafe(24)
+        launch_cid = self._add_cell(mcp, 2, _build_launch_code(control_token))
+        ready_info = self._run_and_parse(mcp, launch_cid, "FILMKIT_READY:", timeout=180.0)
+        if self._cancel_boot.is_set():
+            return
+        ready_info["control_token"] = control_token
+        self._mark_ready(ready_info)
+
+    def _mark_ready(self, info: dict[str, Any]):
+        comfy_url = (info.get("comfy_url") or "").strip().rstrip("/")
+        if not comfy_url:
+            raise RuntimeError("启动脚本未返回有效的 ComfyUI 隧道地址")
+        now = time.time()
+        with self._lock:
+            self._state.update({
+                "status": "ready",
+                "stage": "云端 GPU 算力就绪，可直接提交出片任务",
+                "gpu": info.get("gpu") or self._state["gpu"],
+                "vram_total_gb": float(info.get("vram_total_gb") or self._state["vram_total_gb"] or 0.0),
+                "vram_free_gb": float(info.get("vram_free_gb") or self._state["vram_free_gb"] or 0.0),
+                "comfy_version": info.get("comfy_version") or "",
+                "comfy_url": comfy_url,
+                "control_url": (info.get("control_url") or "").strip().rstrip("/"),
+                "control_token": (info.get("control_token") or "").strip(),
+                "ready_at": now,
+                "last_active_at": now,
+                "last_health_at": now,
+                "error": "",
+            })
+            self._missed_health = 0
+        self._apply_comfy_host(comfy_url)
+        self._save_persisted()
+        self._append_log(f"云算力已就绪并自动回填 comfy_host -> {comfy_url}")
+
+    def _apply_comfy_host(self, comfy_url: str):
+        if self.studio:
+            try:
+                self.studio.update_settings({"comfy_host": comfy_url})
+            except Exception as e:
+                self._append_log(f"写回 comfy_host 失败: {e}", "warn")
+        if self.scheduler:
+            try:
+                self.scheduler._vram_cache.clear()
+                if hasattr(self.scheduler, "rebind_queued_comfy_host"):
+                    rebound = self.scheduler.rebind_queued_comfy_host(comfy_url)
+                    if rebound:
+                        self._append_log(f"已将队列中 {rebound} 个待跑渲染任务自动指向新算力地址")
+            except Exception:
+                pass
+
+    def _ensure_cell(self, mcp: McpStdioClient, idx: int, code: str) -> str:
+        cells_res = mcp.call_tool("get_cells", {"includeOutputs": False}, timeout=20.0)
+        try:
+            cells = json.loads(_extract_mcp_text(cells_res)).get("cells") or []
+        except Exception:
+            cells = []
+        if idx < len(cells) and cells[idx].get("cell_type") == "code" and cells[idx].get("id"):
+            cid = cells[idx]["id"]
+            mcp.call_tool("update_cell", {"cellId": cid, "content": code}, timeout=20.0)
+            return cid
+        return self._add_cell(mcp, idx, code)
+
+    def _add_cell(self, mcp: McpStdioClient, idx: int, code: str) -> str:
+        res = mcp.call_tool("add_code_cell", {"cellIndex": idx, "language": "python", "code": code}, timeout=20.0)
+        data = json.loads(_extract_mcp_text(res))
+        cid = data.get("newCellId")
+        if not cid:
+            raise RuntimeError("未能获取新创建的 Colab 单元格 ID")
+        return cid
+
+    def _run_and_parse(self, mcp: McpStdioClient, cell_id: str, marker: str, timeout: float = 300.0) -> dict[str, Any]:
+        res = mcp.call_tool("run_code_cell", {"cellId": cell_id}, timeout=timeout)
+        stdout, err = _extract_cell_stdout(res)
+        if err:
+            raise RuntimeError(f"云端单元格执行异常: {err}")
+        parsed = _parse_marker_json(stdout, marker)
+        if parsed is None:
+            tail = (stdout or "").strip()[-400:]
+            raise RuntimeError(f"未收到预期输出标记 {marker}，云端输出: {tail}")
+        return parsed
+
+    # ---------- 后台监控 & 闲置自动关机 ----------
+    def _has_active_comfy_tasks(self) -> bool:
+        if not self.scheduler:
+            return False
+        if hasattr(self.scheduler, "has_active_comfy_tasks"):
+            try:
+                return bool(self.scheduler.has_active_comfy_tasks())
+            except Exception:
+                return False
+        return bool(self.scheduler.running_tasks())
+
+    def _probe_health(self) -> dict[str, Any] | None:
+        with self._lock:
+            ctrl_url = self._state["control_url"]
+            ctrl_tok = self._state["control_token"]
+            comfy_url = self._state["comfy_url"]
+        if self._driver is not None and hasattr(self._driver, "health"):
+            return self._driver.health()
+        if ctrl_url and ctrl_tok:
+            try:
+                req = urllib.request.Request(
+                    f"{ctrl_url}/health",
+                    headers={"Authorization": f"Bearer {ctrl_tok}"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    if r.status == 200:
+                        return json.loads(r.read().decode("utf-8"))
+            except Exception:
+                pass
+        if comfy_url:
+            res = self._probe_comfy_direct(comfy_url)
+            if res.get("ok"):
+                return res
+        return None
+
+    def _probe_comfy_direct(self, comfy_url: str) -> dict[str, Any]:
+        try:
+            with urllib.request.urlopen(f"{comfy_url.rstrip('/')}/system_stats", timeout=6) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            dev = (data.get("devices") or [{}])[0]
+            return {
+                "ok": True,
+                "comfy_version": (data.get("system") or {}).get("comfyui_version", ""),
+                "gpu": dev.get("name", ""),
+                "vram_total_gb": round(dev.get("vram_total", 0) / (1024**3), 1),
+                "vram_free_gb": round(dev.get("vram_free", 0) / (1024**3), 1),
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def _watchdog_loop(self):
+        while not self._stop_watchdog.is_set():
+            try:
+                self._watchdog_tick()
+            except Exception as e:
+                self._append_log(f"守卫检测异常: {e}", "warn")
+            self._stop_watchdog.wait(15.0)
+
+    def _watchdog_tick(self):
+        with self._lock:
+            status = self._state["status"]
+        if status != "ready":
+            return
+
+        now = time.time()
+        health = self._probe_health()
+        if health:
+            self._missed_health = 0
+            with self._lock:
+                if health.get("gpu"):
+                    self._state["gpu"] = health["gpu"]
+                if health.get("vram_total_gb"):
+                    self._state["vram_total_gb"] = float(health["vram_total_gb"])
+                if health.get("vram_free_gb") is not None:
+                    self._state["vram_free_gb"] = float(health["vram_free_gb"])
+                if health.get("gpu_util") is not None:
+                    self._state["gpu_util"] = int(health["gpu_util"])
+                self._state["last_health_at"] = now
+        else:
+            self._missed_health += 1
+            if self._missed_health >= 3:
+                self._append_log("云端实例连续 3 次心跳不可达，判定已离线并同步状态", "warn")
+                with self._lock:
+                    self._state.update({
+                        "status": "offline",
+                        "stage": "云端实例已断开",
+                        "comfy_url": "",
+                        "control_url": "",
+                        "control_token": "",
+                        "started_at": 0.0,
+                        "ready_at": 0.0,
+                        "last_active_at": 0.0,
+                    })
+                self._save_persisted()
+                return
+
+        if self._has_active_comfy_tasks():
+            with self._lock:
+                if now > self._state["last_active_at"]:
+                    self._state["last_active_at"] = now
+            return
+
+        st_cfg = self.studio.get_settings() if self.studio else {}
+        auto_min = max(0, int(st_cfg.get("compute_auto_shutdown_min") or 0))
+        if auto_min <= 0:
+            return
+        with self._lock:
+            base_ts = max(self._state["last_active_at"], self._state["ready_at"], self._state["started_at"])
+        if base_ts > 0 and (now - base_ts) >= auto_min * 60:
+            self._append_log(f"队列已连续空闲超过 {auto_min} 分钟，触发自动关机释放算力")
+            self.stop(reason="idle_timeout")

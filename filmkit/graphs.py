@@ -42,6 +42,7 @@ ALIASES = {
     "upscale": {"7b_int8": "seedvr2_7b_int8", "3b_int8": "seedvr2_3b_int8",
                 "7b_sharp": "seedvr2_7b_sharp_int8", "7b_fp8": "seedvr2_7b_fp8",
                 "3b_fp8": "seedvr2_3b_fp8", "7b_fp16": "seedvr2_7b_fp16",
+                "7b_sharp_fp16": "seedvr2_7b_sharp_fp16", "7b_sharp_fp8": "seedvr2_7b_sharp_fp8",
                 "3b_fp16": "seedvr2_3b_fp16"},
     "ltx_diffusion": {"22b_int8": "22b-distilled", "distilled": "22b-distilled"},
     "ltx_encoder": {"gemma4_12b": "gemma4-12b-with-proj"},
@@ -53,7 +54,7 @@ FAMILIES = {
     "encoder": (r"minimax_h3", ["nvfp4", "int8", ""]),
     "video_vae": (r"minimax_h3_video_vae", [""]),
     "audio_vae": (r"minimax_h3_audio_vae", [""]),
-    "upscale": (r"seedvr2", ["7b_int8", "3b_int8", "7b_fp8", "3b_fp8", "7b_fp16", "3b_fp16", ""]),
+    "upscale": (r"seedvr2", ["7b_fp16", "7b_int8", "7b_fp8", "3b_fp16", "3b_int8", "3b_fp8", ""]),
     "upscale_vae": (r"ema_vae", [""]),
     # LTX-2.5。注意编码器要挑 with-proj 那个 12b,gemma4_e2b 是模板里做提示词扩写用的,不是主编码器。
     "ltx_diffusion": (r"ltx.*2[._-]?5.*transformer", ["22b-distilled", "int8", ""]),
@@ -112,7 +113,9 @@ def resolve_all(client, cfg, with_upscale=True):
     clips = client.combo_options("CLIPLoader", "clip_name")
     vaes = client.combo_options("VAELoader", "vae_name")
     models, notes = {}, []
-    if cfg.get("engine", "h3") == "ltx25":
+    if cfg.get("engine", "h3") == "external":
+        wanted = []
+    elif cfg.get("engine", "h3") == "ltx25":
         # LTX 用自己的一组配置键,免得和 H3 的 diffusion/encoder 默认值串味。
         # 全都可以不写:留空就按文件名族自动挑。
         wanted = [("ltx_diffusion", cfg.get("ltx_diffusion"), unets),
@@ -139,8 +142,11 @@ def resolve_all(client, cfg, with_upscale=True):
 def snap_len(frames, engine="h3"):
     """把帧数对齐到引擎的有效网格,就近取整。
 
-    H3 要 17k+5(90 / 124 / 158 ...);LTX-2.5 的时序压缩是 8,要 8k+1(97 / 121 / 129 ...)。
+    H3 要 17k+5(90 / 124 / 158 ...);LTX-2.5 的时序压缩是 8,要 8k+1(97 / 121 / 129 ...);
+    external(外部片段/静态图)不限制帧数网格。
     """
+    if engine == "external":
+        return max(1, int(frames))
     if engine == "ltx25":
         return max(9, 1 + round((frames - 1) / 8) * 8)
     k = round((frames - 5) / 17)

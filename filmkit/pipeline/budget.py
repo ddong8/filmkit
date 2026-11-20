@@ -43,6 +43,8 @@ ASSEMBLE_SECONDS = 30.0
 
 def _est_generate(cfg, engine):
     """生成阶段: 返回 (单镜秒, 峰值GB, 说明)。H3 按步数线性缩放(锚点 30 步)。"""
+    if engine == "external":
+        return 2.0, 0.0, "external/静态图 FFmpeg 处理"
     work = cfg["width"] * cfg["height"] * cfg["length"] / 1e6
     if engine == "ltx25":
         secs = work * LTX_SECONDS_PER_MEGAPIXEL_FRAME

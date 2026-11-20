@@ -131,6 +131,16 @@ class TaskStore:
     def set_running_pid(self, tid, pid):
         self._set(tid, pid=pid)
 
+    def update_host(self, tid, host):
+        """仅更新仍在排队的任务目标 ComfyUI 地址(例如新云算力就绪后自动回填)。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE tasks SET host=?, updated_at=? WHERE id=? AND status='queued'",
+                (host, time.time(), tid),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def requeue(self, tid, error=None):
         """running -> queued(自动重试用)。保留 attempts(claim 时会再 +1),
         清掉残留的 pid,把这次失败原因记到 error 里方便排查。返回是否改到。"""

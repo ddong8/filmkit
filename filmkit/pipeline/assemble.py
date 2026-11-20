@@ -5,24 +5,123 @@ from pathlib import Path
 from .common import log, MIN_BYTES
 
 def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
-             dialogue_track=None):
-    """拼接 + 混音 + 烧字幕。segments 是相对 workdir 的路径。"""
+             dialogue_track=None, subtitle_pauses=None):
+    """拼接 + 混音 + 烧字幕 + 可选商业追更片尾卡。segments 是相对 workdir 的路径。"""
+    segments = list(segments)
+    durations = list(durations)
+    raw_shots = cfg.get("shots") or []
+    cleanup_extra = []
+
+    # 商业漫剧片尾悬念追更卡（硬切进黑场 + end_slam 重击音）
+    end_card_text = (cfg.get("end_card") or "").strip()
+    end_card_dur = float(cfg.get("end_card_duration") or 2.4)
+    end_card_start = None
+    if end_card_text:
+        end_card_start = sum(durations)
+        vid.make_end_card(
+            ffmpeg, workdir, "_endcard.mp4",
+            width=int(cfg.get("width", 1080)),
+            height=int(cfg.get("height", 1920)),
+            fps=int(cfg.get("fps", 24)),
+            duration=end_card_dur,
+            text=end_card_text,
+            crf=cfg.get("crf", 18),
+            preset=cfg.get("preset", "medium"),
+            threads=int(cfg.get("encode_threads", 1)),
+        )
+        segments.append("_endcard.mp4")
+        durations.append(end_card_dur)
+        cleanup_extra.append("_endcard.mp4")
+        log(f"  片尾悬念追更卡: 已生成 ({end_card_dur:.1f}s)")
+
     total = sum(durations)
     style = cfg.get("subtitle_style") or (
         f"FontName={vid.default_font()},FontSize=24,PrimaryColour=&H00FFFFFF,"
         "OutlineColour=&HDD000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=45")
 
-    subtitle_filter = None
-    if subtitles:
-        srt_name = f"{cfg['title']}.srt"   # 留着,想单独发字幕文件时能直接用
-        vid.write_srt(workdir / srt_name, subtitles)
-        subtitle_filter = vid.build_subtitle_filter(srt_name, style, cfg.get("fontsdir"))
+    # 收集逐镜顶部安全区规则/高能徽章贴片 (overlay_text)
+    overlays = []
+    ov_clock = 0.0
+    for i, d in enumerate(durations):
+        if i < len(raw_shots) and isinstance(raw_shots[i], dict):
+            ov = (raw_shots[i].get("overlay_text") or "").strip()
+            if ov:
+                overlays.append((ov_clock + 0.25, ov_clock + max(1.5, d - 0.35), ov))
+        ov_clock += d
 
-    # 转场:切点做淡出/淡入(不改总时长,所以字幕和音轨时间轴不用动)
+    subtitle_filter = None
+    sub_preset = (cfg.get("subtitle_preset") or "").strip()
+    title_banner = (cfg.get("title_banner") or "").strip() or None
+    if subtitles or title_banner or overlays:
+        if subtitles:
+            srt_name = f"{cfg['title']}.srt"   # 留着,想单独发字幕文件时能直接用
+            vid.write_srt(workdir / srt_name, subtitles)
+        if sub_preset and sub_preset != "classic_srt" and sub_preset in vid.SUBTITLE_PRESETS:
+            ass_name = f"{cfg['title']}.ass"
+            vid.write_ass(
+                workdir / ass_name,
+                subtitles,
+                width=int(cfg.get("width", 1080)),
+                height=int(cfg.get("height", 1920)),
+                preset=sub_preset,
+                title_banner=title_banner,
+                split_sentences=bool(cfg.get("subtitle_split", True)),
+                highlight_keywords=cfg.get("highlight_keywords"),
+                subtitle_pauses=subtitle_pauses,
+                overlays=overlays,
+            )
+            subtitle_filter = vid.build_ass_filter(ass_name, cfg.get("fontsdir"))
+            log(f"  字幕模板: ASS 动态花字 ({sub_preset}, 音频气口对齐+抖音安全区)"
+                + (f" + 片头卡「{title_banner}」" if title_banner else "")
+                + (f" + 规则徽章 {len(overlays)} 处" if overlays else ""))
+        elif subtitles:
+            subtitle_filter = vid.build_subtitle_filter(f"{cfg['title']}.srt", style, cfg.get("fontsdir"))
+
+    # 转场:支持逐镜指定 (cut 硬切 / flash 闪白冲击 / fade 黑场淡化),不改总时长
+    shot_transitions = []
+    for i in range(len(durations)):
+        if end_card_text and i == len(durations) - 1:
+            shot_transitions.append("cut")
+        elif i < len(raw_shots) and isinstance(raw_shots[i], dict):
+            shot_transitions.append(raw_shots[i].get("transition"))
+        else:
+            shot_transitions.append(None)
+    has_custom_tr = any(shot_transitions)
     transition = vid.build_transition_filter(
-        durations, cfg.get("transition", "none"), float(cfg.get("transition_duration", 0.4)))
+        durations,
+        cfg.get("transition", "fade"),
+        float(cfg.get("transition_duration", 0.35)),
+        shot_transitions=shot_transitions if has_custom_tr else None,
+    )
     if transition:
-        log(f"  转场:{cfg.get('transition')} {cfg.get('transition_duration', 0.4)}s(镜间淡化)")
+        tr_desc = "逐镜定制(硬切/闪白/淡化)" if has_custom_tr else f"{cfg.get('transition')} {cfg.get('transition_duration', 0.35)}s"
+        log(f"  转场:{tr_desc}")
+
+    # 点状 SFX 音效贴片轨:按每镜起始时间精准排轨 (48kHz 真立体声)
+    sfx_track = None
+    sfx_items = []
+    clock = 0.0
+    sfx_dir = Path(workdir).resolve().parent.parent / "assets" / "_sfx"
+    for i, d in enumerate(durations):
+        if i < len(raw_shots) and isinstance(raw_shots[i], dict):
+            s_sfx = raw_shots[i].get("sfx")
+            if s_sfx:
+                from .. import sfx as sfx_mod
+                names = [x.strip() for x in s_sfx.split(",") if x.strip()] if isinstance(s_sfx, str) else list(s_sfx)
+                vol = float(raw_shots[i].get("sfx_volume", 0.85))
+                for nm in names:
+                    p = sfx_mod.ensure_sfx(ffmpeg, str(nm), sfx_dir)
+                    if p:
+                        sfx_items.append((clock, p, vol))
+        clock += d
+    if end_card_start is not None:
+        from .. import sfx as sfx_mod
+        p_slam = sfx_mod.ensure_sfx(ffmpeg, "end_slam", sfx_dir)
+        if p_slam:
+            sfx_items.append((end_card_start, p_slam, 0.92))
+    if sfx_items:
+        sfx_track = vid.make_sfx_track(ffmpeg, workdir, sfx_items, "_sfx.m4a", total=total)
+        log(f"  点状 SFX 音效: 已精准排轨 {len(sfx_items)} 处")
 
     log(f"拼接 {len(segments)} 镜({total:.1f}s)…")
     vid.concat_video(ffmpeg, workdir, segments, "_cat.mp4")
@@ -37,6 +136,13 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     if bgm and not Path(bgm).is_file():
         log(f"  ! 找不到 BGM {bgm},跳过")
         bgm = None
+    bgm_start = float(cfg.get("bgm_start") or 0.0)
+    if bgm and bgm_start > 0.1:
+        trimmed_bgm = workdir / "_bgm_trim.mp3"
+        vid.run([ffmpeg, "-y", "-v", "error", "-ss", f"{bgm_start:.2f}", "-i", str(bgm),
+                 "-t", f"{total + 4.0:.2f}", "-c:a", "libmp3lame", "-b:a", "192k", str(trimmed_bgm)])
+        bgm = str(trimmed_bgm)
+        cleanup_extra.append("_bgm_trim.mp3")
 
     out_name = f"{cfg['title']}_final.mp4"
     # 有对白时把原生音效压低(给人声让位);没对白时原生音效就是主音,保持原声。
@@ -44,14 +150,19 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     out = vid.finalize(ffmpeg, workdir, "_cat.mp4", out_name,
                        subtitle_filter=subtitle_filter, native_audio=native, bgm=bgm,
                        dialogue_audio=dialogue_track,
+                       sfx_audio=sfx_track,
                        bgm_volume=cfg.get("bgm_volume", 0.35),
                        native_volume=native_volume,
                        fade_out=cfg.get("fade_out", 2.5),
                        total=total, crf=cfg.get("crf", 18), preset=cfg.get("preset", "medium"),
                        threads=int(cfg.get("encode_threads", 1)),
-                       transition_filter=transition)
-    vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a"]
-                + [f"_a{i:02d}.wav" for i in range(len(segments))])
+                       transition_filter=transition,
+                       duck_bgm=bool(cfg.get("duck_bgm", True)),
+                       loudnorm=bool(cfg.get("loudnorm", True)),
+                       target_lufs=float(cfg.get("target_lufs", -15.0)),
+                       film_finish=bool(cfg.get("film_finish", True)))
+    vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
+                + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out
 
 

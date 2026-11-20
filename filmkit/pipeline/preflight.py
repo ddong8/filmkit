@@ -4,6 +4,25 @@ from .. import graphs
 from .. import video as vid
 from ..comfy import ComfyClient, ComfyError
 from .common import log, MIN_BYTES
+from .shots import is_external_shot, resolve_shot_asset
+
+
+def validate_external_shots(cfg, config_path, wanted=None):
+    """检查分镜中的外部 clip / image 配置是否合法且文件存在。"""
+    engine = cfg.get("engine", "h3")
+    for idx, shot in enumerate(cfg["shots"], 1):
+        if wanted is not None and idx not in wanted:
+            continue
+        has_clip, has_image = bool(shot.get("clip")), bool(shot.get("image"))
+        if has_clip and has_image:
+            raise SystemExit(f"shot{idx:02d} 不能同时写 clip 和 image。")
+        if engine == "external" and not (has_clip or has_image):
+            raise SystemExit(f"engine: external 时,shot{idx:02d} 必须指定 clip 或 image。")
+        for key in ("clip", "image"):
+            if shot.get(key):
+                p = resolve_shot_asset(shot[key], config_path)
+                if not p.is_file():
+                    raise SystemExit(f"shot{idx:02d} 的 {key} 找不到文件: {p}")
 
 def banner(client):
     stats = client.system_stats() or {}
@@ -20,15 +39,45 @@ def banner(client):
     return total_vram, free_vram
 
 
-def preflight(client, cfg, do_upscale, do_lips):
+def _check_ffmpeg_subtitles(cfg, ffmpeg):
+    need_subs = any(s.get("subtitle") or s.get("dialogue") for s in cfg["shots"])
+    if need_subs and not vid.has_subtitles_filter(ffmpeg):
+        raise vid.FFmpegError(
+            f"当前 ffmpeg ({ffmpeg}) 未编入 libass(缺少 subtitles 滤镜),无法烧录中文字幕。\n"
+            f"  解决: {vid.FFMPEG_HINTS.get(__import__('platform').system(), '安装完整版 ffmpeg')} "
+            f"(macOS 装完后无需改 PATH,会自动优先用 /opt/homebrew/opt/ffmpeg-full/bin/ffmpeg)"
+        )
+
+
+def preflight_external(cfg, config_path, wanted=None):
+    """纯外部素材/静态图模式的预检(无需连接 ComfyUI)。"""
+    validate_external_shots(cfg, config_path, wanted)
+    ffmpeg = vid.find_ffmpeg(cfg.get("ffmpeg"))
+    ffprobe = vid.find_ffprobe(ffmpeg)
+    _check_ffmpeg_subtitles(cfg, ffmpeg)
+    log(f"  模式: external/FFmpeg 本地直出 ({cfg['width']}x{cfg['height']} @ {cfg['fps']}fps)")
+    log(f"  ffmpeg: {ffmpeg}" + ("" if ffprobe else "  (没有 ffprobe,用 ffmpeg 探流,不影响)"))
+    return {}, ffmpeg, ffprobe
+
+
+def preflight(client, cfg, do_upscale, do_lips, config_path=None, wanted=None):
     """节点、权重、ffmpeg 一次性查清楚,别跑到第三镜才发现缺东西。"""
+    if config_path:
+        validate_external_shots(cfg, config_path, wanted)
     engine = cfg.get("engine", "h3")
-    if engine not in graphs.ENGINE_NODES:
-        raise SystemExit(f"engine 只能是 {' / '.join(graphs.ENGINE_NODES)},配置里写的是 {engine!r}。")
-    needed = list(graphs.ENGINE_NODES[engine]) + (list(graphs.UPSCALE_NODES) if do_upscale else [])
+    if engine not in ("external", *graphs.ENGINE_NODES):
+        raise SystemExit(f"engine 只能是 {' / '.join(('external', *graphs.ENGINE_NODES))},配置里写的是 {engine!r}。")
+    has_comfy_gen = any(
+        not is_external_shot(s)
+        for idx, s in enumerate(cfg["shots"], 1)
+        if wanted is None or idx in wanted
+    )
+    needed = (list(graphs.ENGINE_NODES[engine]) if (engine in graphs.ENGINE_NODES and has_comfy_gen) else [])
+    if do_upscale:
+        needed += list(graphs.UPSCALE_NODES)
     if do_lips:
         needed += list(graphs.INFINITETALK_NODES)
-    if cfg.get("reference_images"):
+    if cfg.get("reference_images") and has_comfy_gen:
         if engine != "h3":
             raise SystemExit("reference_images 目前只支持 engine: h3(LTX-2.5 的参考图路线不同)。")
         needed += list(graphs.REFERENCE_NODES)
@@ -44,7 +93,9 @@ def preflight(client, cfg, do_upscale, do_lips):
     models, notes = graphs.resolve_all(client, cfg, with_upscale=do_upscale)
     for note in notes:
         log("  ! " + note)
-    if engine == "ltx25":
+    if engine == "external":
+        log(f"  生成: 外部视频/静态图直出 ({cfg['width']}x{cfg['height']})")
+    elif engine == "ltx25":
         log(f"  权重: {models['ltx_diffusion']} + {models['ltx_encoder']}")
         log(f"  latent 上采样: {models['ltx_upsampler']}")
         w, h = graphs.snap_dim(cfg["width"], engine), graphs.snap_dim(cfg["height"], engine)
@@ -59,6 +110,7 @@ def preflight(client, cfg, do_upscale, do_lips):
         _check_lips_models(client)
     ffmpeg = vid.find_ffmpeg(cfg.get("ffmpeg"))
     ffprobe = vid.find_ffprobe(ffmpeg)
+    _check_ffmpeg_subtitles(cfg, ffmpeg)
     log(f"  ffmpeg: {ffmpeg}" + ("" if ffprobe else "  (没有 ffprobe,用 ffmpeg 探流,不影响)"))
     return models, ffmpeg, ffprobe
 

@@ -12,10 +12,17 @@ from pathlib import Path
 
 FFMPEG_HINTS = {
     "Windows": "winget install Gyan.FFmpeg  (或 scoop install ffmpeg)",
-    "Darwin": "brew install ffmpeg",
+    "Darwin": "brew install ffmpeg-full",
     "Linux": "apt install ffmpeg  /  dnf install ffmpeg",
 }
-COMMON_FFMPEG_DIRS = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/snap/bin"]
+COMMON_FFMPEG_DIRS = [
+    "/opt/homebrew/opt/ffmpeg-full/bin",
+    "/usr/local/opt/ffmpeg-full/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/opt/homebrew/bin",
+    "/snap/bin",
+]
 
 DEFAULT_FONTS = {"Windows": "Microsoft YaHei", "Darwin": "PingFang SC"}
 DEFAULT_FONT = "Noto Sans CJK SC"
@@ -29,17 +36,33 @@ def default_font():
     return DEFAULT_FONTS.get(platform.system(), DEFAULT_FONT)
 
 
+def has_subtitles_filter(ffmpeg):
+    """检查 ffmpeg 是否编入了 libass(subtitles 滤镜)。Homebrew 默认 ffmpeg 已移除 libass,需 ffmpeg-full。"""
+    proc = subprocess.run([ffmpeg, "-hide_banner", "-filters"],
+                          capture_output=True, text=True, errors="replace")
+    return " subtitles " in (proc.stdout or "")
+
+
 def find_ffmpeg(explicit=None):
-    for candidate in [explicit, "ffmpeg"]:
-        if not candidate:
-            continue
-        found = shutil.which(candidate) or (candidate if Path(candidate).is_file() else None)
+    if explicit:
+        found = shutil.which(explicit) or (explicit if Path(explicit).is_file() else None)
         if found:
             return found
+        raise FFmpegError(f"找不到指定的 ffmpeg: {explicit}")
+    candidates = []
     for directory in COMMON_FFMPEG_DIRS:
         candidate = Path(directory) / "ffmpeg"
         if candidate.is_file():
-            return str(candidate)
+            candidates.append(str(candidate))
+    which_ff = shutil.which("ffmpeg")
+    if which_ff and which_ff not in candidates:
+        candidates.append(which_ff)
+    # 优先选带 subtitles(libass) 滤镜的构建(例如 macOS 的 ffmpeg-full)
+    for cand in candidates:
+        if has_subtitles_filter(cand):
+            return cand
+    if candidates:
+        return candidates[0]
     raise FFmpegError("找不到 ffmpeg。装一个:" + FFMPEG_HINTS.get(platform.system(), "见 ffmpeg.org")
                       + "\n或在配置里写 ffmpeg: /路径/到/ffmpeg")
 
@@ -120,12 +143,247 @@ def srt_timestamp(seconds):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def ass_timestamp(seconds):
+    cs = max(0, int(round(seconds * 100)))
+    h, cs = divmod(cs, 360000)
+    m, cs = divmod(cs, 6000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
 def write_srt(path, entries):
     """entries: [(start, end, text)],text 里的 \\n 就是换行。"""
     lines = []
     for index, (start, end, text) in enumerate(entries, 1):
         lines.append(f"{index}\n{srt_timestamp(start)} --> {srt_timestamp(end)}\n{text}\n")
     Path(path).write_text("\n".join(lines), encoding="utf-8")
+
+
+SUBTITLE_PRESETS = {
+    "manga_gold": {
+        "primary": "&H00FFFFFF",
+        "accent": "&H0038D4FF",      # 亮金角色标签 (ASS BGR 顺序)
+        "outline": "&H00120B08",
+        "shadow": "&H90000000",
+        "outline_w": 5,
+        "shadow_w": 2,
+        "bold": -1,
+        "anim": r"{\fad(80,100)\fscx90\fscy90\t(0,110,\fscx100\fscy100)}",
+    },
+    "cinema_sub": {
+        "primary": "&H00F4F6FA",
+        "accent": "&H00CBE0FF",
+        "outline": "&H00101010",
+        "shadow": "&HA0000000",
+        "outline_w": 3,
+        "shadow_w": 2,
+        "bold": 0,
+        "anim": r"{\fad(160,160)}",
+    },
+    "cyber_neon": {
+        "primary": "&H00FFFFFF",
+        "accent": "&H00FFF04A",      # 赛博青色高光
+        "outline": "&H00662000",
+        "shadow": "&H90000000",
+        "outline_w": 5,
+        "shadow_w": 3,
+        "bold": -1,
+        "anim": r"{\fad(70,90)\fscx92\fscy92\t(0,100,\fscx100\fscy100)}",
+    },
+}
+
+
+def _escape_ass(text):
+    return (text or "").replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}").replace("\n", r"\N")
+
+
+_DEFAULT_HIGHLIGHT_KEYWORDS = (
+    "破一条", "陪葬", "没有活人", "绝不开门", "离地三寸", "悬空", "滑开了",
+    "死", "杀", "铁律", "禁忌", "封印", "血", "别回头", "闭眼",
+)
+
+
+def _highlight_ass_body(text, base_color, hi_color="&H003A4BFF", keywords=_DEFAULT_HIGHLIGHT_KEYWORDS):
+    """给高能关键词加猩红/暖橙高亮与微放大，提升漫剧视觉抓眼力。"""
+    escaped = _escape_ass(text)
+    if not keywords:
+        return escaped
+    for kw in sorted({k for k in keywords if k}, key=len, reverse=True):
+        ek = _escape_ass(kw)
+        if ek in escaped:
+            escaped = escaped.replace(
+                ek, f"{{\\c{hi_color}\\fscx110\\fscy110}}{ek}{{\\c{base_color}\\fscx100\\fscy100}}"
+            )
+    return escaped
+
+
+def _split_subtitle_chunks(text, start, end, pause_points=None):
+    """将超长单镜字幕按换行或标点拆成 2~3 段 1.4~3.0s 逐句卡点弹入，避免整段死挂屏幕。
+    若提供 pause_points（由音频 silencedetect 检出的真实气口停顿绝对时间），
+    自动将切分点吸附到最接近的真实停顿，实现音画毫秒级同步。
+    """
+    dur = max(0.1, float(end) - float(start))
+    raw = (text or "").strip()
+    if dur < 3.0 or len(raw.replace("\n", "")) <= 13:
+        return [(start, end, raw)]
+
+    # 提取开头角色名（如有），仅在第一句高亮显示，后续句保持干净紧凑
+    speaker_prefix = ""
+    body = raw
+    first_ln = raw.splitlines()[0] if raw else ""
+    for sep in ("：", ":"):
+        if sep in first_ln:
+            spk, rest_first = first_ln.split(sep, 1)
+            if 0 < len(spk.strip()) <= 8:
+                speaker_prefix = f"{spk.strip()}："
+                other_lns = raw.splitlines()[1:]
+                body = "\n".join([rest_first.strip(), *other_lns]).strip()
+                break
+
+    # 优先按显式换行拆；若只有一行则按中文标点拆
+    parts = [p.strip() for p in body.splitlines() if p.strip()]
+    if len(parts) == 1:
+        segs, buf = [], ""
+        for ch in parts[0]:
+            buf += ch
+            if ch in "，。！？；…!?,;" and len(buf.strip()) >= 5:
+                segs.append(buf.strip())
+                buf = ""
+        if buf.strip():
+            if segs and len(buf.strip()) <= 4:
+                segs[-1] += buf.strip()
+            else:
+                segs.append(buf.strip())
+        if len(segs) >= 2:
+            parts = segs
+
+    if len(parts) <= 1:
+        return [(start, end, raw)]
+
+    # 最多合并到 3 句，保证每句有充足阅读时间
+    while len(parts) > 3:
+        parts[-2] = parts[-2] + " " + parts[-1]
+        parts.pop()
+
+    weights = [max(4, len(p)) for p in parts]
+    total_w = float(sum(weights))
+    # 先按字数算出理想切分点，再吸附到真实语音气口停顿
+    cuts = [float(start)]
+    acc_w = 0.0
+    pauses = sorted(float(t) for t in (pause_points or []) if float(start) + 0.5 < float(t) < float(end) - 0.5)
+    used_pauses = set()
+    for w in weights[:-1]:
+        acc_w += w
+        ideal = float(start) + dur * (acc_w / total_w)
+        best = ideal
+        best_dist = 0.75
+        for pi, pt in enumerate(pauses):
+            if pi in used_pauses or pt <= cuts[-1] + 0.55:
+                continue
+            dist = abs(pt - ideal)
+            if dist < best_dist:
+                best_dist = dist
+                best = pt
+                chosen_idx = pi
+        if best != ideal:
+            used_pauses.add(chosen_idx)
+        cuts.append(min(float(end) - 0.4, max(cuts[-1] + 0.55, best)))
+    cuts.append(float(end))
+
+    out = []
+    for i, seg in enumerate(parts):
+        label = (speaker_prefix + seg) if (i == 0 and speaker_prefix) else seg
+        out.append((cuts[i], cuts[i + 1], label))
+    return out
+
+
+def write_ass(path, entries, *, width=1080, height=1920, preset="manga_gold",
+              font=None, title_banner=None, split_sentences=True,
+              highlight_keywords=None, subtitle_pauses=None, overlays=None):
+    """生成商业漫剧风格的动态 ASS 字幕(抖音安全区避让、音频气口对齐逐句弹入、角色高亮色、关键词强调、顶部规则徽章与片头标题卡)。"""
+    p = SUBTITLE_PRESETS.get(preset, SUBTITLE_PRESETS["manga_gold"])
+    font_name = font or default_font()
+    vertical = height > width
+    font_size = int(round((width * 0.058) if vertical else (height * 0.052)))
+    title_size = int(round(font_size * 1.38))
+    badge_size = int(round(font_size * 0.78))
+    # 竖屏抬高到画面下 21% 黄金视觉区，避开抖音/小红书底部标题栏与进度条
+    margin_v = int(round((height * 0.21) if vertical else (height * 0.08)))
+    margin_lr = int(round(width * 0.07))
+    kw_list = _DEFAULT_HIGHLIGHT_KEYWORDS if highlight_keywords is None else highlight_keywords
+
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {int(width)}
+PlayResY: {int(height)}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,{font_name},{font_size},{p['primary']},&H000000FF,{p['outline']},{p['shadow']},{p['bold']},0,0,0,100,100,1,0,1,{p['outline_w']},{p['shadow_w']},2,{margin_lr},{margin_lr},{margin_v},1
+Style: TitleCard,{font_name},{title_size},{p['accent']},&H000000FF,{p['outline']},{p['shadow']},-1,0,0,0,100,100,4,0,1,{p['outline_w'] + 1},3,8,{margin_lr},{margin_lr},{int(round(height * 0.13))},1
+Style: RuleStamp,{font_name},{badge_size},&H00E8EEFF,&H000000FF,&H0012082A,&HC8080412,-1,0,0,0,100,100,2,0,3,14,0,8,{margin_lr},{margin_lr},{int(round(height * 0.15))},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    ev_lines = []
+    if title_banner:
+        if "|" in title_banner:
+            main_t, sub_t = [x.strip() for x in title_banner.split("|", 1)]
+            t_txt = (
+                f"{_escape_ass(main_t)}\\N"
+                f"{{\\fs{int(round(title_size * 0.56))}\\c&H00E0E8FF&\\fsp6}}{_escape_ass(sub_t)}"
+            )
+        else:
+            t_txt = _escape_ass(title_banner)
+        ev_lines.append(
+            f"Dialogue: 2,{ass_timestamp(0.25)},{ass_timestamp(3.0)},TitleCard,,0,0,0,,"
+            f"{{\\fad(260,380)\\fscx90\\fscy90\\t(0,220,\\fscx100\\fscy100)}}{t_txt}"
+        )
+
+    for ov_start, ov_end, ov_text in (overlays or []):
+        if not (ov_text or "").strip():
+            continue
+        ov_styled = _highlight_ass_body(ov_text.strip(), "&H00E8EEFF", hi_color="&H003A4BFF", keywords=("铁律", "第一条", "绝不开门", "高能", "警告", "离地三寸", "悬空", "滑开"))
+        ev_lines.append(
+            f"Dialogue: 1,{ass_timestamp(ov_start)},{ass_timestamp(ov_end)},RuleStamp,,0,0,0,,"
+            f"{{\\fad(160,220)\\fscx112\\fscy112\\t(0,140,\\fscx100\\fscy100)}}{ov_styled}"
+        )
+
+    expanded = []
+    for ei, (start, end, text) in enumerate(entries):
+        pauses = subtitle_pauses[ei] if (subtitle_pauses and ei < len(subtitle_pauses)) else None
+        if split_sentences:
+            expanded.extend(_split_subtitle_chunks(text, start, end, pause_points=pauses))
+        else:
+            expanded.append((start, end, text))
+
+    for start, end, text in expanded:
+        raw_lines = (text or "").splitlines()
+        styled_lines = []
+        for ln in raw_lines:
+            matched = False
+            for sep in ("：", ":"):
+                if sep in ln:
+                    spk, body = ln.split(sep, 1)
+                    if 0 < len(spk.strip()) <= 10:
+                        styled_lines.append(
+                            f"{{\\c{p['accent']}}}{_escape_ass(spk.strip())}：{{\\c{p['primary']}}}"
+                            f"{_highlight_ass_body(body.strip(), p['primary'], keywords=kw_list)}"
+                        )
+                        matched = True
+                        break
+            if not matched:
+                styled_lines.append(_highlight_ass_body(ln, p['primary'], keywords=kw_list))
+        joined = r"\N".join(styled_lines)
+        ev_lines.append(
+            f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Default,,0,0,0,,{p['anim']}{joined}"
+        )
+
+    Path(path).write_text(header + "\n".join(ev_lines) + "\n", encoding="utf-8")
+    return path
 
 
 def escape_filter_path(path):
@@ -142,6 +400,13 @@ def build_subtitle_filter(srt_name, style, fontsdir=None):
     return ":".join(parts)
 
 
+def build_ass_filter(ass_name, fontsdir=None):
+    parts = [f"ass={escape_filter_path(ass_name)}"]
+    if fontsdir:
+        parts.append(f"fontsdir={escape_filter_path(fontsdir)}")
+    return ":".join(parts)
+
+
 def extract_last_frame(ffmpeg, src, dst):
     """抽视频**最后一帧**存成图片,给下一镜当 first_frame(link_frames 衔接)。
 
@@ -154,28 +419,63 @@ def extract_last_frame(ffmpeg, src, dst):
     return dst
 
 
-def make_dialogue_track(ffmpeg, workdir, items, out_name, total=None):
-    """把每句已合成的台词音频按时间轴摆到整轨上,混成一条 dialogue 音轨。
+VOICE_SPACE_FILTERS = {
+    # 室内紧致值班室人声（默认）
+    "indoor_room": "aecho=0.92:0.55:20:0.07",
+    # 贴近耳畔压低呼吸气声（猫眼/内心独白）
+    "close_whisper": "equalizer=f=170:t=q:w=1.2:g=2.4,equalizer=f=4200:t=q:w=1.6:g=1.8",
+    # 隔着厚重铁门外的雨夜鬼魅女声（高频隔声衰减 + 阴冷走廊双回声）
+    "behind_door_ghost": "lowpass=f=2450,highpass=f=200,aecho=0.80:0.74:62|142:0.34|0.18",
+    # 荒山起雾户外人声（自然轻微空旷尾音）
+    "cemetery_outdoor": "aecho=0.86:0.60:55:0.18",
+    # 纯干声（不加混响）
+    "dry": "",
+}
 
-    items: [(start_seconds, wav_relpath), ...] —— start 是该句在**整片**里的起点。
-    实现:每句 adelay 到对应毫秒再 amix(normalize=0 不压人声)。
-    注意:**不要 apad** —— adelay 后各句是有限长,amix=longest 自然有限;
-    apad 会把混音补成无限长,DTS 溢出 int64、ffmpeg 无限写入。
-    total 给的话再加 -t 硬切兜底。无内容返回 None。
+
+def make_dialogue_track(ffmpeg, workdir, items, out_name, total=None):
+    """把每句已合成的台词音频按时间轴摆到整轨上,做广播级人声精修与空间声学处理,混成 48kHz 立体声对白轨。
+
+    items: [(start_seconds, wav_relpath), ...] 或 [(start_seconds, wav_relpath, voice_space, tempo), ...]
+    实现:每句经过高通去底噪 + 轻压缩 + 清晰度EQ + 场景空间混响,再 adelay 到对应毫秒 amix(normalize=0)。
+    注意:**不要 apad** —— adelay 后各句是有限长,amix=longest 自然有限。
     """
     if not items:
         return None
     workdir = Path(workdir)
     inputs = []
     chains = []
-    for i, (start, wav) in enumerate(items):
+    vocal_base = (
+        "highpass=f=75,"
+        "acompressor=threshold=-18dB:ratio=2.8:attack=10:release=120:makeup=1.8dB,"
+        "equalizer=f=3200:t=q:w=1.4:g=1.8"
+    )
+    for i, item in enumerate(items):
+        if len(item) >= 4:
+            start, wav, space, tempo = item[0], item[1], item[2], float(item[3] or 1.0)
+        elif len(item) == 3:
+            start, wav, space, tempo = item[0], item[1], item[2], 1.0
+        else:
+            start, wav, space, tempo = item[0], item[1], "indoor_room", 1.0
         inputs += ["-i", wav]
-        ms = max(0, int(round(start * 1000)))
-        chains.append(f"[{i}]adelay={ms}|{ms}[d{i}]")
+        ms = max(0, int(round(float(start) * 1000)))
+        parts = ["aformat=sample_rates=48000:channel_layouts=stereo", vocal_base]
+        if tempo > 1.01:
+            parts.append(f"atempo={min(1.25, tempo):.4f}")
+        sp_flt = VOICE_SPACE_FILTERS.get((space or "indoor_room").strip(), "")
+        if sp_flt:
+            parts.append(sp_flt)
+        parts.append(f"adelay={ms}|{ms}")
+        chains.append(f"[{i}:a]{','.join(parts)}[d{i}]")
     labels = "".join(f"[d{i}]" for i in range(len(items)))
-    chains.append(f"{labels}amix=inputs={len(items)}:duration=longest:normalize=0[mix]")
-    args = [ffmpeg, "-y"] + inputs + ["-filter_complex", ";".join(chains),
-                                      "-map", "[mix]", "-c:a", "aac", "-b:a", "192k"]
+    chains.append(
+        f"{labels}amix=inputs={len(items)}:duration=longest:normalize=0,"
+        "aformat=sample_rates=48000:channel_layouts=stereo[mix]"
+    )
+    args = [ffmpeg, "-y", "-v", "error"] + inputs + [
+        "-filter_complex", ";".join(chains),
+        "-map", "[mix]", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+    ]
     if total:
         args += ["-t", f"{float(total):.3f}"]
     args.append(out_name)
@@ -230,43 +530,87 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
     return out_name
 
 
-def build_transition_filter(durations, kind="fade", dur=0.4):
-    """镜与镜之间的转场。返回可串进 -filter_complex 的滤镜串,没有转场时返回 None。
+def make_sfx_track(ffmpeg, workdir, items, out_name, total=None):
+    """把各镜点状 SFX 音效按精确起始时间摆到整轨上，输出 48kHz 真立体声轨道。
 
-    为什么是「淡出到黑再淡入」而不是交叉溶解(xfade):
-    交叉溶解让相邻两镜重叠 dur 秒,**总时长会缩短 (N-1)*dur** —— 而字幕时间轴和原生
-    音轨都是按累计时长预先算好的,一缩短就全体错位,得重算整条时间轴。淡出/淡入不改
-    时长,字幕和音轨一点都不用动;而且转黑本来就是漫剧分场最常用的转场。
-
-    dur 是**单侧**时长:上一镜末尾淡出 dur、下一镜开头淡入 dur。首镜不淡入、末镜不淡出
-    (片尾淡出交给 finalize 的 fade_out 统一处理,免得叠两次)。
+    items: [(start_seconds, audio_path, volume), ...]
     """
-    if kind in (None, "none", "cut") or len(durations) < 2 or dur <= 0:
+    if not items:
         return None
+    workdir = Path(workdir)
+    inputs = []
+    chains = []
+    for i, (start, path, vol) in enumerate(items):
+        inputs += ["-i", str(path)]
+        ms = max(0, int(round(float(start) * 1000)))
+        chains.append(
+            f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"volume={float(vol):.2f},adelay={ms}|{ms}[s{i}]"
+        )
+    labels = "".join(f"[s{i}]" for i in range(len(items)))
+    chains.append(
+        f"{labels}amix=inputs={len(items)}:duration=longest:normalize=0,"
+        "aformat=sample_rates=48000:channel_layouts=stereo[out]"
+    )
+    args = [ffmpeg, "-y", "-v", "error"] + inputs + ["-filter_complex", ";".join(chains), "-map", "[out]"]
+    if total:
+        args += ["-t", f"{float(total):.3f}"]
+    args += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name]
+    run(args, cwd=workdir)
+    return out_name
+
+
+def build_transition_filter(durations, kind="fade", dur=0.4, shot_transitions=None):
+    """镜与镜之间的转场。支持全局默认 kind 与逐镜 shot_transitions 覆盖:
+    - 'cut' / 'none': 干净硬切(同场景紧迫连贯,不黑屏)
+    - 'flash': 0.14s 惊悚闪白冲击(高潮揭晓/反转瞬间)
+    - 'fade': 黑场淡出淡入(时空/大场景切换)
+    不改总时长,保证字幕与音轨时间轴 100% 精准对齐。
+    """
+    if len(durations) < 2:
+        return None
+    if not shot_transitions and (kind in (None, "none", "cut") or dur <= 0):
+        return None
+
     parts = []
     clock = 0.0
+    n = len(durations)
     for i, d in enumerate(durations):
         if d <= 0:
             continue
-        # 转场比镜头本身还长就按镜头的三分之一缩,避免整镜都在淡
-        step = min(dur, d / 3.0)
+        tr_in = (shot_transitions[i] if (shot_transitions and i < len(shot_transitions) and shot_transitions[i]) else kind) or "cut"
+        tr_next = (shot_transitions[i + 1] if (shot_transitions and i + 1 < len(shot_transitions) and shot_transitions[i + 1]) else kind) or "cut"
+        step = min(max(0.08, float(dur or 0.3)), d / 3.0)
+
         if i > 0:
-            parts.append(f"fade=t=in:st={clock:.3f}:d={step:.3f}")
-        if i < len(durations) - 1:
-            parts.append(f"fade=t=out:st={clock + d - step:.3f}:d={step:.3f}")
+            if tr_in == "fade":
+                parts.append(
+                    f"fade=t=in:st={clock:.3f}:d={step:.3f}"
+                    f":enable='between(t,{clock:.3f},{clock + step:.3f})'"
+                )
+            elif tr_in == "flash":
+                fstep = min(0.16, d / 4.0)
+                parts.append(
+                    f"fade=t=in:st={clock:.3f}:d={fstep:.3f}:color=white"
+                    f":enable='between(t,{clock:.3f},{clock + fstep:.3f})'"
+                )
+        if i < n - 1:
+            if tr_next == "fade":
+                st = clock + d - step
+                parts.append(
+                    f"fade=t=out:st={st:.3f}:d={step:.3f}"
+                    f":enable='between(t,{st:.3f},{clock + d:.3f})'"
+                )
         clock += d
     return ",".join(parts) if parts else None
 
-def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, native_audio=None,
-             bgm=None, dialogue_audio=None, bgm_volume=0.35, native_volume=0.6,
-             fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
-             transition_filter=None):
-    """最后一道:烧字幕 + 混音 + h264/faststart。
 
-    三层音频(按重要性):对白/人声(1.0)> 原生音效(native_volume,默认 0.6)> BGM(bgm_volume)。
-    对白轨是逐句 adelay 拼好的完整人声轨,apad 补满、不参与淡出;BGM 用 apad 补到片长,
-    短 BGM 不会把片子截断(-shortest 的老坑)。
-    """
+def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, native_audio=None,
+             bgm=None, dialogue_audio=None, sfx_audio=None, bgm_volume=0.35, native_volume=0.6,
+             fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
+             transition_filter=None, duck_bgm=True, loudnorm=True, target_lufs=-15.0,
+             film_finish=True):
+    """最后一道:全片电影质感收口 + 烧字幕 + 48kHz真立体声混音(对白闪避BGM + 独立SFX + LUFS响度母带) + h264/faststart。"""
     args = [ffmpeg, "-y", "-i", video_name]
     audio_inputs = []
     if bgm:
@@ -278,34 +622,64 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     if dialogue_audio:
         args += ["-i", dialogue_audio]
         audio_inputs.append(("dialogue", len(audio_inputs) + 1))
+    if sfx_audio:
+        args += ["-i", str(sfx_audio)]
+        audio_inputs.append(("sfx", len(audio_inputs) + 1))
 
     chains, video_label = [], "0:v"
-    # 转场在前、字幕在后:字幕不该跟着画面一起淡掉(淡入淡出是画面的转场,
-    # 字幕自己有起止时间)。串成一条链 [0:v]转场,字幕[v]。
-    vchain = ",".join(x for x in (transition_filter, subtitle_filter) if x)
+    # 电影统一收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利
+    finish_filter = "eq=contrast=1.03:saturation=1.04,vignette=PI/6.5,noise=alls=3:allf=t+u" if film_finish else None
+    vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter) if x)
     if vchain:
         chains.append(f"[0:v]{vchain}[v]")
         video_label = "[v]"
 
     audio_label = None
     fade_start = max(0.0, (total or 0) - fade_out) if total else None
+    has_bgm = any(k == "bgm" for k, _ in audio_inputs)
+    has_dl = any(k == "dialogue" for k, _ in audio_inputs)
+    do_duck = bool(duck_bgm and has_bgm and has_dl)
+    stereo_fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
+
     labels = []
     for kind, index in audio_inputs:
         if kind == "bgm":
-            chain = f"[{index}:a]volume={bgm_volume}"
+            chain = f"[{index}:a]{stereo_fmt},volume={bgm_volume}"
             if fade_start is not None:
                 chain += f",afade=t=out:st={fade_start:.3f}:d={fade_out}"
-            chain += ",apad[bg]"
+            chain += ",apad[bg_raw]" if do_duck else ",apad[bg]"
             chains.append(chain)
-            labels.append("[bg]")
+            if not do_duck:
+                labels.append("[bg]")
         elif kind == "native":
-            chains.append(f"[{index}:a]volume={native_volume}[na]")
+            chains.append(f"[{index}:a]{stereo_fmt},volume={native_volume}[na]")
             labels.append("[na]")
-        else:  # dialogue:人声最大,不淡出(长度由 -t total 兜底,无需 apad)
-            chains.append(f"[{index}:a]volume=1.0[dl]")
+        elif kind == "sfx":
+            chains.append(f"[{index}:a]{stereo_fmt},volume=0.95[sfx]")
+            labels.append("[sfx]")
+        else:  # dialogue:人声最大,强制立体声与轻微人声存在感增强
+            chain = f"[{index}:a]{stereo_fmt},volume=1.12"
+            if total:
+                chain += ",apad"
+            if do_duck:
+                chain += ",asplit=2[dl][dl_sc]"
+            else:
+                chain += "[dl]"
+            chains.append(chain)
             labels.append("[dl]")
+
+    if do_duck:
+        chains.append("[bg_raw][dl_sc]sidechaincompress=threshold=0.025:ratio=6:attack=20:release=280[bg_duck]")
+        labels.insert(0, "[bg_duck]")
+
     if labels:
-        chains.append(f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0[a]")
+        mix_tail = f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,{stereo_fmt}"
+        if loudnorm:
+            # 先按总时长截断再做 loudnorm，防止 apad 无限流拖死单遍响度分析
+            if total:
+                mix_tail += f",atrim=duration={float(total):.3f},asetpts=PTS-STARTPTS"
+            mix_tail += f",loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8,{stereo_fmt}"
+        chains.append(f"{mix_tail}[a]")
         audio_label = "[a]"
 
     if chains:
@@ -313,7 +687,7 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     args += ["-map", video_label]
     if audio_label:
         args += ["-map", audio_label]
-        args += ["-c:a", "aac", "-b:a", "192k"]
+        args += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
     else:
         args += ["-an"]
     # apad 会把人声/BGM 补成无限长,必须用 -t 把成片硬切到总时长,否则输出无限长。
@@ -393,3 +767,194 @@ def cleanup(workdir, names):
             (Path(workdir) / name).unlink()
         except OSError:
             pass
+
+
+_MOTION_SPECS = {
+    "zoom_in": (
+        "1+0.12*on/{den}",
+        "iw/2-(iw/zoom/2)",
+        "ih/2-(ih/zoom/2)",
+    ),
+    "zoom_in_handheld": (
+        "1.04+0.11*on/{den}",
+        "iw/2-(iw/zoom/2)+sin(on/11)*6",
+        "ih/2-(ih/zoom/2)+cos(on/15)*5",
+    ),
+    "shock_zoom": (
+        "1.06+0.12*min(1,on/10)+0.05*on/{den}",
+        "iw/2-(iw/zoom/2)+if(lt(on,12),sin(on*2.8)*16*(1-on/12),sin(on/13)*4)",
+        "ih/2-(ih/zoom/2)+if(lt(on,12),cos(on*3.1)*14*(1-on/12),cos(on/17)*3)",
+    ),
+    "zoom_out": (
+        "1.12-0.12*on/{den}",
+        "iw/2-(iw/zoom/2)",
+        "ih/2-(ih/zoom/2)",
+    ),
+    "pan_left": (
+        "1.10",
+        "(iw-iw/zoom)*(1-on/{den})",
+        "ih/2-(ih/zoom/2)",
+    ),
+    "pan_right": (
+        "1.10",
+        "(iw-iw/zoom)*(on/{den})",
+        "ih/2-(ih/zoom/2)",
+    ),
+}
+
+
+def _append_fx_filter(vf, fx):
+    """统一分镜视觉微特效层(同时支持静态运镜镜与动态 I2V 镜)。"""
+    fx_name = (fx or "").strip().lower()
+    if fx_name == "flicker":
+        # 午夜荧光灯管突发闪烁两次 + 轻微电流明暗抖动
+        vf += ",eq=brightness='if(between(t,1.1,1.22)+between(t,1.34,1.42)+between(t,3.1,3.18),-0.28,0.03*sin(t*18))':eval=frame"
+    elif fx_name == "rain_mist":
+        # 夜雨冷青微调 + 红灯笼呼吸明暗脉动 + 雨雾动感颗粒
+        vf += (
+            ",colorbalance=bs=0.05:bm=0.03:rs=-0.02,"
+            "eq=brightness='0.035*sin(t*2.1)+0.016*sin(t*5.7)':contrast='1.04+0.02*sin(t*1.8)':eval=frame,"
+            "noise=alls=6:allf=t+u"
+        )
+    elif fx_name == "shake":
+        # 局部高潮冲击闪白微颤
+        vf += ",eq=brightness='if(lt(t,0.16),0.22*(1-t/0.16),0)':eval=frame"
+    elif fx_name == "chromatic_shock":
+        # 高潮惊悚揭晓瞬间: 0.32s RGB 色差分离冲击 + 锐化 + 冷暖对比跃升
+        vf += (
+            ",format=gbrp,"
+            "rgbashift=rh=8:bh=-8:gv=-2:enable='between(t,0.04,0.36)',"
+            "format=yuv420p,"
+            "eq=brightness='if(lt(t,0.18),0.18*(1-t/0.18),0)':contrast=1.06:eval=frame"
+        )
+    elif fx_name == "riser_shake":
+        # 结尾悬念压迫: 渐强低曝光压迫 + 尾段 RGB 诡异微颤
+        vf += (
+            ",format=gbrp,"
+            "rgbashift=rh=5:bh=-5:enable='gt(t,4.8)',"
+            "format=yuv420p,"
+            "eq=contrast='1.03+0.06*min(1,t/6)':eval=frame"
+        )
+    return vf
+
+
+def normalize_clip(ffmpeg, src, dst, width, height, fps, *, start=None, duration=None,
+                   fx=None, crf=18, preset="medium", threads=1):
+    """把外部视频(如 LTX-2.3 H3 / SeedVR2 / Veo)统一成与片子匹配的 h264/yuv420p/fps/分辨率,支持叠加微特效并保留原音轨。"""
+    src = Path(src).resolve()
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    args = [ffmpeg, "-y", "-v", "error"]
+    if start is not None:
+        args += ["-ss", f"{float(start):.3f}"]
+    args += ["-i", str(src)]
+    if duration is not None:
+        args += ["-t", f"{float(duration):.3f}"]
+    vf = (f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase,"
+          f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)}")
+    vf = _append_fx_filter(vf, fx)
+    args += ["-vf", vf, "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+             "-threads", str(threads), "-pix_fmt", "yuv420p"]
+    if has_audio(src, ffmpeg):
+        args += ["-c:a", "aac", "-b:a", "192k"]
+    else:
+        args += ["-an"]
+    args += ["-movflags", "+faststart", str(dst)]
+    run(args)
+    return dst
+
+
+def image_to_clip(ffmpeg, src, dst, width, height, fps, duration, *, motion="zoom_in",
+                  fx=None, crf=18, preset="medium", threads=1):
+    """把静态漫画分镜图转成电影感动态运镜片段(支持有机手持呼吸、冲击震屏、灯管频闪、雨雾与高潮色差冲击)。"""
+    src = Path(src).resolve()
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    w, h, fps_i = int(width), int(height), int(fps)
+    dur = max(0.5, float(duration))
+    n_frames = max(2, int(round(dur * fps_i)))
+    if motion == "static":
+        vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase,"
+              f"crop={w}:{h},setsar=1,fps={fps_i}")
+        args = [ffmpeg, "-y", "-v", "error", "-loop", "1", "-t", f"{dur:.3f}", "-i", str(src)]
+    else:
+        spec = _MOTION_SPECS.get(motion) or _MOTION_SPECS["zoom_in"]
+        den = max(1, n_frames - 1)
+        z_expr, x_expr, y_expr = (s.format(den=den) for s in spec)
+        vf = (f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,"
+              f"crop={w * 2}:{h * 2},setsar=1,"
+              f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={n_frames}:s={w}x{h}:fps={fps_i}")
+        args = [ffmpeg, "-y", "-v", "error", "-i", str(src)]
+
+    vf = _append_fx_filter(vf, fx)
+    args += ["-vf", vf, "-an", "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+             "-threads", str(threads), "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dst)]
+    run(args)
+    return dst
+
+
+def make_end_card(ffmpeg, workdir, dst_name, *, width=1080, height=1920, fps=24,
+                  duration=2.4, text="第一集 完|门开了……下一秒谁在外面？|关注追更 · 第二集",
+                  font=None, crf=18, preset="medium", threads=1):
+    """生成商业漫剧片尾悬念追更黑场卡(支持 3 行主标/悬念钩子/追更引导，用 ASS 居中重击弹出)。"""
+    workdir = Path(workdir)
+    w, h, fps_i = int(width), int(height), int(fps)
+    dur = max(1.2, float(duration))
+    font_name = font or default_font()
+    parts = [p.strip() for p in (text or "").split("|") if p.strip()]
+    main_line = parts[0] if parts else "未完待续"
+    hook_line = parts[1] if len(parts) > 1 else ""
+    cta_line = parts[2] if len(parts) > 2 else "关注追更 · 下一集更精彩"
+
+    main_sz = int(round((w * 0.095) if h > w else (h * 0.095)))
+    hook_sz = int(round(main_sz * 0.56))
+    cta_sz = int(round(main_sz * 0.44))
+
+    ass_name = "_endcard.ass"
+    ass_text = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {w}
+PlayResY: {h}
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Main,{font_name},{main_sz},&H0038D4FF,&H000000FF,&H00120B08,&H80000000,-1,0,0,0,100,100,6,0,1,4,2,5,60,60,0,1
+Style: Hook,{font_name},{hook_sz},&H003A4BFF,&H000000FF,&H00100808,&H80000000,-1,0,0,0,100,100,3,0,1,3,2,5,60,60,0,1
+Style: CTA,{font_name},{cta_sz},&H00E8EEFF,&H000000FF,&H00120B08,&H80000000,0,0,0,0,100,100,5,0,1,2,1,2,60,60,{int(round(h * 0.24))},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 2,{ass_timestamp(0.08)},{ass_timestamp(dur)},Main,,0,0,0,,{{\\pos({w // 2},{int(h * 0.41)})\\fad(120,250)\\fscx128\\fscy128\\t(0,180,\\fscx100\\fscy100)}}{_escape_ass(main_line)}
+"""
+    if hook_line:
+        ass_text += (
+            f"Dialogue: 2,{ass_timestamp(0.35)},{ass_timestamp(dur)},Hook,,0,0,0,,"
+            f"{{\\pos({w // 2},{int(h * 0.51)})\\fad(220,250)}}{_escape_ass(hook_line)}\n"
+        )
+    if cta_line:
+        ass_text += (
+            f"Dialogue: 1,{ass_timestamp(0.65)},{ass_timestamp(dur)},CTA,,0,0,0,,"
+            f"{{\\fad(260,250)}}{_escape_ass(cta_line)}\n"
+        )
+    (workdir / ass_name).write_text(ass_text, encoding="utf-8")
+
+    # 深红黑暗角氛围底幕 + 轻微胶片颗粒 + ASS 居中重击字卡
+    vf = (
+        f"noise=alls=4:allf=t+u,"
+        f"vignette=PI/4.5,"
+        f"{build_ass_filter(ass_name)}"
+    )
+    run([
+        ffmpeg, "-y", "-v", "error",
+        "-f", "lavfi", "-i", f"color=c=0x090508:s={w}x{h}:r={fps_i}:d={dur:.3f}",
+        "-vf", vf, "-an",
+        "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+        "-threads", str(threads), "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        dst_name,
+    ], cwd=workdir)
+    try:
+        (workdir / ass_name).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return workdir / dst_name

@@ -1,0 +1,390 @@
+import { UnauthorizedError, type TaskItem } from "./client";
+
+export interface Project {
+  id: string;
+  name: string;
+  slug: string;
+  style: string;
+  aspect: string;
+  default_engine: string;
+  bgm_path: string;
+  episode_count?: number;
+  character_count?: number;
+}
+
+export interface Character {
+  id: string;
+  project_id: string;
+  name: string;
+  role: string;
+  look: string;
+  voice: string;
+  rate: string;
+  pitch: string;
+  reference_path: string;
+  voice_ref_path: string;
+}
+
+export interface Episode {
+  id: string;
+  project_id: string;
+  title: string;
+  slug: string;
+  aspect: string;
+  engine: string;
+  transition: string;
+  transition_duration: number;
+  subtitle_preset: string;
+  title_banner: string;
+  end_card?: string;
+  duck_bgm: boolean;
+  bgm_volume: number;
+  bgm_path: string;
+  story_text: string;
+  last_task_id: string;
+  shot_count?: number;
+  ready_count?: number;
+  total_duration?: number;
+}
+
+export interface ShotCandidate {
+  id: string;
+  path: string;
+  kind: "image" | "clip";
+  source: string;
+  created_at: number;
+}
+
+export interface Shot {
+  id: string;
+  episode_id: string;
+  sort_order: number;
+  shot_type: "image" | "clip" | "comfy";
+  duration: number;
+  motion: string;
+  transition?: string;
+  sfx?: string;
+  fx?: string;
+  acting?: string;
+  voice_space?: string;
+  overlay_text?: string;
+  cast: string[];
+  dialogue: string;
+  subtitle: string;
+  prompt: string;
+  active_candidate_id: string;
+  candidates: ShotCandidate[];
+  active_candidate: ShotCandidate | null;
+  tts_preview_path: string;
+}
+
+export interface EpisodeDetail {
+  project: Project;
+  episode: Episode;
+  characters: Character[];
+  shots: Shot[];
+  last_task: TaskItem | null;
+}
+
+export interface VoiceOption {
+  id: string;
+  label: string;
+  gender: string;
+}
+
+export interface StudioSettings {
+  llm_provider?: "gemini" | "openai_compat";
+  llm_base_url?: string;
+  llm_api_key?: string;
+  llm_api_key_set?: boolean;
+  llm_model?: string;
+  gemini_model: string;
+  image_engine: "gemini_image" | "openai_compat" | "manual";
+  gemini_image_model: string;
+  openai_image_base_url: string;
+  openai_image_api_key: string;
+  openai_image_api_key_set?: boolean;
+  openai_image_model: string;
+  tts_engine: "gemini_tts" | "edge_tts" | "indextts" | "cosyvoice3" | "fish_speech" | "openai_tts" | "cosyvoice";
+  tts_base_url: string;
+  tts_api_key: string;
+  tts_api_key_set?: boolean;
+  tts_model: string;
+  upscale_enabled?: boolean;
+  upscale_model?: "7b_fp16" | "7b_sharp_fp16" | "7b_int8" | "3b_int8" | string;
+  video_i2v_engine?: "comfy_h3" | "openai_compat";
+  video_api_base_url?: string;
+  video_api_key?: string;
+  video_api_key_set?: boolean;
+  video_api_model?: string;
+  comfy_host: string;
+  compute_provider?: "colab_mcp" | "manual";
+  compute_colab_mcp_bin?: string;
+  compute_models?: string;
+  compute_auto_start?: boolean;
+  compute_auto_shutdown_min?: number;
+  compute_hourly_cu_rate?: number;
+  default_aspect: string;
+  default_transition: string;
+  default_subtitle_preset: string;
+  gemini_key_set?: boolean;
+}
+
+export interface ComputeLogEntry {
+  ts: number;
+  level: string;
+  message: string;
+}
+
+export interface ComputeState {
+  status: "offline" | "connecting" | "awaiting_gpu" | "booting" | "ready" | "stopping" | "error";
+  stage: string;
+  provider: string;
+  gpu: string;
+  vram_total_gb: number;
+  vram_free_gb: number;
+  gpu_util: number;
+  ram_gb: number;
+  disk_free_gb: number;
+  comfy_version: string;
+  comfy_url: string;
+  has_control_channel: boolean;
+  models: string[];
+  started_at: number;
+  uptime_sec: number;
+  est_cu_used: number;
+  hourly_cu_rate: number;
+  busy: boolean;
+  idle_sec: number;
+  auto_shutdown_min: number;
+  auto_shutdown_in_sec: number | null;
+  error: string;
+  logs: ComputeLogEntry[];
+}
+
+export interface BgmItem {
+  name: string;
+  path: string;
+  size: number;
+  url: string;
+}
+
+export interface UsageEngineStat {
+  action: string;
+  engine: string;
+  model: string;
+  calls: number;
+  ok_calls: number;
+  total_cost_usd: number;
+  avg_ms: number;
+}
+
+export interface UsageLogItem {
+  id: string;
+  action: string;
+  engine: string;
+  model: string;
+  target_id: string;
+  duration_ms: number;
+  status: string;
+  est_cost_usd: number;
+  detail: string;
+  created_at: number;
+}
+
+export interface AnalyticsSummary {
+  inventory: {
+    projects: number;
+    episodes: number;
+    shots: number;
+    characters: number;
+  };
+  totals: {
+    calls: number;
+    ok_calls: number;
+    est_cost_usd: number;
+  };
+  render_tasks: {
+    total: number;
+    done: number;
+    failed: number;
+    running: number;
+  };
+  by_engine: UsageEngineStat[];
+  recent: UsageLogItem[];
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, { credentials: "same-origin", ...init });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) throw new UnauthorizedError(data.error || "请先登录");
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data as T;
+}
+
+const jsonInit = (method: string, body: unknown): RequestInit => ({
+  method,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+export const studioApi = {
+  listVoices: () => req<{ voices: VoiceOption[] }>("/api/studio/voices"),
+  previewVoice: (text: string, voice: string, rate = "+0%", pitch = "+0Hz") =>
+    req<{ url: string; engine?: string }>(
+      "/api/studio/voices/preview",
+      jsonInit("POST", { text, voice, rate, pitch })
+    ),
+
+  listBgm: () => req<{ items: BgmItem[] }>("/api/studio/bgm"),
+  generateBgm: (prompt: string, name = "lyria_score", model = "lyria-3-pro-preview") =>
+    req<{ item: BgmItem & { model?: string } }>(
+      "/api/studio/bgm/generate",
+      jsonInit("POST", { prompt, name, model })
+    ),
+  uploadBgm: (file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ item: BgmItem }>("/api/studio/bgm/upload", {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  getAnalytics: (limit = 40) => req<AnalyticsSummary>(`/api/studio/analytics?limit=${limit}`),
+
+  getSettings: () => req<{ settings: StudioSettings }>("/api/studio/settings"),
+  updateSettings: (patch: Partial<StudioSettings>) =>
+    req<{ settings: StudioSettings }>("/api/studio/settings", jsonInit("PUT", patch)),
+  probeComfy: (host: string) =>
+    req<{ ok: boolean; gpu?: string; vram_free_gb?: number; error?: string }>(
+      "/api/studio/engines/probe-comfy",
+      jsonInit("POST", { host })
+    ),
+  listGatewayModels: (base_url: string, api_key = "", scope = "") =>
+    req<{ models: string[] }>(
+      "/api/studio/engines/list-models",
+      jsonInit("POST", { base_url, api_key, scope })
+    ),
+
+  computeStatus: () => req<{ compute: ComputeState }>("/api/studio/compute/status"),
+  computeStart: (models?: string) =>
+    req<{ compute: ComputeState }>(
+      "/api/studio/compute/start",
+      jsonInit("POST", models ? { models } : {})
+    ),
+  computeStop: () => req<{ compute: ComputeState }>("/api/studio/compute/stop", { method: "POST" }),
+  computeCheckGpu: () =>
+    req<{ compute: ComputeState }>("/api/studio/compute/check-gpu", { method: "POST" }),
+  computeExtend: (minutes = 15) =>
+    req<{ compute: ComputeState }>("/api/studio/compute/extend", jsonInit("POST", { minutes })),
+  computeBind: (comfy_url: string, control_url = "", control_token = "") =>
+    req<{ compute: ComputeState }>(
+      "/api/studio/compute/bind",
+      jsonInit("POST", { comfy_url, control_url, control_token })
+    ),
+
+  listProjects: () => req<{ projects: Project[] }>("/api/studio/projects"),
+  createProject: (payload: { name: string; style?: string; aspect?: string }) =>
+    req<{ project: Project; default_episode: Episode }>(
+      "/api/studio/projects",
+      jsonInit("POST", payload)
+    ),
+  patchProject: (pid: string, patch: Partial<Project>) =>
+    req<{ project: Project }>(`/api/studio/projects/${pid}`, jsonInit("PATCH", patch)),
+  deleteProject: (pid: string) =>
+    req<{ ok: boolean }>(`/api/studio/projects/${pid}`, { method: "DELETE" }),
+
+  listCharacters: (pid: string) =>
+    req<{ characters: Character[] }>(`/api/studio/projects/${pid}/characters`),
+  createCharacter: (
+    pid: string,
+    payload: { name: string; role?: string; look?: string; voice?: string; rate?: string; pitch?: string }
+  ) =>
+    req<{ character: Character }>(
+      `/api/studio/projects/${pid}/characters`,
+      jsonInit("POST", payload)
+    ),
+  patchCharacter: (cid: string, patch: Partial<Character>) =>
+    req<{ character: Character }>(`/api/studio/characters/${cid}`, jsonInit("PATCH", patch)),
+  deleteCharacter: (cid: string) =>
+    req<{ ok: boolean }>(`/api/studio/characters/${cid}`, { method: "DELETE" }),
+  uploadCharacterRef: (cid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ character: Character; url: string }>(`/api/studio/characters/${cid}/reference`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  uploadCharacterVoiceRef: (cid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ character: Character; url: string }>(`/api/studio/characters/${cid}/voice-ref`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  generateCharacterRef: (cid: string) =>
+    req<{ character: Character; source: string; url: string }>(
+      `/api/studio/characters/${cid}/generate-ref`,
+      { method: "POST" }
+    ),
+
+  listEpisodes: (pid: string) =>
+    req<{ episodes: Episode[] }>(`/api/studio/projects/${pid}/episodes`),
+  createEpisode: (pid: string, payload: { title: string; aspect?: string; engine?: string }) =>
+    req<{ episode: Episode }>(`/api/studio/projects/${pid}/episodes`, jsonInit("POST", payload)),
+  getEpisode: (eid: string) => req<EpisodeDetail>(`/api/studio/episodes/${eid}`),
+  patchEpisode: (eid: string, patch: Partial<Episode>) =>
+    req<{ episode: Episode }>(`/api/studio/episodes/${eid}`, jsonInit("PATCH", patch)),
+  deleteEpisode: (eid: string) =>
+    req<{ ok: boolean }>(`/api/studio/episodes/${eid}`, { method: "DELETE" }),
+
+  aiBreakdown: (eid: string, story_text: string, shots: number) =>
+    req<{ model: string; project: Project; characters: Character[]; shots: Shot[] }>(
+      `/api/studio/episodes/${eid}/ai-breakdown`,
+      jsonInit("POST", { story_text, shots })
+    ),
+
+  addShot: (eid: string, payload?: Partial<Shot>) =>
+    req<{ shot: Shot }>(`/api/studio/episodes/${eid}/shots`, jsonInit("POST", payload || {})),
+  patchShot: (sid: string, patch: Partial<Shot>) =>
+    req<{ shot: Shot }>(`/api/studio/shots/${sid}`, jsonInit("PATCH", patch)),
+  deleteShot: (sid: string) =>
+    req<{ ok: boolean }>(`/api/studio/shots/${sid}`, { method: "DELETE" }),
+  reorderShots: (eid: string, shot_ids: string[]) =>
+    req<{ shots: Shot[] }>(`/api/studio/episodes/${eid}/shots/reorder`, jsonInit("POST", { shot_ids })),
+
+  uploadShotAsset: (sid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ shot: Shot; url: string }>(`/api/studio/shots/${sid}/upload`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  generateShotImages: (sid: string, count = 1) =>
+    req<{ shot: Shot }>(`/api/studio/shots/${sid}/generate`, jsonInit("POST", { count })),
+  pickCandidate: (sid: string, candidate_id: string) =>
+    req<{ shot: Shot }>(`/api/studio/shots/${sid}/pick`, jsonInit("POST", { candidate_id })),
+  ttsPreviewShot: (sid: string) =>
+    req<{ shot: Shot; voice: string; url: string }>(`/api/studio/shots/${sid}/tts-preview`, {
+      method: "POST",
+    }),
+  animateShot: (sid: string) =>
+    req<{ shot: Shot; source: string; url: string }>(`/api/studio/shots/${sid}/animate`, {
+      method: "POST",
+    }),
+  syncAudioDurations: (eid: string) =>
+    req<{
+      adjusted: Array<{ shot_id: string; sort_order: number; audio_sec: number; duration: number }>;
+      shots: Shot[];
+    }>(`/api/studio/episodes/${eid}/sync-audio-durations`, { method: "POST" }),
+
+  renderEpisode: (eid: string) =>
+    req<{ task: TaskItem; yaml: string; compute_started?: boolean }>(
+      `/api/studio/episodes/${eid}/render`,
+      { method: "POST" }
+    ),
+};

@@ -4,13 +4,16 @@
 *.ckpt
 models/
 
-# 产物
+# 产物与运行时素材
 output/
 films/
+assets/
 tmp/
 *.mp4
 *.srt
+*.ass
 *.mp3
+*.wav
 
 # python
 __pycache__/
@@ -24,3 +27,7 @@ __pycache__/
 # 出片队列(serve)的运行时数据:队列库 + 任务日志
 .filmkit_serve/
 logs/
+
+# web
+web/node_modules/
+filmkit/serve/web_dist/

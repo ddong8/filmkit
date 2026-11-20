@@ -143,6 +143,35 @@ class Scheduler:
             hosts = {a["host"] for a in self._active.values()}
         return len(hosts)
 
+    def has_active_comfy_tasks(self):
+        """判断当前是否有运行中或排队中的、需要 ComfyUI GPU 算力的任务。"""
+        with self._lock:
+            active_ids = list(self._active.keys())
+        for tid in active_ids:
+            t = self.store.get(tid)
+            if t and self._task_needs_comfy(t):
+                return True
+        for t in self.store.list_tasks(status="queued"):
+            if self._task_needs_comfy(t):
+                return True
+        return False
+
+    def rebind_queued_comfy_host(self, new_host):
+        """新云算力就绪时，把队列中需要 ComfyUI 且原地址不可达/占位(auto)的排队任务自动切到新地址。"""
+        if not new_host or not hasattr(self.store, "update_host"):
+            return 0
+        updated = 0
+        for t in self.store.list_tasks(status="queued"):
+            if not self._task_needs_comfy(t):
+                continue
+            cur_host = (t.get("host") or "").strip()
+            if cur_host == new_host:
+                continue
+            if cur_host in ("", "auto", "local") or "trycloudflare.com" in cur_host or self._probe_free_vram(cur_host) is None:
+                if self.store.update_host(t["id"], new_host):
+                    updated += 1
+        return updated
+
     # ---------- 显存感知 ----------
     def _probe_free_vram(self, host):
         """查 host 实例空闲显存(GB)。实例不可达/没显卡返回 None。30s 缓存,
@@ -165,6 +194,26 @@ class Scheduler:
         self._vram_cache[host] = (free, now)
         return free
 
+    def _task_needs_comfy(self, task):
+        """判断任务是否需要连接 ComfyUI(纯 external 外部片段/静态图且无超分/口型时不需要)。"""
+        import yaml
+        try:
+            cfg = yaml.safe_load(task["config_text"]) or {}
+            engine = cfg.get("engine", "h3")
+            shots = cfg.get("shots") or []
+            default_upscale = False if engine == "external" else True
+            do_upscale = bool(cfg.get("upscale", default_upscale))
+            do_lips = bool(cfg.get("lip_sync", False)) and any(s.get("dialogue") for s in shots)
+            if do_upscale or do_lips:
+                return True
+            return any(not (s.get("clip") or s.get("image")) for s in shots)
+        except Exception:
+            return True
+
+    def _slot_key(self, task):
+        """需要 ComfyUI 的按 host 互斥;纯本地 external 任务不占用 ComfyUI 槽。"""
+        return task["host"] if self._task_needs_comfy(task) else f"local:{task['id']}"
+
     def _est_peak(self, task):
         """估算一个任务整片要多少显存(峰值 GB)。解析失败按保守上限算。
         复用 budget.py 的实测系数(H3 19.5 / 超分 20.3 / 口型 17 / LTX 按分辨率档)。"""
@@ -172,12 +221,15 @@ class Scheduler:
         try:
             cfg = yaml.safe_load(task["config_text"]) or {}
             shots = cfg.get("shots") or []
-            do_upscale = bool(cfg.get("upscale", True))
-            do_lips = bool(cfg.get("lip_sync", False)) and any(s.get("dialogue") for s in shots)
             engine = cfg.get("engine", "h3")
-            peaks = [_budget.H3_PEAK_GB if engine == "h3"
-                     else _budget.LTX_PEAK_GB.get(f"{cfg.get('width')}x{cfg.get('height')}",
-                                                  _budget.LTX_PEAK_DEFAULT)]
+            default_upscale = False if engine == "external" else True
+            do_upscale = bool(cfg.get("upscale", default_upscale))
+            do_lips = bool(cfg.get("lip_sync", False)) and any(s.get("dialogue") for s in shots)
+            peaks = [0.0]
+            if any(not (s.get("clip") or s.get("image")) for s in shots):
+                peaks.append(_budget.H3_PEAK_GB if engine == "h3"
+                             else _budget.LTX_PEAK_GB.get(f"{cfg.get('width')}x{cfg.get('height')}",
+                                                          _budget.LTX_PEAK_DEFAULT))
             if do_upscale:
                 peaks.append(_budget.UPSCALE_PEAK_GB)
             if do_lips:
@@ -187,8 +239,9 @@ class Scheduler:
             return _budget.LTX_PEAK_DEFAULT   # 解析不了,按最高档算,宁可暂缓
 
     def _vram_ok(self, task):
-        """显存门:关了就放行。开则探空闲显存,peak+margin>free 暂缓(返回 False);
-        实例不可达(free is None)也暂缓 —— 派过去 worker 第一步就失败,不如等等。"""
+        """显存门:纯 external 任务免探显存直接放行;其余探空闲显存,不够暂缓。"""
+        if not self._task_needs_comfy(task):
+            return True
         if not self.vram_check:
             return True
         free = self._probe_free_vram(task["host"])
@@ -209,26 +262,27 @@ class Scheduler:
     def _dispatch_once(self):
         with self._lock:
             n_active = len(self._active)
-            busy_hosts = {a["host"] for a in self._active.values()}
+            busy_slots = {a["slot"] for a in self._active.values()}
         if n_active >= self.workers:
             return
         queued = self.store.list_tasks(status="queued")
         for task in queued:
             if n_active >= self.workers:
                 break
-            if task["host"] in busy_hosts:
-                continue        # 同实例已有任务在跑,跳过
+            slot = self._slot_key(task)
+            if slot in busy_slots:
+                continue        # 同 ComfyUI 实例已有任务在跑,跳过
             if not self._vram_ok(task):
                 continue        # 显存不够(或实例不可达),暂缓,下一轮再试
             if not self.store.claim(task["id"]):
                 continue        # 被别处抢了
             lp = self.store.log_file(task["id"], str(self.root / SERVE_BASE / "logs"))
             self.store.set_log_path(task["id"], lp)
-            self._spawn(task["id"], lp)
-            busy_hosts.add(task["host"])
+            self._spawn(task["id"], lp, slot)
+            busy_slots.add(slot)
             n_active += 1
 
-    def _spawn(self, tid, log_path):
+    def _spawn(self, tid, log_path, slot=None):
         task = self.store.get(tid)
         worker = Worker(task, self.root, self._broadcast, python=self.python)
         self.store.set_running_pid(tid, None)
@@ -256,7 +310,8 @@ class Scheduler:
 
         thread = threading.Thread(target=run, daemon=True)
         with self._lock:
-            self._active[tid] = {"worker": worker, "thread": thread, "host": task["host"]}
+            self._active[tid] = {"worker": worker, "thread": thread,
+                                 "host": task["host"], "slot": slot or task["host"]}
         thread.start()
 
     def _broadcast(self, task_id, text):

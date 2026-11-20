@@ -1,0 +1,737 @@
+"""商业级漫剧工作台结构化存储(SQLite):
+管理 项目(projects) -> 角色资产库(characters) -> 剧集(episodes) -> 分镜与多候选抽卡(shots) -> 系统引擎配置(settings)。
+"""
+import json
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+_SLUG_RE = re.compile(r"[^A-Za-z0-9_\-]+")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    slug           TEXT NOT NULL UNIQUE,
+    style          TEXT NOT NULL DEFAULT '',
+    aspect         TEXT NOT NULL DEFAULT 'vertical',
+    default_engine TEXT NOT NULL DEFAULT 'external',
+    bgm_path       TEXT NOT NULL DEFAULT '',
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS characters (
+    id             TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    role           TEXT NOT NULL DEFAULT '',
+    look           TEXT NOT NULL DEFAULT '',
+    voice          TEXT NOT NULL DEFAULT 'zh-CN-YunxiNeural',
+    rate           TEXT NOT NULL DEFAULT '+0%',
+    pitch          TEXT NOT NULL DEFAULT '+0Hz',
+    reference_path TEXT NOT NULL DEFAULT '',
+    voice_ref_path TEXT NOT NULL DEFAULT '',
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chars_project ON characters(project_id);
+
+CREATE TABLE IF NOT EXISTS episodes (
+    id                  TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    slug                TEXT NOT NULL,
+    aspect              TEXT NOT NULL DEFAULT 'vertical',
+    engine              TEXT NOT NULL DEFAULT 'external',
+    transition          TEXT NOT NULL DEFAULT 'fade',
+    transition_duration REAL NOT NULL DEFAULT 0.35,
+    subtitle_preset     TEXT NOT NULL DEFAULT 'manga_gold',
+    title_banner        TEXT NOT NULL DEFAULT '',
+    duck_bgm            INTEGER NOT NULL DEFAULT 1,
+    bgm_volume          REAL NOT NULL DEFAULT 0.32,
+    bgm_path            TEXT NOT NULL DEFAULT '',
+    story_text          TEXT NOT NULL DEFAULT '',
+    last_task_id        TEXT NOT NULL DEFAULT '',
+    created_at          REAL NOT NULL,
+    updated_at          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eps_project ON episodes(project_id, created_at);
+
+CREATE TABLE IF NOT EXISTS shots (
+    id                  TEXT PRIMARY KEY,
+    episode_id          TEXT NOT NULL,
+    sort_order          INTEGER NOT NULL,
+    shot_type           TEXT NOT NULL DEFAULT 'image',
+    duration            REAL NOT NULL DEFAULT 3.5,
+    motion              TEXT NOT NULL DEFAULT 'zoom_in',
+    cast_json           TEXT NOT NULL DEFAULT '[]',
+    dialogue            TEXT NOT NULL DEFAULT '',
+    subtitle            TEXT NOT NULL DEFAULT '',
+    prompt              TEXT NOT NULL DEFAULT '',
+    active_candidate_id TEXT NOT NULL DEFAULT '',
+    candidates_json     TEXT NOT NULL DEFAULT '[]',
+    tts_preview_path    TEXT NOT NULL DEFAULT '',
+    updated_at          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shots_ep ON shots(episode_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS usage_logs (
+    id           TEXT PRIMARY KEY,
+    action       TEXT NOT NULL,
+    engine       TEXT NOT NULL DEFAULT '',
+    model        TEXT NOT NULL DEFAULT '',
+    target_id    TEXT NOT NULL DEFAULT '',
+    duration_ms  INTEGER NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'ok',
+    est_cost_usd REAL NOT NULL DEFAULT 0.0,
+    detail       TEXT NOT NULL DEFAULT '',
+    created_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_logs(created_at DESC);
+"""
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "llm_provider": "gemini",                # gemini | openai_compat
+    "llm_base_url": "",
+    "llm_api_key": "",
+    "llm_model": "",
+    "gemini_model": "",
+    "image_engine": "gemini_image",          # gemini_image | openai_compat | manual
+    "gemini_image_model": "gemini-nano-banana-pro",
+    "openai_image_base_url": "",
+    "openai_image_api_key": "",
+    "openai_image_model": "seedream-4.5",
+    "tts_engine": "edge_tts",                # edge_tts | gemini_tts | indextts | cosyvoice3 | fish_speech | openai_tts | cosyvoice
+    "tts_base_url": "",
+    "tts_api_key": "",
+    "tts_model": "gemini-3.1-flash-tts-preview",
+    "upscale_enabled": False,                # 默认关闭: 先粗剪确认剧情无误，定稿阶段再开启 SeedVR2 最高画质超分
+    "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
+    "video_i2v_engine": "comfy_h3",          # comfy_h3 | openai_compat
+    "video_api_base_url": "",
+    "video_api_key": "",
+    "video_api_model": "kling-3.0",
+    "comfy_host": "http://127.0.0.1:8188",
+    "compute_provider": "colab_mcp",         # colab_mcp | manual
+    "compute_colab_mcp_bin": "",
+    "compute_models": "h3,seedvr2_fp16",     # h3,seedvr2_fp16 | seedvr2_fp16 | wan22_i2v,seedvr2_fp16 | h3,seedvr2 | seedvr2 | h3
+    "compute_auto_start": False,
+    "compute_auto_shutdown_min": 15,
+    "compute_hourly_cu_rate": 12.0,
+    "default_aspect": "vertical",
+    "default_transition": "fade",
+    "default_subtitle_preset": "manga_gold",
+}
+
+
+def make_slug(text: str, prefix: str = "item") -> str:
+    s = _SLUG_RE.sub("_", (text or "").strip()).strip("_").lower()
+    return s or f"{prefix}_{uuid.uuid4().hex[:6]}"
+
+
+class StudioStore:
+    def __init__(self, db_path: Path):
+        db_path = Path(db_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = db_path
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        with self._lock:
+            self._conn.executescript(_SCHEMA)
+            self._migrate()
+            self._conn.commit()
+        self._ensure_default_project()
+
+    def _migrate(self):
+        """对历史库做安全增量迁移，避免旧数据丢失。"""
+        migrations = [
+            ("characters", "rate", "TEXT NOT NULL DEFAULT '+0%'"),
+            ("characters", "pitch", "TEXT NOT NULL DEFAULT '+0Hz'"),
+            ("characters", "voice_ref_path", "TEXT NOT NULL DEFAULT ''"),
+            ("episodes", "subtitle_preset", "TEXT NOT NULL DEFAULT 'manga_gold'"),
+            ("episodes", "title_banner", "TEXT NOT NULL DEFAULT ''"),
+            ("episodes", "end_card", "TEXT NOT NULL DEFAULT ''"),
+            ("episodes", "duck_bgm", "INTEGER NOT NULL DEFAULT 1"),
+            ("episodes", "bgm_volume", "REAL NOT NULL DEFAULT 0.32"),
+            ("shots", "transition", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "sfx", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "fx", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "acting", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "voice_space", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "overlay_text", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for table, col, spec in migrations:
+            cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {spec}")
+
+    def close(self):
+        with self._lock:
+            try:
+                self._conn.commit()
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _ensure_default_project(self):
+        if self.list_projects():
+            return
+        proj = self.create_project(
+            name="默认漫剧系列",
+            slug="default_series",
+            style="anime cinematic style, rich dramatic lighting, clean linework, masterpiece, high detail",
+            aspect="vertical",
+        )
+        self.create_episode(proj["id"], title="第1集", slug="ep01", aspect="vertical", engine="external")
+
+    # ---------- Settings ----------
+    def get_settings(self) -> dict[str, Any]:
+        out = dict(DEFAULT_SETTINGS)
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value_json FROM settings").fetchall()
+        for r in rows:
+            try:
+                out[r["key"]] = json.loads(r["value_json"])
+            except Exception:
+                pass
+        return out
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        allowed = set(DEFAULT_SETTINGS.keys())
+        with self._lock:
+            for k, v in patch.items():
+                if k not in allowed:
+                    continue
+                self._conn.execute(
+                    "INSERT INTO settings(key, value_json) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                    (k, json.dumps(v, ensure_ascii=False)),
+                )
+            self._conn.commit()
+        return self.get_settings()
+
+    # ---------- Projects ----------
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
+            return [dict(r) for r in rows]
+
+    def get_project(self, pid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            return dict(row) if row else None
+
+    def create_project(self, name: str, slug: str = "", style: str = "", aspect: str = "vertical",
+                       default_engine: str = "external") -> dict[str, Any]:
+        now = time.time()
+        pid = uuid.uuid4().hex[:10]
+        base_slug = make_slug(slug or name, "proj")
+        final_slug = base_slug
+        with self._lock:
+            suffix = 1
+            while self._conn.execute("SELECT 1 FROM projects WHERE slug=?", (final_slug,)).fetchone():
+                suffix += 1
+                final_slug = f"{base_slug}_{suffix}"
+            self._conn.execute(
+                "INSERT INTO projects(id,name,slug,style,aspect,default_engine,bgm_path,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (pid, name.strip(), final_slug, style.strip(), aspect, default_engine, "", now, now),
+            )
+            self._conn.commit()
+        return self.get_project(pid)
+
+    def update_project(self, pid: str, **fields) -> dict[str, Any] | None:
+        allowed = {"name", "style", "aspect", "default_engine", "bgm_path"}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not updates:
+            return self.get_project(pid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE projects SET {sql} WHERE id=?", (*updates.values(), pid))
+            self._conn.commit()
+        return self.get_project(pid)
+
+    def delete_project(self, pid: str) -> bool:
+        with self._lock:
+            eps = self._conn.execute("SELECT id FROM episodes WHERE project_id=?", (pid,)).fetchall()
+            for e in eps:
+                self._conn.execute("DELETE FROM shots WHERE episode_id=?", (e["id"],))
+            self._conn.execute("DELETE FROM episodes WHERE project_id=?", (pid,))
+            self._conn.execute("DELETE FROM characters WHERE project_id=?", (pid,))
+            cur = self._conn.execute("DELETE FROM projects WHERE id=?", (pid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Characters ----------
+    def list_characters(self, project_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM characters WHERE project_id=? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_character(self, cid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM characters WHERE id=?", (cid,)).fetchone()
+            return dict(row) if row else None
+
+    def create_character(self, project_id: str, name: str, role: str = "", look: str = "",
+                         voice: str = "zh-CN-YunxiNeural", reference_path: str = "",
+                         rate: str = "+0%", pitch: str = "+0Hz", voice_ref_path: str = "") -> dict[str, Any]:
+        now = time.time()
+        cid = uuid.uuid4().hex[:10]
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO characters(id,project_id,name,role,look,voice,rate,pitch,reference_path,voice_ref_path,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (cid, project_id, name.strip(), role.strip(), look.strip(),
+                 voice.strip() or "zh-CN-YunxiNeural",
+                 (rate or "+0%").strip(), (pitch or "+0Hz").strip(),
+                 reference_path.strip(), voice_ref_path.strip(), now, now),
+            )
+            self._conn.commit()
+        return self.get_character(cid)
+
+    def upsert_character_by_name(self, project_id: str, name: str, voice: str = "", look: str = "") -> dict[str, Any]:
+        clean = (name or "").strip()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM characters WHERE project_id=? AND name=?", (project_id, clean)
+            ).fetchone()
+            if row:
+                return dict(row)
+        return self.create_character(project_id, clean, look=look, voice=voice or "zh-CN-YunxiNeural")
+
+    def update_character(self, cid: str, **fields) -> dict[str, Any] | None:
+        allowed = {"name", "role", "look", "voice", "rate", "pitch", "reference_path", "voice_ref_path"}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not updates:
+            return self.get_character(cid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE characters SET {sql} WHERE id=?", (*updates.values(), cid))
+            self._conn.commit()
+        return self.get_character(cid)
+
+    def delete_character(self, cid: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM characters WHERE id=?", (cid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Episodes ----------
+    def _hydrate_episode(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["duck_bgm"] = bool(d.get("duck_bgm", 1))
+        return d
+
+    def list_episodes(self, project_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM episodes WHERE project_id=? ORDER BY created_at DESC", (project_id,)
+            ).fetchall()
+            return [self._hydrate_episode(r) for r in rows]
+
+    def get_episode(self, eid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM episodes WHERE id=?", (eid,)).fetchone()
+            return self._hydrate_episode(row) if row else None
+
+    def create_episode(self, project_id: str, title: str, slug: str = "", aspect: str = "vertical",
+                       engine: str = "external", story_text: str = "",
+                       subtitle_preset: str = "", title_banner: str = "") -> dict[str, Any]:
+        now = time.time()
+        eid = uuid.uuid4().hex[:10]
+        ep_slug = make_slug(slug or title, f"ep_{eid[:4]}")
+        st = self.get_settings()
+        preset = subtitle_preset or st.get("default_subtitle_preset") or "manga_gold"
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO episodes(id,project_id,title,slug,aspect,engine,transition,transition_duration,"
+                "subtitle_preset,title_banner,duck_bgm,bgm_volume,"
+                "bgm_path,story_text,last_task_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (eid, project_id, title.strip(), ep_slug, aspect, engine, "fade", 0.35,
+                 preset, title_banner.strip(), 1, 0.32, "", story_text, "", now, now),
+            )
+            self._conn.commit()
+        return self.get_episode(eid)
+
+    def update_episode(self, eid: str, **fields) -> dict[str, Any] | None:
+        allowed = {"title", "slug", "aspect", "engine", "transition", "transition_duration",
+                   "subtitle_preset", "title_banner", "end_card", "duck_bgm", "bgm_volume",
+                   "bgm_path", "story_text", "last_task_id"}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not updates:
+            return self.get_episode(eid)
+        if "duck_bgm" in updates:
+            updates["duck_bgm"] = 1 if updates["duck_bgm"] else 0
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE episodes SET {sql} WHERE id=?", (*updates.values(), eid))
+            self._conn.commit()
+        return self.get_episode(eid)
+
+    def delete_episode(self, eid: str) -> bool:
+        with self._lock:
+            self._conn.execute("DELETE FROM shots WHERE episode_id=?", (eid,))
+            cur = self._conn.execute("DELETE FROM episodes WHERE id=?", (eid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Shots ----------
+    def _hydrate_shot(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["cast"] = json.loads(d.pop("cast_json", "[]") or "[]")
+        d["candidates"] = json.loads(d.pop("candidates_json", "[]") or "[]")
+        active = next((c for c in d["candidates"] if c["id"] == d["active_candidate_id"]), None)
+        if active is None and d["candidates"]:
+            active = d["candidates"][-1]
+        d["active_candidate"] = active
+        return d
+
+    def list_shots(self, episode_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM shots WHERE episode_id=? ORDER BY sort_order ASC, id ASC", (episode_id,)
+            ).fetchall()
+            return [self._hydrate_shot(r) for r in rows]
+
+    def get_shot(self, sid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM shots WHERE id=?", (sid,)).fetchone()
+            return self._hydrate_shot(row) if row else None
+
+    def replace_episode_shots(self, episode_id: str, shots_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            self._conn.execute("DELETE FROM shots WHERE episode_id=?", (episode_id,))
+            for idx, s in enumerate(shots_data, 1):
+                sid = uuid.uuid4().hex[:10]
+                self._conn.execute(
+                    "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
+                    "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        sid, episode_id, idx,
+                        s.get("shot_type", "image"),
+                        float(s.get("duration") or 3.5),
+                        s.get("motion") or "zoom_in",
+                        json.dumps(s.get("cast") or [], ensure_ascii=False),
+                        s.get("dialogue") or "",
+                        s.get("subtitle") or "",
+                        s.get("prompt") or "",
+                        "", "[]", "", now,
+                    ),
+                )
+            self._conn.commit()
+        return self.list_shots(episode_id)
+
+    def add_shot(self, episode_id: str, **fields) -> dict[str, Any]:
+        now = time.time()
+        sid = uuid.uuid4().hex[:10]
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS m FROM shots WHERE episode_id=?", (episode_id,)
+            ).fetchone()
+            order = int(row["m"]) + 1
+            self._conn.execute(
+                "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
+                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    sid, episode_id, order,
+                    fields.get("shot_type") or "image",
+                    float(fields.get("duration") or 3.5),
+                    fields.get("motion") or "zoom_in",
+                    json.dumps(fields.get("cast") or [], ensure_ascii=False),
+                    fields.get("dialogue") or "",
+                    fields.get("subtitle") or "",
+                    fields.get("prompt") or "",
+                    "", "[]", "", now,
+                ),
+            )
+            self._conn.commit()
+        return self.get_shot(sid)
+
+    def update_shot(self, sid: str, **fields) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {}
+        for k in ("shot_type", "duration", "motion", "transition", "sfx", "fx",
+                  "acting", "voice_space", "overlay_text",
+                  "dialogue", "subtitle", "prompt",
+                  "active_candidate_id", "tts_preview_path", "sort_order"):
+            if k in fields and fields[k] is not None:
+                updates[k] = fields[k]
+        if "cast" in fields and fields["cast"] is not None:
+            updates["cast_json"] = json.dumps(fields["cast"], ensure_ascii=False)
+        if not updates:
+            return self.get_shot(sid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE shots SET {sql} WHERE id=?", (*updates.values(), sid))
+            self._conn.commit()
+        return self.get_shot(sid)
+
+    def add_shot_candidate(self, sid: str, *, path: str, kind: str, source: str) -> dict[str, Any] | None:
+        shot = self.get_shot(sid)
+        if not shot:
+            return None
+        cands = list(shot["candidates"])
+        cid = uuid.uuid4().hex[:8]
+        cands.append({
+            "id": cid,
+            "path": path,
+            "kind": kind,
+            "source": source,
+            "created_at": time.time(),
+        })
+        shot_type = "clip" if kind == "clip" else "image"
+        with self._lock:
+            self._conn.execute(
+                "UPDATE shots SET candidates_json=?, active_candidate_id=?, shot_type=?, updated_at=? WHERE id=?",
+                (json.dumps(cands, ensure_ascii=False), cid, shot_type, time.time(), sid),
+            )
+            self._conn.commit()
+        return self.get_shot(sid)
+
+    def reorder_shots(self, episode_id: str, shot_ids: list[str]) -> list[dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            for idx, sid in enumerate(shot_ids, 1):
+                self._conn.execute(
+                    "UPDATE shots SET sort_order=?, updated_at=? WHERE id=? AND episode_id=?",
+                    (idx, now, sid, episode_id),
+                )
+            self._conn.commit()
+        return self.list_shots(episode_id)
+
+    def delete_shot(self, sid: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM shots WHERE id=?", (sid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Usage & Cost Audit ----------
+    def record_usage(self, *, action: str, engine: str = "", model: str = "", target_id: str = "",
+                     duration_ms: int = 0, status: str = "ok", est_cost_usd: float = 0.0,
+                     detail: str = "") -> dict[str, Any]:
+        uid = uuid.uuid4().hex[:12]
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO usage_logs(id,action,engine,model,target_id,duration_ms,status,est_cost_usd,detail,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (uid, action, engine, model, target_id, int(duration_ms), status, float(est_cost_usd), detail[:300], now),
+            )
+            self._conn.commit()
+        return {"id": uid, "action": action, "engine": engine, "model": model, "status": status, "created_at": now}
+
+    def get_usage_summary(self, limit: int = 40) -> dict[str, Any]:
+        with self._lock:
+            projects_cnt = self._conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+            episodes_cnt = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+            shots_cnt = self._conn.execute("SELECT COUNT(*) FROM shots").fetchone()[0]
+            chars_cnt = self._conn.execute("SELECT COUNT(*) FROM characters").fetchone()[0]
+
+            by_engine = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT action, engine, model, COUNT(*) AS calls, "
+                    "SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok_calls, "
+                    "ROUND(SUM(est_cost_usd), 4) AS total_cost_usd, "
+                    "ROUND(AVG(duration_ms), 0) AS avg_ms "
+                    "FROM usage_logs GROUP BY action, engine, model ORDER BY calls DESC"
+                ).fetchall()
+            ]
+            totals = self._conn.execute(
+                "SELECT COUNT(*) AS total_calls, "
+                "SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok_calls, "
+                "ROUND(COALESCE(SUM(est_cost_usd), 0), 4) AS total_cost_usd "
+                "FROM usage_logs"
+            ).fetchone()
+            recent = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM usage_logs ORDER BY created_at DESC LIMIT ?", (int(limit),)
+                ).fetchall()
+            ]
+        return {
+            "inventory": {
+                "projects": projects_cnt,
+                "episodes": episodes_cnt,
+                "shots": shots_cnt,
+                "characters": chars_cnt,
+            },
+            "totals": {
+                "calls": int(totals["total_calls"] or 0),
+                "ok_calls": int(totals["ok_calls"] or 0),
+                "est_cost_usd": float(totals["total_cost_usd"] or 0.0),
+            },
+            "by_engine": by_engine,
+            "recent": recent,
+        }
+
+    # ---------- Compiler to filmkit YAML ----------
+    def compile_episode_config(self, root: Path, episode_id: str) -> tuple[dict[str, Any], str]:
+        """把结构化剧集与分镜编译成标准 filmkit YAML 字典与文本。"""
+        import yaml
+        ep = self.get_episode(episode_id)
+        if not ep:
+            raise ValueError("剧集不存在")
+        proj = self.get_project(ep["project_id"])
+        if not proj:
+            raise ValueError("项目不存在")
+        chars = self.list_characters(proj["id"])
+        shots = self.list_shots(ep["id"])
+        if not shots:
+            raise ValueError("剧集还没有分镜")
+
+        st = self.get_settings()
+        aspect = ep.get("aspect") or proj.get("aspect") or "vertical"
+        engine = ep.get("engine") or proj.get("default_engine") or "external"
+        dims = {
+            "external": {"vertical": (1080, 1920), "square": (1080, 1080), "landscape": (1920, 1080)},
+            "h3":       {"vertical": (576, 1024),  "square": (768, 768),   "landscape": (1344, 768)},
+            "ltx25":    {"vertical": (576, 1024),  "square": (768, 768),   "landscape": (1344, 768)},
+        }.get(engine, {"vertical": (1080, 1920), "square": (1080, 1080), "landscape": (1920, 1080)}).get(
+            aspect, (1080, 1920)
+        )
+
+        tts_engine = (st.get("tts_engine") or "edge_tts").strip()
+        voices: dict[str, str] = {}
+        voice_rates: dict[str, str] = {}
+        voice_pitches: dict[str, str] = {}
+        voice_refs: dict[str, str] = {}
+        for c in chars:
+            if c.get("voice_ref_path"):
+                voice_refs[c["name"]] = str((root / c["voice_ref_path"].lstrip("/")).resolve())
+            if tts_engine == "cosyvoice" and c.get("voice_ref_path"):
+                voices[c["name"]] = str((root / c["voice_ref_path"].lstrip("/")).resolve())
+            elif c.get("voice"):
+                voices[c["name"]] = c["voice"]
+            if c.get("rate") and c["rate"] != "+0%":
+                voice_rates[c["name"]] = c["rate"]
+            if c.get("pitch") and c["pitch"] != "+0Hz":
+                voice_pitches[c["name"]] = c["pitch"]
+
+        char_map = {}
+        for c in chars:
+            entry: dict[str, Any] = {"voice": c["voice"], "look": c["look"]}
+            if c.get("reference_path"):
+                entry["reference"] = f"../{c['reference_path'].lstrip('/')}"
+            char_map[c["name"]] = entry
+
+        compiled_shots = []
+        for idx, s in enumerate(shots, 1):
+            item: dict[str, Any] = {}
+            active = s.get("active_candidate")
+            if active and active.get("path"):
+                rel = f"../{active['path'].lstrip('/')}"
+                if active.get("kind") == "clip":
+                    item["clip"] = rel
+                else:
+                    item["image"] = rel
+                    item["motion"] = s.get("motion") or "zoom_in"
+                    item["duration"] = round(float(s.get("duration") or 3.5), 2)
+            elif engine == "external":
+                raise ValueError(f"第 {idx} 镜尚未上传或生成素材,无法直接合成成片")
+            else:
+                item["seed"] = 1000 + idx
+                item["length"] = max(61, int(round(float(s.get("duration") or 3.5) * 24)))
+            if s.get("transition"):
+                item["transition"] = s["transition"]
+            if s.get("sfx"):
+                item["sfx"] = s["sfx"]
+            if s.get("fx"):
+                item["fx"] = s["fx"]
+            if s.get("acting"):
+                item["acting"] = s["acting"]
+            if s.get("voice_space"):
+                item["voice_space"] = s["voice_space"]
+            if s.get("overlay_text"):
+                item["overlay_text"] = s["overlay_text"]
+            if s.get("cast"):
+                item["cast"] = s["cast"]
+            if s.get("dialogue"):
+                item["dialogue"] = s["dialogue"]
+            if s.get("subtitle"):
+                item["subtitle"] = s["subtitle"]
+            if s.get("prompt"):
+                item["prompt"] = s["prompt"]
+            compiled_shots.append(item)
+
+        sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "manga_gold").strip()
+        cfg: dict[str, Any] = {
+            "title": f"{proj['slug']}_{ep['slug']}",
+            "engine": engine,
+            "width": dims[0],
+            "height": dims[1],
+            "fps": 24,
+            "upscale": False if engine == "external" else bool(st.get("upscale_enabled", False)),
+            "transition": ep.get("transition") or "fade",
+            "transition_duration": float(ep.get("transition_duration") or 0.35),
+            "subtitle_preset": sub_preset,
+            "subtitle_split": True,
+            "loudnorm": True,
+            "target_lufs": -15.0,
+            "film_finish": True,
+            "duck_bgm": bool(ep.get("duck_bgm", True)),
+            "bgm_volume": float(ep.get("bgm_volume") or 0.32),
+            "audio_mode": "mix",
+            "style": proj.get("style") or "",
+            "voices": voices,
+            "shots": compiled_shots,
+        }
+        if cfg.get("upscale"):
+            cfg["upscale_model"] = (st.get("upscale_model") or "7b_fp16").strip()
+        if ep.get("title_banner"):
+            cfg["title_banner"] = ep["title_banner"].strip()
+        if ep.get("end_card"):
+            cfg["end_card"] = ep["end_card"].strip()
+        if voice_rates:
+            cfg["voice_rates"] = voice_rates
+        if voice_pitches:
+            cfg["voice_pitches"] = voice_pitches
+        if voice_refs:
+            cfg["voice_refs"] = voice_refs
+        if tts_engine == "gemini_tts":
+            cfg["tts"] = "gemini_tts"
+            cfg["tts_model"] = st.get("tts_model") or "gemini-3.1-flash-tts-preview"
+            if st.get("tts_api_key"):
+                cfg["tts_api_key"] = st["tts_api_key"]
+        elif tts_engine in ("openai_tts", "indextts", "cosyvoice3", "fish_speech") and st.get("tts_base_url"):
+            cfg["tts"] = tts_engine
+            cfg["tts_base_url"] = st["tts_base_url"]
+            if st.get("tts_api_key"):
+                cfg["tts_api_key"] = st["tts_api_key"]
+            cfg["tts_model"] = st.get("tts_model") or (
+                "indextts-2.5" if tts_engine == "indextts"
+                else "cosyvoice-3.0" if tts_engine == "cosyvoice3"
+                else "fish-speech-s1"
+            )
+        elif tts_engine == "cosyvoice":
+            cfg["tts"] = "cosyvoice"
+        if char_map and engine != "external":
+            cfg["characters"] = char_map
+        bgm = ep.get("bgm_path") or proj.get("bgm_path")
+        if bgm:
+            bgm_abs = (root / bgm.lstrip("/")).resolve()
+            if bgm_abs.is_file():
+                cfg["bgm"] = str(bgm_abs)
+        return cfg, yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)
