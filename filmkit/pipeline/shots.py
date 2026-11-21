@@ -171,9 +171,13 @@ def prepare_external_shot(cfg, config_path, index, shot, length, dest, ffmpeg, *
 
 def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None,
                   first_frame=None, ffmpeg=None):
-    text = (cfg.get("style", "") or "") + shot["prompt"]
+    raw_prompt = shot["prompt"]
+    if "integrated_multimodal_description:" in raw_prompt or raw_prompt.startswith("For the target video"):
+        text = raw_prompt
+    else:
+        text = (cfg.get("style", "") or "") + raw_prompt
     engine = cfg.get("engine", "h3")
-    if ref_names and engine == "h3":
+    if ref_names and engine == "h3" and not first_frame:
         graph = graphs.h3_reference_graph(cfg, models, text, shot.get("seed", 1000 + index), length,
                                           ref_names, f"filmkit/{cfg['title']}_shot{index:02d}")
         log(f"shot{index:02d}: 参考图生成中({engine}, {len(ref_names)} 张参考图, "
@@ -184,12 +188,13 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
             graph = build(cfg, models, text, shot.get("seed", 1000 + index), length,
                           f"filmkit/{cfg['title']}_shot{index:02d}")
         else:
-            # LTX-2.5 没有 first_frame 输入,首尾帧衔接只支持 h3
+            # LTX-2.5 没有 first_frame 输入,首尾帧/静帧首帧锚定只支持 h3
             graph = build(cfg, models, text, shot.get("seed", 1000 + index), length,
                           f"filmkit/{cfg['title']}_shot{index:02d}", first_frame=first_frame)
         width = graphs.snap_dim(cfg["width"], engine)
         height = graphs.snap_dim(cfg["height"], engine)
-        log(f"shot{index:02d}: 生成中({engine}, {width}x{height}, {length} 帧)…")
+        ff_note = ", 首帧锚定" if first_frame else ""
+        log(f"shot{index:02d}: 生成中({engine}{ff_note}, {width}x{height}, {length} 帧)…")
     run_graph(client, graph, dest, cfg["timeout_generate"], f"shot{index:02d} 生成", ffmpeg=ffmpeg)
 
 
@@ -223,10 +228,21 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
     """
     if ffmpeg is None:
         ffmpeg = vid.find_ffmpeg(None)
+    ffprobe = vid.find_ffprobe(ffmpeg)
     seg_frames = int(cfg.get("upscale_segment_frames", 121) or 0)
     fps = float(cfg.get("fps", 24))
     dest = Path(dest)
     workdir = dest.parent
+
+    # 若源片本身已达到目标超分分辨率（例如批量 I2V 阶段已完成 SeedVR2 1080P），直接无损复用，免重复耗卡
+    target_res = int(cfg.get("upscale_res", 1080) or 1080)
+    src_w, src_h = vid.probe_resolution(source, ffmpeg, ffprobe)
+    if src_w > 0 and src_h > 0 and min(src_w, src_h) >= target_res:
+        import shutil
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, dest)
+        log(f"shot{index:02d}: 源片已达 {src_w}x{src_h} (>={target_res}p)，跳过重复超分")
+        return
 
     total = 0
     if seg_frames > 0:

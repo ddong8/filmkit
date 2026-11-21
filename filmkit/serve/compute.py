@@ -1580,10 +1580,12 @@ class ColabComputeManager:
             f"检测到云端 GPU: {env_info['gpu']} ({env_info['vram_total_gb']} GB 显存 / {env_info['ram_gb']} GB 内存)"
         )
 
-        # 阶段 1 & 2: 安装 ComfyUI + IndexTTS-2 + Google Drive 缓存复用 / 并发拉取所选模型 + 自动环境补丁
+        # 阶段 1 & 2: 安装 ComfyUI + 可选 IndexTTS-2 + Google Drive 缓存复用 / 并发拉取所选模型 + 自动环境补丁
         use_gdrive = bool(st_cfg.get("compute_gdrive_cache", True))
         gdrive_dir = (st_cfg.get("compute_gdrive_dir") or "/content/drive/MyDrive/filmkit_models").strip()
-        with_indextts = bool(st_cfg.get("compute_with_indextts", True))
+        with_indextts = bool(st_cfg.get("compute_with_indextts", False)) or (
+            (st_cfg.get("tts_engine") or "").strip() == "indextts"
+        )
         tts_tag = " + IndexTTS-2 配音引擎" if with_indextts else ""
         self._set_stage(
             "booting",
@@ -1624,7 +1626,41 @@ class ColabComputeManager:
         if self._cancel_boot.is_set():
             return
         ready_info["control_token"] = control_token
+        comfy_url = (ready_info.get("comfy_url") or "").strip().rstrip("/")
+        if comfy_url:
+            self._set_stage("booting", "等待 Cloudflare 隧道 DNS 生效并校验模型列表…")
+            self._wait_tunnel_ready(comfy_url, expect_models=bool(model_keys), timeout=45.0)
         self._mark_ready(ready_info)
+
+    def _wait_tunnel_ready(self, comfy_url: str, *, expect_models: bool = True, timeout: float = 45.0) -> bool:
+        """等待 trycloudflare 隧道 DNS 生效且 ComfyUI /object_info/UNETLoader 正常返回模型列表。"""
+        deadline = time.time() + max(5.0, float(timeout))
+        url_obj = f"{comfy_url.rstrip('/')}/object_info/UNETLoader"
+        url_stats = f"{comfy_url.rstrip('/')}/system_stats"
+        while time.time() < deadline:
+            if self._cancel_boot.is_set():
+                return False
+            try:
+                with urllib.request.urlopen(url_obj, timeout=6) as r:
+                    if r.status == 200:
+                        data = json.loads(r.read().decode("utf-8"))
+                        unets = (
+                            (((data.get("UNETLoader") or {}).get("input") or {}).get("required") or {}).get("unet_name")
+                            or [[]]
+                        )[0]
+                        if not expect_models or (isinstance(unets, list) and len(unets) > 0):
+                            self._append_log(f"隧道校验通过，已识别 {len(unets) if isinstance(unets, list) else 0} 个扩散权重")
+                            return True
+            except Exception:
+                try:
+                    with urllib.request.urlopen(url_stats, timeout=4) as r2:
+                        if r2.status == 200 and not expect_models:
+                            return True
+                except Exception:
+                    pass
+            time.sleep(2.5)
+        self._append_log("隧道预热校验达到等待上限，继续标记就绪（下游请求会自动重试）", "warn")
+        return False
 
     def _mark_ready(self, info: dict[str, Any]):
         comfy_url = (info.get("comfy_url") or "").strip().rstrip("/")

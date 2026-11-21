@@ -21,7 +21,7 @@ class ProjectCreateReq(BaseModel):
     style: str = ""
     aspect: str = "vertical"
     default_engine: str = "external"
-    preset: str = "suspense_anime"
+    preset: str = "live_action_drama"
 
 
 class ProjectPatchReq(BaseModel):
@@ -440,7 +440,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     def create_project(body: ProjectCreateReq):
         if not body.name.strip():
             raise HTTPException(status_code=400, detail="项目名称不能为空")
-        preset_key = (body.preset or "suspense_anime").strip()
+        preset_key = (body.preset or "live_action_drama").strip()
         preset_meta = engines.PROJECT_PRESETS.get(preset_key) or {}
         resolved_style = body.style.strip() or preset_meta.get("style", "")
         proj = studio.create_project(
@@ -537,10 +537,18 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=404, detail="角色不存在")
         proj = studio.get_project(c["project_id"])
         st = studio.get_settings()
-        prompt = (
-            f"{proj['style']}, character design turnaround portrait, full body front view, clean neutral background, "
-            f"{c['look'] or c['name']}"
-        ).strip(", ")
+        is_live = (proj.get("preset") or "live_action_drama") in ("live_action_drama", "urban_romance", "costume_drama")
+        if is_live:
+            prompt = (
+                f"{proj['style']}, official Chinese S+ television drama character casting portrait, "
+                f"waist-up three-quarter front view, clean softly lit studio neutral luxury background, "
+                f"sharp focus on refined facial features, {c['look'] or c['name']}"
+            ).strip(", ")
+        else:
+            prompt = (
+                f"{proj['style']}, character design turnaround portrait, full body front view, clean neutral background, "
+                f"{c['look'] or c['name']}"
+            ).strip(", ")
         rel = f"assets/{proj['slug']}/characters/{make_slug(c['name'], cid)}_{uuid.uuid4().hex[:6]}.png"
         target = (srv.root / rel).resolve()
         t0 = time.time()
@@ -663,9 +671,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             angle = raw.get("camera_angle") if raw.get("camera_angle") in angles else "eye_level"
             dial = str(raw.get("dialogue") or "").strip()
             lip_sync = bool(raw.get("lip_sync")) if "lip_sync" in raw else bool(dial and scale in ("closeup", "medium", "ots"))
+            raw_dur = float(raw.get("duration") or 4.0)
+            if dial:
+                est_frames = engines.estimate_h3_frame_length(raw_dur, dialogue=dial, fps=24)
+                cal_dur = round(est_frames / 24.0, 2)
+            else:
+                cal_dur = round(max(2.5, min(8.0, raw_dur)), 2)
             shots_payload.append({
                 "shot_type": "clip" if hero else "image",
-                "duration": round(float(raw.get("duration") or 3.8), 2),
+                "duration": cal_dur,
                 "motion": raw.get("motion") if raw.get("motion") in motions else motions[(idx - 1) % 4],
                 "shot_scale": scale,
                 "camera_angle": angle,
@@ -839,7 +853,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     @router.post("/shots/{sid}/animate")
     def animate_shot(sid: str):
-        """单镜图生视频 (I2V): 基于当前选中的静态首帧生成动态视频候选 (ComfyUI H3 I2V 或 Kling 3.0 / Seedance 2.5 / Veo 3.1)。"""
+        """单镜图生视频 (I2V): 基于当前选中的静态首帧生成动态视频候选 (ComfyUI MiniMax-H3 原生音画 + 可选 SeedVR2 1080P，或商业网关)。"""
         shot = studio.get_shot(sid)
         if not shot:
             raise HTTPException(status_code=404, detail="分镜不存在")
@@ -852,6 +866,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not img_cand or not img_cand.get("path"):
             raise HTTPException(status_code=400, detail="请先为该分镜生成或上传一张静态首帧图，再执行图转动态视频")
         src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
+        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        dial = (shot.get("dialogue") or "").strip()
+        spk_name, _ = engines._split_dialogue_speaker(dial)
+        bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
+        has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
         full_prompt = engines.compose_shot_prompt(
             proj.get("style", ""), shot.get("prompt", ""),
             shot.get("shot_scale", ""), shot.get("camera_angle", ""),
@@ -862,7 +881,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         t0 = time.time()
         try:
             _, source = engines.animate_shot_i2v(
-                src_img, full_prompt, ep["aspect"], float(shot.get("duration") or 4.0), st, target
+                src_img, full_prompt, ep["aspect"], float(shot.get("duration") or 4.0), st, target,
+                dialogue=dial,
+                acting=shot.get("acting") or "",
+                speaker_info=chars.get(spk_name),
+                other_cast=shot.get("cast") or [],
+                sfx=shot.get("sfx") or "",
+                voice_space=shot.get("voice_space") or "",
+                preset=proj.get("preset") or "live_action_drama",
+                motion=shot.get("motion") or "",
+                has_bgm=has_bgm,
             )
         except Exception as e:
             studio.record_usage(
@@ -1241,12 +1269,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             return {"batch": batch_jobs[eid]}
 
         proj = studio.get_project(ep["project_id"])
+        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
+        has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
         st_cfg = studio.get_settings()
         use_chain = bool(body.chain_frames) or any(bool(s.get("link_prev")) for s in targets)
         is_cloud_api = (st_cfg.get("video_i2v_engine") or "comfy_h3") == "openai_compat"
+        do_stage2_upscale = (not is_cloud_api) and bool(st_cfg.get("upscale_enabled", False))
         workers = 1 if (use_chain or not is_cloud_api) else max(1, min(3, int(body.max_workers or 3)))
 
-        def _anim_one(s: dict[str, Any]):
+        def _anim_one(s: dict[str, Any]) -> tuple[str, Path, str]:
             fresh = studio.get_shot(s["id"]) or s
             if (body.chain_frames and fresh.get("link_prev")) and fresh["sort_order"] > 1:
                 try:
@@ -1260,18 +1292,33 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             if not img_cand or not img_cand.get("path"):
                 raise RuntimeError(f"第 {fresh['sort_order']} 镜缺少静态首帧图，请先批量生图")
             src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
+            dial = (fresh.get("dialogue") or "").strip()
+            spk_name, _ = engines._split_dialogue_speaker(dial)
             full_prompt = engines.compose_shot_prompt(
                 proj.get("style", ""), fresh.get("prompt", ""),
                 fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
             )
             out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
             out_abs = (srv.root / out_rel).resolve()
+            # 批量 H3 时阶段一先统一出原生音画视频（不逐镜切换 SeedVR2），阶段二再集中超分，整集只换一次大模型权重
             _, source = engines.animate_shot_i2v(
-                src_img, full_prompt, ep["aspect"], float(fresh.get("duration") or 4.0), st_cfg, out_abs
+                src_img, full_prompt, ep["aspect"], float(fresh.get("duration") or 4.0), st_cfg, out_abs,
+                dialogue=dial,
+                acting=fresh.get("acting") or "",
+                speaker_info=chars.get(spk_name),
+                other_cast=fresh.get("cast") or [],
+                sfx=fresh.get("sfx") or "",
+                voice_space=fresh.get("voice_space") or "",
+                preset=proj.get("preset") or "live_action_drama",
+                motion=fresh.get("motion") or "",
+                has_bgm=has_bgm,
+                upscale=False if do_stage2_upscale else None,
             )
             studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
+            return fresh["id"], out_abs, source
 
         def _runner():
+            raw_outputs: list[tuple[dict[str, Any], Path, str]] = []
             try:
                 if workers == 1:
                     for s in targets:
@@ -1279,7 +1326,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             state["current_shot"] = s["sort_order"]
                             state["updated_at"] = time.time()
                         try:
-                            _anim_one(s)
+                            _, out_abs, src_tag = _anim_one(s)
+                            raw_outputs.append((s, out_abs, src_tag))
                             with batch_lock:
                                 state["succeeded"] += 1
                         except Exception as e:
@@ -1300,13 +1348,46 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 state["current_shot"] = s["sort_order"]
                                 state["updated_at"] = time.time()
                             try:
-                                fut.result()
+                                _, out_abs, src_tag = fut.result()
+                                raw_outputs.append((s, out_abs, src_tag))
                                 with batch_lock:
                                     state["succeeded"] += 1
                             except Exception as e:
                                 with batch_lock:
                                     state["failed"] += 1
                                     state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+
+                # 阶段二：集中 SeedVR2 1080P 超分（先释放 H3 显存，整集只加载一次 SeedVR2）
+                if do_stage2_upscale and raw_outputs:
+                    from filmkit.comfy import ComfyClient
+                    host = (st_cfg.get("comfy_host") or "").strip()
+                    if host:
+                        sr_client = ComfyClient(host, timeout=60)
+                        try:
+                            sr_client.free()
+                        except Exception:
+                            pass
+                        with batch_lock:
+                            state["mode"] = "upscale"
+                            state["total"] = len(raw_outputs)
+                            state["done"] = 0
+                            state["updated_at"] = time.time()
+                        for s, raw_abs, _src_tag in raw_outputs:
+                            with batch_lock:
+                                state["current_shot"] = s["sort_order"]
+                                state["updated_at"] = time.time()
+                            try:
+                                sr_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_1080p_{uuid.uuid4().hex[:6]}.mp4"
+                                sr_abs = (srv.root / sr_rel).resolve()
+                                _, sr_tag = engines.upscale_clip_via_seedvr2(raw_abs, st_cfg, sr_abs, client=sr_client)
+                                studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"comfy_h3+{sr_tag}")
+                            except Exception as e:
+                                with batch_lock:
+                                    state["errors"].append(f"#{s['sort_order']} 超分: {str(e)[:100]}")
+                            finally:
+                                with batch_lock:
+                                    state["done"] += 1
+                                    state["updated_at"] = time.time()
             finally:
                 with batch_lock:
                     state["running"] = False

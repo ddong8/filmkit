@@ -36,11 +36,12 @@ function shortGpuName(raw: string): string {
 }
 
 const MODEL_PRESETS = [
-  { id: "h3,seedvr2_fp16", label: "H3 生成 + SeedVR2 7B FP16 最高画质（A100 推荐，~56G）" },
+  { id: "h3,seedvr2_fp16", label: "MiniMax-H3 原生音画 + SeedVR2 7B FP16 1080P（A100 影视推荐）" },
+  { id: "h3,seedvr2", label: "MiniMax-H3 原生音画 + SeedVR2 7B INT8（24G L4 均衡版）" },
+  { id: "infinitetalk,seedvr2_fp16", label: "InfiniteTalk 对口型 + Wan 2.1 I2V + SeedVR2 7B FP16" },
   { id: "seedvr2_fp16", label: "仅 SeedVR2 7B FP16 最高画质超分（~17G，约 1 分钟）" },
   { id: "seedvr2_sharp_fp16", label: "仅 SeedVR2 7B Sharp FP16 锐利最高画质（~17G）" },
   { id: "wan22_i2v,seedvr2_fp16", label: "Wan 2.2 I2V 图生视频 + SeedVR2 FP16（A100）" },
-  { id: "h3,seedvr2", label: "H3 生成 + SeedVR2 7B INT8（24G L4 均衡版，~48G）" },
   { id: "seedvr2", label: "仅 SeedVR2 7B INT8 超分（~8.2G，25 秒速启）" },
 ];
 

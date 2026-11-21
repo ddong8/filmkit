@@ -163,7 +163,7 @@ def test_studio_settings_gdrive_defaults():
         st = store.get_settings()
         assert st["compute_gdrive_cache"] is True
         assert st["compute_gdrive_dir"] == "/content/drive/MyDrive/filmkit_models"
-        assert "infinitetalk" in st["compute_models"]
+        assert "h3" in st["compute_models"] and "seedvr2_fp16" in st["compute_models"]
         st2 = store.update_settings({"compute_gdrive_cache": False, "compute_gdrive_dir": "/content/drive/MyDrive/custom"})
         assert st2["compute_gdrive_cache"] is False
         assert st2["compute_gdrive_dir"] == "/content/drive/MyDrive/custom"

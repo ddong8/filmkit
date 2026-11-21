@@ -54,7 +54,7 @@ def main():
             proj = created["project"]
             ep = created["default_episode"]
             assert proj["preset"] == "live_action_drama"
-            assert "35mm" in proj["style"]
+            assert "Chinese S+" in proj["style"] or "85mm" in proj["style"]
             assert ep["subtitle_preset"] == "cinema_sub"
             print("[PASS] live-action short drama preset & auto style")
 
@@ -100,7 +100,7 @@ def main():
                     "story_text": "豪门遗嘱反转冲突测试剧本",
                     "shots": 3,
                 })
-            assert "35mm" in bd["project"]["style"]  # style preserved!
+            assert "Chinese S+" in bd["project"]["style"] or "85mm" in bd["project"]["style"]  # style preserved!
             shots = bd["shots"]
             assert len(shots) == 3
             assert shots[0]["shot_scale"] == "wide"
@@ -114,7 +114,7 @@ def main():
                 vid.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x1e293b:s=360x640:d=0.1", "-frames:v", "1", str(out_path)])
                 return out_path, "mock_img:pro"
 
-            def _fake_anim(img_path, prompt, aspect, dur, st, out_path: Path):
+            def _fake_anim(img_path, prompt, aspect, dur, st, out_path: Path, **kw):
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 vid.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x334155:s=360x640:r=24:d=1.0", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path)])
                 return out_path, "mock_i2v:kling"

@@ -100,6 +100,8 @@ async def synth_preview_tts(
 
     st = settings or {}
     tts_engine = (st.get("tts_engine") or "edge_tts").strip()
+    if tts_engine in ("native_h3", "native", "none"):
+        tts_engine = (st.get("tts_fallback_engine") or "edge_tts").strip() or "edge_tts"
     if tts_engine == "gemini_tts":
         from filmkit import video as vid
         from filmkit.pipeline.dialogue import _resolve_gemini_api_key, _resolve_gemini_voice
@@ -309,7 +311,8 @@ def run_ai_breakdown(
         "- `camera_angle`: one of `eye_level`, `low_angle`, `high_angle`, `dutch`\n"
         "- `lip_sync`: boolean (`true` when a character speaks on-camera in `closeup`/`medium`/`ots`, `false` for voiceover/establishing shots)\n"
         "- `link_prev`: boolean (`true` when this shot continues directly in the exact same location & action from the previous shot)\n"
-        "- `acting`: concise Chinese/English vocal acting direction for IndexTTS-2 / Gemini TTS (e.g. `冷漠沉稳，霸气讽刺` or `in a trembling hushed voice`)\n"
+        "- `acting`: concise Chinese/English vocal acting direction for MiniMax-H3 / TTS (e.g. `冷漠沉稳，霸气讽刺` or `calm and subtly ironic`)\n"
+        "- `duration`: set realistic spoken duration `5.0`–`8.0` seconds for dialogue shots (~4.5 Chinese chars/sec + 1.5s acting breath) and `3.5`–`5.0` seconds for silent/establishing shots (matching MiniMax-H3 native audio-video pacing)\n"
         "- `voice_space`: one of `indoor_room`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry`\n"
         "- `transition`: one of `cut`, `flash`, `fade`\n"
         "- `sfx`: optional sound cue (`page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
@@ -513,8 +516,221 @@ def release_remote_tts_vram(settings: dict[str, Any] | None) -> bool:
         return False
 
 
+_H3_MOTION_HINTS = {
+    "zoom_in": "The camera pushes in with small amplitude at slow speed.",
+    "zoom_in_handheld": "The camera pushes in gently with subtle organic handheld breathing.",
+    "shock_zoom": "The camera pushes in decisively with sharp dramatic tension.",
+    "zoom_out": "The camera pulls back smoothly at slow speed.",
+    "pan_left": "The camera pans smoothly to the left at slow speed.",
+    "pan_right": "The camera pans smoothly to the right at slow speed.",
+    "static": "The camera holds steady on a locked tripod with subtle natural micro-movement.",
+}
+
+_H3_SOUNDSCAPE_HINTS = {
+    "indoor_room": "Crisp natural modern indoor room acoustics with subtle ambient reverb and faint clothing rustle.",
+    "close_whisper": "Intimate quiet indoor room acoustics with close microphone presence and soft natural breath.",
+    "behind_door_ghost": "Eerie damp indoor corridor ambiance with distant night rain and hollow spatial echo.",
+    "cemetery_outdoor": "Open-air outdoor environmental acoustics with light wind breeze and crisp natural footsteps.",
+    "dry": "Clean quiet indoor room tone with crisp natural vocal clarity.",
+}
+
+_H3_PRESET_MUSIC = {
+    "live_action_drama": "Very subtle restrained modern luxury urban television drama cello and piano tension underscore, low in volume beneath the clear dialogue.",
+    "urban_romance": "Subtle sleek contemporary urban drama piano and warm strings underscore, very low beneath the clear dialogue.",
+    "costume_drama": "Subtle classical Chinese guzheng and strings cinematic underscore, very low beneath the clear dialogue.",
+    "suspense_anime": "Subtle dark atmospheric suspense drone and low cello tension underscore, low beneath the dialogue.",
+}
+
+_FEMALE_VOICE_TOKENS = (
+    "xiaoxiao", "xiaoyi", "xiaobei", "xiaoni", "achernar", "despina", "kore", "aoede", "leda", "zephyr",
+    "female", "woman", "girl", "lady", "heiress", "socialite", "女", "姐", "妹", "娘", "妈", "母", "婆", "妻",
+)
+_ELDER_VOICE_TOKENS = ("yunyang", "algenib", "elder", "old", "father", "grandfather", "老", "爷", "伯", "叔", "父")
+
+
+def _split_dialogue_speaker(dialogue: str) -> tuple[str, str]:
+    raw = (dialogue or "").strip()
+    if not raw:
+        return "", ""
+    for sep in ("：", ":"):
+        if sep in raw:
+            spk, line = raw.split(sep, 1)
+            if 0 < len(spk.strip()) <= 10:
+                return spk.strip(), line.strip()
+    return "", raw
+
+
+def _derive_h3_voice_anchor(speaker_name: str = "", speaker_info: dict[str, Any] | None = None) -> str:
+    """为角色生成跨镜一致的现代国产剧自然口语声线锚点，杜绝播音腔/译制腔。"""
+    info = speaker_info or {}
+    combined = " ".join([
+        str(speaker_name or ""),
+        str(info.get("voice") or ""),
+        str(info.get("role") or ""),
+        str(info.get("look") or ""),
+    ]).lower()
+    is_female = any(t in combined for t in _FEMALE_VOICE_TOKENS)
+    is_elder = any(t in combined for t in _ELDER_VOICE_TOKENS)
+    if is_female:
+        if any(k in combined for k in ("heiress", "ceo", "boss", "冷艳", "霸总", "御姐", "干练", "kore")):
+            return "natural realistic contemporary 26-year-old mainland Chinese female voice, calm poised cool clear conversational Mandarin, zero theatrical or broadcast cadence"
+        if any(k in combined for k in ("young", "24", "22", "girl", "少女", "娇", "xiaoyi")):
+            return "natural realistic contemporary 24-year-old young mainland Chinese female voice, bright crisp expressive modern Mandarin, zero theatrical cadence"
+        return "natural realistic contemporary 26-year-old mainland Chinese female voice, warm clear conversational Mandarin, zero theatrical or broadcast cadence"
+    if is_elder:
+        return "natural realistic mature 55-year-old mainland Chinese male voice, deep steady conversational Mandarin, zero theatrical cadence"
+    return "natural realistic contemporary 29-year-old mainland Chinese male baritone voice, clean modern conversational Mandarin, zero theatrical or broadcast cadence"
+
+
+def estimate_h3_frame_length(duration: float = 4.0, dialogue: str = "", fps: int = 24) -> int:
+    """根据镜长与中文台词字数估算 MiniMax-H3 帧数并自动对齐至 17k + 5 网格（最高 192 帧 / 8.0 秒）。"""
+    _, line = _split_dialogue_speaker(dialogue)
+    cjk_chars = len(re.sub(r"\s+", "", line))
+    est_sec = max(2.5, float(duration or 4.0))
+    if cjk_chars > 0:
+        # 现代国产剧自然语速约 5.5 字/秒 + 1.5s 表演气口与起止留白
+        speech_sec = 1.6 + cjk_chars * 0.175
+        est_sec = max(est_sec, speech_sec)
+    est_sec = min(8.0, est_sec)
+    raw_len = max(56, min(192, int(round(est_sec * fps))))
+    snapped = int(round((raw_len - 5) / 17.0)) * 17 + 5
+    return max(56, min(192, snapped))
+
+
+def build_h3_multimodal_prompt(
+    visual_prompt: str,
+    *,
+    style: str = "",
+    shot_scale: str = "",
+    camera_angle: str = "",
+    motion: str = "",
+    dialogue: str = "",
+    acting: str = "",
+    speaker_info: dict[str, Any] | None = None,
+    other_cast: list[str] | None = None,
+    sfx: str = "",
+    voice_space: str = "",
+    preset: str = "",
+    has_first_frame: bool = True,
+    has_bgm: bool = False,
+) -> str:
+    """按 MiniMax-H3 官方多模态 I2V 规范生成高质量音画一体化 Prompt（含 <Picture 1>、说话人 ID、声线锚点、<d>[Chinese]</d> 与静默监听角色防串嘴约束）。"""
+    raw_visual = (visual_prompt or "").strip()
+    ref_header = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
+    # 若用户或脚本已手写完整官方三段式 H3 Prompt，完整保留，仅补齐首帧引用头
+    if "integrated_multimodal_description:" in raw_visual:
+        if has_first_frame and "<Picture 1>" not in raw_visual:
+            return ref_header + raw_visual
+        return raw_visual
+
+    composed_visual = compose_shot_prompt(style, raw_visual, shot_scale, camera_angle)
+    cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with natural cinematic steadiness.")
+    speaker, line = _split_dialogue_speaker(dialogue)
+
+    desc_parts = [f"[Shot 1] {composed_visual}.", cam_hint]
+    if line:
+        # 判断语言标签：含中文字符用 [Chinese]，纯英文用 [English]
+        lang_tag = "Chinese" if re.search(r"[\u4e00-\u9fff]", line) else "English"
+        voice_anchor = _derive_h3_voice_anchor(speaker, speaker_info)
+        spk_label = f"{speaker} (S1)" if speaker else "the main on-camera speaker (S1)"
+        act_clause = f", with {acting.strip()} tone and natural micro-expressions" if (acting or "").strip() else ", with natural realistic micro-expressions and conversational pacing"
+        desc_parts.append(
+            f"Speaking in a {voice_anchor}{act_clause}, {spk_label} says: <d>[{lang_tag}] {line} </d>"
+        )
+        silent_others = [c.strip() for c in (other_cast or []) if c and c.strip() and c.strip() != speaker]
+        if silent_others:
+            other_labels = ", ".join(f"{nm} (S{idx})" for idx, nm in enumerate(silent_others, 2))
+            desc_parts.append(
+                f"Other on-screen characters ({other_labels}) remain strictly silent with their lips naturally closed, reacting only through subtle eye gaze, posture, and natural breathing."
+            )
+    else:
+        desc_parts.append("No spoken dialogue; characters act naturally through subtle gaze, posture, and realistic physical movement.")
+
+    sound_base = _H3_SOUNDSCAPE_HINTS.get((voice_space or "indoor_room").strip(), _H3_SOUNDSCAPE_HINTS["indoor_room"])
+    if (sfx or "").strip():
+        sound_base = f"{sound_base} Distinct realistic foley cues: {sfx.strip()}."
+    music_line = "N/A" if has_bgm else _H3_PRESET_MUSIC.get((preset or "live_action_drama").strip(), _H3_PRESET_MUSIC["live_action_drama"])
+
+    body = (
+        f"integrated_multimodal_description: {' '.join(p for p in desc_parts if p)}\n"
+        f"overall_soundscape: {sound_base}\n"
+        f"non_diegetic_music: {music_line}"
+    )
+    return (ref_header + body) if has_first_frame else body
+
+
+def upscale_clip_via_seedvr2(
+    clip_path: Path,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    client: Any = None,
+    models: dict[str, Any] | None = None,
+) -> tuple[Path, str]:
+    """用 ComfyUI SeedVR2 对单段视频做原生音轨保真 1080P 超分；若输入短边已 >=1080 则直接无损复制跳过。"""
+    import shutil
+    from filmkit import graphs, video as vid
+    from filmkit.comfy import ComfyClient
+
+    ffmpeg = vid.find_ffmpeg(None)
+    ffprobe = vid.find_ffprobe(ffmpeg)
+    upscale_res = int(settings.get("upscale_res") or 1080)
+    src_w, src_h = vid.probe_resolution(clip_path, ffmpeg, ffprobe)
+    if src_w > 0 and src_h > 0 and min(src_w, src_h) >= upscale_res:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if clip_path.resolve() != out_path.resolve():
+            shutil.copy2(clip_path, out_path)
+        return out_path, f"seedvr2:already_{src_w}x{src_h}"
+
+    if client is None:
+        host = (settings.get("comfy_host") or "").strip()
+        if not host:
+            raise RuntimeError("尚未配置 ComfyUI 地址，无法执行 SeedVR2 超分")
+        client = ComfyClient(host, timeout=60)
+
+    up_model = (settings.get("upscale_model") or "7b_fp16").strip()
+    if models is None or "upscale" not in models:
+        models, _ = graphs.resolve_all(client, {"engine": "external", "upscale_model": up_model}, with_upscale=True)
+
+    up_res = client.upload(clip_path)
+    uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
+    cfg = {
+        "fps": 24,
+        "upscale_model": up_model,
+        "upscale_res": upscale_res,
+        "keep_native_audio": True,
+        "color_correction": "lab",
+    }
+    prefix = f"filmkit_sr_{uuid.uuid4().hex[:8]}"
+    graph = graphs.seedvr2_graph(cfg, models, uploaded, prefix)
+    pid = client.submit(graph)
+    entry = client.wait(pid, timeout=2400)
+    outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
+    if not outs:
+        raise RuntimeError("ComfyUI SeedVR2 超分已完成但未产出视频文件。")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    client.download(outs[0], out_path)
+    return out_path, f"seedvr2:{models.get('upscale', up_model)}"
+
+
 def _animate_via_comfy_h3(
-    image_path: Path, prompt: str, aspect: str, duration: float, settings: dict[str, Any], out_path: Path
+    image_path: Path,
+    prompt: str,
+    aspect: str,
+    duration: float,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    dialogue: str = "",
+    acting: str = "",
+    speaker_info: dict[str, Any] | None = None,
+    other_cast: list[str] | None = None,
+    sfx: str = "",
+    voice_space: str = "",
+    preset: str = "",
+    motion: str = "",
+    has_bgm: bool = False,
+    upscale: bool | None = None,
 ) -> tuple[Path, str]:
     from filmkit.comfy import ComfyClient
     from filmkit import graphs
@@ -523,16 +739,34 @@ def _animate_via_comfy_h3(
     if not host:
         raise RuntimeError("尚未配置 ComfyUI 地址，请先点击顶栏「云算力」一键启动 Colab GPU 或在设置中填写地址。")
     release_remote_tts_vram(settings)
+    do_upscale = bool(settings.get("upscale_enabled", False)) if upscale is None else bool(upscale)
+    up_model = (settings.get("upscale_model") or "7b_fp16").strip()
+
     client = ComfyClient(host, timeout=60)
-    models, _ = graphs.resolve_all(client, {"engine": "h3"}, with_upscale=False)
+    models, _ = graphs.resolve_all(
+        client,
+        {"engine": "h3", "upscale_model": up_model},
+        with_upscale=do_upscale,
+    )
     up_res = client.upload(image_path)
     uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
 
     dims = {"vertical": (576, 1024), "square": (768, 768), "landscape": (1344, 768)}.get(aspect, (576, 1024))
     fps = 24
-    raw_len = max(56, min(158, int(round(max(2.5, float(duration or 4.0)) * fps))))
-    # H3 有效帧数网格 17k + 5
-    snapped_len = max(56, int(round((raw_len - 5) / 17.0)) * 17 + 5)
+    snapped_len = estimate_h3_frame_length(duration, dialogue=dialogue, fps=fps)
+    h3_prompt = build_h3_multimodal_prompt(
+        prompt,
+        motion=motion,
+        dialogue=dialogue,
+        acting=acting,
+        speaker_info=speaker_info,
+        other_cast=other_cast,
+        sfx=sfx,
+        voice_space=voice_space,
+        preset=preset,
+        has_first_frame=True,
+        has_bgm=has_bgm,
+    )
     cfg = {
         "width": dims[0],
         "height": dims[1],
@@ -543,13 +777,25 @@ def _animate_via_comfy_h3(
     }
     seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"
-    graph = graphs.h3_graph(cfg, models, prompt, seed, snapped_len, prefix, first_frame=uploaded)
+    graph = graphs.h3_graph(cfg, models, h3_prompt, seed, snapped_len, prefix, first_frame=uploaded)
     pid = client.submit(graph)
     entry = client.wait(pid, timeout=1800)
-    outs = client.outputs(entry)
+    outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
     if not outs:
         raise RuntimeError("ComfyUI H3 图生视频已完成但未产出视频文件。")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if do_upscale:
+        raw_tmp = out_path.with_suffix(".h3_raw.mp4")
+        client.download(outs[0], raw_tmp)
+        try:
+            client.free()
+        except Exception:
+            pass
+        try:
+            _, sr_tag = upscale_clip_via_seedvr2(raw_tmp, settings, out_path, client=client, models=models)
+            return out_path, f"comfy_h3+{sr_tag}"
+        finally:
+            raw_tmp.unlink(missing_ok=True)
     client.download(outs[0], out_path)
     return out_path, f"comfy_h3:{models.get('diffusion', 'h3')}"
 
@@ -633,14 +879,37 @@ def animate_shot_i2v(
     duration: float,
     settings: dict[str, Any],
     out_path: Path,
+    *,
+    dialogue: str = "",
+    acting: str = "",
+    speaker_info: dict[str, Any] | None = None,
+    other_cast: list[str] | None = None,
+    sfx: str = "",
+    voice_space: str = "",
+    preset: str = "",
+    motion: str = "",
+    has_bgm: bool = False,
+    upscale: bool | None = None,
 ) -> tuple[Path, str]:
-    """将单镜静态首帧转为动态视频候选 (ComfyUI H3 I2V 或 Kling 3.0 / Seedance 2.5 / Veo 3.1 网关)。"""
+    """将单镜静态首帧转为动态视频候选 (ComfyUI MiniMax-H3 原生音画 I2V + 可选 SeedVR2 1080P，或 Kling 3.0 / Seedance 2.5 / Veo 3.1 网关)。"""
     if not image_path.is_file():
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
     engine = (settings.get("video_i2v_engine") or "comfy_h3").strip()
     if engine == "openai_compat":
         return _animate_via_openai_compat(image_path, prompt, aspect, duration, settings, out_path)
-    return _animate_via_comfy_h3(image_path, prompt, aspect, duration, settings, out_path)
+    return _animate_via_comfy_h3(
+        image_path, prompt, aspect, duration, settings, out_path,
+        dialogue=dialogue,
+        acting=acting,
+        speaker_info=speaker_info,
+        other_cast=other_cast,
+        sfx=sfx,
+        voice_space=voice_space,
+        preset=preset,
+        motion=motion,
+        has_bgm=has_bgm,
+        upscale=upscale,
+    )
 
 
 def lipsync_shot_video(

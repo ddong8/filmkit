@@ -105,7 +105,8 @@ export interface StudioSettings {
   openai_image_api_key: string;
   openai_image_api_key_set?: boolean;
   openai_image_model: string;
-  tts_engine: "gemini_tts" | "edge_tts" | "indextts" | "cosyvoice3" | "fish_speech" | "openai_tts" | "cosyvoice";
+  tts_engine: "native_h3" | "gemini_tts" | "edge_tts" | "indextts" | "cosyvoice3" | "fish_speech" | "openai_tts" | "cosyvoice";
+  tts_fallback_engine?: string;
   tts_base_url: string;
   tts_api_key: string;
   tts_api_key_set?: boolean;
@@ -121,6 +122,7 @@ export interface StudioSettings {
   compute_provider?: "colab_mcp" | "manual";
   compute_colab_mcp_bin?: string;
   compute_models?: string;
+  compute_with_indextts?: boolean;
   compute_gdrive_cache?: boolean;
   compute_gdrive_dir?: string;
   compute_auto_start?: boolean;

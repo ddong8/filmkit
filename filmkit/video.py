@@ -118,6 +118,32 @@ def probe_duration(path, ffmpeg, ffprobe=None):
     return 0.0
 
 
+def probe_resolution(path, ffmpeg, ffprobe=None):
+    """读视频分辨率 (width, height)，读不到返回 (0, 0)。"""
+    if ffprobe:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(path)],
+            capture_output=True, text=True, errors="replace",
+        )
+        txt = (proc.stdout or "").strip().splitlines()
+        if txt and "x" in txt[0]:
+            try:
+                w, h = txt[0].split("x", 1)
+                return int(w), int(h)
+            except ValueError:
+                pass
+    import re
+    proc = subprocess.run([ffmpeg, "-hide_banner", "-i", str(path)],
+                          capture_output=True, text=True, errors="replace")
+    for line in (proc.stderr or "").splitlines():
+        if "Video:" in line:
+            m = re.search(r"\b(\d{3,4})x(\d{3,4})\b", line)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+    return 0, 0
+
+
 def mp4_valid(path, ffmpeg, ffprobe=None):
     """mp4 是否完整可解码(有 moov atom)。
 
@@ -217,6 +243,64 @@ def _highlight_ass_body(text, base_color, hi_color="&H003A4BFF", keywords=_DEFAU
     return escaped
 
 
+_CLAUSE_END_CHARS = set("，。！？；…!?,;")
+_TRAIL_PUNCT_CHARS = set("，。！？；…!?,;”’」』》）\"')]")
+
+
+def _split_punctuation_clauses(text, min_len=5):
+    """按标点拆句，并将连续标点/闭引号（如 `？！`、`……`、`。”`）整体粘在前句末尾，杜绝下一句开头出现孤立标点。"""
+    s = (text or "").strip()
+    if not s:
+        return []
+    segs, buf = [], ""
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        buf += ch
+        i += 1
+        if ch in _CLAUSE_END_CHARS:
+            # 吸收紧随其后的连续标点或闭引号，避免把 `？！` 或 `……` 从中间劈开
+            while i < n and s[i] in _TRAIL_PUNCT_CHARS:
+                buf += s[i]
+                i += 1
+            if len(buf.strip()) >= min_len:
+                segs.append(buf.strip())
+                buf = ""
+    if buf.strip():
+        if segs and len(buf.strip()) <= 4:
+            segs[-1] += buf.strip()
+        else:
+            segs.append(buf.strip())
+    return segs
+
+
+def _wrap_title_banner_line(line, max_chars=10):
+    """把过长的中文片头标题自动按标点/中点平衡折行，防止竖屏 1080px 左右裁切。"""
+    s = (line or "").strip()
+    if len(s) <= max_chars:
+        return [s] if s else []
+    # 优先在标点或空格处靠近中点切分
+    mid = len(s) / 2.0
+    best_idx = -1
+    best_dist = 1e9
+    for idx, ch in enumerate(s):
+        if ch in "，。、：；！？ ·—" and 2 <= idx + 1 <= len(s) - 2:
+            dist = abs((idx + 1) - mid)
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = idx + 1
+    if best_idx > 0:
+        left = s[:best_idx].strip()
+        right = s[best_idx:].strip()
+        if left and right:
+            return _wrap_title_banner_line(left, max_chars) + _wrap_title_banner_line(right, max_chars)
+    # 无标点时按均衡行宽切分
+    n_lines = max(2, (len(s) + max_chars - 1) // max_chars)
+    chunk = (len(s) + n_lines - 1) // n_lines
+    return [s[j : j + chunk] for j in range(0, len(s), chunk) if s[j : j + chunk]]
+
+
 def _split_subtitle_chunks(text, start, end, pause_points=None):
     """将超长单镜字幕按换行或标点拆成 2~3 段 1.4~3.0s 逐句卡点弹入，避免整段死挂屏幕。
     若提供 pause_points（由音频 silencedetect 检出的真实气口停顿绝对时间），
@@ -240,20 +324,10 @@ def _split_subtitle_chunks(text, start, end, pause_points=None):
                 body = "\n".join([rest_first.strip(), *other_lns]).strip()
                 break
 
-    # 优先按显式换行拆；若只有一行则按中文标点拆
+    # 优先按显式换行拆；若只有一行则按中文标点簇拆（不劈开 `？！` / `……`）
     parts = [p.strip() for p in body.splitlines() if p.strip()]
     if len(parts) == 1:
-        segs, buf = [], ""
-        for ch in parts[0]:
-            buf += ch
-            if ch in "，。！？；…!?,;" and len(buf.strip()) >= 5:
-                segs.append(buf.strip())
-                buf = ""
-        if buf.strip():
-            if segs and len(buf.strip()) <= 4:
-                segs[-1] += buf.strip()
-            else:
-                segs.append(buf.strip())
+        segs = _split_punctuation_clauses(parts[0], min_len=5)
         if len(segs) >= 2:
             parts = segs
 
@@ -330,14 +404,25 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     ev_lines = []
     if title_banner:
+        max_title_chars = 10 if vertical else 16
         if "|" in title_banner:
-            main_t, sub_t = [x.strip() for x in title_banner.split("|", 1)]
+            main_raw, sub_raw = [x.strip() for x in title_banner.split("|", 1)]
+            wrapped_main = []
+            for ml in main_raw.splitlines():
+                wrapped_main.extend(_wrap_title_banner_line(ml, max_title_chars))
+            main_escaped = r"\N".join(_escape_ass(x) for x in wrapped_main) if wrapped_main else _escape_ass(main_raw)
+            fs_prefix = f"{{\\fs{int(round(title_size * 0.86))}}}" if len(wrapped_main) >= 2 else ""
             t_txt = (
-                f"{_escape_ass(main_t)}\\N"
-                f"{{\\fs{int(round(title_size * 0.56))}\\c&H00E0E8FF&\\fsp6}}{_escape_ass(sub_t)}"
+                f"{fs_prefix}{main_escaped}\\N"
+                f"{{\\fs{int(round(title_size * 0.56))}\\c&H00E0E8FF&\\fsp6}}{_escape_ass(sub_raw)}"
             )
         else:
-            t_txt = _escape_ass(title_banner)
+            wrapped_all = []
+            for ml in title_banner.splitlines():
+                wrapped_all.extend(_wrap_title_banner_line(ml, max_title_chars))
+            t_body = r"\N".join(_escape_ass(x) for x in wrapped_all) if wrapped_all else _escape_ass(title_banner)
+            fs_prefix = f"{{\\fs{int(round(title_size * 0.86))}}}" if len(wrapped_all) >= 2 else ""
+            t_txt = f"{fs_prefix}{t_body}"
         ev_lines.append(
             f"Dialogue: 2,{ass_timestamp(0.25)},{ass_timestamp(3.0)},TitleCard,,0,0,0,,"
             f"{{\\fad(260,380)\\fscx90\\fscy90\\t(0,220,\\fscx100\\fscy100)}}{t_txt}"
@@ -516,17 +601,21 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
         piece = f"_a{index:02d}.wav"
         args = [ffmpeg, "-y"]
         if ok:
-            args += ["-i", segment, "-vn",
-                     "-af", f"apad=whole_dur={duration:.3f},atrim=0:{duration:.3f}"]
+            af_parts = [f"apad=whole_dur={duration:.3f}", f"atrim=0:{duration:.3f}", "highpass=f=55"]
+            if duration > 0.25:
+                fade_out_st = max(0.0, duration - 0.045)
+                af_parts.append("afade=t=in:st=0:d=0.035")
+                af_parts.append(f"afade=t=out:st={fade_out_st:.3f}:d=0.045")
+            args += ["-i", segment, "-vn", "-af", ",".join(af_parts)]
         else:
             args += ["-f", "lavfi", "-t", f"{duration:.3f}",
-                     "-i", "anullsrc=channel_layout=stereo:sample_rate=32000"]
-        args += ["-ar", "32000", "-ac", "2", "-c:a", "pcm_s16le", piece]
+                     "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        args += ["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", piece]
         run(args, cwd=workdir)
         pieces.append(piece)
     (workdir / "_alist.txt").write_text("".join(f"file '{p}'\n" for p in pieces), encoding="utf-8")
     run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_alist.txt",
-         "-c:a", "aac", "-b:a", "192k", out_name], cwd=workdir)
+         "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name], cwd=workdir)
     return out_name
 
 

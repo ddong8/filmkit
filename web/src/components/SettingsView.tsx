@@ -298,16 +298,16 @@ export function SettingsView({ onUnauthorized }: Props) {
           <div>
             <label className="mb-1 block text-xs text-slate-400">云算力默认模型包</label>
             <select
-              value={form.compute_models || "infinitetalk,seedvr2_fp16"}
+              value={form.compute_models || "h3,seedvr2_fp16"}
               onChange={(e) => setForm({ ...form, compute_models: e.target.value })}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
-              <option value="infinitetalk,seedvr2_fp16">InfiniteTalk 单/多人对口型 + Wan 2.1 I2V + SeedVR2 7B FP16（A100 推荐）</option>
+              <option value="h3,seedvr2_fp16">MiniMax-H3 原生音画 + SeedVR2 7B FP16 1080P（A100 影视推荐）</option>
+              <option value="h3,seedvr2">MiniMax-H3 原生音画 + SeedVR2 7B INT8（24G L4 均衡版）</option>
+              <option value="infinitetalk,seedvr2_fp16">InfiniteTalk 对口型 + Wan 2.1 I2V + SeedVR2 7B FP16</option>
               <option value="infinitetalk">仅 InfiniteTalk 单/多人对口型 + Wan 2.1 I2V</option>
-              <option value="h3,seedvr2_fp16">H3 生成 + SeedVR2 7B FP16 最高画质（A100）</option>
               <option value="seedvr2_fp16">仅 SeedVR2 7B FP16 最高画质超分</option>
               <option value="wan22_i2v,seedvr2_fp16">Wan 2.2 I2V + SeedVR2 7B FP16（A100）</option>
-              <option value="h3,seedvr2">H3 生成 + SeedVR2 7B INT8（24G L4）</option>
               <option value="seedvr2">仅 SeedVR2 7B INT8 超分</option>
             </select>
           </div>
@@ -398,7 +398,16 @@ export function SettingsView({ onUnauthorized }: Props) {
               onChange={(e) => setForm({ ...form, upscale_enabled: e.target.checked })}
               className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            出片时启用 SeedVR2 最高画质超分（默认关闭：建议先粗剪确认全剧剧情节奏无误，定稿阶段再勾选输出母版）
+            启用 SeedVR2 7B FP16 1080P 超分（默认开启直出 S+ 影视母版；快速粗剪可临时关闭）
+          </label>
+          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={Boolean(form.compute_with_indextts)}
+              onChange={(e) => setForm({ ...form, compute_with_indextts: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            Colab 启动时同机部署 IndexTTS-2 配音服务（MiniMax-H3 原生音画模式无需开启，可节省 ~2 分钟冷启时间）
           </label>
           <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
             <input
@@ -493,7 +502,8 @@ export function SettingsView({ onUnauthorized }: Props) {
               }}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
-              <option value="gemini_tts">Gemini 3.1 Flash / 2.5 Pro TTS（推荐：免部署电影级情感演技配音）</option>
+              <option value="native_h3">MiniMax-H3 原生音画（推荐：口型/自然口语/声场一步到位，免额外叠音）</option>
+              <option value="gemini_tts">Gemini 3.1 Flash / 2.5 Pro TTS（免部署情感演技配音，适合静态粗剪）</option>
               <option value="indextts">IndexTTS 2 / 2.5（B站开源：拼音防多音字 + 8维情绪 + 音色克隆）</option>
               <option value="cosyvoice3">CosyVoice 3（Fun-CosyVoice 3.0：高自然度 + 18 方言 + 克隆）</option>
               <option value="fish_speech">Fish Speech / OpenAudio S1（真人呼吸停顿感，旁白首选）</option>
@@ -505,12 +515,12 @@ export function SettingsView({ onUnauthorized }: Props) {
           <div>
             <label className="mb-1 block text-xs text-slate-400">新建剧集默认字幕模板</label>
             <select
-              value={form.default_subtitle_preset || "manga_gold"}
+              value={form.default_subtitle_preset || "cinema_sub"}
               onChange={(e) => setForm({ ...form, default_subtitle_preset: e.target.value })}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
+              <option value="cinema_sub">电影柔和白字（ASS 质感，国产 S+ 真人短剧推荐）</option>
               <option value="manga_gold">国漫金边花字（ASS 动态弹入）</option>
-              <option value="cinema_sub">电影柔和白字（ASS 质感）</option>
               <option value="cyber_neon">都市霓虹花字（ASS 赛博风）</option>
               <option value="classic_srt">经典 SRT 字幕</option>
             </select>

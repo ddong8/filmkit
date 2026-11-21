@@ -25,15 +25,22 @@ def _split_speaker(text):
 
 
 def _wrap_subtitle_line(text, width=16):
-    """长句按标点优先、字数兜底折行(字幕单行超 ~16 字会横向出屏)。"""
+    """长句按标点优先、字数兜底折行(字幕单行超 ~16 字会横向出屏)，连续标点如 `？！`/`……` 绝不劈开。"""
     if len(text) <= width:
         return [text]
-    # 先按标点切开(标点跟在前半句末尾),再贪心拼到不超过 width
+    # 先按标点簇切开(连续标点与闭引号整体跟在前半句末尾),再贪心拼到不超过 width
     frags = []
     buf = ""
-    for ch in text:
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
         buf += ch
-        if ch in "，。！？；,!?;" and len(frags) < 64:
+        i += 1
+        if ch in "，。！？；…!?,;" and len(frags) < 64:
+            while i < n and text[i] in "，。！？；…!?,;”’」』》）\"')]":
+                buf += text[i]
+                i += 1
             frags.append(buf)
             buf = ""
     if buf:
@@ -425,10 +432,14 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
     if not lines:
         return lines, []
 
+    tts_mode = (cfg.get("tts") or "edge_tts").strip().lower()
+    if tts_mode in ("none", "native", "native_h3", "off"):
+        log(f"  对白共 {len(lines)} 句: 使用分镜原生音轨 (tts={tts_mode}，跳过外部配音)")
+        return [], []
+
     ddir = Path(workdir) / "dialogue"
     ddir.mkdir(parents=True, exist_ok=True)
 
-    tts_mode = (cfg.get("tts") or "edge_tts").strip()
     if tts_mode == "cosyvoice":
         files = _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg)
     elif tts_mode == "gemini_tts":

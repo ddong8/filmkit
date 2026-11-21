@@ -148,11 +148,13 @@ def load_reference_images(cfg, config_path):
 from filmkit.pipeline.preflight import banner, preflight, preflight_external  # noqa: E402
 from filmkit.pipeline.shots import (run_graph, generate_shot,             # noqa: E402
                                     upscale_shot, refresh_link_frame,
-                                    is_external_shot, prepare_external_shot)
+                                    is_external_shot, prepare_external_shot,
+                                    resolve_shot_asset)
 from filmkit.pipeline.lips import lips_shot, _mux_video_audio             # noqa: E402
 from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa: E402
                                        shot_dialogue_audio, build_dialogue_track,
                                        collect_shot_speech_pauses,
+                                       detect_speech_pauses,
                                        _dialogue_subtitle_text)
 from filmkit.pipeline.assemble import assemble                            # noqa: E402
 from filmkit.pipeline.budget import report as budget_report              # noqa: E402
@@ -379,10 +381,17 @@ def main():
                         stage = "generate"
                         n_cand = max(1, int(cfg.get("candidates", 1)))
                         pick = max(1, min(n_cand, int(shot.get("pick", 1))))
+                        shot_first_frame = prev_first
+                        if shot.get("first_frame"):
+                            ff_path = resolve_shot_asset(shot["first_frame"], args.config)
+                            if ff_path.is_file():
+                                if ff_path not in uploaded:
+                                    uploaded[ff_path] = client.upload(ff_path)["name"]
+                                shot_first_frame = uploaded[ff_path]
                         if n_cand == 1:
                             generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
                                           ref_names=per_shot_refs[index - 1],
-                                          first_frame=prev_first, ffmpeg=ffmpeg)
+                                          first_frame=shot_first_frame, ffmpeg=ffmpeg)
                         else:
                             # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
                             # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
@@ -395,7 +404,7 @@ def main():
                                 generate_shot(client, cfg, models, index, variant,
                                               lengths[index - 1], cand,
                                               ref_names=per_shot_refs[index - 1],
-                                              first_frame=prev_first, ffmpeg=ffmpeg)
+                                              first_frame=shot_first_frame, ffmpeg=ffmpeg)
                             chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
                             if ready(chosen):
                                 shutil.copyfile(chosen, gen)
@@ -492,6 +501,18 @@ def main():
             if info:
                 rel_pauses, _off, _eff = info
                 subtitle_pauses.append([shot_starts[s_idx] + t for t in rel_pauses])
+            else:
+                subtitle_pauses.append([])
+    elif subtitle_shot_indices:
+        # 原生音画模式（如 MiniMax-H3）：直接对每镜原生音轨检测真实气口停顿，实现字幕卡点吸附
+        seg_by_idx = dict(zip(kept_shot_indices, segments))
+        subtitle_pauses = []
+        for s_idx in subtitle_shot_indices:
+            rel_seg = seg_by_idx.get(s_idx)
+            seg_path = (workdir / rel_seg) if rel_seg else None
+            if seg_path and seg_path.is_file() and vid.has_audio(seg_path, ffmpeg, ffprobe):
+                pauses = detect_speech_pauses(ffmpeg, seg_path, noise_db=-30.0, min_dur=0.18)
+                subtitle_pauses.append([shot_starts[s_idx] + t for t in pauses])
             else:
                 subtitle_pauses.append([])
 

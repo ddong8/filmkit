@@ -111,12 +111,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "openai_image_base_url": "",
     "openai_image_api_key": "",
     "openai_image_model": "seedream-4.5",
-    "tts_engine": "edge_tts",                # edge_tts | gemini_tts | indextts | cosyvoice3 | fish_speech | openai_tts | cosyvoice
-    "tts_fallback_engine": "edge_tts",       # Colab 云算力关闭时自动回退的离线试听引擎
+    "tts_engine": "native_h3",               # native_h3 | gemini_tts | indextts | cosyvoice3 | fish_speech | openai_tts | edge_tts | cosyvoice
+    "tts_fallback_engine": "edge_tts",       # 静态分镜粗剪/单句试听或云算力关闭时自动回退的配音引擎
     "tts_base_url": "",
     "tts_api_key": "",
     "tts_model": "gemini-3.1-flash-tts-preview",
-    "upscale_enabled": False,                # 默认关闭: 先粗剪确认剧情无误，定稿阶段再开启 SeedVR2 最高画质超分
+    "upscale_enabled": True,                 # 默认开启 SeedVR2 7B FP16 1080P 超分，直出 S+ 广播级母版（粗剪时可临时关闭）
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
     "video_i2v_engine": "comfy_h3",          # comfy_h3 | openai_compat
     "video_api_base_url": "",
@@ -125,8 +125,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "comfy_host": "http://127.0.0.1:8188",
     "compute_provider": "colab_mcp",         # colab_mcp | manual
     "compute_colab_mcp_bin": "",
-    "compute_models": "infinitetalk,seedvr2_fp16",  # infinitetalk,seedvr2_fp16 | h3,seedvr2_fp16 | seedvr2_fp16 | wan22_i2v,seedvr2_fp16 | h3,seedvr2 | seedvr2
-    "compute_with_indextts": True,           # Colab 一键启动时同机集成部署 IndexTTS-2（CUDA FP16 + 闲置自动卸载显存）
+    "compute_models": "h3,seedvr2_fp16",     # h3,seedvr2_fp16 | infinitetalk,seedvr2_fp16 | seedvr2_fp16 | wan22_i2v,seedvr2_fp16 | h3,seedvr2 | seedvr2
+    "compute_with_indextts": False,          # H3 原生音画模式默认不装 IndexTTS-2（省 2 分钟冷启）；切 InfiniteTalk/IndexTTS 时可勾选
     "compute_gdrive_cache": True,            # 默认开启 Colab Google Drive 模型缓存，下次免重下
     "compute_gdrive_dir": "/content/drive/MyDrive/filmkit_models",
     "compute_auto_start": False,
@@ -134,7 +134,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_hourly_cu_rate": 12.0,
     "default_aspect": "vertical",
     "default_transition": "fade",
-    "default_subtitle_preset": "manga_gold",
+    "default_subtitle_preset": "cinema_sub",
 }
 
 
@@ -244,7 +244,7 @@ class StudioStore:
             return dict(row) if row else None
 
     def create_project(self, name: str, slug: str = "", style: str = "", aspect: str = "vertical",
-                       default_engine: str = "external", preset: str = "suspense_anime") -> dict[str, Any]:
+                       default_engine: str = "external", preset: str = "live_action_drama") -> dict[str, Any]:
         now = time.time()
         pid = uuid.uuid4().hex[:10]
         base_slug = make_slug(slug or name, "proj")
@@ -664,14 +664,39 @@ class StudioStore:
                 entry["reference"] = f"../{c['reference_path'].lstrip('/')}"
             char_map[c["name"]] = entry
 
+        from filmkit.serve import engines as eng
+
+        chars_by_name = {c["name"]: c for c in chars}
+        proj_preset = (proj.get("preset") or "live_action_drama").strip()
+        bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
+        has_bgm = bool(bgm_rel and (root / bgm_rel.lstrip("/")).resolve().is_file())
+
+        spoken_shots_total = 0
+        spoken_shots_h3_clip = 0
+        spoken_shots_clip = 0
+
         compiled_shots = []
         for idx, s in enumerate(shots, 1):
             item: dict[str, Any] = {}
             active = s.get("active_candidate")
+            dial_str = (s.get("dialogue") or "").strip()
+            if dial_str:
+                spoken_shots_total += 1
             if active and active.get("path"):
                 rel = f"../{active['path'].lstrip('/')}"
                 if active.get("kind") == "clip":
                     item["clip"] = rel
+                    if dial_str:
+                        spoken_shots_clip += 1
+                        if "h3" in str(active.get("source") or "").lower():
+                            spoken_shots_h3_clip += 1
+                elif engine == "h3":
+                    # H3 引擎下静态分镜图直接作为 MiniMaxH3ImageToVideo 的首帧锚点，而不是回退成静态 Ken Burns 运镜
+                    item["first_frame"] = rel
+                    item["seed"] = 1000 + idx
+                    item["length"] = eng.estimate_h3_frame_length(
+                        float(s.get("duration") or 4.0), dialogue=dial_str, fps=24
+                    )
                 else:
                     item["image"] = rel
                     item["motion"] = s.get("motion") or "zoom_in"
@@ -680,7 +705,12 @@ class StudioStore:
                 raise ValueError(f"第 {idx} 镜尚未上传或生成素材,无法直接合成成片")
             else:
                 item["seed"] = 1000 + idx
-                item["length"] = max(61, int(round(float(s.get("duration") or 3.5) * 24)))
+                if engine == "h3":
+                    item["length"] = eng.estimate_h3_frame_length(
+                        float(s.get("duration") or 4.0), dialogue=dial_str, fps=24
+                    )
+                else:
+                    item["length"] = max(61, int(round(float(s.get("duration") or 3.5) * 24)))
             if s.get("transition"):
                 item["transition"] = s["transition"]
             if s.get("sfx"):
@@ -708,27 +738,68 @@ class StudioStore:
             if s.get("subtitle"):
                 item["subtitle"] = s["subtitle"]
             if s.get("prompt"):
-                item["prompt"] = s["prompt"]
+                if engine == "h3" and "clip" not in item:
+                    spk_name, _ = eng._split_dialogue_speaker(dial_str)
+                    item["prompt"] = eng.build_h3_multimodal_prompt(
+                        s["prompt"],
+                        style=proj.get("style") or "",
+                        shot_scale=s.get("shot_scale") or "",
+                        camera_angle=s.get("camera_angle") or "",
+                        motion=s.get("motion") or "",
+                        dialogue=dial_str,
+                        acting=s.get("acting") or "",
+                        speaker_info=chars_by_name.get(spk_name),
+                        other_cast=s.get("cast") or [],
+                        sfx=s.get("sfx") or "",
+                        voice_space=s.get("voice_space") or "",
+                        preset=proj_preset,
+                        has_first_frame=bool(item.get("first_frame")),
+                        has_bgm=has_bgm,
+                    )
+                else:
+                    item["prompt"] = s["prompt"]
             compiled_shots.append(item)
 
-        sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "manga_gold").strip()
+        # 原生音画智能判断：
+        # 1) tts_engine 设为 native_h3（默认）且走 H3 引擎或全集对白镜已是动态视频
+        # 2) 全集对白镜均已是 MiniMax-H3 原生音画片段（source 含 h3），杜绝外部 TTS 双重叠音
+        # 若用户显式选择 indextts / gemini_tts 且素材为 Kling 等无声动态镜，则尊重用户外置 TTS 配置
+        use_native_dialogue = (
+            (tts_engine in ("native_h3", "native", "none") and (
+                engine == "h3" or (spoken_shots_total > 0 and spoken_shots_clip == spoken_shots_total)
+            ))
+            or (spoken_shots_total > 0 and spoken_shots_h3_clip == spoken_shots_total)
+        )
+        effective_tts = tts_engine
+        if use_native_dialogue:
+            effective_tts = "none"
+        elif effective_tts in ("native_h3", "native", "none"):
+            # 静态分镜粗剪阶段无原生语音，自动回退试听配音引擎保证粗剪有声
+            effective_tts = (st.get("tts_fallback_engine") or "edge_tts").strip() or "edge_tts"
+
+        sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
+        # 国产 S+ 真人短剧保持通透锐利画面，仅暗黑悬疑漫剧叠加暗角/颗粒胶片收口
+        film_finish = proj_preset == "suspense_anime"
         cfg: dict[str, Any] = {
             "title": f"{proj['slug']}_{ep['slug']}",
             "engine": engine,
             "width": dims[0],
             "height": dims[1],
             "fps": 24,
-            "upscale": False if engine == "external" else bool(st.get("upscale_enabled", False)),
-            "transition": ep.get("transition") or "fade",
+            "steps": 24 if engine == "h3" else 30,
+            "upscale": False if engine == "external" else bool(st.get("upscale_enabled", True)),
+            "keep_native_audio": True,
+            "transition": ep.get("transition") or ("cut" if engine == "h3" else "fade"),
             "transition_duration": float(ep.get("transition_duration") or 0.35),
             "subtitle_preset": sub_preset,
             "subtitle_split": True,
             "loudnorm": True,
             "target_lufs": -15.0,
-            "film_finish": True,
+            "film_finish": film_finish,
             "duck_bgm": bool(ep.get("duck_bgm", True)),
             "bgm_volume": float(ep.get("bgm_volume") or 0.32),
-            "audio_mode": "mix",
+            "native_volume": 1.0 if use_native_dialogue else 0.6,
+            "audio_mode": "mix" if has_bgm else ("native" if use_native_dialogue else "mix"),
             "style": proj.get("style") or "",
             "voices": voices,
             "shots": compiled_shots,
@@ -745,28 +816,27 @@ class StudioStore:
             cfg["voice_pitches"] = voice_pitches
         if voice_refs:
             cfg["voice_refs"] = voice_refs
-        if tts_engine == "gemini_tts":
+        if effective_tts == "none":
+            cfg["tts"] = "none"
+        elif effective_tts == "gemini_tts":
             cfg["tts"] = "gemini_tts"
             cfg["tts_model"] = st.get("tts_model") or "gemini-3.1-flash-tts-preview"
             if st.get("tts_api_key"):
                 cfg["tts_api_key"] = st["tts_api_key"]
-        elif tts_engine in ("openai_tts", "indextts", "cosyvoice3", "fish_speech") and st.get("tts_base_url"):
-            cfg["tts"] = tts_engine
+        elif effective_tts in ("openai_tts", "indextts", "cosyvoice3", "fish_speech") and st.get("tts_base_url"):
+            cfg["tts"] = effective_tts
             cfg["tts_base_url"] = st["tts_base_url"]
             if st.get("tts_api_key"):
                 cfg["tts_api_key"] = st["tts_api_key"]
             cfg["tts_model"] = st.get("tts_model") or (
-                "indextts-2.5" if tts_engine == "indextts"
-                else "cosyvoice-3.0" if tts_engine == "cosyvoice3"
+                "indextts-2.5" if effective_tts == "indextts"
+                else "cosyvoice-3.0" if effective_tts == "cosyvoice3"
                 else "fish-speech-s1"
             )
-        elif tts_engine == "cosyvoice":
+        elif effective_tts == "cosyvoice":
             cfg["tts"] = "cosyvoice"
         if char_map and engine != "external":
             cfg["characters"] = char_map
-        bgm = ep.get("bgm_path") or proj.get("bgm_path")
-        if bgm:
-            bgm_abs = (root / bgm.lstrip("/")).resolve()
-            if bgm_abs.is_file():
-                cfg["bgm"] = str(bgm_abs)
+        if has_bgm and bgm_rel:
+            cfg["bgm"] = str((root / bgm_rel.lstrip("/")).resolve())
         return cfg, yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)
