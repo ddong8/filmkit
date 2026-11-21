@@ -847,7 +847,7 @@ if {bool(with_indextts)!r}:
             sh("pip install -q uv")
         venv_marker = tts_dir / ".filmkit_tts_venv_ok"
         if not venv_marker.exists() or not (tts_dir / ".venv" / "bin" / "python").is_file():
-            sh("cd /content/index-tts && uv sync --no-dev && uv pip install -q fastapi uvicorn huggingface_hub")
+            sh("cd /content/index-tts && uv sync --no-dev && uv pip install --python /content/index-tts/.venv/bin/python -q fastapi uvicorn huggingface_hub")
             venv_marker.write_text("ok")
 
         # 权重与官方参考音色优先挂载 Google Drive 持久化目录（免重下）
