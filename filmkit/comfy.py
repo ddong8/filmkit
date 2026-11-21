@@ -45,6 +45,8 @@ class ComfyClient:
                 body = resp.read()
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")
+            if e.code in (502, 503, 504):
+                raise ComfyUnreachable(f"{method or 'GET'} {path} -> HTTP {e.code} (网关瞬断)") from None
             raise ComfyError(f"{method or 'GET'} {path} -> HTTP {e.code}\n{detail[:4000]}") from None
         except (urllib.error.URLError, OSError) as e:
             raise ComfyUnreachable(f"{method or 'GET'} {path} 连接失败: {e}") from None
@@ -140,11 +142,20 @@ class ComfyClient:
                              method="POST", timeout=600)
 
     def download(self, ref, dest):
-        """按 history 里的 {filename, subfolder, type} 引用下载产物。"""
+        """按 history 里的 {filename, subfolder, type} 引用下载产物（自动重试瞬时隧道抖动）。"""
         query = urllib.parse.urlencode({"filename": ref["filename"],
                                         "subfolder": ref.get("subfolder", ""),
                                         "type": ref.get("type", "output")})
-        data = self._request("/view?" + query, timeout=1800, raw=True)
+        last_err = None
+        for attempt in range(4):
+            try:
+                data = self._request("/view?" + query, timeout=1800, raw=True)
+                break
+            except ComfyUnreachable as e:
+                last_err = e
+                if attempt == 3:
+                    raise
+                time.sleep(2 * (attempt + 1))
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(dest.suffix + ".part")
@@ -177,14 +188,31 @@ class ComfyClient:
         # 而它离开队列到写完 history 之间有个空隙。所以「不在队列又没完成」要连着看到几次才算数,
         # 否则跑了半小时的镜头会在最后一秒被误判成失败。
         limbo = 0
+        net_errors = 0
         while time.time() - start < timeout:
-            entry = self.history(prompt_id).get(prompt_id)
+            try:
+                entry = self.history(prompt_id).get(prompt_id)
+                net_errors = 0
+            except ComfyUnreachable:
+                net_errors += 1
+                if net_errors >= 15:
+                    raise
+                time.sleep(poll)
+                continue
             status = (entry or {}).get("status", {})
             if status.get("status_str") == "error":
                 raise ComfyError("任务失败:\n" + self._error_detail(status))
             if status.get("completed"):
                 return entry
-            if self.in_queue(prompt_id):
+            try:
+                queued = self.in_queue(prompt_id)
+            except ComfyUnreachable:
+                net_errors += 1
+                if net_errors >= 15:
+                    raise
+                time.sleep(poll)
+                continue
+            if queued:
                 limbo = 0
             else:
                 limbo += 1
