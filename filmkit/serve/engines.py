@@ -314,6 +314,10 @@ def run_ai_breakdown(
         "- `transition`: one of `cut`, `flash`, `fade`\n"
         "- `sfx`: optional sound cue (`page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
         "For live-action Chinese dramas, describe characters with authentic contemporary mainland Chinese S+ drama aesthetics (youthful harmonious East Asian facial proportions, soft diffused beauty key lighting, clean modern hairstyles without greasy pomade, restrained cinematic micro-expressions — NEVER exaggerated cartoon wide-eyed shock or grimaces).\n"
+        "[Cinema Blocking & Eye-Line Rules (CRITICAL — NO Mugshot Lineups)]\n"
+        "- NEVER place two characters standing stiffly side-by-side staring straight into the camera like cut-out portraits.\n"
+        "- Use real television drama blocking with foreground/midground depth, natural interpersonal proximity (allies/couples stand close or angled together; rivals confront across a table via Over-The-Shoulder OTS framing where one character's blurred shoulder anchors the foreground edge while focus locks onto the speaker across from them).\n"
+        "- Enforce matched eye-lines (180-degree rule): characters look off-camera toward their scene partner or at each other — NEVER have a defeated rival stand awkwardly behind the seated protagonist staring blankly forward.\n"
     )
     prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
