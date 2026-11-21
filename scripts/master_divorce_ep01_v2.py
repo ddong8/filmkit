@@ -82,7 +82,8 @@ def main():
 
         sub_start = cur_t + (delay_ms / 1000.0)
         sub_end = min(cur_t + target_dur - 0.05, sub_start + a_dur + 0.12)
-        sub_entries.append((sub_start, sub_end, f"{s['speaker']}：{s['line']}"))
+        clean_sub = s["line"].replace("？！", "？").replace("……", "…")
+        sub_entries.append((sub_start, sub_end, f"{s['speaker']}：{clean_sub}"))
         print(f"[seg {idx:02d}] v={v_dur:.2f}s a={a_dur:.2f}s -> seg={target_dur:.2f}s @ [{cur_t:.2f}s..{cur_t+target_dur:.2f}s]", flush=True)
         cur_t += target_dur
 
@@ -96,7 +97,7 @@ def main():
     ], check=True)
     total_dur = vid.probe_duration(merged, ff, fp)
 
-    # 4) 生成商业级中文影视字幕 ASS (cinema_sub + PingFang SC + 抖音安全区避让 + 标题卡)
+    # 4) 生成商业级中文影视字幕 ASS (cinema_sub + PingFang SC + 抖音安全区避让 + 居中两行标题卡不裁边)
     ass_path = work / "subtitles.ass"
     vid.write_ass(
         ass_path,
@@ -105,7 +106,7 @@ def main():
         height=1920,
         preset="cinema_sub",
         font="PingFang SC",
-        title_banner="离婚当天，前夫公司最大收购方竟然是我\n第 1 集",
+        title_banner="离婚当天，前夫公司\n最大收购方竟然是我\n第 1 集",
         split_sentences=True,
     )
 
