@@ -57,6 +57,20 @@ def test_subtitle_punctuation_and_title_wrap():
         assert title_lines[0].count(r"\N") >= 2, f"Title banner did not auto-wrap: {title_lines[0]}"
         assert "离婚当天，前夫公司\\N最大收购方竟然是我" in title_lines[0] or r"\fs" in title_lines[0]
 
+    # 3) 无空格超长竖屏中文对白必须自动按 <= 14 字折行，杜绝 libass 左右溢边
+    with tempfile.TemporaryDirectory() as td:
+        ass_path = Path(td) / "long_sub.ass"
+        vid.write_ass(
+            ass_path,
+            [(0.14, 7.8, "林晚：谢谢爸。不过听说京城陆家还有位替我占了二十六年位置的假千金？正好，今晚一并清算！")],
+            width=576,
+            height=1024,
+            preset="cinema_sub",
+        )
+        content = ass_path.read_text(encoding="utf-8")
+        dlg_lines = [l for l in content.splitlines() if ",Default," in l]
+        assert any(r"\N" in l for l in dlg_lines), f"Long unspaced Chinese dialogue did not auto-wrap: {dlg_lines}"
+
 
 def test_h3_multimodal_prompt_and_length():
     # 帧数估算：短台词/长台词均落在 17k+5 网格，支持至 192 帧 (8.0s)

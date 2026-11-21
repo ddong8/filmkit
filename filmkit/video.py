@@ -445,23 +445,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         else:
             expanded.append((start, end, text))
 
+    max_sub_chars = 14 if vertical else 24
     for start, end, text in expanded:
         raw_lines = (text or "").splitlines()
         styled_lines = []
-        for ln in raw_lines:
-            matched = False
-            for sep in ("：", ":"):
-                if sep in ln:
-                    spk, body = ln.split(sep, 1)
-                    if 0 < len(spk.strip()) <= 10:
-                        styled_lines.append(
-                            f"{{\\c{p['accent']}}}{_escape_ass(spk.strip())}：{{\\c{p['primary']}}}"
-                            f"{_highlight_ass_body(body.strip(), p['primary'], keywords=kw_list)}"
-                        )
-                        matched = True
-                        break
-            if not matched:
-                styled_lines.append(_highlight_ass_body(ln, p['primary'], keywords=kw_list))
+        for raw_ln in raw_lines:
+            # 显式按竖屏安全字宽做均衡折行，防止无空格长中文句在 libass 下撑破左右屏幕边界
+            wrapped_lns = _wrap_title_banner_line(raw_ln, max_chars=max_sub_chars) or [raw_ln]
+            for wi, ln in enumerate(wrapped_lns):
+                matched = False
+                if wi == 0:
+                    for sep in ("：", ":"):
+                        if sep in ln:
+                            spk, body = ln.split(sep, 1)
+                            if 0 < len(spk.strip()) <= 10:
+                                styled_lines.append(
+                                    f"{{\\c{p['accent']}}}{_escape_ass(spk.strip())}：{{\\c{p['primary']}}}"
+                                    f"{_highlight_ass_body(body.strip(), p['primary'], keywords=kw_list)}"
+                                )
+                                matched = True
+                                break
+                if not matched:
+                    styled_lines.append(_highlight_ass_body(ln, p['primary'], keywords=kw_list))
         joined = r"\N".join(styled_lines)
         ev_lines.append(
             f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Default,,0,0,0,,{p['anim']}{joined}"
