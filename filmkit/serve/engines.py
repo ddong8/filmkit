@@ -177,7 +177,7 @@ async def synth_preview_tts(
             req = urllib.request.Request(
                 url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
             )
-            with urllib.request.urlopen(req, timeout=90) as resp:
+            with urllib.request.urlopen(req, timeout=180) as resp:
                 out_path.write_bytes(resp.read())
 
         await asyncio.to_thread(_call)

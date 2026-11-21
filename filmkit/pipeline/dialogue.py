@@ -182,10 +182,11 @@ def _synth_http_tts(cfg, lines, ddir):
             "voice": voice,
             "response_format": "mp3",
         }
-        if extra.get("emotion"):
-            payload["emotion"] = extra["emotion"]
-        if extra.get("instruct"):
-            payload["instructions"] = extra["instruct"]
+        emo = (extra.get("emotion") or extra.get("acting") or extra.get("instruct") or "").strip()
+        if emo:
+            payload["emotion"] = emo
+        if extra.get("instruct") or extra.get("acting"):
+            payload["instructions"] = (extra.get("instruct") or extra.get("acting")).strip()
         if extra.get("target_duration"):
             payload["target_duration"] = float(extra["target_duration"])
         ref_file = voice_refs.get(speaker)
@@ -195,7 +196,7 @@ def _synth_http_tts(cfg, lines, ddir):
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with urllib.request.urlopen(req, timeout=180) as resp:
             mp3.write_bytes(resp.read())
         files.append(mp3)
     return files
