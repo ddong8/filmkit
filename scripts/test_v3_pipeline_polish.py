@@ -153,8 +153,8 @@ def test_studio_store_compile_modes():
             assert "<d>[Chinese] 签完字，三千万净身协议生效！ </d>" in sh0["prompt"]
             assert (sh0["length"] - 5) % 17 == 0
 
-            # Case B: engine="external" + 全 H3 动态成片 -> 自动识别原生语音，跳过外部 TTS 双叠音
-            ep_ext = store.create_episode(proj["id"], "第1集外挂H3", engine="external")
+            # Case B: engine="external" + 全 H3 动态成片（兼容 kind="clip" 与 kind="video" + 非法字幕模板兜底）
+            ep_ext = store.create_episode(proj["id"], "第1集外挂H3", engine="external", subtitle_preset="cinema_gold")
             clip_rel = "assets/test_s1.mp4"
             (root / clip_rel).write_bytes(b"MP4")
             shots2 = store.replace_episode_shots(ep_ext["id"], [{
@@ -162,10 +162,12 @@ def test_studio_store_compile_modes():
                 "dialogue": "顾承泽：签完字，三千万净身协议生效！",
                 "prompt": "Two-shot",
             }])
-            store.add_shot_candidate(shots2[0]["id"], path=clip_rel, kind="clip", source="comfy_h3+seedvr2:7b_fp16")
+            store.add_shot_candidate(shots2[0]["id"], path=clip_rel, kind="video", source="minimax_h3_seedvr2_1080p_v3")
             cfg_ext, _ = store.compile_episode_config(root, ep_ext["id"])
             assert cfg_ext["tts"] == "none", f"H3 clips must not double-dub TTS, got {cfg_ext.get('tts')}"
             assert cfg_ext["native_volume"] == 1.0
+            assert cfg_ext["subtitle_preset"] == "cinema_sub"
+            assert "clip" in cfg_ext["shots"][0]
 
             # Case C: engine="external" + 静态分镜粗剪（tts_engine=native_h3）-> 自动回退 edge_tts 让粗剪有声
             ep_rough = store.create_episode(proj["id"], "粗剪", engine="external")

@@ -684,7 +684,11 @@ class StudioStore:
                 spoken_shots_total += 1
             if active and active.get("path"):
                 rel = f"../{active['path'].lstrip('/')}"
-                if active.get("kind") == "clip":
+                is_clip_cand = (
+                    active.get("kind") in ("clip", "video")
+                    or Path(active["path"]).suffix.lower() in (".mp4", ".mov", ".webm", ".mkv")
+                )
+                if is_clip_cand:
                     item["clip"] = rel
                     if dial_str:
                         spoken_shots_clip += 1
@@ -778,6 +782,8 @@ class StudioStore:
             effective_tts = (st.get("tts_fallback_engine") or "edge_tts").strip() or "edge_tts"
 
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
+        if sub_preset not in ("cinema_sub", "manga_gold", "cyber_neon", "classic_srt"):
+            sub_preset = "cinema_sub"
         # 国产 S+ 真人短剧保持通透锐利画面，仅暗黑悬疑漫剧叠加暗角/颗粒胶片收口
         film_finish = proj_preset == "suspense_anime"
         cfg: dict[str, Any] = {
