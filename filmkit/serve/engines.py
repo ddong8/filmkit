@@ -241,18 +241,18 @@ def _call_openai_compat_storyboard(prompt: str, settings: dict[str, Any]) -> tup
 
 PROJECT_PRESETS: dict[str, dict[str, str]] = {
     "live_action_drama": {
-        "label": "真人写实短剧（35mm 电影级）",
-        "style": "cinematic live-action Chinese short drama, shot on 35mm anamorphic lens, natural human skin texture, realistic practical lighting, shallow depth of field, film color grading, photorealistic, 8k",
+        "label": "真人写实短剧（国产 S+ 影视级）",
+        "style": "high-budget contemporary mainland Chinese S+ streaming television drama cinematography, authentic Chinese East Asian beauty aesthetic, refined harmonious East Asian facial bone structure, luminous smooth fair complexion, soft diffused studio butterfly beauty key lighting, clean bright cool-neutral luxury color grading, subtle natural Chinese editorial makeup, restrained authentic micro-expressions, shot on 85mm cinema prime lens, shallow depth of field, photorealistic, no harsh facial shadows, no aged gritty skin, no Western-stereotype Asian features",
         "subtitle_preset": "cinema_sub",
     },
     "urban_romance": {
-        "label": "都市情感爽剧（高端影视）",
-        "style": "high-budget modern Chinese urban television drama, realistic cinematography, soft key lighting, sleek metropolitan interiors, expressive human facial micro-expressions, shallow depth of field, photorealistic",
+        "label": "都市情感爽剧（高端国产剧）",
+        "style": "top-tier modern Shanghai urban Chinese romance television drama (Tencent/iQIYI S+ quality), attractive contemporary Chinese actors with delicate East Asian bone structure, luminous porcelain-ivory skin, soft flattering diffused key lighting, airy sleek metropolitan interiors, quiet-luxury modern Chinese styling, restrained natural micro-expressions, shallow depth of field, photorealistic, no harsh shadows, no greasy hair, no yellow documentary tint",
         "subtitle_preset": "manga_gold",
     },
     "costume_drama": {
-        "label": "古装仙侠短剧（电影实拍感）",
-        "style": "cinematic Chinese historical costume wuxia drama, realistic silk hanfu embroidery, misty courtyard lighting, 35mm film grain, epic dramatic composition, photorealistic live-action",
+        "label": "古装仙侠短剧（东方美学实拍）",
+        "style": "high-budget Chinese historical costume xianxia/wuxia television drama, classical Oriental Chinese beauty aesthetic, refined fair East Asian features, soft misty natural beauty lighting, exquisite authentic silk hanfu embroidery, poetic Jiangnan/palace cinematography, shallow depth of field, photorealistic live-action, no harsh gritty shadows",
         "subtitle_preset": "manga_gold",
     },
     "suspense_anime": {
@@ -309,10 +309,11 @@ def run_ai_breakdown(
         "- `camera_angle`: one of `eye_level`, `low_angle`, `high_angle`, `dutch`\n"
         "- `lip_sync`: boolean (`true` when a character speaks on-camera in `closeup`/`medium`/`ots`, `false` for voiceover/establishing shots)\n"
         "- `link_prev`: boolean (`true` when this shot continues directly in the exact same location & action from the previous shot)\n"
-        "- `acting`: concise English vocal acting direction for Gemini TTS (e.g. `in a trembling hushed voice`)\n"
+        "- `acting`: concise Chinese/English vocal acting direction for IndexTTS-2 / Gemini TTS (e.g. `冷漠沉稳，霸气讽刺` or `in a trembling hushed voice`)\n"
         "- `voice_space`: one of `indoor_room`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry`\n"
         "- `transition`: one of `cut`, `flash`, `fade`\n"
         "- `sfx`: optional sound cue (`page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
+        "For live-action Chinese dramas, describe characters with authentic contemporary mainland Chinese S+ drama aesthetics (youthful harmonious East Asian facial proportions, soft diffused beauty key lighting, clean modern hairstyles without greasy pomade, restrained cinematic micro-expressions — NEVER exaggerated cartoon wide-eyed shock or grimaces).\n"
     )
     prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
