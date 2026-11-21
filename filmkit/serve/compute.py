@@ -351,18 +351,322 @@ def _run_encoder_with_hidden_states(encoder, hidden_states, attention_mask=None,
 """
 
 
+_COLAB_INDEXTTS_SERVER_CODE = '''#!/usr/bin/env python3
+"""Colab CUDA IndexTTS-2 OpenAI-compatible HTTP TTS API Server (Lazy-Load + Auto-Unload VRAM)."""
+from __future__ import annotations
+
+import base64
+import gc
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel
+
+ROOT = Path(__file__).resolve().parent
+VOICES_DIR = ROOT / "examples" / "voices"
+CHECKPOINTS_DIR = ROOT / "checkpoints"
+IDLE_UNLOAD_SEC = max(15, int(os.environ.get("INDEXTTS_IDLE_UNLOAD_SEC", "45")))
+
+VOICE_ALIASES: dict[str, str] = {
+    "voice_01": "voice_01.wav",
+    "voice_02": "voice_02.wav",
+    "voice_03": "voice_03.wav",
+    "voice_04": "voice_04.wav",
+    "voice_05": "voice_05.wav",
+    "voice_06": "voice_06.wav",
+    "voice_07": "voice_07.wav",
+    "voice_08": "voice_08.wav",
+    "voice_09": "voice_09.wav",
+    "voice_11": "voice_11.wav",
+    "voice_12": "voice_12.wav",
+    "kore": "voice_11.wav",
+    "despina": "voice_03.wav",
+    "achernar": "voice_08.wav",
+    "zh-cn-xiaoxiaoneural": "voice_09.wav",
+    "zh-cn-xiaoyineural": "voice_03.wav",
+    "zh-cn-liaoning-xiaobeineural": "voice_09.wav",
+    "alloy": "voice_11.wav",
+    "nova": "voice_11.wav",
+    "shimmer": "voice_03.wav",
+    "fenrir": "voice_07.wav",
+    "orus": "voice_07.wav",
+    "charon": "voice_12.wav",
+    "algenib": "voice_12.wav",
+    "zh-cn-yunjianneural": "voice_04.wav",
+    "zh-cn-yunxineural": "voice_07.wav",
+    "zh-cn-yunyangneural": "voice_12.wav",
+    "zh-cn-yunxianeural": "voice_04.wav",
+    "echo": "voice_07.wav",
+    "onyx": "voice_12.wav",
+    "fable": "voice_04.wav",
+}
+
+_EMO_KEYWORDS: list[tuple[int, tuple[str, ...]]] = [
+    (0, ("高兴", "开心", "喜悦", "兴奋", "得意", "轻快", "愉悦", "笑", "happy", "joy", "excited", "cheerful", "smug")),
+    (1, ("愤怒", "怒", "生气", "暴怒", "吼", "厉声", "狠", "斥责", "霸气", "强势", "angry", "furious", "rage", "fierce", "sharp")),
+    (2, ("悲伤", "伤心", "哭", "哽咽", "绝望", "委屈", "痛心", "哀伤", "sad", "cry", "grief", "heartbroken", "sobbing")),
+    (3, ("恐惧", "害怕", "颤抖", "惊恐", "发抖", "慌张", "紧张", "颤声", "afraid", "fear", "scared", "trembling", "terrified", "hushed")),
+    (4, ("反感", "厌恶", "轻蔑", "嘲讽", "鄙夷", "不屑", "讽刺", "冷笑", "傲慢", "嫌弃", "居高临下", "disgusted", "scorn", "mock", "arrogant", "contempt", "sarcastic", "cold")),
+    (5, ("低落", "失落", "忧郁", "疲惫", "无奈", "叹息", "阴郁", "melancholic", "gloomy", "weary", "depressed")),
+    (6, ("惊讶", "震惊", "不敢相信", "惊愕", "错愕", "震撼", "surprised", "shocked", "stunned", "astonished")),
+    (7, ("自然", "平静", "沉稳", "冷静", "冷漠", "淡定", "从容", "温柔", "平淡", "calm", "composed", "neutral", "steady", "gentle")),
+]
+
+app = FastAPI(title="IndexTTS-2 Colab CUDA API", version="2.0.0")
+_tts_engine: Any = None
+_last_used_at: float = 0.0
+_infer_lock = threading.Lock()
+FFMPEG_BIN = shutil.which("ffmpeg")
+
+
+def _emotion_text_to_vector(emo_text: str, emo_alpha: float = 0.65) -> list[float] | None:
+    text = (emo_text or "").strip().lower()
+    if not text:
+        return None
+    scores = [0.0] * 8
+    for idx, kws in _EMO_KEYWORDS:
+        hits = sum(1 for kw in kws if kw in text)
+        if hits:
+            scores[idx] = float(hits)
+    total = sum(scores)
+    if total <= 0:
+        return None
+    cap = max(0.15, min(0.75, float(emo_alpha)))
+    return [round((s / total) * cap, 3) for s in scores]
+
+
+def _unload_engine_locked() -> bool:
+    global _tts_engine
+    if _tts_engine is None:
+        return False
+    _tts_engine = None
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception:
+        pass
+    print(">> IndexTTS-2 unloaded from GPU VRAM", flush=True)
+    return True
+
+
+def _get_tts_locked():
+    global _tts_engine, _last_used_at
+    if _tts_engine is None:
+        import torch
+        from indextts.infer_v2 import IndexTTS2
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        _tts_engine = IndexTTS2(
+            cfg_path=str(CHECKPOINTS_DIR / "config.yaml"),
+            model_dir=str(CHECKPOINTS_DIR),
+            device=device,
+            use_fp16=(device == "cuda:0"),
+            use_deepspeed=False,
+            use_cuda_kernel=False,
+            use_qwen_emo=False,
+        )
+    _last_used_at = time.time()
+    return _tts_engine
+
+
+def _idle_watchdog():
+    while True:
+        time.sleep(10)
+        if _tts_engine is not None and (time.time() - _last_used_at) >= IDLE_UNLOAD_SEC:
+            if _infer_lock.acquire(blocking=False):
+                try:
+                    if _tts_engine is not None and (time.time() - _last_used_at) >= IDLE_UNLOAD_SEC:
+                        _unload_engine_locked()
+                finally:
+                    _infer_lock.release()
+
+
+threading.Thread(target=_idle_watchdog, daemon=True).start()
+
+
+def _resolve_voice_prompt(voice: str) -> Path:
+    key = (voice or "").strip().lower()
+    if key.endswith(".wav"):
+        cand = VOICES_DIR / Path(key).name
+        if cand.is_file():
+            return cand
+    mapped = VOICE_ALIASES.get(key)
+    if mapped:
+        cand = VOICES_DIR / mapped
+        if cand.is_file():
+            return cand
+    wavs = sorted(VOICES_DIR.glob("voice_*.wav"))
+    if not wavs:
+        raise RuntimeError(f"参考音色目录为空: {VOICES_DIR}")
+    return wavs[0]
+
+
+class SpeechRequest(BaseModel):
+    model: str = "indextts-2"
+    input: str
+    voice: str = "voice_07"
+    response_format: str = "mp3"
+    speed: float = 1.0
+    emotion: str = ""
+    instructions: str = ""
+    emo_alpha: float = 0.70
+    emo_vector: list[float] | None = None
+    reference_audio_b64: str | None = None
+    interval_silence: int = 180
+    num_beams: int = 1
+
+
+@app.get("/health")
+def health():
+    voices = [p.stem for p in sorted(VOICES_DIR.glob("voice_*.wav"))]
+    return {
+        "ok": True,
+        "engine": "indextts-2",
+        "loaded": _tts_engine is not None,
+        "device": str(getattr(_tts_engine, "device", "cuda:lazy")),
+        "ffmpeg": bool(FFMPEG_BIN),
+        "idle_unload_sec": IDLE_UNLOAD_SEC,
+        "voices": voices,
+    }
+
+
+@app.post("/unload")
+@app.post("/v1/unload")
+def unload():
+    with _infer_lock:
+        unloaded = _unload_engine_locked()
+    return {"ok": True, "unloaded": unloaded}
+
+
+@app.get("/v1/models")
+def list_models():
+    return {
+        "object": "list",
+        "data": [
+            {"id": "indextts-2", "object": "model", "owned_by": "bilibili-indexteam"},
+            {"id": "indextts-2.5", "object": "model", "owned_by": "bilibili-indexteam"},
+        ],
+    }
+
+
+@app.get("/v1/voices")
+def list_voices():
+    return {
+        "voices": [p.stem for p in sorted(VOICES_DIR.glob("voice_*.wav"))],
+        "aliases": VOICE_ALIASES,
+    }
+
+
+@app.post("/v1/audio/speech")
+@app.post("/audio/speech")
+@app.post("/tts")
+def synthesize(req: SpeechRequest):
+    global _last_used_at
+    text = (req.input or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="input 台词不能为空")
+
+    fmt = (req.response_format or "mp3").strip().lower()
+    if fmt not in ("mp3", "wav"):
+        fmt = "wav"
+
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="indextts2_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        if req.reference_audio_b64:
+            raw_ref = base64.b64decode(req.reference_audio_b64)
+            ref_path = tmp / "custom_ref.wav"
+            ref_path.write_bytes(raw_ref)
+            if FFMPEG_BIN and raw_ref[:4] != b"RIFF":
+                wav_ref = tmp / "custom_ref_clean.wav"
+                subprocess.run(
+                    [FFMPEG_BIN, "-y", "-v", "error", "-i", str(ref_path), "-ac", "1", "-ar", "24000", str(wav_ref)],
+                    check=True,
+                )
+                ref_path = wav_ref
+        else:
+            ref_path = _resolve_voice_prompt(req.voice)
+
+        out_wav = tmp / "out.wav"
+        emo_text = (req.emotion or req.instructions or "").strip()
+        max_mel = min(900, max(280, len(text) * 20))
+        infer_kwargs: dict[str, Any] = {
+            "spk_audio_prompt": str(ref_path),
+            "text": text,
+            "output_path": str(out_wav),
+            "emo_alpha": float(req.emo_alpha),
+            "interval_silence": int(req.interval_silence),
+            "num_beams": max(1, min(3, int(req.num_beams))),
+            "max_mel_tokens": max_mel,
+            "verbose": False,
+        }
+        if req.emo_vector and len(req.emo_vector) == 8:
+            infer_kwargs["emo_vector"] = [float(x) for x in req.emo_vector]
+        elif emo_text:
+            mapped_vec = _emotion_text_to_vector(emo_text, emo_alpha=float(req.emo_alpha))
+            if mapped_vec is not None:
+                infer_kwargs["emo_vector"] = mapped_vec
+
+        with _infer_lock:
+            tts = _get_tts_locked()
+            tts.infer(**infer_kwargs)
+            _last_used_at = time.time()
+
+        if not out_wav.is_file() or out_wav.stat().st_size < 1024:
+            raise HTTPException(status_code=500, detail="IndexTTS-2 合成失败，输出音频为空")
+
+        if fmt == "mp3" and FFMPEG_BIN:
+            out_mp3 = tmp / "out.mp3"
+            subprocess.run(
+                [FFMPEG_BIN, "-y", "-v", "error", "-i", str(out_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(out_mp3)],
+                check=True,
+            )
+            payload = out_mp3.read_bytes()
+            media_type = "audio/mpeg"
+        else:
+            payload = out_wav.read_bytes()
+            media_type = "audio/wav"
+
+    elapsed = round(time.time() - t0, 2)
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"X-TTS-Engine": "indextts-2", "X-TTS-Elapsed-Sec": str(elapsed)},
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("INDEXTTS_PORT", "8766")))
+'''
+
+
 def _build_setup_code(
     model_keys: list[str],
     *,
     use_gdrive_cache: bool = True,
     gdrive_cache_dir: str = "/content/drive/MyDrive/filmkit_models",
+    with_indextts: bool = True,
 ) -> str:
     items = resolve_bundle_items(model_keys)
     items_json = json.dumps(items, ensure_ascii=False)
     need_wan_nodes = any(k in ("infinitetalk", "wan22_i2v") for k in model_keys)
     gdrive_dir_json = json.dumps((gdrive_cache_dir or "/content/drive/MyDrive/filmkit_models").strip())
     patch_helper_json = json.dumps(_WAV2VEC2_PATCH_HELPER)
-    return f"""import concurrent.futures, json, os, shutil, signal, struct, subprocess, time
+    indextts_server_b64 = json.dumps(
+        __import__("base64").b64encode(_COLAB_INDEXTTS_SERVER_CODE.encode("utf-8")).decode("ascii")
+    )
+    return f"""import base64, concurrent.futures, json, os, shutil, signal, struct, subprocess, time
 from pathlib import Path
 
 def sh(cmd):
@@ -531,6 +835,75 @@ def _sync_one(entry):
 with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
     downloaded = list(ex.map(_sync_one, items))
 
+# 5. 同机集成部署 IndexTTS-2（独立 Python 3.11 uv venv，零依赖冲突；权重持久化到 Google Drive）
+indextts_ready = False
+indextts_error = ""
+if {bool(with_indextts)!r}:
+    try:
+        tts_dir = Path("/content/index-tts")
+        if not tts_dir.exists():
+            sh("git clone --depth 1 https://github.com/index-tts/index-tts.git /content/index-tts")
+        if not shutil.which("uv"):
+            sh("pip install -q uv")
+        venv_marker = tts_dir / ".filmkit_tts_venv_ok"
+        if not venv_marker.exists() or not (tts_dir / ".venv" / "bin" / "python").is_file():
+            sh("cd /content/index-tts && uv sync --no-dev && uv pip install -q fastapi uvicorn huggingface_hub")
+            venv_marker.write_text("ok")
+
+        # 权重与官方参考音色优先挂载 Google Drive 持久化目录（免重下）
+        ckpt_dir = tts_dir / "checkpoints"
+        voices_dir = tts_dir / "examples" / "voices"
+        if gdrive_cache_root:
+            gd_tts = gdrive_cache_root / "indextts2"
+            gd_ckpt = gd_tts / "checkpoints"
+            gd_voices = gd_tts / "voices"
+            gd_ckpt.mkdir(parents=True, exist_ok=True)
+            gd_voices.mkdir(parents=True, exist_ok=True)
+            if ckpt_dir.exists() and not ckpt_dir.is_symlink():
+                shutil.rmtree(ckpt_dir)
+            if not ckpt_dir.is_symlink():
+                ckpt_dir.symlink_to(gd_ckpt)
+            voices_dir.parent.mkdir(parents=True, exist_ok=True)
+            if voices_dir.exists() and not voices_dir.is_symlink():
+                shutil.rmtree(voices_dir)
+            if not voices_dir.is_symlink():
+                voices_dir.symlink_to(gd_voices)
+        else:
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            voices_dir.mkdir(parents=True, exist_ok=True)
+
+        tts_py = str(tts_dir / ".venv" / "bin" / "python")
+        # 仅当缺失关键权重时从 HuggingFace 高速拉取（Colab 机房带宽 ~300MB/s）
+        if not (ckpt_dir / "gpt.pth").is_file() or not (ckpt_dir / "s2mel.pth").is_file():
+            subprocess.run([
+                tts_py, "-c",
+                "from huggingface_hub import snapshot_download; "
+                "snapshot_download('IndexTeam/IndexTTS-2', local_dir='/content/index-tts/checkpoints', "
+                "ignore_patterns=['qwen0.6bemo4-merge/*'])"
+            ], check=True)
+        # 预拉取辅助模型 (w2v-bert-2.0 / semantic_codec / campplus / bigvgan)
+        if not (ckpt_dir / "hf_cache" / "bigvgan" / "bigvgan_generator.pt").is_file():
+            subprocess.run([
+                tts_py, "-c",
+                "from indextts.utils.model_download import ensure_models_available; "
+                "ensure_models_available('/content/index-tts/checkpoints')"
+            ], cwd="/content/index-tts", check=True)
+        # 下载 13 个官方中文真人参考音色
+        if len(list(voices_dir.glob("voice_*.wav"))) < 8:
+            subprocess.run([
+                tts_py, "-c",
+                "import shutil; from pathlib import Path; from huggingface_hub import snapshot_download; "
+                "d = Path(snapshot_download('IndexTeam/IndexTTS-2-Demo', repo_type='space', allow_patterns=['examples/voice_*.wav'])); "
+                "out = Path('/content/index-tts/examples/voices'); out.mkdir(parents=True, exist_ok=True); "
+                "[shutil.copy2(p, out / p.name) for p in sorted((d / 'examples').glob('voice_*.wav'))]"
+            ], check=True)
+
+        (tts_dir / "api_server.py").write_bytes(base64.b64decode({indextts_server_b64}))
+        indextts_ready = True
+    except Exception as _te:
+        indextts_error = str(_te)
+        print("INDEXTTS_SETUP_WARN:", _te, flush=True)
+
 cache_hits = sum(1 for m in downloaded if m.get("cached"))
 print("FILMKIT_SETUP:" + json.dumps({{
     "elapsed_s": round(time.time() - t0, 1),
@@ -538,12 +911,14 @@ print("FILMKIT_SETUP:" + json.dumps({{
     "cache_hits": cache_hits,
     "patches_applied": patches_applied,
     "models": downloaded,
+    "indextts_ready": indextts_ready,
+    "indextts_error": indextts_error,
 }}, ensure_ascii=False))
 """
 
 
-def _build_launch_code(control_token: str) -> str:
-    return f"""import http.server, json, re, shutil, socketserver, subprocess, threading, time, urllib.request
+def _build_launch_code(control_token: str, *, with_indextts: bool = True) -> str:
+    return f"""import http.server, json, os, re, shutil, socketserver, subprocess, threading, time, urllib.request
 from pathlib import Path
 
 CONTROL_TOKEN = {json.dumps(control_token)}
@@ -551,6 +926,7 @@ STARTED_AT = time.time()
 
 # 1. 清理旧进程
 subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
+subprocess.run("pkill -f '/content/index-tts/api_server.py' || true", shell=True)
 subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
 time.sleep(1)
 
@@ -576,6 +952,36 @@ for _ in range(90):
         time.sleep(1)
 if not stats:
     raise RuntimeError("ComfyUI startup timeout")
+
+# 2.5. 启动同机 IndexTTS-2 API 服务 (127.0.0.1:8766，按需懒加载 + 45s 闲置自动卸载显存)
+tts_proc = None
+tts_ready = False
+if {bool(with_indextts)!r} and Path("/content/index-tts/api_server.py").is_file() and Path("/content/index-tts/.venv/bin/python").is_file():
+    tts_log = open("/tmp/indextts2.log", "w")
+    tts_env = dict(os.environ)
+    tts_env["INDEXTTS_PORT"] = "8766"
+    tts_env["INDEXTTS_IDLE_UNLOAD_SEC"] = "45"
+    tts_env["HF_HUB_CACHE"] = "/content/index-tts/checkpoints/hf_cache"
+    tts_env["PYTHONUNBUFFERED"] = "1"
+    tts_proc = subprocess.Popen(
+        ["/content/index-tts/.venv/bin/python", "/content/index-tts/api_server.py"],
+        cwd="/content/index-tts",
+        env=tts_env,
+        stdout=tts_log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    for _ in range(30):
+        if tts_proc.poll() is not None:
+            print("INDEXTTS_EARLY_EXIT:", Path("/tmp/indextts2.log").read_text(errors="ignore")[-600:], flush=True)
+            break
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8766/health", timeout=2) as r:
+                if r.status == 200:
+                    tts_ready = True
+                    break
+        except Exception:
+            time.sleep(1)
 
 # 3. 同进程守护线程起安全控制端点 (127.0.0.1:8199)，支持远程 /health 与 /shutdown (runtime.unassign)
 if getattr(globals().get("_FILMKIT_CTRL_SRV"), "shutdown", None):
@@ -620,6 +1026,7 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
             return self._json(200, {{
                 "ok": True,
                 "comfy_alive": comfy_proc.poll() is None,
+                "tts_alive": (tts_proc is not None and tts_proc.poll() is None),
                 "uptime_sec": round(time.time() - STARTED_AT, 1),
                 **gpu,
             }})
@@ -633,6 +1040,7 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
             def _do_shutdown():
                 time.sleep(0.6)
                 subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
+                subprocess.run("pkill -f '/content/index-tts/api_server.py' || true", shell=True)
                 subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
                 try:
                     from google.colab import runtime
@@ -668,10 +1076,12 @@ def _start_tunnel(port, log_file):
 
 comfy_url = _start_tunnel(8188, "/tmp/cloudflared_comfy.log")
 control_url = _start_tunnel(8199, "/tmp/cloudflared_ctrl.log")
+tts_url = _start_tunnel(8766, "/tmp/cloudflared_tts.log") if tts_ready else ""
 dev = (stats.get("devices") or [{{}}])[0]
 out = {{
     "comfy_url": comfy_url,
     "control_url": control_url,
+    "tts_url": tts_url,
     "comfy_version": (stats.get("system") or {{}}).get("comfyui_version", ""),
     "gpu": dev.get("name", ""),
     "vram_total_gb": round(dev.get("vram_total", 0) / (1024**3), 1),
@@ -684,6 +1094,7 @@ print("FILMKIT_READY:" + json.dumps(out, ensure_ascii=False))
 def _build_shutdown_code() -> str:
     return """import subprocess
 subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
+subprocess.run("pkill -f '/content/index-tts/api_server.py' || true", shell=True)
 subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
 print("FILMKIT_STOPPED:1", flush=True)
 from google.colab import runtime
@@ -722,6 +1133,7 @@ class ColabComputeManager:
             "disk_free_gb": 0.0,
             "comfy_version": "",
             "comfy_url": "",
+            "tts_url": "",
             "control_url": "",
             "control_token": "",
             "models": [],
@@ -757,6 +1169,7 @@ class ColabComputeManager:
                     "vram_free_gb": st["vram_free_gb"],
                     "comfy_version": st["comfy_version"],
                     "comfy_url": st["comfy_url"],
+                    "tts_url": st["tts_url"],
                     "control_url": st["control_url"],
                     "control_token": st["control_token"],
                     "models": st["models"],
@@ -794,6 +1207,7 @@ class ColabComputeManager:
                 "vram_free_gb": float(data.get("vram_free_gb") or 0.0),
                 "comfy_version": data.get("comfy_version") or "",
                 "comfy_url": comfy_url,
+                "tts_url": (data.get("tts_url") or "").strip(),
                 "control_url": control_url,
                 "control_token": data.get("control_token") or "",
                 "models": list(data.get("models") or []),
@@ -860,6 +1274,7 @@ class ColabComputeManager:
             "disk_free_gb": s["disk_free_gb"],
             "comfy_version": s["comfy_version"],
             "comfy_url": s["comfy_url"],
+            "tts_url": s["tts_url"],
             "has_control_channel": bool(s["control_url"] and s["control_token"]),
             "models": s["models"],
             "started_at": s["started_at"],
@@ -903,6 +1318,7 @@ class ColabComputeManager:
                 "vram_free_gb": 0.0,
                 "gpu_util": 0,
                 "comfy_url": "",
+                "tts_url": "",
                 "control_url": "",
                 "control_token": "",
                 "models": model_keys,
@@ -936,13 +1352,14 @@ class ColabComputeManager:
                 self._append_log(f"已重置/顺延闲置自动关机计时 (+{minutes} 分钟)")
         return self.get_status()
 
-    def bind_manual(self, comfy_url: str, control_url: str = "", control_token: str = "") -> dict[str, Any]:
+    def bind_manual(self, comfy_url: str, control_url: str = "", control_token: str = "", tts_url: str = "") -> dict[str, Any]:
         url = (comfy_url or "").strip().rstrip("/")
         if not url.startswith(("http://", "https://")):
             raise ValueError("ComfyUI 地址必须以 http:// 或 https:// 开头")
         info = self._probe_comfy_direct(url)
         if not info.get("ok"):
             raise RuntimeError(f"无法连接目标 ComfyUI: {info.get('error', '不可达')}")
+        clean_tts = (tts_url or "").strip().rstrip("/")
         now = time.time()
         with self._lock:
             self._state.update({
@@ -954,6 +1371,7 @@ class ColabComputeManager:
                 "vram_free_gb": float(info.get("vram_free_gb", 0.0)),
                 "comfy_version": info.get("comfy_version", ""),
                 "comfy_url": url,
+                "tts_url": clean_tts,
                 "control_url": (control_url or "").strip().rstrip("/"),
                 "control_token": (control_token or "").strip(),
                 "started_at": now,
@@ -964,6 +1382,8 @@ class ColabComputeManager:
             })
             self._missed_health = 0
         self._apply_comfy_host(url)
+        if clean_tts:
+            self._apply_colab_tts(clean_tts)
         self._save_persisted()
         self._append_log(f"已绑定远端算力: {url} ({info.get('gpu', 'GPU')})")
         return self.get_status()
@@ -978,10 +1398,11 @@ class ColabComputeManager:
             control_url = self._state["control_url"]
             control_token = self._state["control_token"]
             comfy_url = self._state["comfy_url"]
+            old_tts_url = self._state["tts_url"]
             started_at = self._state["started_at"]
             gpu_name = self._state["gpu"]
             self._state["status"] = "stopping"
-            self._state["stage"] = "正在停止 ComfyUI 并释放 Colab 运行时…"
+            self._state["stage"] = "正在停止 ComfyUI / IndexTTS-2 并释放 Colab 运行时…"
 
         reason_label = "闲置超时自动关机" if reason == "idle_timeout" else "手动一键关闭"
         self._append_log(f"触发关闭云算力 ({reason_label})…")
@@ -1058,6 +1479,7 @@ class ColabComputeManager:
                 "vram_free_gb": 0.0,
                 "gpu_util": 0,
                 "comfy_url": "",
+                "tts_url": "",
                 "control_url": "",
                 "control_token": "",
                 "started_at": 0.0,
@@ -1065,6 +1487,7 @@ class ColabComputeManager:
                 "last_active_at": 0.0,
                 "error": "",
             })
+        self._restore_fallback_tts(old_tts_url)
         self._save_persisted()
         self._append_log("云算力已释放并停止计费")
         return self.get_status()
@@ -1157,19 +1580,26 @@ class ColabComputeManager:
             f"检测到云端 GPU: {env_info['gpu']} ({env_info['vram_total_gb']} GB 显存 / {env_info['ram_gb']} GB 内存)"
         )
 
-        # 阶段 1 & 2: 安装 ComfyUI + Google Drive 缓存复用 / 并发拉取所选模型 + 自动环境补丁
+        # 阶段 1 & 2: 安装 ComfyUI + IndexTTS-2 + Google Drive 缓存复用 / 并发拉取所选模型 + 自动环境补丁
         use_gdrive = bool(st_cfg.get("compute_gdrive_cache", True))
         gdrive_dir = (st_cfg.get("compute_gdrive_dir") or "/content/drive/MyDrive/filmkit_models").strip()
+        with_indextts = bool(st_cfg.get("compute_with_indextts", True))
+        tts_tag = " + IndexTTS-2 配音引擎" if with_indextts else ""
         self._set_stage(
             "booting",
-            f"正在云端安装 ComfyUI 并复用 Google Drive 缓存 / 拉取模型 ({', '.join(model_keys)})…"
-            if use_gdrive else f"正在云端安装 ComfyUI 并高速拉取模型 ({', '.join(model_keys)})…",
+            f"正在云端安装 ComfyUI{tts_tag}并复用 Google Drive 缓存 / 拉取模型 ({', '.join(model_keys)})…"
+            if use_gdrive else f"正在云端安装 ComfyUI{tts_tag}并高速拉取模型 ({', '.join(model_keys)})…",
         )
         setup_cid = self._add_cell(
             mcp, 1,
-            _build_setup_code(model_keys, use_gdrive_cache=use_gdrive, gdrive_cache_dir=gdrive_dir),
+            _build_setup_code(
+                model_keys,
+                use_gdrive_cache=use_gdrive,
+                gdrive_cache_dir=gdrive_dir,
+                with_indextts=with_indextts,
+            ),
         )
-        setup_info = self._run_and_parse(mcp, setup_cid, "FILMKIT_SETUP:", timeout=900.0)
+        setup_info = self._run_and_parse(mcp, setup_cid, "FILMKIT_SETUP:", timeout=1200.0)
         if self._cancel_boot.is_set():
             return
         cache_hits = int(setup_info.get("cache_hits") or 0)
@@ -1177,14 +1607,19 @@ class ColabComputeManager:
         patches = setup_info.get("patches_applied") or []
         gd_tag = "Google Drive 缓存已挂载" if setup_info.get("gdrive_mounted") else "本地临时盘模式"
         patch_tag = f"，已应用补丁: {', '.join(patches)}" if patches else ""
+        tts_status_tag = (
+            "，IndexTTS-2 已就绪"
+            if setup_info.get("indextts_ready")
+            else (f"，IndexTTS-2 跳过: {setup_info.get('indextts_error')}" if with_indextts and setup_info.get("indextts_error") else "")
+        )
         self._append_log(
-            f"ComfyUI 与 {total_models} 个模型权重就绪 (命中缓存 {cache_hits}/{total_models}，{gd_tag}{patch_tag}，耗时 {setup_info.get('elapsed_s', 0)}s)"
+            f"ComfyUI 与 {total_models} 个模型权重就绪 (命中缓存 {cache_hits}/{total_models}，{gd_tag}{patch_tag}{tts_status_tag}，耗时 {setup_info.get('elapsed_s', 0)}s)"
         )
 
-        # 阶段 3: 拉起 ComfyUI + 安全控制通道 + 双 Cloudflare 隧道
-        self._set_stage("booting", "正在启动 ComfyUI 服务与 Cloudflare 加密隧道…")
+        # 阶段 3: 拉起 ComfyUI + IndexTTS-2 + 安全控制通道 + Cloudflare 隧道
+        self._set_stage("booting", "正在启动 ComfyUI、IndexTTS-2 服务与 Cloudflare 加密隧道…" if with_indextts else "正在启动 ComfyUI 服务与 Cloudflare 加密隧道…")
         control_token = secrets.token_urlsafe(24)
-        launch_cid = self._add_cell(mcp, 2, _build_launch_code(control_token))
+        launch_cid = self._add_cell(mcp, 2, _build_launch_code(control_token, with_indextts=with_indextts))
         ready_info = self._run_and_parse(mcp, launch_cid, "FILMKIT_READY:", timeout=180.0)
         if self._cancel_boot.is_set():
             return
@@ -1195,16 +1630,18 @@ class ColabComputeManager:
         comfy_url = (info.get("comfy_url") or "").strip().rstrip("/")
         if not comfy_url:
             raise RuntimeError("启动脚本未返回有效的 ComfyUI 隧道地址")
+        tts_url = (info.get("tts_url") or "").strip().rstrip("/")
         now = time.time()
         with self._lock:
             self._state.update({
                 "status": "ready",
-                "stage": "云端 GPU 算力就绪，可直接提交出片任务",
+                "stage": "云端 GPU 算力（含 IndexTTS-2 配音）就绪，可直接出片" if tts_url else "云端 GPU 算力就绪，可直接提交出片任务",
                 "gpu": info.get("gpu") or self._state["gpu"],
                 "vram_total_gb": float(info.get("vram_total_gb") or self._state["vram_total_gb"] or 0.0),
                 "vram_free_gb": float(info.get("vram_free_gb") or self._state["vram_free_gb"] or 0.0),
                 "comfy_version": info.get("comfy_version") or "",
                 "comfy_url": comfy_url,
+                "tts_url": tts_url,
                 "control_url": (info.get("control_url") or "").strip().rstrip("/"),
                 "control_token": (info.get("control_token") or "").strip(),
                 "ready_at": now,
@@ -1214,8 +1651,46 @@ class ColabComputeManager:
             })
             self._missed_health = 0
         self._apply_comfy_host(comfy_url)
+        if tts_url:
+            self._apply_colab_tts(tts_url)
         self._save_persisted()
         self._append_log(f"云算力已就绪并自动回填 comfy_host -> {comfy_url}")
+
+    def _apply_colab_tts(self, tts_url: str):
+        if not self.studio or not tts_url:
+            return
+        try:
+            self.studio.update_settings({
+                "tts_engine": "indextts",
+                "tts_base_url": f"{tts_url.rstrip('/')}/v1",
+                "tts_model": "indextts-2",
+            })
+            self._append_log(f"云端 IndexTTS-2 已自动接入演播台 -> {tts_url}/v1 (CUDA FP16 + 闲置自动释显存)")
+        except Exception as e:
+            self._append_log(f"写回云端 IndexTTS-2 地址失败: {e}", "warn")
+
+    def _restore_fallback_tts(self, old_tts_url: str = ""):
+        if not self.studio:
+            return
+        try:
+            st = self.studio.get_settings()
+            cur_base = (st.get("tts_base_url") or "").strip().rstrip("/")
+            cur_eng = (st.get("tts_engine") or "").strip()
+            old_clean = (old_tts_url or "").strip().rstrip("/")
+            is_dead_colab = bool(
+                cur_eng == "indextts"
+                and cur_base
+                and ((old_clean and cur_base.startswith(old_clean)) or ".trycloudflare.com" in cur_base)
+            )
+            if is_dead_colab:
+                fallback = (st.get("tts_fallback_engine") or "edge_tts").strip() or "edge_tts"
+                self.studio.update_settings({
+                    "tts_engine": fallback,
+                    "tts_base_url": "",
+                })
+                self._append_log(f"云算力已关闭，演播台离线试听已自动回退为 {fallback}")
+        except Exception as e:
+            self._append_log(f"回退离线 TTS 配置失败: {e}", "warn")
 
     def _apply_comfy_host(self, comfy_url: str):
         if self.studio:
@@ -1348,16 +1823,19 @@ class ColabComputeManager:
             if self._missed_health >= 3:
                 self._append_log("云端实例连续 3 次心跳不可达，判定已离线并同步状态", "warn")
                 with self._lock:
+                    old_tts = self._state.get("tts_url", "")
                     self._state.update({
                         "status": "offline",
                         "stage": "云端实例已断开",
                         "comfy_url": "",
+                        "tts_url": "",
                         "control_url": "",
                         "control_token": "",
                         "started_at": 0.0,
                         "ready_at": 0.0,
                         "last_active_at": 0.0,
                     })
+                self._restore_fallback_tts(old_tts)
                 self._save_persisted()
                 return
 

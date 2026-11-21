@@ -199,6 +199,24 @@ def _synth_http_tts(cfg, lines, ddir):
         with urllib.request.urlopen(req, timeout=180) as resp:
             mp3.write_bytes(resp.read())
         files.append(mp3)
+    # 批量配音结束后主动通知同机 IndexTTS 释放显存，让后续 ComfyUI/InfiniteTalk 独享 GPU
+    if tts_mode == "indextts" and base_url:
+        root_url = base_url
+        for suf in ("/v1/audio/speech", "/audio/speech", "/tts", "/v1"):
+            if root_url.endswith(suf):
+                root_url = root_url[: -len(suf)].rstrip("/")
+                break
+        if root_url:
+            try:
+                ureq = urllib.request.Request(
+                    f"{root_url}/unload",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(ureq, timeout=4).read()
+            except Exception:
+                pass
     return files
 
 

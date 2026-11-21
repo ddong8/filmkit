@@ -481,6 +481,33 @@ def generate_image_asset(
     return _generate_via_gemini_image(prompt, ref_paths, settings, out_path), f"gemini:{model}"
 
 
+def release_remote_tts_vram(settings: dict[str, Any] | None) -> bool:
+    """在 ComfyUI 渲染视频/对口型前，主动通知同机 IndexTTS-2 释放 GPU 显存，避免 A100/L4 显存争抢。"""
+    st = settings or {}
+    if (st.get("tts_engine") or "").strip() != "indextts":
+        return False
+    base = (st.get("tts_base_url") or "").strip().rstrip("/")
+    if not base:
+        return False
+    for suffix in ("/v1/audio/speech", "/audio/speech", "/tts", "/v1"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)].rstrip("/")
+            break
+    if not base:
+        return False
+    try:
+        req = urllib.request.Request(
+            f"{base}/unload",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "User-Agent": "filmkit/1.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
 def _animate_via_comfy_h3(
     image_path: Path, prompt: str, aspect: str, duration: float, settings: dict[str, Any], out_path: Path
 ) -> tuple[Path, str]:
@@ -490,6 +517,7 @@ def _animate_via_comfy_h3(
     host = (settings.get("comfy_host") or "").strip()
     if not host:
         raise RuntimeError("尚未配置 ComfyUI 地址，请先点击顶栏「云算力」一键启动 Colab GPU 或在设置中填写地址。")
+    release_remote_tts_vram(settings)
     client = ComfyClient(host, timeout=60)
     models, _ = graphs.resolve_all(client, {"engine": "h3"}, with_upscale=False)
     up_res = client.upload(image_path)
@@ -638,6 +666,7 @@ def lipsync_shot_video(
     probe = probe_comfyui(host)
     if not probe.get("ok"):
         raise RuntimeError(f"GPU 算力节点未就绪 ({host})，请先点击顶部「按需启动 GPU」后再执行对口型")
+    release_remote_tts_vram(settings)
 
     ffmpeg = vid.find_ffmpeg(None)
     ffprobe = vid.find_ffprobe(ffmpeg)

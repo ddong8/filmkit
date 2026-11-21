@@ -159,6 +159,7 @@ class SettingsPatchReq(BaseModel):
     openai_image_api_key: str | None = None
     openai_image_model: str | None = None
     tts_engine: str | None = None
+    tts_fallback_engine: str | None = None
     tts_base_url: str | None = None
     tts_api_key: str | None = None
     tts_model: str | None = None
@@ -172,6 +173,7 @@ class SettingsPatchReq(BaseModel):
     compute_provider: str | None = None
     compute_colab_mcp_bin: str | None = None
     compute_models: str | None = None
+    compute_with_indextts: bool | None = None
     compute_gdrive_cache: bool | None = None
     compute_gdrive_dir: str | None = None
     compute_auto_start: bool | None = None
@@ -204,6 +206,7 @@ class ComputeBindReq(BaseModel):
     comfy_url: str
     control_url: str = ""
     control_token: str = ""
+    tts_url: str = ""
 
 
 async def _read_upload(request: Request) -> tuple[bytes, str]:
@@ -414,7 +417,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         try:
             return {
                 "compute": srv.compute.bind_manual(
-                    body.comfy_url, body.control_url, body.control_token
+                    body.comfy_url, body.control_url, body.control_token, tts_url=body.tts_url
                 )
             }
         except (ValueError, RuntimeError) as e:

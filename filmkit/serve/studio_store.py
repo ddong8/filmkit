@@ -112,6 +112,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "openai_image_api_key": "",
     "openai_image_model": "seedream-4.5",
     "tts_engine": "edge_tts",                # edge_tts | gemini_tts | indextts | cosyvoice3 | fish_speech | openai_tts | cosyvoice
+    "tts_fallback_engine": "edge_tts",       # Colab 云算力关闭时自动回退的离线试听引擎
     "tts_base_url": "",
     "tts_api_key": "",
     "tts_model": "gemini-3.1-flash-tts-preview",
@@ -125,6 +126,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_provider": "colab_mcp",         # colab_mcp | manual
     "compute_colab_mcp_bin": "",
     "compute_models": "infinitetalk,seedvr2_fp16",  # infinitetalk,seedvr2_fp16 | h3,seedvr2_fp16 | seedvr2_fp16 | wan22_i2v,seedvr2_fp16 | h3,seedvr2 | seedvr2
+    "compute_with_indextts": True,           # Colab 一键启动时同机集成部署 IndexTTS-2（CUDA FP16 + 闲置自动卸载显存）
     "compute_gdrive_cache": True,            # 默认开启 Colab Google Drive 模型缓存，下次免重下
     "compute_gdrive_dir": "/content/drive/MyDrive/filmkit_models",
     "compute_auto_start": False,
