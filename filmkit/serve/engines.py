@@ -244,12 +244,12 @@ def _call_openai_compat_storyboard(prompt: str, settings: dict[str, Any]) -> tup
 PROJECT_PRESETS: dict[str, dict[str, str]] = {
     "live_action_drama": {
         "label": "真人写实短剧（国产 S+ 影视级）",
-        "style": "high-budget contemporary mainland Chinese S+ streaming television drama cinematography, authentic Chinese East Asian beauty aesthetic, refined harmonious East Asian facial bone structure, luminous smooth fair complexion, soft diffused studio butterfly beauty key lighting, clean bright cool-neutral luxury color grading, subtle natural Chinese editorial makeup, restrained authentic micro-expressions, shot on 85mm cinema prime lens, shallow depth of field, photorealistic, no harsh facial shadows, no aged gritty skin, no Western-stereotype Asian features",
+        "style": "high-budget contemporary mainland Chinese S+ streaming television drama cinematography, bright high-key luminous sunlit or richly-lit interior lighting, clean open exposure with vibrant clear highlights, authentic Chinese East Asian beauty aesthetic, refined harmonious East Asian facial bone structure, luminous smooth fair complexion, soft diffused studio butterfly beauty key lighting, clean bright cool-neutral luxury color grading, subtle natural Chinese editorial makeup, restrained authentic micro-expressions, shot on 85mm cinema prime lens, shallow depth of field, photorealistic, no dark gloomy shadows, no muddy dim exposure, no harsh facial shadows, no aged gritty skin, no Western-stereotype Asian features",
         "subtitle_preset": "cinema_sub",
     },
     "urban_romance": {
         "label": "都市情感爽剧（高端国产剧）",
-        "style": "top-tier modern Shanghai urban Chinese romance television drama (Tencent/iQIYI S+ quality), attractive contemporary Chinese actors with delicate East Asian bone structure, luminous porcelain-ivory skin, soft flattering diffused key lighting, airy sleek metropolitan interiors, quiet-luxury modern Chinese styling, restrained natural micro-expressions, shallow depth of field, photorealistic, no harsh shadows, no greasy hair, no yellow documentary tint",
+        "style": "top-tier modern Shanghai urban Chinese romance television drama (Tencent/iQIYI S+ quality), bright sunlit high-key luminous exposure, attractive contemporary Chinese actors with delicate East Asian bone structure, luminous porcelain-ivory skin, soft flattering diffused key lighting, airy bright metropolitan interiors, quiet-luxury modern Chinese styling, restrained natural micro-expressions, shallow depth of field, photorealistic, no dark gloomy lighting, no harsh shadows, no greasy hair, no yellow documentary tint",
         "subtitle_preset": "manga_gold",
     },
     "costume_drama": {
@@ -317,6 +317,9 @@ def run_ai_breakdown(
         "- `transition`: one of `cut`, `flash`, `fade`\n"
         "- `sfx`: optional sound cue (`page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
         "For live-action Chinese dramas, describe characters with authentic contemporary mainland Chinese S+ drama aesthetics (youthful harmonious East Asian facial proportions, soft diffused beauty key lighting, clean modern hairstyles without greasy pomade, restrained cinematic micro-expressions — NEVER exaggerated cartoon wide-eyed shock or grimaces).\n"
+        "[Bright High-Key Visual Lighting Rule (Traffic & Mobile Retention)]\n"
+        "- Default to bright, luminous, high-key sunlit daytime exteriors or brightly-lit clean warm/daylight interiors so faces and scenes immediately pop on mobile feeds.\n"
+        "- Avoid dark gloomy night scenes, heavy dim shadows, or underexposed murky rooms unless the story strictly demands a brief night contrast (and even then, keep generous warm key light on faces and crisp bright exposure).\n"
         "[Cinema Blocking & Eye-Line Rules (CRITICAL — NO Mugshot Lineups)]\n"
         "- NEVER place two characters standing stiffly side-by-side staring straight into the camera like cut-out portraits.\n"
         "- Use real television drama blocking with foreground/midground depth, natural interpersonal proximity (allies/couples stand close or angled together; rivals confront across a table via Over-The-Shoulder OTS framing where one character's blurred shoulder anchors the foreground edge while focus locks onto the speaker across from them).\n"
