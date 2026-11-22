@@ -95,9 +95,15 @@ class ComfyClient:
         if node not in self._object_info:
             try:
                 info = self.get(f"/object_info/{urllib.parse.quote(node)}")
+            except ComfyUnreachable:
+                # 网关瞬断或隧道 DNS 尚未传播时切勿把 None 永久写进缓存，否则后续重试永远拿到空列表
+                return None
             except ComfyError:
                 info = None
-            self._object_info[node] = (info or {}).get(node) if info else None
+            val = (info or {}).get(node) if info else None
+            if val is not None:
+                self._object_info[node] = val
+            return val
         return self._object_info[node]
 
     def has_node(self, node):
