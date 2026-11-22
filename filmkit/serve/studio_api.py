@@ -878,19 +878,25 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         st = studio.get_settings()
         rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_i2v_{uuid.uuid4().hex[:6]}.mp4"
         target = (srv.root / rel).resolve()
+        spk_char = chars.get(spk_name)
+        voice_ref_abs = (
+            (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
+            if (spk_char and spk_char.get("voice_ref_path")) else None
+        )
         t0 = time.time()
         try:
             _, source = engines.animate_shot_i2v(
                 src_img, full_prompt, ep["aspect"], float(shot.get("duration") or 4.0), st, target,
                 dialogue=dial,
                 acting=shot.get("acting") or "",
-                speaker_info=chars.get(spk_name),
+                speaker_info=spk_char,
                 other_cast=shot.get("cast") or [],
                 sfx=shot.get("sfx") or "",
                 voice_space=shot.get("voice_space") or "",
                 preset=proj.get("preset") or "live_action_drama",
                 motion=shot.get("motion") or "",
                 has_bgm=has_bgm,
+                voice_ref_path=voice_ref_abs,
             )
         except Exception as e:
             studio.record_usage(

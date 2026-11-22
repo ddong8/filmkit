@@ -616,15 +616,25 @@ def build_h3_multimodal_prompt(
     preset: str = "",
     has_first_frame: bool = True,
     has_bgm: bool = False,
+    has_voice_ref: bool = False,
+    voice_ref_index: int = 1,
 ) -> str:
-    """按 MiniMax-H3 官方多模态 I2V 规范生成高质量音画一体化 Prompt（含 <Picture 1>、说话人 ID、声线锚点、<d>[Chinese]</d> 与静默监听角色防串嘴约束）。"""
+    """按 MiniMax-H3 官方多模态 I2V / Ref2VA 规范生成高质量音画一体化 Prompt（含 <Picture 1>、<Audio 1> 声纹锁、说话人 ID、<d>[Chinese]</d> 与静默角色防串嘴约束）。"""
     raw_visual = (visual_prompt or "").strip()
+    audio_tag = f"<Audio {int(voice_ref_index)}>"
     ref_header = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
-    # 若用户或脚本已手写完整官方三段式 H3 Prompt，完整保留，仅补齐首帧引用头
+    voice_header = (
+        f"Voice identity reference: The primary on-camera speaker (S1) strictly preserves the exact vocal timbre, pitch, and natural cadence of {audio_tag}.\n\n"
+        if has_voice_ref else ""
+    )
+    # 若用户或脚本已手写完整官方三段式 H3 Prompt，完整保留，仅补齐首帧/声纹引用头
     if "integrated_multimodal_description:" in raw_visual:
-        if has_first_frame and "<Picture 1>" not in raw_visual:
-            return ref_header + raw_visual
-        return raw_visual
+        out = raw_visual
+        if has_voice_ref and audio_tag not in out:
+            out = voice_header + out
+        if has_first_frame and "<Picture 1>" not in out:
+            out = ref_header + out
+        return out
 
     composed_visual = compose_shot_prompt(style, raw_visual, shot_scale, camera_angle)
     cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with natural cinematic steadiness.")
@@ -637,9 +647,14 @@ def build_h3_multimodal_prompt(
         voice_anchor = _derive_h3_voice_anchor(speaker, speaker_info)
         spk_label = f"{speaker} (S1)" if speaker else "the main on-camera speaker (S1)"
         act_clause = f", with {acting.strip()} tone and natural micro-expressions" if (acting or "").strip() else ", with natural realistic micro-expressions and conversational pacing"
-        desc_parts.append(
-            f"Speaking in a {voice_anchor}{act_clause}, {spk_label} says: <d>[{lang_tag}] {line} </d>"
-        )
+        if has_voice_ref:
+            desc_parts.append(
+                f"Speaking with the exact voice timbre and cadence of {audio_tag} ({voice_anchor}){act_clause}, {spk_label} says: <d>[{lang_tag}] {line} </d>"
+            )
+        else:
+            desc_parts.append(
+                f"Speaking in a {voice_anchor}{act_clause}, {spk_label} says: <d>[{lang_tag}] {line} </d>"
+            )
         silent_others = [c.strip() for c in (other_cast or []) if c and c.strip() and c.strip() != speaker]
         if silent_others:
             other_labels = ", ".join(f"{nm} (S{idx})" for idx, nm in enumerate(silent_others, 2))
@@ -659,7 +674,62 @@ def build_h3_multimodal_prompt(
         f"overall_soundscape: {sound_base}\n"
         f"non_diegetic_music: {music_line}"
     )
-    return (ref_header + body) if has_first_frame else body
+    prefix = (ref_header if has_first_frame else "") + voice_header
+    return prefix + body
+
+
+def upscale_clip_via_flashvsr(
+    clip_path: Path,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    client: Any = None,
+) -> tuple[Path, str]:
+    """用 ComfyUI FlashVSR v1.1 (1038lab/ComfyUI-FlashVSR) 对单段视频做原生音轨保真 1080P 超分。"""
+    import shutil
+    from filmkit import graphs, video as vid
+    from filmkit.comfy import ComfyClient
+
+    ffmpeg = vid.find_ffmpeg(None)
+    ffprobe = vid.find_ffprobe(ffmpeg)
+    upscale_res = int(settings.get("upscale_res") or 1080)
+    src_w, src_h = vid.probe_resolution(clip_path, ffmpeg, ffprobe)
+    if src_w > 0 and src_h > 0 and min(src_w, src_h) >= upscale_res:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if clip_path.resolve() != out_path.resolve():
+            shutil.copy2(clip_path, out_path)
+        return out_path, f"flashvsr:already_{src_w}x{src_h}"
+
+    if client is None:
+        host = (settings.get("comfy_host") or "").strip()
+        if not host:
+            raise RuntimeError("尚未配置 ComfyUI 地址，无法执行 FlashVSR 超分")
+        client = ComfyClient(host, timeout=60)
+
+    up_model = (settings.get("upscale_model") or "flashvsr_tiny").strip()
+    up_res = client.upload(clip_path)
+    uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
+    cfg = {
+        "fps": 24,
+        "upscale_engine": "flashvsr",
+        "upscale_model": up_model,
+        "upscale_res": upscale_res,
+        "keep_native_audio": True,
+        "flashvsr_scale": 2,
+        "flashvsr_tiling": bool(settings.get("flashvsr_tiling", False)),
+        "flashvsr_sageattention": str(settings.get("flashvsr_sageattention", "disable")),
+        "flashvsr_precision": str(settings.get("flashvsr_precision", "bf16")),
+    }
+    prefix = f"filmkit_fvsr_{uuid.uuid4().hex[:8]}"
+    graph = graphs.flashvsr_graph(cfg, uploaded, prefix)
+    pid = client.submit(graph)
+    entry = client.wait(pid, timeout=1800)
+    outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
+    if not outs:
+        raise RuntimeError("ComfyUI FlashVSR 超分已完成但未产出视频文件。")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    client.download(outs[0], out_path)
+    return out_path, f"flashvsr:{up_model}"
 
 
 def upscale_clip_via_seedvr2(
@@ -670,10 +740,13 @@ def upscale_clip_via_seedvr2(
     client: Any = None,
     models: dict[str, Any] | None = None,
 ) -> tuple[Path, str]:
-    """用 ComfyUI SeedVR2 对单段视频做原生音轨保真 1080P 超分；若输入短边已 >=1080 则直接无损复制跳过。"""
+    """用 ComfyUI SeedVR2（或在 upscale_model='flashvsr_*' 时自动路由 FlashVSR）做原生音轨保真 1080P 超分。"""
     import shutil
     from filmkit import graphs, video as vid
     from filmkit.comfy import ComfyClient
+
+    if graphs.is_flashvsr_upscale(settings):
+        return upscale_clip_via_flashvsr(clip_path, settings, out_path, client=client)
 
     ffmpeg = vid.find_ffmpeg(None)
     ffprobe = vid.find_ffprobe(ffmpeg)
@@ -734,6 +807,8 @@ def _animate_via_comfy_h3(
     motion: str = "",
     has_bgm: bool = False,
     upscale: bool | None = None,
+    voice_ref_path: Path | None = None,
+    ref_image_paths: list[Path] | None = None,
 ) -> tuple[Path, str]:
     from filmkit.comfy import ComfyClient
     from filmkit import graphs
@@ -746,13 +821,30 @@ def _animate_via_comfy_h3(
     up_model = (settings.get("upscale_model") or "7b_fp16").strip()
 
     client = ComfyClient(host, timeout=60)
-    models, _ = graphs.resolve_all(
-        client,
-        {"engine": "h3", "upscale_model": up_model},
-        with_upscale=do_upscale,
-    )
+    use_voice_lock = False
+    ref2va_unet = None
+    if voice_ref_path and Path(voice_ref_path).is_file():
+        ref2va_unet = graphs.resolve_ref2va_model(client)
+        if ref2va_unet and client.has_node("MiniMaxH3ReferenceToVideo") and client.has_node("MiniMaxH3AddGuide"):
+            use_voice_lock = True
+
+    resolve_cfg: dict[str, Any] = {"engine": "h3", "upscale_model": up_model}
+    if use_voice_lock:
+        resolve_cfg["use_ref2va"] = True
+        resolve_cfg["diffusion"] = ref2va_unet
+    models, _ = graphs.resolve_all(client, resolve_cfg, with_upscale=do_upscale)
+
     up_res = client.upload(image_path)
     uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
+    uploaded_audios: list[str] = []
+    uploaded_ref_imgs: list[str] = []
+    if use_voice_lock and voice_ref_path:
+        au_res = client.upload(Path(voice_ref_path))
+        uploaded_audios.append(au_res["name"] if isinstance(au_res, dict) else str(au_res))
+        for rp in (ref_image_paths or []):
+            if Path(rp).is_file():
+                ri_res = client.upload(Path(rp))
+                uploaded_ref_imgs.append(ri_res["name"] if isinstance(ri_res, dict) else str(ri_res))
 
     dims = {"vertical": (576, 1024), "square": (768, 768), "landscape": (1344, 768)}.get(aspect, (576, 1024))
     fps = 24
@@ -769,6 +861,7 @@ def _animate_via_comfy_h3(
         preset=preset,
         has_first_frame=True,
         has_bgm=has_bgm,
+        has_voice_ref=use_voice_lock,
     )
     cfg = {
         "width": dims[0],
@@ -780,13 +873,21 @@ def _animate_via_comfy_h3(
     }
     seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"
-    graph = graphs.h3_graph(cfg, models, h3_prompt, seed, snapped_len, prefix, first_frame=uploaded)
+    if use_voice_lock:
+        graph = graphs.h3_reference_graph(
+            cfg, models, h3_prompt, seed, snapped_len,
+            uploaded_ref_imgs, prefix,
+            ref_audio_names=uploaded_audios, first_frame=uploaded,
+        )
+    else:
+        graph = graphs.h3_graph(cfg, models, h3_prompt, seed, snapped_len, prefix, first_frame=uploaded)
     pid = client.submit(graph)
     entry = client.wait(pid, timeout=1800)
     outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
     if not outs:
         raise RuntimeError("ComfyUI H3 图生视频已完成但未产出视频文件。")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    base_tag = "comfy_h3_ref2va" if use_voice_lock else "comfy_h3"
     if do_upscale:
         raw_tmp = out_path.with_suffix(".h3_raw.mp4")
         client.download(outs[0], raw_tmp)
@@ -796,11 +897,11 @@ def _animate_via_comfy_h3(
             pass
         try:
             _, sr_tag = upscale_clip_via_seedvr2(raw_tmp, settings, out_path, client=client, models=models)
-            return out_path, f"comfy_h3+{sr_tag}"
+            return out_path, f"{base_tag}+{sr_tag}"
         finally:
             raw_tmp.unlink(missing_ok=True)
     client.download(outs[0], out_path)
-    return out_path, f"comfy_h3:{models.get('diffusion', 'h3')}"
+    return out_path, f"{base_tag}:{models.get('diffusion', 'h3')}"
 
 
 def _animate_via_openai_compat(
@@ -893,8 +994,10 @@ def animate_shot_i2v(
     motion: str = "",
     has_bgm: bool = False,
     upscale: bool | None = None,
+    voice_ref_path: Path | None = None,
+    ref_image_paths: list[Path] | None = None,
 ) -> tuple[Path, str]:
-    """将单镜静态首帧转为动态视频候选 (ComfyUI MiniMax-H3 原生音画 I2V + 可选 SeedVR2 1080P，或 Kling 3.0 / Seedance 2.5 / Veo 3.1 网关)。"""
+    """将单镜静态首帧转为动态视频候选 (ComfyUI MiniMax-H3 原生音画 / ref2va 声纹锁 + SeedVR2 / FlashVSR 1080P，或商业网关)。"""
     if not image_path.is_file():
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
     engine = (settings.get("video_i2v_engine") or "comfy_h3").strip()
@@ -912,6 +1015,8 @@ def animate_shot_i2v(
         motion=motion,
         has_bgm=has_bgm,
         upscale=upscale,
+        voice_ref_path=voice_ref_path,
+        ref_image_paths=ref_image_paths,
     )
 
 

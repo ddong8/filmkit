@@ -74,17 +74,23 @@ def preflight(client, cfg, do_upscale, do_lips, config_path=None, wanted=None):
     )
     needed = (list(graphs.ENGINE_NODES[engine]) if (engine in graphs.ENGINE_NODES and has_comfy_gen) else [])
     if do_upscale:
-        needed += list(graphs.UPSCALE_NODES)
+        needed += list(graphs.FLASHVSR_NODES if graphs.is_flashvsr_upscale(cfg) else graphs.UPSCALE_NODES)
     if do_lips:
         needed += list(graphs.INFINITETALK_NODES)
     if cfg.get("reference_images") and has_comfy_gen:
         if engine != "h3":
             raise SystemExit("reference_images 目前只支持 engine: h3(LTX-2.5 的参考图路线不同)。")
         needed += list(graphs.REFERENCE_NODES)
+    if any(s.get("voice_ref") for s in cfg.get("shots") or []) and has_comfy_gen and engine == "h3":
+        needed += list(graphs.AUDIO_REF_NODES)
     missing = [n for n in dict.fromkeys(needed) if not client.has_node(n)]
     if missing:
-        hint = "升级 ComfyUI 即可。" if not (do_lips and any(n in graphs.INFINITETALK_NODES for n in missing)) \
-            else "口型节点需 ComfyUI-WanVideoWrapper 插件(scripts/ 下有部署脚本),装完重启 ComfyUI。"
+        if do_upscale and graphs.is_flashvsr_upscale(cfg) and any(n in graphs.FLASHVSR_NODES for n in missing):
+            hint = "FlashVSR 节点需安装 custom_nodes/ComfyUI-FlashVSR (1038lab/ComfyUI-FlashVSR) 并重启 ComfyUI。"
+        elif do_lips and any(n in graphs.INFINITETALK_NODES for n in missing):
+            hint = "口型节点需 ComfyUI-WanVideoWrapper 插件(scripts/ 下有部署脚本),装完重启 ComfyUI。"
+        else:
+            hint = "升级 ComfyUI 即可。"
         raise SystemExit(
             "ComfyUI 缺这些节点:" + ", ".join(missing)
             + "\n  H3 / LTX-2.5 / SeedVR2 都是 ComfyUI 内置的(H3 需 >=0.30,SeedVR2 和 LTX-2.5 需 >=0.33),"
@@ -105,7 +111,10 @@ def preflight(client, cfg, do_upscale, do_lips, config_path=None, wanted=None):
     else:
         log(f"  权重: {models['diffusion']} + {models['encoder']}")
     if do_upscale:
-        log(f"  超分: {models['upscale']} + {models['upscale_vae']}")
+        if graphs.is_flashvsr_upscale(cfg):
+            log(f"  超分: FlashVSR v1.1 ({models['upscale']})")
+        else:
+            log(f"  超分: {models['upscale']} + {models['upscale_vae']}")
     if do_lips:
         _check_lips_models(client)
     ffmpeg = vid.find_ffmpeg(cfg.get("ffmpeg"))

@@ -41,6 +41,19 @@ MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
         ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
         ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
     ],
+    "h3_ref2va": [
+        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+    ],
+    "flashvsr": [
+        ("1038lab/FlashVSR", "FlashVSR1_1.safetensors", "FlashVSR/FlashVSR1_1.safetensors"),
+        ("1038lab/FlashVSR", "Wan2.1_VAE.safetensors", "FlashVSR/Wan2.1_VAE.safetensors"),
+        ("1038lab/FlashVSR", "LQ_proj_in.safetensors", "FlashVSR/LQ_proj_in.safetensors"),
+        ("1038lab/FlashVSR", "TCDecoder.safetensors", "FlashVSR/TCDecoder.safetensors"),
+        ("1038lab/FlashVSR", "Prompt.safetensors", "FlashVSR/Prompt.safetensors"),
+    ],
     "seedvr2": [
         ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
         ("Comfy-Org/SeedVR2", "vae/ema_vae_fp16.safetensors"),
@@ -661,6 +674,7 @@ def _build_setup_code(
     items = resolve_bundle_items(model_keys)
     items_json = json.dumps(items, ensure_ascii=False)
     need_wan_nodes = any(k in ("infinitetalk", "wan22_i2v") for k in model_keys)
+    need_flashvsr_nodes = any(k == "flashvsr" for k in model_keys)
     gdrive_dir_json = json.dumps((gdrive_cache_dir or "/content/drive/MyDrive/filmkit_models").strip())
     patch_helper_json = json.dumps(_WAV2VEC2_PATCH_HELPER)
     indextts_server_b64 = json.dumps(
@@ -754,9 +768,28 @@ if {bool(need_wan_nodes)!r}:
             w2v_path.write_text(w2v_txt, encoding="utf-8")
             patches_applied.append("wav2vec2_hidden_states_hook")
 
+if {bool(need_flashvsr_nodes)!r}:
+    cn = comfy_dir / "custom_nodes"
+    d = cn / "ComfyUI-FlashVSR"
+    if not d.exists():
+        sh(f"git clone --depth 1 https://github.com/1038lab/ComfyUI-FlashVSR.git {{d}}")
+        req = d / "requirements.txt"
+        if req.exists():
+            lines = [
+                l for l in req.read_text().splitlines()
+                if l.strip() and not l.strip().startswith("#")
+                and not any(l.strip().lower().startswith(p) for p in ("torch", "triton", "sageattention"))
+            ]
+            if lines:
+                tmp = "/tmp/req_ComfyUI-FlashVSR.txt"
+                Path(tmp).write_text("\\n".join(lines) + "\\n")
+                subprocess.run(f"pip install -q -r {{tmp}}", shell=True)
+        patches_applied.append("comfyui_flashvsr_installed")
+
 # 4. 固化补丁 2: 校验 clip_vision_h.safetensors 为标准 Comfy-Org HF 格式（非 Kijai open-clip 格式）
 def _is_valid_model_file(path: Path, local_rel: str) -> bool:
-    if not path.is_file() or path.stat().st_size <= 10 * 1024 * 1024:
+    min_bytes = 1 * 1024 * 1024 if local_rel.endswith("Prompt.safetensors") else 10 * 1024 * 1024
+    if not path.is_file() or path.stat().st_size <= min_bytes:
         return False
     if local_rel.endswith("clip_vision_h.safetensors"):
         try:

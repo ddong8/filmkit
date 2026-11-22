@@ -388,10 +388,23 @@ def main():
                                 if ff_path not in uploaded:
                                     uploaded[ff_path] = client.upload(ff_path)["name"]
                                 shot_first_frame = uploaded[ff_path]
+                        shot_voice_refs = None
+                        raw_vrefs = shot.get("voice_ref")
+                        if raw_vrefs:
+                            vref_list = [raw_vrefs] if isinstance(raw_vrefs, (str, Path)) else list(raw_vrefs)
+                            up_vrefs = []
+                            for vr in vref_list:
+                                vp = resolve_shot_asset(str(vr), args.config)
+                                if vp.is_file():
+                                    if vp not in uploaded:
+                                        uploaded[vp] = client.upload(vp)["name"]
+                                    up_vrefs.append(uploaded[vp])
+                            shot_voice_refs = up_vrefs or None
                         if n_cand == 1:
                             generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
                                           ref_names=per_shot_refs[index - 1],
-                                          first_frame=shot_first_frame, ffmpeg=ffmpeg)
+                                          first_frame=shot_first_frame, ffmpeg=ffmpeg,
+                                          ref_audio_names=shot_voice_refs)
                         else:
                             # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
                             # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
@@ -404,7 +417,8 @@ def main():
                                 generate_shot(client, cfg, models, index, variant,
                                               lengths[index - 1], cand,
                                               ref_names=per_shot_refs[index - 1],
-                                              first_frame=shot_first_frame, ffmpeg=ffmpeg)
+                                              first_frame=shot_first_frame, ffmpeg=ffmpeg,
+                                              ref_audio_names=shot_voice_refs)
                             chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
                             if ready(chosen):
                                 shutil.copyfile(chosen, gen)

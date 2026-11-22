@@ -24,6 +24,9 @@ LTX25_NODES = ["UNETLoader", "CLIPLoader", "VAELoader", "LatentUpscaleModelLoade
 
 # 角色参考图模式(ref2va)额外需要的节点。LoadImage 各引擎都会用到。
 REFERENCE_NODES = ["MiniMaxH3ReferenceToVideo", "LoadImage"]
+AUDIO_REF_NODES = ["MiniMaxH3ReferenceToVideo", "LoadAudio", "MiniMaxH3AddGuide"]
+FLASHVSR_NODES = ["LoadVideo", "GetVideoComponents", "AILab_FlashVSR_Advanced",
+                  "ResizeImageMaskNode", "CreateVideo", "SaveVideo"]
 
 # LTX-2.5 是蒸馏模型:两段采样共 11 步(8 + 3),sigma 表照搬官方模板,别自己编。
 # 第一段在目标分辨率的一半上跑,LTXVLatentUpsampler 做 x2 latent 上采样后再精修。
@@ -37,8 +40,12 @@ ENGINE_NODES = {"h3": H3_NODES, "ltx25": LTX25_NODES}
 # 友好名 -> 文件名里的特征串
 ALIASES = {
     "diffusion": {"pruned_int8": "fl2va_pruned_int8", "int8": "fl2va_int8",
-                  "ref2va": "ref2va_pruned_int8"},
-    "encoder": {"int8": "minimax_h3_int8", "nvfp4": "minimax_h3_nvfp4"},
+                  "pruned_bf16": "fl2va_pruned_bf16",
+                  "ref2va": "ref2va_pruned_int8", "ref2va_int8": "ref2va_pruned_int8",
+                  "ref2va_bf16": "ref2va_pruned_bf16"},
+    "ref2va_diffusion": {"ref2va": "ref2va_pruned_int8", "ref2va_int8": "ref2va_pruned_int8",
+                         "ref2va_bf16": "ref2va_pruned_bf16"},
+    "encoder": {"int8": "minimax_h3_int8", "nvfp4": "minimax_h3_nvfp4", "bf16": "minimax_h3_bf16"},
     "upscale": {"7b_int8": "seedvr2_7b_int8", "3b_int8": "seedvr2_3b_int8",
                 "7b_sharp": "seedvr2_7b_sharp_int8", "7b_fp8": "seedvr2_7b_fp8",
                 "3b_fp8": "seedvr2_3b_fp8", "7b_fp16": "seedvr2_7b_fp16",
@@ -51,6 +58,7 @@ ALIASES = {
 # 找不到指定的就在同族里退一个,按这个顺序挑
 FAMILIES = {
     "diffusion": (r"minimax_h3.*fl2va", ["pruned_int8", "int8", "fp8", ""]),
+    "ref2va_diffusion": (r"minimax_h3.*ref2va", ["pruned_int8", "int8", "pruned_bf16", "fp8", ""]),
     "encoder": (r"minimax_h3", ["nvfp4", "int8", ""]),
     "video_vae": (r"minimax_h3_video_vae", [""]),
     "audio_vae": (r"minimax_h3_audio_vae", [""]),
@@ -65,13 +73,31 @@ FAMILIES = {
 }
 
 WHERE = {  # 每类权重该放到 ComfyUI 的哪个模型目录(报错时提示用)
-    "diffusion": "models/diffusion_models", "encoder": "models/text_encoders",
+    "diffusion": "models/diffusion_models", "ref2va_diffusion": "models/diffusion_models",
+    "encoder": "models/text_encoders",
     "video_vae": "models/vae", "audio_vae": "models/vae",
     "upscale": "models/diffusion_models", "upscale_vae": "models/vae",
     "ltx_diffusion": "models/diffusion_models", "ltx_encoder": "models/text_encoders",
     "ltx_video_vae": "models/vae", "ltx_audio_vae": "models/vae",
     "ltx_upsampler": "models/latent_upscale_models",
 }
+
+
+def is_flashvsr_upscale(cfg) -> bool:
+    """判断配置是否选用 FlashVSR 一步流式扩散超分后端（而非 SeedVR2）。"""
+    eng = str((cfg or {}).get("upscale_engine") or "").strip().lower()
+    mod = str((cfg or {}).get("upscale_model") or "").strip().lower()
+    return eng == "flashvsr" or mod.startswith("flashvsr")
+
+
+def resolve_ref2va_model(client, wanted="ref2va"):
+    """探测服务端是否已安装 MiniMax-H3 ref2va 权重（未装返回 None，不抛异常）。"""
+    try:
+        unets = client.combo_options("UNETLoader", "unet_name")
+        picked, _ = resolve_model("ref2va_diffusion", wanted, unets)
+        return picked
+    except ModelMissing:
+        return None
 
 
 class ModelMissing(RuntimeError):
@@ -125,17 +151,24 @@ def resolve_all(client, cfg, with_upscale=True):
                   ("ltx_upsampler", cfg.get("ltx_upsampler"),
                    client.combo_options("LatentUpscaleModelLoader", "model_name"))]
     else:
-        wanted = [("diffusion", cfg.get("diffusion"), unets),
+        diff_wanted = cfg.get("diffusion")
+        diff_kind = "ref2va_diffusion" if (
+            cfg.get("use_ref2va") or str(diff_wanted or "").strip().lower().startswith("ref2va")
+        ) else "diffusion"
+        wanted = [(diff_kind, diff_wanted, unets),
                   ("encoder", cfg.get("encoder"), clips),
                   ("video_vae", cfg.get("video_vae"), vaes),
                   ("audio_vae", cfg.get("audio_vae"), vaes)]
-    if with_upscale:
+    if with_upscale and not is_flashvsr_upscale(cfg):
         wanted += [("upscale", cfg.get("upscale_model"), unets),
                    ("upscale_vae", cfg.get("upscale_vae"), vaes)]
     for kind, value, options in wanted:
-        models[kind], note = resolve_model(kind, value, options)
+        out_key = "diffusion" if kind == "ref2va_diffusion" else kind
+        models[out_key], note = resolve_model(kind, value, options)
         if note:
             notes.append(note)
+    if with_upscale and is_flashvsr_upscale(cfg):
+        models["upscale"] = str(cfg.get("upscale_model") or "flashvsr_tiny")
     return models, notes
 
 
@@ -219,12 +252,24 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
     return graph
 
 
-def h3_reference_graph(cfg, models, prompt_text, seed, length, ref_image_names, filename_prefix):
-    """ref2va 参考图版:角色定妆图锁形象。
+def h3_reference_graph(
+    cfg,
+    models,
+    prompt_text,
+    seed,
+    length,
+    ref_image_names,
+    filename_prefix,
+    *,
+    ref_audio_names=None,
+    first_frame=None,
+):
+    """ref2va 全模态参考图/声纹锁版: 支持参考图(<Picture i>) + 参考声纹(<Audio j>) + 首帧锚定(MiniMaxH3AddGuide)。
 
-    与 h3_graph 的唯一区别是 conditioning 换成 MiniMaxH3ReferenceToVideo:
-    参考图经 LoadImage 接进 ref_image_N 槽位,提示词里用 <Picture N>(N=槽位号+1)引用。
-    参考图在每一步采样都作为 token 参与,所以同一张定妆图能让角色跨镜头不「变脸」。
+    对应 ComfyUI 官方 nodes_minimax_h3.py 与 templates/video_minimax_h3_multiframe_reference.json：
+    - ref_images.ref_image_N: 角色定妆图/参考帧（最多 9 张，提示词用 <Picture 1..N> 引用）
+    - ref_audios.ref_audio_N: 角色纯净声纹参考（最多 3 段，提示词用 <Audio 1..N> 引用，锁死跨镜音色）
+    - first_frame: 若提供，通过 MiniMaxH3AddGuide(frame_idx=0) 与 ref2va 联合注入，兼顾首帧构图锁死与声纹锁死。
     """
     graph = {
         "1": {"class_type": "UNETLoader",
@@ -234,14 +279,18 @@ def h3_reference_graph(cfg, models, prompt_text, seed, length, ref_image_names, 
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": models["video_vae"]}},
         "4": {"class_type": "VAELoader", "inputs": {"vae_name": models["audio_vae"]}},
     }
-    # 每张参考图一个 LoadImage,占一个 ref_image_N 槽
-    for i, name in enumerate(ref_image_names):
-        graph[str(10 + i)] = {"class_type": "LoadImage", "inputs": {"image": name}}
+    ref_imgs = list(ref_image_names or [])
+    ref_auds = list(ref_audio_names or [])
     ref_inputs = {}
-    for i in range(len(ref_image_names)):
-        # autogrow 的 API 扁平键带父键前缀(ref_images.ref_image_N),
-        # 执行层 build_nested_inputs 按这个回聚成 ref_images={ref_image_N: ...} dict。
-        ref_inputs[f"ref_images.ref_image_{i}"] = [str(10 + i), 0]
+    for i, name in enumerate(ref_imgs[:9]):
+        nid = str(20 + i)
+        graph[nid] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        ref_inputs[f"ref_images.ref_image_{i}"] = [nid, 0]
+    for j, aname in enumerate(ref_auds[:3]):
+        nid = str(30 + j)
+        graph[nid] = {"class_type": "LoadAudio", "inputs": {"audio": aname}}
+        ref_inputs[f"ref_audios.ref_audio_{j}"] = [nid, 0]
+
     cond_inputs = {
         "clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0],
         "prompt": prompt_text, "width": cfg["width"], "height": cfg["height"], "length": length,
@@ -249,6 +298,22 @@ def h3_reference_graph(cfg, models, prompt_text, seed, length, ref_image_names, 
     }
     cond_inputs.update(ref_inputs)
     graph["5"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond_inputs}
+
+    cond_out = ["5", 0]
+    if first_frame:
+        graph["40"] = {"class_type": "LoadImage", "inputs": {"image": first_frame}}
+        graph["41"] = {
+            "class_type": "MiniMaxH3AddGuide",
+            "inputs": {
+                "positive": ["5", 0],
+                "vae": ["3", 0],
+                "latent": ["5", 1],
+                "image": ["40", 0],
+                "frame_idx": 0,
+            },
+        }
+        cond_out = ["41", 0]
+
     model_out = ["1", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
@@ -263,7 +328,7 @@ def h3_reference_graph(cfg, models, prompt_text, seed, length, ref_image_names, 
         "9": {"class_type": "BasicScheduler",
               "inputs": {"model": model_out, "scheduler": cfg.get("scheduler", "simple"),
                          "steps": cfg["steps"], "denoise": 1.0}},
-        "11": {"class_type": "BasicGuider", "inputs": {"model": model_out, "conditioning": ["5", 0]}},
+        "11": {"class_type": "BasicGuider", "inputs": {"model": model_out, "conditioning": cond_out}},
         "12": {"class_type": "SamplerCustomAdvanced",
                "inputs": {"noise": ["7", 0], "guider": ["11", 0], "sampler": ["8", 0],
                           "sigmas": ["9", 0], "latent_image": ["5", 1]}},
@@ -421,6 +486,61 @@ def seedvr2_graph(cfg, models, video_filename, filename_prefix):
                           if cfg.get("keep_native_audio", True)
                           else {"images": ["13", 0], "fps": ["2", 2], "bit_depth": 8})},
         "15": _save_video(["14", 0], filename_prefix, cfg.get("upscale_crf")),
+    }
+
+
+def flashvsr_graph(cfg, video_filename, filename_prefix):
+    """FlashVSR v1.1 一步流式扩散超分图 (1038lab/ComfyUI-FlashVSR · AILab_FlashVSR_Advanced)。
+
+    输入 576x1024 -> scale=2 (1152x2048) -> ResizeImageMaskNode 精准收口至目标短边 1080 (1080x1920)，
+    全程透传原生音轨，默认关闭 sageattention 保证 PyTorch 2.14+cu130 Blackwell 零编译兼容。
+    """
+    raw_mod = str(cfg.get("upscale_model") or "flashvsr_tiny").strip().lower()
+    if cfg.get("flashvsr_model_version"):
+        model_version = str(cfg["flashvsr_model_version"])
+    elif "full" in raw_mod:
+        model_version = "Full (Best Quality)"
+    elif "long" in raw_mod:
+        model_version = "Tiny Long (Low VRAM)"
+    else:
+        model_version = "Tiny (Fast)"
+
+    keep_audio = bool(cfg.get("keep_native_audio", True))
+    vsr_inputs = {
+        "frames": ["2", 0],
+        "model_version": model_version,
+        "scale": int(cfg.get("flashvsr_scale", 2)),
+        "enable_tiling": bool(cfg.get("flashvsr_tiling", False)),
+        "tile_size": int(cfg.get("flashvsr_tile_size", 512)),
+        "tile_overlap": int(cfg.get("flashvsr_tile_overlap", 48)),
+        "speed_optimization": float(cfg.get("flashvsr_speed", 2.0)),
+        "quality_boost": float(cfg.get("flashvsr_quality", 2.0)),
+        "stability_level": int(cfg.get("flashvsr_stability", 11)),
+        "color_fix": bool(cfg.get("flashvsr_color_fix", True)),
+        "vae_tiling": bool(cfg.get("flashvsr_vae_tiling", True)),
+        "unload_model": bool(cfg.get("flashvsr_unload", False)),
+        "sageattention": str(cfg.get("flashvsr_sageattention", "disable")),
+        "device": str(cfg.get("flashvsr_device", "auto")),
+        "precision": str(cfg.get("flashvsr_precision", "bf16")),
+        "seed": max(1, int(cfg.get("upscale_seed", 1))),
+    }
+    if keep_audio:
+        vsr_inputs["audio"] = ["2", 1]
+
+    return {
+        "1": {"class_type": "LoadVideo", "inputs": {"file": video_filename}},
+        "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
+        "3": {"class_type": "AILab_FlashVSR_Advanced", "inputs": vsr_inputs},
+        "4": {"class_type": "ResizeImageMaskNode",
+              "inputs": {"input": ["3", 0],
+                         "resize_type": "scale shorter dimension",
+                         "resize_type.shorter_size": int(cfg.get("upscale_res", 1080)),
+                         "scale_method": cfg.get("upscale_scale_method", "lanczos")}},
+        "5": {"class_type": "CreateVideo",
+              "inputs": ({"images": ["4", 0], "fps": ["2", 2], "audio": ["3", 1], "bit_depth": 8}
+                         if keep_audio
+                         else {"images": ["4", 0], "fps": ["2", 2], "bit_depth": 8})},
+        "6": _save_video(["5", 0], filename_prefix, cfg.get("upscale_crf")),
     }
 
 

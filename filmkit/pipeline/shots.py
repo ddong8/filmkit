@@ -170,17 +170,28 @@ def prepare_external_shot(cfg, config_path, index, shot, length, dest, ffmpeg, *
 
 
 def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None,
-                  first_frame=None, ffmpeg=None):
+                  first_frame=None, ffmpeg=None, ref_audio_names=None):
     raw_prompt = shot["prompt"]
     if "integrated_multimodal_description:" in raw_prompt or raw_prompt.startswith("For the target video"):
         text = raw_prompt
     else:
         text = (cfg.get("style", "") or "") + raw_prompt
     engine = cfg.get("engine", "h3")
-    if ref_names and engine == "h3" and not first_frame:
-        graph = graphs.h3_reference_graph(cfg, models, text, shot.get("seed", 1000 + index), length,
-                                          ref_names, f"filmkit/{cfg['title']}_shot{index:02d}")
-        log(f"shot{index:02d}: 参考图生成中({engine}, {len(ref_names)} 张参考图, "
+    use_ref2va = engine == "h3" and (bool(ref_audio_names) or (bool(ref_names) and not first_frame))
+    if use_ref2va:
+        graph = graphs.h3_reference_graph(
+            cfg, models, text, shot.get("seed", 1000 + index), length,
+            ref_names or [], f"filmkit/{cfg['title']}_shot{index:02d}",
+            ref_audio_names=ref_audio_names, first_frame=first_frame,
+        )
+        parts = []
+        if ref_names:
+            parts.append(f"{len(ref_names)} 张参考图")
+        if ref_audio_names:
+            parts.append(f"{len(ref_audio_names)} 段声纹参考")
+        if first_frame:
+            parts.append("首帧锚定")
+        log(f"shot{index:02d}: ref2va 多模态生成中({engine}, {', '.join(parts)}, "
             f"{cfg['width']}x{cfg['height']}, {length} 帧)…")
     else:
         build = graphs.ltx25_graph if engine == "ltx25" else graphs.h3_graph
@@ -208,8 +219,11 @@ def _upscale_once(client, cfg, models, index, source, dest, ffmpeg, seg=None, la
     """
     uploaded = client.upload(source)
     suffix = f"_seg{seg:02d}" if seg is not None else ""
-    graph = graphs.seedvr2_graph(cfg, models, uploaded["name"],
-                                 f"filmkit/{cfg['title']}_shot{index:02d}_up{suffix}")
+    prefix = f"filmkit/{cfg['title']}_shot{index:02d}_up{suffix}"
+    if graphs.is_flashvsr_upscale(cfg):
+        graph = graphs.flashvsr_graph(cfg, uploaded["name"], prefix)
+    else:
+        graph = graphs.seedvr2_graph(cfg, models, uploaded["name"], prefix)
     run_graph(client, graph, dest, cfg["timeout_upscale"],
               f"shot{index:02d} 超分{label_tag}", ffmpeg=ffmpeg)
 
