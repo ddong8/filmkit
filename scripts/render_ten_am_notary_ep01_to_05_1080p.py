@@ -1345,6 +1345,26 @@ print('STUDIO_SYNCED_NOTARY_{slug.upper()}: 8')
         shutil.copy2(out_mp4, final_full)
         shutil.copy2(out_mp4, ARTIFACT_DIR / final_full.name)
         print(f"FULL_MOVIE_DONE [{tag}]: {final_full} ({total:.2f}s, {final_full.stat().st_size/1024/1024:.2f} MB)", flush=True)
+        # 同步上传完整微电影版到线上演播台独立剧集条目（slug=full_movie），打开演播台即可直接播放与下载
+        subprocess.run(["kubectl", "--kubeconfig", kube, "-n", "memento", "exec", pod, "--", "mkdir", "-p", "/data/filmkit/films/ten_am_notary_full_movie"], check=True)
+        subprocess.run(["kubectl", "--kubeconfig", kube, "-n", "memento", "cp", str(final_full), f"memento/{pod}:/data/filmkit/films/ten_am_notary_full_movie/ten_am_notary_full_movie_final.mp4"], check=True)
+        sync_full_py = f"""
+import sys; sys.path.insert(0, '/app')
+from pathlib import Path
+from filmkit.serve.studio_store import StudioStore
+s = StudioStore(Path('/data/filmkit/.filmkit_serve/studio.db'))
+eps = s.list_episodes('{PROJ_ID}')
+ep = next((e for e in eps if e['slug'] == 'full_movie'), None)
+if not ep:
+    ep = s.create_episode('{PROJ_ID}', title='完整微电影版（5分钟无分集 · 微信视频号合规版）', slug='full_movie', aspect='vertical', engine='external', subtitle_preset='cinema_sub', title_banner='上午十点的公证处：\\n一封奇特遗嘱')
+if not s.list_shots(ep['id']):
+    s.replace_episode_shots(ep['id'], [{{'shot_type': 'clip', 'duration': {total:.1f}, 'motion': 'none', 'cast': ['沈清岚','顾明轩','顾明珠','许安宁','周致远'], 'dialogue': '全片无分集完整微电影母版（{tag}）', 'subtitle': '上午十点的公证处：一封奇特遗嘱', 'prompt': 'Full 5-episode seamless micro-film ({tag})'}}])
+sh = s.list_shots(ep['id'])[0]
+s.add_shot_candidate(sh['id'], path='films/ten_am_notary_full_movie/ten_am_notary_full_movie_final.mp4', kind='clip', source='full_movie_{tag}')
+s.close()
+print('STUDIO_SYNCED_NOTARY_FULL_MOVIE:', ep['id'])
+"""
+        subprocess.run(["kubectl", "--kubeconfig", kube, "-n", "memento", "exec", pod, "--", "python3", "-c", sync_full_py], check=True)
 
 
 def main():
