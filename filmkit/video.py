@@ -6,6 +6,7 @@ Windows 的坑集中在两处,这里统一绕开:
   * 字体按平台给默认值(Windows 微软雅黑 / macOS 苹方 / Linux Noto CJK)。
 """
 import platform
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -177,11 +178,28 @@ def ass_timestamp(seconds):
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def write_srt(path, entries):
+def strip_speaker_prefix(text):
+    """剥离剧本式「角色名：」/「角色名:」前缀，保留纯电影对白字幕（降低视频号机审短剧组件误判率）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    first = lines[0]
+    for sep in ("：", ":"):
+        if sep in first:
+            spk, rest = first.split(sep, 1)
+            if 0 < len(spk.strip()) <= 10 and not re.search(r"[，。！？!?,.]", spk):
+                lines[0] = rest.strip()
+                break
+    return "\n".join(ln for ln in lines if ln.strip()).strip()
+
+
+def write_srt(path, entries, *, strip_speaker=False):
     """entries: [(start, end, text)],text 里的 \\n 就是换行。"""
     lines = []
     for index, (start, end, text) in enumerate(entries, 1):
-        lines.append(f"{index}\n{srt_timestamp(start)} --> {srt_timestamp(end)}\n{text}\n")
+        body = strip_speaker_prefix(text) if strip_speaker else text
+        lines.append(f"{index}\n{srt_timestamp(start)} --> {srt_timestamp(end)}\n{body}\n")
     Path(path).write_text("\n".join(lines), encoding="utf-8")
 
 
@@ -373,8 +391,9 @@ def _split_subtitle_chunks(text, start, end, pause_points=None):
 
 def write_ass(path, entries, *, width=1080, height=1920, preset="manga_gold",
               font=None, title_banner=None, split_sentences=True,
-              highlight_keywords=None, subtitle_pauses=None, overlays=None):
-    """生成商业漫剧风格的动态 ASS 字幕(抖音安全区避让、音频气口对齐逐句弹入、角色高亮色、关键词强调、顶部规则徽章与片头标题卡)。"""
+              highlight_keywords=None, subtitle_pauses=None, overlays=None,
+              strip_speaker=False):
+    """生成商业漫剧/纯净电影风格的动态 ASS 字幕(安全区避让、音频气口对齐逐句弹入、可选去说话人前缀、关键词强调与片头标题卡)。"""
     p = SUBTITLE_PRESETS.get(preset, SUBTITLE_PRESETS["manga_gold"])
     font_name = font or default_font()
     vertical = height > width
@@ -439,11 +458,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     expanded = []
     for ei, (start, end, text) in enumerate(entries):
+        cleaned = strip_speaker_prefix(text) if strip_speaker else text
+        if not cleaned:
+            continue
         pauses = subtitle_pauses[ei] if (subtitle_pauses and ei < len(subtitle_pauses)) else None
         if split_sentences:
-            expanded.extend(_split_subtitle_chunks(text, start, end, pause_points=pauses))
+            expanded.extend(_split_subtitle_chunks(cleaned, start, end, pause_points=pauses))
         else:
-            expanded.append((start, end, text))
+            expanded.append((start, end, cleaned))
 
     max_sub_chars = 14 if vertical else 24
     for start, end, text in expanded:
@@ -454,7 +476,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             wrapped_lns = _wrap_title_banner_line(raw_ln, max_chars=max_sub_chars) or [raw_ln]
             for wi, ln in enumerate(wrapped_lns):
                 matched = False
-                if wi == 0:
+                if wi == 0 and not strip_speaker:
                     for sep in ("：", ":"):
                         if sep in ln:
                             spk, body = ln.split(sep, 1)
@@ -507,6 +529,39 @@ def extract_last_frame(ffmpeg, src, dst):
          "-update", "1", "-frames:v", "1", "-q:v", "2", str(dst)],
         cwd=Path(src).parent)
     return dst
+
+
+def extract_voice_anchor(ffmpeg, src_video, dst_wav, *, start=0.2, duration=4.5, ffprobe=None):
+    """从 H3 原生音画片段中自动提取 3~4.5 秒干净 32kHz WAV 声纹锚点，供后续镜头 ref2va (<Audio 1>) 锁死角色声线。
+
+    若源片无音轨或时长不足 1.5s，返回 None（绝不抛异常阻断主出片）。
+    """
+    src_video = Path(src_video)
+    dst_wav = Path(dst_wav)
+    if not src_video.is_file():
+        return None
+    if not has_audio(src_video, ffmpeg, ffprobe):
+        return None
+    total = probe_duration(src_video, ffmpeg, ffprobe)
+    if total < 1.5:
+        return None
+    ss = min(float(start), max(0.0, total - 1.4))
+    clip_dur = min(float(duration), max(1.2, total - ss - 0.1))
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        run([
+            ffmpeg, "-y", "-v", "error",
+            "-ss", f"{ss:.3f}", "-i", str(src_video),
+            "-t", f"{clip_dur:.3f}",
+            "-vn", "-af", "highpass=f=80",
+            "-ar", "32000", "-ac", "1", "-c:a", "pcm_s16le",
+            str(dst_wav),
+        ])
+    except FFmpegError:
+        return None
+    if dst_wav.is_file() and dst_wav.stat().st_size > 16_000:
+        return dst_wav
+    return None
 
 
 VOICE_SPACE_FILTERS = {
@@ -703,8 +758,8 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
              bgm=None, dialogue_audio=None, sfx_audio=None, bgm_volume=0.35, native_volume=0.6,
              fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
              transition_filter=None, duck_bgm=True, loudnorm=True, target_lufs=-15.0,
-             film_finish=True):
-    """最后一道:全片电影质感收口 + 烧字幕 + 48kHz真立体声混音(对白闪避BGM + 独立SFX + LUFS响度母带) + h264/faststart。"""
+             film_finish=True, video_fade_out=0.0):
+    """最后一道:全片电影质感收口 + 烧字幕 + 可选自然淡出 + 48kHz真立体声混音(对白闪避BGM + 独立SFX + LUFS响度母带) + h264/faststart。"""
     args = [ffmpeg, "-y", "-i", video_name]
     audio_inputs = []
     if bgm:
@@ -721,9 +776,13 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
         audio_inputs.append(("sfx", len(audio_inputs) + 1))
 
     chains, video_label = [], "0:v"
-    # 电影统一收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利
+    # 电影统一收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出放在字幕之后
     finish_filter = "eq=contrast=1.03:saturation=1.04,vignette=PI/6.5,noise=alls=3:allf=t+u" if film_finish else None
-    vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter) if x)
+    vfade_filter = None
+    vfade_dur = float(video_fade_out or 0.0)
+    if vfade_dur > 0.05 and total and float(total) > vfade_dur + 0.1:
+        vfade_filter = f"fade=t=out:st={float(total) - vfade_dur:.3f}:d={vfade_dur:.3f}"
+    vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter, vfade_filter) if x)
     if vchain:
         chains.append(f"[0:v]{vchain}[v]")
         video_label = "[v]"

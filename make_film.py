@@ -28,7 +28,9 @@ DEFAULTS = {
     "width": 1344, "height": 768, "length": 124, "fps": 24, "steps": 30,
     "sampler": "res_multistep", "scheduler": "simple",
     "diffusion": "pruned_int8", "encoder": "nvfp4",
-    "upscale": True, "upscale_model": "7b_int8", "upscale_res": 1080,
+    # 默认先出原分辨率剧情版，确认剧情无误后再通过 --upscale 或配置 upscale: true 补跑 1080P 超分 (R-STORY-BEFORE-UPSCALE)
+    "upscale": False, "upscale_model": "7b_fp16", "upscale_res": 1080,
+    "auto_voice_anchor": True,
     # 超分按帧数切段跑,绕开「整段结果搬到 CPU」的连续内存墙(见 shots.upscale_shot)。
     # 121 是实测跑通的帧数;设 0 关闭切段。短镜本来就只有一段,不受影响。
     "upscale_segment_frames": 121,
@@ -164,8 +166,10 @@ def main():
     parser.add_argument("config", nargs="?", help="分镜配置 yaml;传 setup 做环境自检 / verify <成片> 做质量自检")
     parser.add_argument("target", nargs="?", help="verify 时的成片 mp4 路径")
     parser.add_argument("--host", help="ComfyUI 地址,默认自动找本机 8188/8189/8000(也可用 $COMFY_HOST)")
+    parser.add_argument("--extra-hosts", help="额外 ComfyUI Worker 地址(逗号分隔，如双路 G4 8189 隧道，用于并发超分)")
     parser.add_argument("--workdir", help="产物目录,默认 films/<title>")
     parser.add_argument("--shots", help="只跑指定镜号,如 1,3-5")
+    parser.add_argument("--upscale", action="store_true", help="开启 1080P 超分(确认剧情无误后再跑)")
     parser.add_argument("--no-upscale", action="store_true", help="跳过超分,直接拿生成片拼")
     parser.add_argument("--force", action="store_true", help="已有产物也重跑")
     parser.add_argument("--aspect", choices=["vertical", "square", "landscape"],
@@ -224,7 +228,7 @@ def main():
         for shot in cfg["shots"]:
             shot["length"] = min(int(shot.get("length", cfg["length"])), 61)
         cfg["length"] = min(int(cfg.get("length", 121)), 61)
-    do_upscale = bool(cfg.get("upscale", True)) and not args.no_upscale
+    do_upscale = (bool(cfg.get("upscale", False)) or bool(args.upscale)) and not args.no_upscale
     do_lips = bool(cfg.get("lip_sync")) and any(s.get("dialogue") for s in cfg["shots"])
     wanted = parse_shot_filter(args.shots, len(cfg["shots"]))
     has_comfy_gen = any(
@@ -337,6 +341,47 @@ def main():
 
     prev_first = None   # 上一镜尾帧在 ComfyUI input 里的文件名,喂给下一镜 first_frame
     stage = None
+    # 角色声纹锚点映射（优先读配置 voice_refs，并在 H3 首个说话镜完成后自动截取 3~4.5s 原声锚点跨镜复用）
+    runtime_voice_refs: dict[str, Path] = {}
+    for _spk, _vpath in (cfg.get("voice_refs") or {}).items():
+        if _vpath:
+            _vp = resolve_shot_asset(str(_vpath), args.config)
+            if _vp.is_file():
+                runtime_voice_refs[str(_spk).strip()] = _vp
+    has_ref2va_backend = bool(
+        client is not None
+        and cfg.get("engine", "h3") == "h3"
+        and graphs.resolve_ref2va_model(client)
+        and client.has_node("MiniMaxH3ReferenceToVideo")
+        and client.has_node("MiniMaxH3AddGuide")
+    )
+    ref2va_models = None
+    if has_ref2va_backend:
+        try:
+            ref2va_unet = graphs.resolve_ref2va_model(client)
+            if ref2va_unet:
+                ref2va_models = dict(models, diffusion=ref2va_unet)
+        except Exception:
+            ref2va_models = None
+
+    def _shot_speaker(shot_obj):
+        dial_s = (shot_obj.get("dialogue") or "").strip()
+        if not dial_s:
+            return ""
+        for sep in ("：", ":"):
+            if sep in dial_s:
+                return dial_s.split(sep, 1)[0].strip()
+        c_list = shot_obj.get("cast") or []
+        return str(c_list[0]).strip() if len(c_list) == 1 else ""
+
+    def _inject_audio_ref_prompt(shot_obj):
+        p_txt = shot_obj.get("prompt") or ""
+        if "<Audio 1>" in p_txt:
+            return shot_obj
+        out_s = dict(shot_obj)
+        header = "Voice identity reference: The primary on-camera speaker (S1) strictly preserves the exact vocal timbre, pitch, and natural cadence of <Audio 1>.\n\n"
+        out_s["prompt"] = header + p_txt
+        return out_s
 
     def _run_phase(phase):
         """跑一趟镜头循环。phase=None 表示每镜把三个阶段一次做完(老行为);
@@ -345,6 +390,66 @@ def main():
 
         def want(name):
             return phase is None or phase == name
+
+        # 多 Worker 并发超分路径（例如 G4 96GB 双路 8188 + 8189）：按 Worker 轮询分片并行跑 SeedVR2
+        if phase == "upscale" and do_upscale and client is not None:
+            raw_extra = []
+            if args.extra_hosts:
+                raw_extra.extend(x.strip() for x in args.extra_hosts.split(",") if x.strip())
+            if cfg.get("comfy_hosts"):
+                raw_extra.extend(str(x).strip() for x in cfg["comfy_hosts"] if str(x).strip())
+            all_hosts = [client.host.rstrip("/")]
+            for eh in raw_extra:
+                ceh = eh.rstrip("/")
+                if ceh and ceh not in all_hosts:
+                    all_hosts.append(ceh)
+            if len(all_hosts) >= 2:
+                pending = []
+                for idx_u, sh_u in enumerate(shots, 1):
+                    if idx_u not in wanted:
+                        continue
+                    gen_u = workdir / "video" / f"{cfg['title']}_shot{idx_u:02d}_gen.mp4"
+                    lips_u = workdir / "video" / f"{cfg['title']}_shot{idx_u:02d}_lips.mp4"
+                    up_u = workdir / "up" / f"{cfg['title']}_shot{idx_u:02d}_up.mp4"
+                    src_u = lips_u if is_lip(sh_u) else gen_u
+                    if ready(up_u) and not args.force:
+                        actual_dur[idx_u - 1] = shot_duration(up_u)
+                        log(f"shot{idx_u:02d}: 已有超分产物,跳过")
+                        continue
+                    if ready(src_u):
+                        pending.append((idx_u, src_u, up_u))
+                if pending:
+                    from concurrent.futures import ThreadPoolExecutor, as_completed
+                    if stage and stage != "upscale" and cfg.get("free_vram_between_stages"):
+                        client.free()
+                    stage = "upscale"
+                    active_hosts = all_hosts[:len(pending)]
+                    log(f"=== 启用 {len(active_hosts)} 路并行超分 Worker ({len(pending)} 镜) ===")
+                    buckets = [[] for _ in active_hosts]
+                    for bi, item_u in enumerate(pending):
+                        buckets[bi % len(active_hosts)].append(item_u)
+
+                    def _up_worker(w_idx, h_url, bucket):
+                        w_client = client if w_idx == 0 else ComfyClient(h_url, timeout=60)
+                        if w_idx > 0:
+                            try:
+                                w_client.free()
+                            except Exception:
+                                pass
+                        for idx_u, src_u, up_u in bucket:
+                            try:
+                                upscale_shot(w_client, cfg, models, idx_u, src_u, up_u, ffmpeg=ffmpeg)
+                                if ready(up_u):
+                                    actual_dur[idx_u - 1] = shot_duration(up_u)
+                                    log(f"shot{idx_u:02d} [W{w_idx + 1}]: 超分完成 -> {up_u.name}({actual_dur[idx_u - 1]:.2f}s)")
+                            except (ComfyError, vid.FFmpegError) as e:
+                                log(f"shot{idx_u:02d} [W{w_idx + 1}]: 超分失败,跳过 —— {e}")
+
+                    with ThreadPoolExecutor(max_workers=len(active_hosts)) as up_pool:
+                        futs = [up_pool.submit(_up_worker, wi, hu, bk) for wi, (hu, bk) in enumerate(zip(active_hosts, buckets)) if bk]
+                        for fut in as_completed(futs):
+                            fut.result()
+                return
 
         # 注意:stage 不在这里重置。它要跨趟保持,否则从生成趟切到超分趟时
         # stage 是 None、不会触发 client.free(),两个模型会同时驻留 —— 正好
@@ -389,8 +494,13 @@ def main():
                                     uploaded[ff_path] = client.upload(ff_path)["name"]
                                 shot_first_frame = uploaded[ff_path]
                         shot_voice_refs = None
+                        shot_run = shot
+                        use_models = models
                         raw_vrefs = shot.get("voice_ref")
-                        if raw_vrefs:
+                        spk_nm = _shot_speaker(shot)
+                        if not raw_vrefs and has_ref2va_backend and spk_nm and spk_nm in runtime_voice_refs:
+                            raw_vrefs = str(runtime_voice_refs[spk_nm])
+                        if raw_vrefs and (has_ref2va_backend or shot.get("voice_ref")):
                             vref_list = [raw_vrefs] if isinstance(raw_vrefs, (str, Path)) else list(raw_vrefs)
                             up_vrefs = []
                             for vr in vref_list:
@@ -399,22 +509,26 @@ def main():
                                     if vp not in uploaded:
                                         uploaded[vp] = client.upload(vp)["name"]
                                     up_vrefs.append(uploaded[vp])
-                            shot_voice_refs = up_vrefs or None
+                            if up_vrefs:
+                                shot_voice_refs = up_vrefs
+                                shot_run = _inject_audio_ref_prompt(shot)
+                                if ref2va_models:
+                                    use_models = ref2va_models
                         if n_cand == 1:
-                            generate_shot(client, cfg, models, index, shot, lengths[index - 1], gen,
+                            generate_shot(client, cfg, use_models, index, shot_run, lengths[index - 1], gen,
                                           ref_names=per_shot_refs[index - 1],
                                           first_frame=shot_first_frame, ffmpeg=ffmpeg,
                                           ref_audio_names=shot_voice_refs)
                         else:
                             # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
                             # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
-                            base_seed = shot.get("seed", 1000 + index)
+                            base_seed = shot_run.get("seed", 1000 + index)
                             for k in range(1, n_cand + 1):
                                 cand = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{k}.mp4")
                                 if ready(cand) and not args.force:
                                     continue
-                                variant = dict(shot, seed=base_seed + (k - 1) * 7919)
-                                generate_shot(client, cfg, models, index, variant,
+                                variant = dict(shot_run, seed=base_seed + (k - 1) * 7919)
+                                generate_shot(client, cfg, use_models, index, variant,
                                               lengths[index - 1], cand,
                                               ref_names=per_shot_refs[index - 1],
                                               first_frame=shot_first_frame, ffmpeg=ffmpeg,
@@ -424,6 +538,18 @@ def main():
                                 shutil.copyfile(chosen, gen)
                                 log(f"shot{index:02d}: {n_cand} 个候选已出,选用第 {pick} 个"
                                     f"(改 pick 换一个,不用重跑生成)")
+                        # 自动声纹锚点提取：角色首次在 H3 开口说话时，截出干净声纹供后续镜头自动 ref2va 锁定
+                        if (
+                            cfg.get("auto_voice_anchor", True)
+                            and has_ref2va_backend
+                            and spk_nm
+                            and spk_nm not in runtime_voice_refs
+                            and ready(gen)
+                        ):
+                            anchor_wav = workdir / "voice_refs" / f"{spk_nm}.wav"
+                            if vid.extract_voice_anchor(ffmpeg, gen, anchor_wav, ffprobe=ffprobe):
+                                runtime_voice_refs[spk_nm] = anchor_wav
+                                log(f"  [声纹锚点] 已自动锁定角色「{spk_nm}」原声 -> {anchor_wav.name}（后续镜头自动 ref2va 锁声线）")
                 if lip and want("lips"):
                     if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
                         client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B

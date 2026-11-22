@@ -298,11 +298,12 @@ export function SettingsView({ onUnauthorized }: Props) {
           <div>
             <label className="mb-1 block text-xs text-slate-400">云算力默认模型包</label>
             <select
-              value={form.compute_models || "h3,seedvr2_fp16"}
+              value={form.compute_models || "h3,h3_ref2va,seedvr2_fp16"}
               onChange={(e) => setForm({ ...form, compute_models: e.target.value })}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
-              <option value="h3,seedvr2_fp16">MiniMax-H3 原生音画 + SeedVR2 7B FP16 1080P（A100 影视推荐）</option>
+              <option value="h3,h3_ref2va,seedvr2_fp16">MiniMax-H3 原生音画 + ref2va 声纹锁 + SeedVR2 7B FP16（推荐）</option>
+              <option value="h3,seedvr2_fp16">MiniMax-H3 原生音画 + SeedVR2 7B FP16 1080P</option>
               <option value="h3,seedvr2">MiniMax-H3 原生音画 + SeedVR2 7B INT8（24G L4 均衡版）</option>
               <option value="infinitetalk,seedvr2_fp16">InfiniteTalk 对口型 + Wan 2.1 I2V + SeedVR2 7B FP16</option>
               <option value="infinitetalk">仅 InfiniteTalk 单/多人对口型 + Wan 2.1 I2V</option>
@@ -391,6 +392,17 @@ export function SettingsView({ onUnauthorized }: Props) {
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             />
           </div>
+          <div className="sm:col-span-2">
+            <label className="mb-1 block text-xs text-slate-400">
+              多路并发超分 Worker 地址（逗号分隔，大显存 G4 / A100 80G 双路启动时自动回填）
+            </label>
+            <input
+              value={form.comfy_worker_hosts || ""}
+              onChange={(e) => setForm({ ...form, comfy_worker_hosts: e.target.value })}
+              placeholder="https://w1.trycloudflare.com,https://w2.trycloudflare.com"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+            />
+          </div>
           <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
@@ -398,7 +410,34 @@ export function SettingsView({ onUnauthorized }: Props) {
               onChange={(e) => setForm({ ...form, upscale_enabled: e.target.checked })}
               className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            启用 SeedVR2 7B FP16 1080P 超分（默认开启直出 S+ 影视母版；快速粗剪可临时关闭）
+            允许在剧情确认后启用 SeedVR2 7B FP16 1080P 超分（未确认剧情的剧集默认仅出 576P 剧情版，防返工浪费算力）
+          </label>
+          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={form.auto_voice_anchor ?? true}
+              onChange={(e) => setForm({ ...form, auto_voice_anchor: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            H3 自动角色声纹锚定（首个说话镜头自动截取 3~4.5s 原声写入角色库，后续同角色自动切换 ref2va 锁死声线）
+          </label>
+          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={form.compute_dual_worker ?? true}
+              onChange={(e) => setForm({ ...form, compute_dual_worker: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            大显存 GPU（&gt;=75GB，如 Colab G4 96GB）自动启动双路 ComfyUI Worker（8188 + 8189）实现 2x 并行超分
+          </label>
+          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={Boolean(form.compute_h3_safe_sage_attention)}
+              onChange={(e) => setForm({ ...form, compute_h3_safe_sage_attention: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            实验性：云端部署 H3 SafeSageAttention 推理加速补丁（开启前建议先单镜试听核验音画无损）
           </label>
           <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
             <input
@@ -523,6 +562,22 @@ export function SettingsView({ onUnauthorized }: Props) {
               <option value="manga_gold">国漫金边花字（ASS 动态弹入）</option>
               <option value="cyber_neon">都市霓虹花字（ASS 赛博风）</option>
               <option value="classic_srt">经典 SRT 字幕</option>
+            </select>
+          </div>
+          <div className="sm:col-span-2">
+            <label className="mb-1 block text-xs text-slate-400">新建剧集默认成片交付规格</label>
+            <select
+              value={form.default_export_profile || "clean_film"}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  default_export_profile: e.target.value as StudioSettings["default_export_profile"],
+                })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="clean_film">纯净电影版（去说话人前缀、无居中片头花字、无黑底尾卡自然淡出，适合视频号个人号）</option>
+              <option value="standard">标准短剧包装版（保留角色高亮前缀、片头标题卡与片尾追更卡）</option>
             </select>
           </div>
         </div>

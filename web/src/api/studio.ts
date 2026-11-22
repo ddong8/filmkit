@@ -42,6 +42,9 @@ export interface Episode {
   bgm_path: string;
   story_text: string;
   last_task_id: string;
+  story_confirmed?: boolean;
+  story_confirmed_at?: number;
+  export_profile?: "clean_film" | "standard";
   shot_count?: number;
   ready_count?: number;
   total_duration?: number;
@@ -113,15 +116,19 @@ export interface StudioSettings {
   tts_model: string;
   upscale_enabled?: boolean;
   upscale_model?: "7b_fp16" | "7b_sharp_fp16" | "7b_int8" | "3b_int8" | string;
+  auto_voice_anchor?: boolean;
   video_i2v_engine?: "comfy_h3" | "openai_compat";
   video_api_base_url?: string;
   video_api_key?: string;
   video_api_key_set?: boolean;
   video_api_model?: string;
   comfy_host: string;
+  comfy_worker_hosts?: string;
   compute_provider?: "colab_mcp" | "manual";
   compute_colab_mcp_bin?: string;
   compute_models?: string;
+  compute_dual_worker?: boolean;
+  compute_h3_safe_sage_attention?: boolean;
   compute_with_indextts?: boolean;
   compute_gdrive_cache?: boolean;
   compute_gdrive_dir?: string;
@@ -131,6 +138,7 @@ export interface StudioSettings {
   default_aspect: string;
   default_transition: string;
   default_subtitle_preset: string;
+  default_export_profile?: "clean_film" | "standard";
   gemini_key_set?: boolean;
 }
 
@@ -152,6 +160,7 @@ export interface ComputeState {
   disk_free_gb: number;
   comfy_version: string;
   comfy_url: string;
+  comfy_worker_urls?: string[];
   has_control_channel: boolean;
   models: string[];
   started_at: number;
@@ -344,6 +353,32 @@ export const studioApi = {
     req<{ episode: Episode }>(`/api/studio/episodes/${eid}`, jsonInit("PATCH", patch)),
   deleteEpisode: (eid: string) =>
     req<{ ok: boolean }>(`/api/studio/episodes/${eid}`, { method: "DELETE" }),
+  confirmStory: (eid: string, confirmed = true) =>
+    req<{ episode: Episode }>(`/api/studio/episodes/${eid}/confirm-story`, jsonInit("POST", { confirmed })),
+  batchAnimate: (eid: string, payload?: { force?: boolean; chain_frames?: boolean; max_workers?: number }) =>
+    req<{ batch: Record<string, unknown> }>(
+      `/api/studio/episodes/${eid}/batch-animate`,
+      jsonInit("POST", payload || {})
+    ),
+  batchUpscale: (eid: string, payload?: { force?: boolean }) =>
+    req<{ batch: Record<string, unknown> }>(
+      `/api/studio/episodes/${eid}/batch-upscale`,
+      jsonInit("POST", payload || {})
+    ),
+  getBatchStatus: (eid: string) =>
+    req<{
+      batch: {
+        running: boolean;
+        mode: string;
+        total: number;
+        done: number;
+        succeeded: number;
+        failed: number;
+        workers?: number;
+        current_shot?: number;
+        errors: string[];
+      };
+    }>(`/api/studio/episodes/${eid}/batch-status`),
 
   aiBreakdown: (eid: string, story_text: string, shots: number) =>
     req<{ model: string; project: Project; characters: Character[]; shots: Shot[] }>(

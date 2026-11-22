@@ -245,8 +245,9 @@ def main():
             assert ares["shot"]["active_candidate"]["kind"] == "clip"
             print("[PASS] single-shot I2V animation (Kling 3.0 async) verified")
 
-            # 8. 剧集编译 YAML 自动注入 upscale_model: 7b_fp16 与 indextts 配置
+            # 8. 剧集确认剧情后编译 YAML 自动注入 upscale_model: 7b_fp16 与 indextts 配置
             _req(op, f"{base}/api/studio/episodes/{eid}", "PATCH", {"engine": "h3"})
+            _req(op, f"{base}/api/studio/episodes/{eid}/confirm-story", "POST", {"confirmed": True})
             _, yres = _req(op, f"{base}/api/studio/episodes/{eid}/yaml")
             assert "upscale_model: 7b_fp16" in yres["yaml"]
             assert "tts: indextts" in yres["yaml"]

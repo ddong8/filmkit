@@ -12,8 +12,12 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     raw_shots = cfg.get("shots") or []
     cleanup_extra = []
 
-    # 商业漫剧片尾悬念追更卡（硬切进黑场 + end_slam 重击音）
-    end_card_text = (cfg.get("end_card") or "").strip()
+    export_profile = str(cfg.get("export_profile") or "standard").strip().lower()
+    is_clean_film = export_profile == "clean_film"
+    strip_speaker = bool(cfg.get("strip_speaker_prefix", is_clean_film))
+
+    # 商业漫剧片尾悬念追更卡（纯净电影版自动禁用黑底尾卡，改用自然画面淡出）
+    end_card_text = "" if is_clean_film else (cfg.get("end_card") or "").strip()
     end_card_dur = float(cfg.get("end_card_duration") or 2.4)
     end_card_start = None
     if end_card_text:
@@ -51,11 +55,11 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
 
     subtitle_filter = None
     sub_preset = (cfg.get("subtitle_preset") or "").strip()
-    title_banner = (cfg.get("title_banner") or "").strip() or None
+    title_banner = None if is_clean_film else ((cfg.get("title_banner") or "").strip() or None)
     if subtitles or title_banner or overlays:
         if subtitles:
             srt_name = f"{cfg['title']}.srt"   # 留着,想单独发字幕文件时能直接用
-            vid.write_srt(workdir / srt_name, subtitles)
+            vid.write_srt(workdir / srt_name, subtitles, strip_speaker=strip_speaker)
         if sub_preset and sub_preset != "classic_srt" and sub_preset in vid.SUBTITLE_PRESETS:
             ass_name = f"{cfg['title']}.ass"
             vid.write_ass(
@@ -66,14 +70,16 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 preset=sub_preset,
                 title_banner=title_banner,
                 split_sentences=bool(cfg.get("subtitle_split", True)),
-                highlight_keywords=cfg.get("highlight_keywords"),
+                highlight_keywords=[] if is_clean_film else cfg.get("highlight_keywords"),
                 subtitle_pauses=subtitle_pauses,
-                overlays=overlays,
+                overlays=[] if is_clean_film else overlays,
+                strip_speaker=strip_speaker,
             )
             subtitle_filter = vid.build_ass_filter(ass_name, cfg.get("fontsdir"))
-            log(f"  字幕模板: ASS 动态花字 ({sub_preset}, 音频气口对齐+抖音安全区)"
+            profile_tag = "纯净电影版·去说话人前缀" if is_clean_film else "音频气口对齐+抖音安全区"
+            log(f"  字幕模板: ASS 动态花字 ({sub_preset}, {profile_tag})"
                 + (f" + 片头卡「{title_banner}」" if title_banner else "")
-                + (f" + 规则徽章 {len(overlays)} 处" if overlays else ""))
+                + (f" + 规则徽章 {len(overlays)} 处" if (overlays and not is_clean_film) else ""))
         elif subtitles:
             subtitle_filter = vid.build_subtitle_filter(f"{cfg['title']}.srt", style, cfg.get("fontsdir"))
 
@@ -147,6 +153,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     out_name = f"{cfg['title']}_final.mp4"
     # 有对白时把原生音效压低(给人声让位);没对白时原生音效就是主音,保持原声。
     native_volume = cfg.get("native_volume", 0.6) if dialogue_track else 1.0
+    video_fade_out = float(cfg.get("video_fade_out", 0.6 if is_clean_film else 0.0) or 0.0)
     out = vid.finalize(ffmpeg, workdir, "_cat.mp4", out_name,
                        subtitle_filter=subtitle_filter, native_audio=native, bgm=bgm,
                        dialogue_audio=dialogue_track,
@@ -160,7 +167,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        duck_bgm=bool(cfg.get("duck_bgm", True)),
                        loudnorm=bool(cfg.get("loudnorm", True)),
                        target_lufs=float(cfg.get("target_lufs", -15.0)),
-                       film_finish=bool(cfg.get("film_finish", True)))
+                       film_finish=bool(cfg.get("film_finish", True)),
+                       video_fade_out=video_fade_out)
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out

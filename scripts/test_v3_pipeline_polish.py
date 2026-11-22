@@ -125,12 +125,15 @@ def test_h3_multimodal_prompt_and_length():
 
 
 def test_studio_store_compile_modes():
-    assert DEFAULT_SETTINGS["compute_models"] == "h3,seedvr2_fp16"
+    assert DEFAULT_SETTINGS["compute_models"] == "h3,h3_ref2va,seedvr2_fp16"
     assert DEFAULT_SETTINGS["compute_with_indextts"] is False
-    assert DEFAULT_SETTINGS["upscale_enabled"] is True
+    assert DEFAULT_SETTINGS["upscale_enabled"] is False
     assert DEFAULT_SETTINGS["upscale_model"] == "7b_fp16"
     assert DEFAULT_SETTINGS["default_subtitle_preset"] == "cinema_sub"
     assert DEFAULT_SETTINGS["tts_engine"] == "native_h3"
+    assert DEFAULT_SETTINGS["auto_voice_anchor"] is True
+    assert DEFAULT_SETTINGS["compute_dual_worker"] is True
+    assert DEFAULT_SETTINGS["default_export_profile"] == "clean_film"
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -141,7 +144,7 @@ def test_studio_store_compile_modes():
             store.create_character(proj["id"], "顾承泽", role="CEO", voice="Orus")
             store.create_character(proj["id"], "苏晴", role="女配", voice="Achernar")
 
-            # Case A: engine="h3" + 静态首帧图 -> 编译出 first_frame + H3 多模态 Prompt + tts="none"
+            # Case A: engine="h3" + 静态首帧图 -> 未确认剧情时强制 upscale=False；确认剧情且开启开关后启用 7b_fp16 超分
             ep_h3 = store.create_episode(proj["id"], "第1集H3", engine="h3")
             img_rel = "assets/test_s1.png"
             (root / img_rel).parent.mkdir(parents=True, exist_ok=True)
@@ -155,6 +158,12 @@ def test_studio_store_compile_modes():
                 "acting": "mocking superior edge",
             }])
             store.add_shot_candidate(shots[0]["id"], path=img_rel, kind="image", source="gemini")
+            cfg_h3_unconfirmed, _ = store.compile_episode_config(root, ep_h3["id"])
+            assert cfg_h3_unconfirmed["upscale"] is False
+            store.update_settings({"upscale_enabled": True})
+            cfg_h3_still_unconfirmed, _ = store.compile_episode_config(root, ep_h3["id"])
+            assert cfg_h3_still_unconfirmed["upscale"] is False, "Unconfirmed episode must never auto-upscale"
+            store.confirm_episode_story(ep_h3["id"], True)
             cfg_h3, _ = store.compile_episode_config(root, ep_h3["id"])
             assert cfg_h3["engine"] == "h3"
             assert cfg_h3["tts"] == "none", f"H3 must skip external TTS, got {cfg_h3.get('tts')}"

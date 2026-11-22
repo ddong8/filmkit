@@ -591,8 +591,10 @@ def estimate_h3_frame_length(duration: float = 4.0, dialogue: str = "", fps: int
     cjk_chars = len(re.sub(r"\s+", "", line))
     est_sec = max(2.5, float(duration or 4.0))
     if cjk_chars > 0:
-        # 现代国产剧自然语速约 5.5 字/秒 + 1.5s 表演气口与起止留白
-        speech_sec = 1.6 + cjk_chars * 0.175
+        # 实测 36+ 字中文长句若低于 192 帧易截断尾字；按 5.4 字/秒 + 1.7s 气口与表演留白保底
+        speech_sec = 1.7 + cjk_chars * 0.185
+        if cjk_chars >= 36:
+            speech_sec = max(speech_sec, 8.0)
         est_sec = max(est_sec, speech_sec)
     est_sec = min(8.0, est_sec)
     raw_len = max(56, min(192, int(round(est_sec * fps))))
@@ -870,6 +872,10 @@ def _animate_via_comfy_h3(
         "steps": 24,
         "sampler": "res_multistep",
         "scheduler": "simple",
+        "h3_safe_sage_attention": bool(
+            settings.get("compute_h3_safe_sage_attention", False)
+            and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
+        ),
     }
     seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"

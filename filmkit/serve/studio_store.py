@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS episodes (
     bgm_path            TEXT NOT NULL DEFAULT '',
     story_text          TEXT NOT NULL DEFAULT '',
     last_task_id        TEXT NOT NULL DEFAULT '',
+    story_confirmed     INTEGER NOT NULL DEFAULT 0,
+    story_confirmed_at  REAL NOT NULL DEFAULT 0,
+    export_profile      TEXT NOT NULL DEFAULT 'standard',
     created_at          REAL NOT NULL,
     updated_at          REAL NOT NULL
 );
@@ -116,16 +119,20 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tts_base_url": "",
     "tts_api_key": "",
     "tts_model": "gemini-3.1-flash-tts-preview",
-    "upscale_enabled": True,                 # 默认开启 SeedVR2 7B FP16 1080P 超分，直出 S+ 广播级母版（粗剪时可临时关闭）
+    "upscale_enabled": False,                # 默认遵循「先完成剧情，确认无误后再超分」(R-STORY-BEFORE-UPSCALE)，避免剧情返工浪费超分算力
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
+    "auto_voice_anchor": True,               # H3 首次出声自动提取 3~4.5s 干净声纹锚点，后续同角色自动启用 ref2va (<Audio 1>) 锁声线
     "video_i2v_engine": "comfy_h3",          # comfy_h3 | openai_compat
     "video_api_base_url": "",
     "video_api_key": "",
     "video_api_model": "kling-3.0",
     "comfy_host": "http://127.0.0.1:8188",
+    "comfy_worker_hosts": "",                # 多 Worker 并发超分地址（逗号分隔，大显存 GPU 双路启动时自动回填）
     "compute_provider": "colab_mcp",         # colab_mcp | manual
     "compute_colab_mcp_bin": "",
-    "compute_models": "h3,seedvr2_fp16",     # h3,seedvr2_fp16 | infinitetalk,seedvr2_fp16 | seedvr2_fp16 | wan22_i2v,seedvr2_fp16 | h3,seedvr2 | seedvr2
+    "compute_models": "h3,h3_ref2va,seedvr2_fp16",  # 默认预装 H3 + ref2va 声纹锁 + SeedVR2 7B FP16
+    "compute_dual_worker": True,             # >=75GB 大显存 GPU（如 G4 96GB / A100 80GB）自动启双路 Worker 2x 并行超分
+    "compute_h3_safe_sage_attention": False, # 实验性：安装并启用 H3 SafeSageAttention 加速补丁（建议实机试听确认音质后再开）
     "compute_with_indextts": False,          # H3 原生音画模式默认不装 IndexTTS-2（省 2 分钟冷启）；切 InfiniteTalk/IndexTTS 时可勾选
     "compute_gdrive_cache": True,            # 默认开启 Colab Google Drive 模型缓存，下次免重下
     "compute_gdrive_dir": "/content/drive/MyDrive/filmkit_models",
@@ -135,6 +142,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "default_aspect": "vertical",
     "default_transition": "fade",
     "default_subtitle_preset": "cinema_sub",
+    "default_export_profile": "clean_film",  # clean_film（去说话人前缀/无片头尾卡/自然淡出）| standard（标准花字短剧）
 }
 
 
@@ -171,6 +179,9 @@ class StudioStore:
             ("episodes", "end_card", "TEXT NOT NULL DEFAULT ''"),
             ("episodes", "duck_bgm", "INTEGER NOT NULL DEFAULT 1"),
             ("episodes", "bgm_volume", "REAL NOT NULL DEFAULT 0.32"),
+            ("episodes", "story_confirmed", "INTEGER NOT NULL DEFAULT 0"),
+            ("episodes", "story_confirmed_at", "REAL NOT NULL DEFAULT 0"),
+            ("episodes", "export_profile", "TEXT NOT NULL DEFAULT 'standard'"),
             ("shots", "transition", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "sfx", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "fx", "TEXT NOT NULL DEFAULT ''"),
@@ -347,6 +358,9 @@ class StudioStore:
     def _hydrate_episode(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["duck_bgm"] = bool(d.get("duck_bgm", 1))
+        d["story_confirmed"] = bool(d.get("story_confirmed", 0))
+        d["story_confirmed_at"] = float(d.get("story_confirmed_at") or 0.0)
+        d["export_profile"] = (d.get("export_profile") or "standard").strip() or "standard"
         return d
 
     def list_episodes(self, project_id: str) -> list[dict[str, Any]]:
@@ -363,19 +377,24 @@ class StudioStore:
 
     def create_episode(self, project_id: str, title: str, slug: str = "", aspect: str = "vertical",
                        engine: str = "external", story_text: str = "",
-                       subtitle_preset: str = "", title_banner: str = "") -> dict[str, Any]:
+                       subtitle_preset: str = "", title_banner: str = "",
+                       export_profile: str = "") -> dict[str, Any]:
         now = time.time()
         eid = uuid.uuid4().hex[:10]
         ep_slug = make_slug(slug or title, f"ep_{eid[:4]}")
         st = self.get_settings()
         preset = subtitle_preset or st.get("default_subtitle_preset") or "manga_gold"
+        profile = (export_profile or st.get("default_export_profile") or "clean_film").strip() or "clean_film"
+        if profile not in ("clean_film", "standard"):
+            profile = "clean_film"
         with self._lock:
             self._conn.execute(
                 "INSERT INTO episodes(id,project_id,title,slug,aspect,engine,transition,transition_duration,"
                 "subtitle_preset,title_banner,duck_bgm,bgm_volume,"
-                "bgm_path,story_text,last_task_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "bgm_path,story_text,last_task_id,story_confirmed,story_confirmed_at,export_profile,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (eid, project_id, title.strip(), ep_slug, aspect, engine, "fade", 0.35,
-                 preset, title_banner.strip(), 1, 0.32, "", story_text, "", now, now),
+                 preset, title_banner.strip(), 1, 0.32, "", story_text, "", 0, 0.0, profile, now, now),
             )
             self._conn.commit()
         return self.get_episode(eid)
@@ -383,18 +402,34 @@ class StudioStore:
     def update_episode(self, eid: str, **fields) -> dict[str, Any] | None:
         allowed = {"title", "slug", "aspect", "engine", "transition", "transition_duration",
                    "subtitle_preset", "title_banner", "end_card", "duck_bgm", "bgm_volume",
-                   "bgm_path", "story_text", "last_task_id"}
+                   "bgm_path", "story_text", "last_task_id",
+                   "story_confirmed", "story_confirmed_at", "export_profile"}
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if not updates:
             return self.get_episode(eid)
         if "duck_bgm" in updates:
             updates["duck_bgm"] = 1 if updates["duck_bgm"] else 0
+        if "story_confirmed" in updates:
+            flag = bool(updates["story_confirmed"])
+            updates["story_confirmed"] = 1 if flag else 0
+            if "story_confirmed_at" not in updates:
+                updates["story_confirmed_at"] = time.time() if flag else 0.0
+        if "export_profile" in updates and updates["export_profile"] not in ("clean_film", "standard"):
+            updates["export_profile"] = "standard"
         updates["updated_at"] = time.time()
         sql = ", ".join(f"{k}=?" for k in updates)
         with self._lock:
             self._conn.execute(f"UPDATE episodes SET {sql} WHERE id=?", (*updates.values(), eid))
             self._conn.commit()
         return self.get_episode(eid)
+
+    def confirm_episode_story(self, eid: str, confirmed: bool = True) -> dict[str, Any] | None:
+        """打上或撤销「剧情已确认」标记（R-STORY-BEFORE-UPSCALE 硬门槛）。"""
+        return self.update_episode(
+            eid,
+            story_confirmed=bool(confirmed),
+            story_confirmed_at=time.time() if confirmed else 0.0,
+        )
 
     def delete_episode(self, eid: str) -> bool:
         with self._lock:
@@ -432,6 +467,11 @@ class StudioStore:
         now = time.time()
         with self._lock:
             self._conn.execute("DELETE FROM shots WHERE episode_id=?", (episode_id,))
+            # 覆盖分镜意味着剧情发生变更，自动重置「剧情已确认」标记
+            self._conn.execute(
+                "UPDATE episodes SET story_confirmed=0, story_confirmed_at=0, updated_at=? WHERE id=?",
+                (now, episode_id),
+            )
             for idx, s in enumerate(shots_data, 1):
                 sid = uuid.uuid4().hex[:10]
                 self._conn.execute(
@@ -744,6 +784,9 @@ class StudioStore:
             if s.get("prompt"):
                 if engine == "h3" and "clip" not in item:
                     spk_name, _ = eng._split_dialogue_speaker(dial_str)
+                    shot_vref = voice_refs.get(spk_name) if spk_name else None
+                    if shot_vref and Path(shot_vref).is_file():
+                        item["voice_ref"] = shot_vref
                     item["prompt"] = eng.build_h3_multimodal_prompt(
                         s["prompt"],
                         style=proj.get("style") or "",
@@ -759,6 +802,7 @@ class StudioStore:
                         preset=proj_preset,
                         has_first_frame=bool(item.get("first_frame")),
                         has_bgm=has_bgm,
+                        has_voice_ref=bool(item.get("voice_ref")),
                     )
                 else:
                     item["prompt"] = s["prompt"]
@@ -786,6 +830,21 @@ class StudioStore:
             sub_preset = "cinema_sub"
         # 国产 S+ 真人短剧保持通透锐利画面，仅暗黑悬疑漫剧叠加暗角/颗粒胶片收口
         film_finish = proj_preset == "suspense_anime"
+
+        # R-STORY-BEFORE-UPSCALE 硬门槛：仅当本集「剧情已确认」且开启超分开关时才允许进超分趟；
+        # 并且已确认的 external 动态片段（含 clip）同样开放超分入口
+        story_confirmed = bool(ep.get("story_confirmed", False))
+        has_video_clips = any("clip" in sh for sh in compiled_shots)
+        allow_upscale = (
+            story_confirmed
+            and bool(st.get("upscale_enabled", False))
+            and (engine != "external" or has_video_clips)
+        )
+        export_profile = (ep.get("export_profile") or "standard").strip().lower()
+        if export_profile not in ("clean_film", "standard"):
+            export_profile = "standard"
+        is_clean_film = export_profile == "clean_film"
+
         cfg: dict[str, Any] = {
             "title": f"{proj['slug']}_{ep['slug']}",
             "engine": engine,
@@ -793,7 +852,12 @@ class StudioStore:
             "height": dims[1],
             "fps": 24,
             "steps": 24 if engine == "h3" else 30,
-            "upscale": False if engine == "external" else bool(st.get("upscale_enabled", True)),
+            "upscale": allow_upscale,
+            "story_confirmed": story_confirmed,
+            "export_profile": export_profile,
+            "strip_speaker_prefix": is_clean_film,
+            "auto_voice_anchor": bool(st.get("auto_voice_anchor", True)),
+            "h3_safe_sage_attention": bool(st.get("compute_h3_safe_sage_attention", False)),
             "keep_native_audio": True,
             "transition": ep.get("transition") or ("cut" if engine == "h3" else "fade"),
             "transition_duration": float(ep.get("transition_duration") or 0.35),
@@ -810,11 +874,16 @@ class StudioStore:
             "voices": voices,
             "shots": compiled_shots,
         }
+        if is_clean_film:
+            cfg["video_fade_out"] = 0.6
         if cfg.get("upscale"):
             cfg["upscale_model"] = (st.get("upscale_model") or "7b_fp16").strip()
-        if ep.get("title_banner"):
+        worker_hosts = [h.strip() for h in str(st.get("comfy_worker_hosts") or "").split(",") if h.strip()]
+        if len(worker_hosts) >= 2:
+            cfg["comfy_hosts"] = worker_hosts
+        if not is_clean_film and ep.get("title_banner"):
             cfg["title_banner"] = ep["title_banner"].strip()
-        if ep.get("end_card"):
+        if not is_clean_film and ep.get("end_card"):
             cfg["end_card"] = ep["end_card"].strip()
         if voice_rates:
             cfg["voice_rates"] = voice_rates

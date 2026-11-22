@@ -36,7 +36,8 @@ function shortGpuName(raw: string): string {
 }
 
 const MODEL_PRESETS = [
-  { id: "h3,seedvr2_fp16", label: "MiniMax-H3 原生音画 + SeedVR2 7B FP16 1080P（A100 影视推荐）" },
+  { id: "h3,h3_ref2va,seedvr2_fp16", label: "MiniMax-H3 原生音画 + ref2va 声纹锁 + SeedVR2 7B FP16（推荐）" },
+  { id: "h3,seedvr2_fp16", label: "MiniMax-H3 原生音画 + SeedVR2 7B FP16 1080P" },
   { id: "h3,seedvr2", label: "MiniMax-H3 原生音画 + SeedVR2 7B INT8（24G L4 均衡版）" },
   { id: "infinitetalk,seedvr2_fp16", label: "InfiniteTalk 对口型 + Wan 2.1 I2V + SeedVR2 7B FP16" },
   { id: "seedvr2_fp16", label: "仅 SeedVR2 7B FP16 最高画质超分（~17G，约 1 分钟）" },
@@ -48,7 +49,7 @@ const MODEL_PRESETS = [
 export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
   const [state, setState] = useState<ComputeState | null>(null);
   const [open, setOpen] = useState(false);
-  const [models, setModels] = useState("h3,seedvr2_fp16");
+  const [models, setModels] = useState("h3,h3_ref2va,seedvr2_fp16");
   const [busyAction, setBusyAction] = useState<string>("");
   const [errMsg, setErrMsg] = useState<string>("");
   const [copied, setCopied] = useState(false);

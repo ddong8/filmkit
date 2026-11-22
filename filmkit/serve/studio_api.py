@@ -59,6 +59,7 @@ class EpisodeCreateReq(BaseModel):
     story_text: str = ""
     subtitle_preset: str = ""
     title_banner: str = ""
+    export_profile: str = ""
 
 
 class EpisodePatchReq(BaseModel):
@@ -74,6 +75,16 @@ class EpisodePatchReq(BaseModel):
     bgm_volume: float | None = None
     bgm_path: str | None = None
     story_text: str | None = None
+    story_confirmed: bool | None = None
+    export_profile: str | None = None
+
+
+class ConfirmStoryReq(BaseModel):
+    confirmed: bool = True
+
+
+class BatchUpscaleReq(BaseModel):
+    force: bool = False
 
 
 class BreakdownReq(BaseModel):
@@ -165,14 +176,18 @@ class SettingsPatchReq(BaseModel):
     tts_model: str | None = None
     upscale_enabled: bool | None = None
     upscale_model: str | None = None
+    auto_voice_anchor: bool | None = None
     video_i2v_engine: str | None = None
     video_api_base_url: str | None = None
     video_api_key: str | None = None
     video_api_model: str | None = None
     comfy_host: str | None = None
+    comfy_worker_hosts: str | None = None
     compute_provider: str | None = None
     compute_colab_mcp_bin: str | None = None
     compute_models: str | None = None
+    compute_dual_worker: bool | None = None
+    compute_h3_safe_sage_attention: bool | None = None
     compute_with_indextts: bool | None = None
     compute_gdrive_cache: bool | None = None
     compute_gdrive_dir: str | None = None
@@ -182,6 +197,7 @@ class SettingsPatchReq(BaseModel):
     default_aspect: str | None = None
     default_transition: str | None = None
     default_subtitle_preset: str | None = None
+    default_export_profile: str | None = None
 
 
 class ComfyProbeReq(BaseModel):
@@ -207,6 +223,7 @@ class ComputeBindReq(BaseModel):
     control_url: str = ""
     control_token: str = ""
     tts_url: str = ""
+    comfy_worker_urls: list[str] = Field(default_factory=list)
 
 
 async def _read_upload(request: Request) -> tuple[bytes, str]:
@@ -417,7 +434,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         try:
             return {
                 "compute": srv.compute.bind_manual(
-                    body.comfy_url, body.control_url, body.control_token, tts_url=body.tts_url
+                    body.comfy_url, body.control_url, body.control_token,
+                    tts_url=body.tts_url, comfy_worker_urls=body.comfy_worker_urls,
                 )
             }
         except (ValueError, RuntimeError) as e:
@@ -587,7 +605,17 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ep = studio.create_episode(
             pid, body.title, body.slug, body.aspect, body.engine, body.story_text,
             subtitle_preset=body.subtitle_preset, title_banner=body.title_banner,
+            export_profile=body.export_profile,
         )
+        return {"episode": ep}
+
+    @router.post("/episodes/{eid}/confirm-story")
+    def confirm_episode_story(eid: str, body: ConfirmStoryReq | None = None):
+        """确认/撤销本集剧情无误（R-STORY-BEFORE-UPSCALE：确认后才解锁 1080P 超分入口）。"""
+        confirmed = True if body is None else bool(body.confirmed)
+        ep = studio.confirm_episode_story(eid, confirmed=confirmed)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
         return {"episode": ep}
 
     @router.get("/episodes/{eid}")
@@ -851,9 +879,68 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         updated = studio.update_shot(sid, tts_preview_path=rel)
         return {"shot": updated, "voice": voice, "engine": used_engine, "url": f"/api/assets?path={rel}&t={int(time.time())}"}
 
+    def _resolve_worker_hosts(st_cfg: dict[str, Any]) -> list[str]:
+        hosts: list[str] = []
+        c_state = srv.compute.get_status() if hasattr(srv, "compute") else {}
+        if c_state.get("status") == "ready":
+            for u in c_state.get("comfy_worker_urls") or []:
+                cu = (u or "").strip().rstrip("/")
+                if cu and cu not in hosts:
+                    hosts.append(cu)
+            cu0 = (c_state.get("comfy_url") or "").strip().rstrip("/")
+            if cu0 and cu0 not in hosts:
+                hosts.append(cu0)
+        for raw_u in str(st_cfg.get("comfy_worker_hosts") or "").split(","):
+            cu = raw_u.strip().rstrip("/")
+            if cu and cu not in hosts:
+                hosts.append(cu)
+        primary = (st_cfg.get("comfy_host") or "").strip().rstrip("/")
+        if primary and primary not in hosts:
+            hosts.append(primary)
+        return hosts
+
+    def _maybe_capture_voice_anchor(
+        shot: dict[str, Any],
+        clip_abs: Path,
+        source: str,
+        proj: dict[str, Any],
+        chars: dict[str, dict[str, Any]],
+        st_cfg: dict[str, Any],
+    ) -> str:
+        """若启用自动声纹锚点提取且该说话角色尚无参考音色，从首个干净 H3 说话片截出 3~4.5s WAV 回写角色库。"""
+        if not st_cfg.get("auto_voice_anchor", True):
+            return ""
+        if "h3" not in (source or "").lower():
+            return ""
+        dial = (shot.get("dialogue") or "").strip()
+        if not dial:
+            return ""
+        spk_name, line = engines._split_dialogue_speaker(dial)
+        if not line:
+            return ""
+        if not spk_name and len(shot.get("cast") or []) == 1:
+            spk_name = str(shot["cast"][0]).strip()
+        c_info = chars.get(spk_name)
+        if not c_info or c_info.get("voice_ref_path"):
+            return ""
+        try:
+            from filmkit import video as vid
+            ffmpeg = vid.find_ffmpeg(None)
+            ffprobe = vid.find_ffprobe(ffmpeg)
+            rel = f"assets/{proj['slug']}/voices/auto_{make_slug(spk_name, c_info['id'])}_{c_info['id'][:6]}.wav"
+            dst = (srv.root / rel).resolve()
+            extracted = vid.extract_voice_anchor(ffmpeg, clip_abs, dst, ffprobe=ffprobe)
+            if extracted:
+                studio.update_character(c_info["id"], voice_ref_path=rel)
+                c_info["voice_ref_path"] = rel
+                return rel
+        except Exception:
+            pass
+        return ""
+
     @router.post("/shots/{sid}/animate")
     def animate_shot(sid: str):
-        """单镜图生视频 (I2V): 基于当前选中的静态首帧生成动态视频候选 (ComfyUI MiniMax-H3 原生音画 + 可选 SeedVR2 1080P，或商业网关)。"""
+        """单镜图生视频 (I2V): 基于当前选中的静态首帧生成动态视频候选 (ComfyUI MiniMax-H3 原生音画；仅剧情已确认时才叠加超分)。"""
         shot = studio.get_shot(sid)
         if not shot:
             raise HTTPException(status_code=404, detail="分镜不存在")
@@ -883,6 +970,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
             if (spk_char and spk_char.get("voice_ref_path")) else None
         )
+        # R-STORY-BEFORE-UPSCALE：未确认剧情的单镜图生视频强制先出原分辨率，不提前烧超分算力
+        allow_upscale = bool(ep.get("story_confirmed")) and bool(st.get("upscale_enabled", False))
         t0 = time.time()
         try:
             _, source = engines.animate_shot_i2v(
@@ -896,6 +985,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 preset=proj.get("preset") or "live_action_drama",
                 motion=shot.get("motion") or "",
                 has_bgm=has_bgm,
+                upscale=allow_upscale,
                 voice_ref_path=voice_ref_abs,
             )
         except Exception as e:
@@ -908,8 +998,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             action="shot_i2v", engine=source.split(":")[0], model=source, target_id=sid,
             duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.15,
         )
+        captured_vref = _maybe_capture_voice_anchor(shot, target, source, proj, chars, st)
         updated = studio.add_shot_candidate(sid, path=rel, kind="clip", source=source)
-        return {"shot": updated, "source": source, "url": f"/api/assets?path={rel}"}
+        return {
+            "shot": updated,
+            "source": source,
+            "url": f"/api/assets?path={rel}",
+            "voice_anchor_captured": captured_vref,
+        }
 
     @router.post("/episodes/{eid}/sync-audio-durations")
     async def sync_episode_audio_durations(eid: str):
@@ -1281,7 +1377,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         st_cfg = studio.get_settings()
         use_chain = bool(body.chain_frames) or any(bool(s.get("link_prev")) for s in targets)
         is_cloud_api = (st_cfg.get("video_i2v_engine") or "comfy_h3") == "openai_compat"
-        do_stage2_upscale = (not is_cloud_api) and bool(st_cfg.get("upscale_enabled", False))
+        # R-STORY-BEFORE-UPSCALE：仅当本集「剧情已确认」且开启超分开关时，批量动效才会自动衔接阶段二超分
+        do_stage2_upscale = (
+            (not is_cloud_api)
+            and bool(ep.get("story_confirmed"))
+            and bool(st_cfg.get("upscale_enabled", False))
+        )
         workers = 1 if (use_chain or not is_cloud_api) else max(1, min(3, int(body.max_workers or 3)))
 
         def _anim_one(s: dict[str, Any]) -> tuple[str, Path, str]:
@@ -1300,28 +1401,86 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
             dial = (fresh.get("dialogue") or "").strip()
             spk_name, _ = engines._split_dialogue_speaker(dial)
+            spk_char = chars.get(spk_name)
+            voice_ref_abs = (
+                (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
+                if (spk_char and spk_char.get("voice_ref_path")) else None
+            )
             full_prompt = engines.compose_shot_prompt(
                 proj.get("style", ""), fresh.get("prompt", ""),
                 fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
             )
             out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
             out_abs = (srv.root / out_rel).resolve()
-            # 批量 H3 时阶段一先统一出原生音画视频（不逐镜切换 SeedVR2），阶段二再集中超分，整集只换一次大模型权重
+            # 阶段一严格只出原分辨率原生音画（不逐镜切换 SeedVR2）；若已确认剧情则阶段二集中多路并发超分
             _, source = engines.animate_shot_i2v(
                 src_img, full_prompt, ep["aspect"], float(fresh.get("duration") or 4.0), st_cfg, out_abs,
                 dialogue=dial,
                 acting=fresh.get("acting") or "",
-                speaker_info=chars.get(spk_name),
+                speaker_info=spk_char,
                 other_cast=fresh.get("cast") or [],
                 sfx=fresh.get("sfx") or "",
                 voice_space=fresh.get("voice_space") or "",
                 preset=proj.get("preset") or "live_action_drama",
                 motion=fresh.get("motion") or "",
                 has_bgm=has_bgm,
-                upscale=False if do_stage2_upscale else None,
+                upscale=False,
+                voice_ref_path=voice_ref_abs,
             )
+            _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars, st_cfg)
             studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
             return fresh["id"], out_abs, source
+
+        def _run_parallel_upscale(items: list[tuple[dict[str, Any], Path, str]], worker_hosts: list[str]):
+            from filmkit.comfy import ComfyClient
+
+            active_hosts = worker_hosts[:max(1, len(items))]
+            with batch_lock:
+                state["mode"] = "upscale"
+                state["total"] = len(items)
+                state["done"] = 0
+                state["workers"] = len(active_hosts)
+                state["updated_at"] = time.time()
+
+            # 按 Worker 分片：每个 Worker 线程固定一个 ComfyUI 实例，启动前先 /free 一次释放显存，零竞争
+            buckets: list[list[tuple[dict[str, Any], Path, str]]] = [[] for _ in active_hosts]
+            for idx_item, it in enumerate(items):
+                buckets[idx_item % len(active_hosts)].append(it)
+
+            def _worker_fn(host_url: str, bucket: list[tuple[dict[str, Any], Path, str]]):
+                sr_client = ComfyClient(host_url, timeout=60)
+                try:
+                    sr_client.free()
+                except Exception:
+                    pass
+                for s, raw_abs, src_tag in bucket:
+                    with batch_lock:
+                        state["current_shot"] = s["sort_order"]
+                        state["updated_at"] = time.time()
+                    try:
+                        sr_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_1080p_{uuid.uuid4().hex[:6]}.mp4"
+                        sr_abs = (srv.root / sr_rel).resolve()
+                        _, sr_tag = engines.upscale_clip_via_seedvr2(raw_abs, st_cfg, sr_abs, client=sr_client)
+                        base_src = (src_tag or "clip").split("+")[0]
+                        studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"{base_src}+{sr_tag}")
+                        with batch_lock:
+                            state["succeeded"] += 1
+                    except Exception as e:
+                        with batch_lock:
+                            state["failed"] += 1
+                            state["errors"].append(f"#{s['sort_order']} 超分: {str(e)[:100]}")
+                    finally:
+                        with batch_lock:
+                            state["done"] += 1
+                            state["updated_at"] = time.time()
+
+            if len(active_hosts) == 1:
+                _worker_fn(active_hosts[0], buckets[0])
+            else:
+                with ThreadPoolExecutor(max_workers=len(active_hosts)) as up_pool:
+                    futs = [up_pool.submit(_worker_fn, h, b) for h, b in zip(active_hosts, buckets) if b]
+                    for fut in as_completed(futs):
+                        fut.result()
 
         def _runner():
             raw_outputs: list[tuple[dict[str, Any], Path, str]] = []
@@ -1363,37 +1522,127 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                     state["failed"] += 1
                                     state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
 
-                # 阶段二：集中 SeedVR2 1080P 超分（先释放 H3 显存，整集只加载一次 SeedVR2）
+                # 阶段二：仅在剧情已确认且开启超分时集中跑 SeedVR2（多 Worker 自动并行 2x 提速）
                 if do_stage2_upscale and raw_outputs:
-                    from filmkit.comfy import ComfyClient
-                    host = (st_cfg.get("comfy_host") or "").strip()
-                    if host:
-                        sr_client = ComfyClient(host, timeout=60)
-                        try:
-                            sr_client.free()
-                        except Exception:
-                            pass
+                    worker_hosts = _resolve_worker_hosts(st_cfg)
+                    if worker_hosts:
                         with batch_lock:
-                            state["mode"] = "upscale"
-                            state["total"] = len(raw_outputs)
-                            state["done"] = 0
+                            state["succeeded"] = 0
+                            state["failed"] = 0
+                        _run_parallel_upscale(raw_outputs, worker_hosts)
+            finally:
+                with batch_lock:
+                    state["running"] = False
+                    state["updated_at"] = time.time()
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return {"batch": dict(state)}
+
+    @router.post("/episodes/{eid}/batch-upscale")
+    def batch_upscale_episode(eid: str, body: BatchUpscaleReq | None = None):
+        """确认剧情后的一键批量 1080P 超分入口：直接复用已选动态片段（不重新生成视频），大显存 GPU 自动双路并发超分。"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from filmkit.comfy import ComfyClient
+
+        force = bool(body.force) if body else False
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        if not ep.get("story_confirmed"):
+            raise HTTPException(
+                status_code=400,
+                detail="请先确认本集剧情无误后再执行批量 1080P 超分（可在顶栏点击「确认剧情」）",
+            )
+        st_cfg = studio.get_settings()
+        worker_hosts = _resolve_worker_hosts(st_cfg)
+        if not worker_hosts:
+            raise HTTPException(status_code=400, detail="尚未配置或启动 ComfyUI 云算力，无法执行 1080P 超分")
+
+        with batch_lock:
+            cur = batch_jobs.get(eid)
+            if cur and cur.get("running"):
+                raise HTTPException(status_code=409, detail="该剧集已有批量任务正在运行，请等待完成")
+            shots = studio.list_shots(eid)
+            items: list[tuple[dict[str, Any], Path, str]] = []
+            for s in shots:
+                active = s.get("active_candidate")
+                if not active or not active.get("path"):
+                    continue
+                is_clip = (
+                    active.get("kind") in ("clip", "video")
+                    or Path(active["path"]).suffix.lower() in (".mp4", ".mov", ".webm", ".mkv")
+                )
+                if not is_clip:
+                    continue
+                src_tag = str(active.get("source") or "")
+                if not force and ("seedvr2:" in src_tag or "flashvsr:" in src_tag):
+                    continue
+                clip_abs = (srv.root / active["path"].lstrip("/")).resolve()
+                if clip_abs.is_file():
+                    items.append((s, clip_abs, src_tag))
+
+            active_hosts = worker_hosts[:max(1, len(items))]
+            state = {
+                "running": True,
+                "mode": "upscale",
+                "total": len(items),
+                "done": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "workers": len(active_hosts),
+                "current_shot": 0,
+                "errors": [],
+                "updated_at": time.time(),
+            }
+            batch_jobs[eid] = state
+
+        if not items:
+            with batch_lock:
+                batch_jobs[eid]["running"] = False
+            return {"batch": dict(batch_jobs[eid])}
+
+        proj = studio.get_project(ep["project_id"])
+
+        def _runner():
+            try:
+                buckets: list[list[tuple[dict[str, Any], Path, str]]] = [[] for _ in active_hosts]
+                for idx_it, it in enumerate(items):
+                    buckets[idx_it % len(active_hosts)].append(it)
+
+                def _worker_fn(host_url: str, bucket: list[tuple[dict[str, Any], Path, str]]):
+                    sr_client = ComfyClient(host_url, timeout=60)
+                    try:
+                        sr_client.free()
+                    except Exception:
+                        pass
+                    for s, raw_abs, src_tag in bucket:
+                        with batch_lock:
+                            state["current_shot"] = s["sort_order"]
                             state["updated_at"] = time.time()
-                        for s, raw_abs, _src_tag in raw_outputs:
+                        try:
+                            sr_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_1080p_{uuid.uuid4().hex[:6]}.mp4"
+                            sr_abs = (srv.root / sr_rel).resolve()
+                            _, sr_tag = engines.upscale_clip_via_seedvr2(raw_abs, st_cfg, sr_abs, client=sr_client)
+                            base_src = (src_tag or "clip").split("+")[0]
+                            studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"{base_src}+{sr_tag}")
                             with batch_lock:
-                                state["current_shot"] = s["sort_order"]
+                                state["succeeded"] += 1
+                        except Exception as e:
+                            with batch_lock:
+                                state["failed"] += 1
+                                state["errors"].append(f"#{s['sort_order']} 超分: {str(e)[:100]}")
+                        finally:
+                            with batch_lock:
+                                state["done"] += 1
                                 state["updated_at"] = time.time()
-                            try:
-                                sr_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_1080p_{uuid.uuid4().hex[:6]}.mp4"
-                                sr_abs = (srv.root / sr_rel).resolve()
-                                _, sr_tag = engines.upscale_clip_via_seedvr2(raw_abs, st_cfg, sr_abs, client=sr_client)
-                                studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"comfy_h3+{sr_tag}")
-                            except Exception as e:
-                                with batch_lock:
-                                    state["errors"].append(f"#{s['sort_order']} 超分: {str(e)[:100]}")
-                            finally:
-                                with batch_lock:
-                                    state["done"] += 1
-                                    state["updated_at"] = time.time()
+
+                if len(active_hosts) == 1:
+                    _worker_fn(active_hosts[0], buckets[0])
+                else:
+                    with ThreadPoolExecutor(max_workers=len(active_hosts)) as up_pool:
+                        futs = [up_pool.submit(_worker_fn, h, b) for h, b in zip(active_hosts, buckets) if b]
+                        for fut in as_completed(futs):
+                            fut.result()
             finally:
                 with batch_lock:
                     state["running"] = False

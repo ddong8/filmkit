@@ -76,18 +76,52 @@ export function StoryboardStudio({
   const [bgmList, setBgmList] = useState<BgmItem[]>([]);
   const [bgmUploading, setBgmUploading] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{ cur: number; total: number } | null>(null);
+  const [serverBatch, setServerBatch] = useState<{
+    running: boolean;
+    mode: string;
+    total: number;
+    done: number;
+    succeeded: number;
+    failed: number;
+    workers?: number;
+    errors: string[];
+  } | null>(null);
   const [bannerDraft, setBannerDraft] = useState(detail?.episode?.title_banner || "");
 
   const episode = detail?.episode || null;
   const shots = detail?.shots || [];
   const characters: Character[] = detail?.characters || [];
   const readyCount = shots.filter((s) => s.shot_type === "comfy" || Boolean(s.active_candidate)).length;
+  const clipCount = shots.filter((s) => s.active_candidate?.kind === "clip").length;
   const missingShots = shots.filter((s) => s.shot_type !== "comfy" && !s.active_candidate);
   const totalDur = shots.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
 
   useEffect(() => {
     setBannerDraft(detail?.episode?.title_banner || "");
   }, [detail?.episode?.id, detail?.episode?.title_banner]);
+
+  useEffect(() => {
+    if (!episode?.id || !serverBatch?.running) return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await studioApi.getBatchStatus(episode.id);
+        setServerBatch(res.batch);
+        if (!res.batch.running) {
+          await onRefreshAll();
+          const modeName = res.batch.mode === "upscale" ? "1080P 批量超分" : "批量转动态";
+          setNotice({
+            text: `${modeName}结束：成功 ${res.batch.succeeded}/${res.batch.total}${
+              res.batch.failed ? `，失败 ${res.batch.failed}` : ""
+            }`,
+            ok: res.batch.failed === 0,
+          });
+        }
+      } catch {
+        clearInterval(timer);
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [episode?.id, serverBatch?.running, onRefreshAll]);
 
   useEffect(() => {
     studioApi
@@ -294,6 +328,54 @@ export function StoryboardStudio({
     }
   }
 
+  async function handleConfirmStory() {
+    if (!episode) return;
+    const nextVal = !episode.story_confirmed;
+    setNotice(null);
+    try {
+      await studioApi.confirmStory(episode.id, nextVal);
+      await onRefreshAll();
+      setNotice({
+        text: nextVal
+          ? "已标记本集剧情确认无误，已解锁「一键 1080P 超分」与超分渲染"
+          : "已撤销剧情确认，本集将重新锁定在剧情版模式（不自动超分）",
+        ok: true,
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "操作失败", ok: false });
+    }
+  }
+
+  async function handleBatchAnimate() {
+    if (!episode) return;
+    setNotice(null);
+    try {
+      await studioApi.batchAnimate(episode.id, { force: false, chain_frames: true });
+      const st = await studioApi.getBatchStatus(episode.id);
+      setServerBatch(st.batch);
+      setNotice({ text: "已启动后台批量转动态（576P 原生音画 + 自动声纹锁定）…", ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "启动批量转动态失败", ok: false });
+    }
+  }
+
+  async function handleBatchUpscale() {
+    if (!episode) return;
+    setNotice(null);
+    try {
+      await studioApi.batchUpscale(episode.id, { force: false });
+      const st = await studioApi.getBatchStatus(episode.id);
+      setServerBatch(st.batch);
+      const wTag = st.batch.workers && st.batch.workers > 1 ? `（${st.batch.workers} 路并行）` : "";
+      setNotice({ text: `已启动确认剧情后的 1080P 批量超分${wTag}…`, ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "启动批量超分失败", ok: false });
+    }
+  }
+
   async function handleRender() {
     if (!episode) return;
     setRenderBusy(true);
@@ -374,6 +456,42 @@ export function StoryboardStudio({
           )}
 
           <div className="ml-auto flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+            {episode && (
+              <button
+                type="button"
+                onClick={handleConfirmStory}
+                className={`inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                  episode.story_confirmed
+                    ? "border-emerald-700 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/50"
+                    : "border-amber-700/70 bg-amber-950/30 text-amber-200 hover:border-amber-500"
+                }`}
+              >
+                <Check className="h-3.5 w-3.5" />
+                {episode.story_confirmed ? "已确认剧情" : "确认剧情"}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={Boolean(serverBatch?.running) || !episode || readyCount === 0}
+              onClick={handleBatchAnimate}
+              className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45"
+            >
+              <Film className="h-3.5 w-3.5 text-blue-400" />
+              {serverBatch?.running && serverBatch.mode === "animate"
+                ? `动效 ${serverBatch.done}/${serverBatch.total}`
+                : "批量转动态"}
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(serverBatch?.running) || !episode?.story_confirmed || clipCount === 0}
+              onClick={handleBatchUpscale}
+              className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-emerald-700/80 bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-40"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {serverBatch?.running && serverBatch.mode === "upscale"
+                ? `超分 ${serverBatch.done}/${serverBatch.total}${serverBatch.workers && serverBatch.workers > 1 ? ` (${serverBatch.workers}路)` : ""}`
+                : "一键 1080P 超分"}
+            </button>
             <button
               type="button"
               disabled={busyShotId === "sync-audio" || !episode || shots.length === 0}
@@ -413,9 +531,23 @@ export function StoryboardStudio({
           </div>
         )}
 
-        {/* 商业级包装控制条: ASS 动态花字模板 / 片头标题卡 / BGM 与人声闪避 */}
+        {/* 商业级包装控制条: 交付规格 / ASS 字幕模板 / 片头标题卡 / BGM 与人声闪避 */}
         {episode && (
-          <div className="mt-3 grid grid-cols-1 gap-2 border-t border-slate-800 pt-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-3 grid grid-cols-1 gap-2 border-t border-slate-800 pt-3 sm:grid-cols-2 lg:grid-cols-5">
+            <select
+              value={episode.export_profile || "standard"}
+              onChange={async (e) => {
+                await studioApi.patchEpisode(episode.id, {
+                  export_profile: e.target.value as Episode["export_profile"],
+                });
+                await onRefreshAll();
+              }}
+              className="min-w-0 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500"
+            >
+              <option value="clean_film" className="bg-slate-900">纯净电影版（去说话人/无尾卡）</option>
+              <option value="standard" className="bg-slate-900">标准花字短剧版</option>
+            </select>
+
             <label className="flex min-w-0 items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-400">
               <Type className="h-3.5 w-3.5 shrink-0 text-amber-400" />
               <select

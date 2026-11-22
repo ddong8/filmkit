@@ -229,9 +229,15 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
     if first_frame:
         graph["50"] = {"class_type": "LoadImage", "inputs": {"image": first_frame}}
         graph["5"]["inputs"]["first_frame"] = ["50", 0]
+    if cfg.get("h3_safe_sage_attention"):
+        graph["15b"] = {
+            "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
+            "inputs": {"model": model_out},
+        }
+        model_out = ["15b", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["15"] = {"class_type": "MiniMaxH3SigmaShift",
-                       "inputs": {"model": ["1", 0],
+                       "inputs": {"model": model_out,
                                   "shift_video": float(cfg.get("shift_video", 1.0)),
                                   "shift_audio": float(cfg.get("shift_audio", 1.0))}}
         model_out = ["15", 0]
@@ -315,9 +321,15 @@ def h3_reference_graph(
         cond_out = ["41", 0]
 
     model_out = ["1", 0]
+    if cfg.get("h3_safe_sage_attention"):
+        graph["16b"] = {
+            "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
+            "inputs": {"model": model_out},
+        }
+        model_out = ["16b", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
-                       "inputs": {"model": ["1", 0],
+                       "inputs": {"model": model_out,
                                   "shift_video": float(cfg.get("shift_video", 1.0)),
                                   "shift_audio": float(cfg.get("shift_audio", 1.0))}}
         model_out = ["16", 0]

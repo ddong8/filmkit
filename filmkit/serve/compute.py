@@ -670,11 +670,13 @@ def _build_setup_code(
     use_gdrive_cache: bool = True,
     gdrive_cache_dir: str = "/content/drive/MyDrive/filmkit_models",
     with_indextts: bool = True,
+    enable_h3_safe_sage: bool = False,
 ) -> str:
     items = resolve_bundle_items(model_keys)
     items_json = json.dumps(items, ensure_ascii=False)
     need_wan_nodes = any(k in ("infinitetalk", "wan22_i2v") for k in model_keys)
     need_flashvsr_nodes = any(k == "flashvsr" for k in model_keys)
+    need_h3_safe_sage = bool(enable_h3_safe_sage) and any(k in ("h3", "h3_ref2va") for k in model_keys)
     gdrive_dir_json = json.dumps((gdrive_cache_dir or "/content/drive/MyDrive/filmkit_models").strip())
     patch_helper_json = json.dumps(_WAV2VEC2_PATCH_HELPER)
     indextts_server_b64 = json.dumps(
@@ -785,6 +787,21 @@ if {bool(need_flashvsr_nodes)!r}:
                 Path(tmp).write_text("\\n".join(lines) + "\\n")
                 subprocess.run(f"pip install -q -r {{tmp}}", shell=True)
         patches_applied.append("comfyui_flashvsr_installed")
+
+if {bool(need_h3_safe_sage)!r}:
+    cn = comfy_dir / "custom_nodes"
+    try:
+        subprocess.run("pip install -q sageattention", shell=True, check=False)
+        for name, url in [
+            ("ComfyUI-KJNodes", "https://github.com/kijai/ComfyUI-KJNodes.git"),
+            ("ComfyUI-MiniMaxH3-SafeSageAttention", "https://github.com/liaowu-boos/ComfyUI-MiniMaxH3-SafeSageAttention.git"),
+        ]:
+            d = cn / name
+            if not d.exists():
+                sh(f"git clone --depth 1 {{url}} {{d}}")
+        patches_applied.append("h3_safe_sage_attention")
+    except Exception as _se:
+        print("H3_SAFE_SAGE_SKIP:", _se, flush=True)
 
 # 4. 固化补丁 2: 校验 clip_vision_h.safetensors 为标准 Comfy-Org HF 格式（非 Kijai open-clip 格式）
 def _is_valid_model_file(path: Path, local_rel: str) -> bool:
@@ -950,12 +967,18 @@ print("FILMKIT_SETUP:" + json.dumps({{
 """
 
 
-def _build_launch_code(control_token: str, *, with_indextts: bool = True) -> str:
+def _build_launch_code(
+    control_token: str,
+    *,
+    with_indextts: bool = True,
+    dual_worker: bool = False,
+) -> str:
     return f"""import http.server, json, os, re, shutil, socketserver, subprocess, threading, time, urllib.request
 from pathlib import Path
 
 CONTROL_TOKEN = {json.dumps(control_token)}
 STARTED_AT = time.time()
+ENABLE_DUAL_WORKER = {bool(dual_worker)!r}
 
 # 1. 清理旧进程
 subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
@@ -963,7 +986,7 @@ subprocess.run("pkill -f '/content/index-tts/api_server.py' || true", shell=True
 subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
 time.sleep(1)
 
-# 2. 启动 ComfyUI
+# 2. 启动主 ComfyUI (8188)
 comfy_log = open("/tmp/comfyui.log", "w")
 comfy_proc = subprocess.Popen(
     ["python3", "/content/ComfyUI/main.py", "--listen", "127.0.0.1", "--port", "8188"],
@@ -985,6 +1008,32 @@ for _ in range(90):
         time.sleep(1)
 if not stats:
     raise RuntimeError("ComfyUI startup timeout")
+
+# 2.2. 大显存 GPU (>=75GB，如 G4 96GB / A100 80GB) 自动拉起第二路 ComfyUI Worker (8189) 支持 2x 并行超分
+comfy_proc2 = None
+comfy2_ready = False
+_dev0 = (stats.get("devices") or [{{}}])[0]
+_vram_total_gb = round(_dev0.get("vram_total", 0) / (1024**3), 1)
+if ENABLE_DUAL_WORKER and _vram_total_gb >= 75.0:
+    comfy_log2 = open("/tmp/comfyui_w2.log", "w")
+    comfy_proc2 = subprocess.Popen(
+        ["python3", "/content/ComfyUI/main.py", "--listen", "127.0.0.1", "--port", "8189"],
+        cwd="/content/ComfyUI",
+        stdout=comfy_log2,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    for _ in range(60):
+        if comfy_proc2.poll() is not None:
+            print("COMFY_W2_EARLY_EXIT:", Path("/tmp/comfyui_w2.log").read_text(errors="ignore")[-400:], flush=True)
+            break
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8189/system_stats", timeout=2) as r:
+                if r.status == 200:
+                    comfy2_ready = True
+                    break
+        except Exception:
+            time.sleep(1)
 
 # 2.5. 启动同机 IndexTTS-2 API 服务 (127.0.0.1:8766，按需懒加载 + 45s 闲置自动卸载显存)
 tts_proc = None
@@ -1108,11 +1157,14 @@ def _start_tunnel(port, log_file):
     raise RuntimeError(f"cloudflared tunnel for port {{port}} failed")
 
 comfy_url = _start_tunnel(8188, "/tmp/cloudflared_comfy.log")
+comfy_url_2 = _start_tunnel(8189, "/tmp/cloudflared_comfy2.log") if comfy2_ready else ""
 control_url = _start_tunnel(8199, "/tmp/cloudflared_ctrl.log")
 tts_url = _start_tunnel(8766, "/tmp/cloudflared_tts.log") if tts_ready else ""
 dev = (stats.get("devices") or [{{}}])[0]
+comfy_worker_urls = [u for u in (comfy_url, comfy_url_2) if u]
 out = {{
     "comfy_url": comfy_url,
+    "comfy_worker_urls": comfy_worker_urls,
     "control_url": control_url,
     "tts_url": tts_url,
     "comfy_version": (stats.get("system") or {{}}).get("comfyui_version", ""),
@@ -1166,6 +1218,7 @@ class ColabComputeManager:
             "disk_free_gb": 0.0,
             "comfy_version": "",
             "comfy_url": "",
+            "comfy_worker_urls": [],
             "tts_url": "",
             "control_url": "",
             "control_token": "",
@@ -1202,6 +1255,7 @@ class ColabComputeManager:
                     "vram_free_gb": st["vram_free_gb"],
                     "comfy_version": st["comfy_version"],
                     "comfy_url": st["comfy_url"],
+                    "comfy_worker_urls": st.get("comfy_worker_urls") or ([st["comfy_url"]] if st["comfy_url"] else []),
                     "tts_url": st["tts_url"],
                     "control_url": st["control_url"],
                     "control_token": st["control_token"],
@@ -1240,6 +1294,7 @@ class ColabComputeManager:
                 "vram_free_gb": float(data.get("vram_free_gb") or 0.0),
                 "comfy_version": data.get("comfy_version") or "",
                 "comfy_url": comfy_url,
+                "comfy_worker_urls": list(data.get("comfy_worker_urls") or ([comfy_url] if comfy_url else [])),
                 "tts_url": (data.get("tts_url") or "").strip(),
                 "control_url": control_url,
                 "control_token": data.get("control_token") or "",
@@ -1307,6 +1362,7 @@ class ColabComputeManager:
             "disk_free_gb": s["disk_free_gb"],
             "comfy_version": s["comfy_version"],
             "comfy_url": s["comfy_url"],
+            "comfy_worker_urls": list(s.get("comfy_worker_urls") or ([s["comfy_url"]] if s["comfy_url"] else [])),
             "tts_url": s["tts_url"],
             "has_control_channel": bool(s["control_url"] and s["control_token"]),
             "models": s["models"],
@@ -1333,10 +1389,10 @@ class ColabComputeManager:
             provider = (st_cfg.get("compute_provider") or "colab_mcp").strip()
             if provider == "manual":
                 raise RuntimeError("当前算力模式为「手动固定 ComfyUI」，请先在引擎设置切回 Colab MCP 托管模式")
-            raw_models = (models or st_cfg.get("compute_models") or "h3,seedvr2_fp16").strip()
+            raw_models = (models or st_cfg.get("compute_models") or "h3,h3_ref2va,seedvr2_fp16").strip()
             model_keys = [m.strip().lower() for m in raw_models.split(",") if m.strip().lower() in MODEL_BUNDLES]
             if not model_keys:
-                model_keys = ["h3", "seedvr2_fp16"]
+                model_keys = ["h3", "h3_ref2va", "seedvr2_fp16"]
 
             self._cancel_boot.clear()
             self._check_gpu_now.clear()
@@ -1351,6 +1407,7 @@ class ColabComputeManager:
                 "vram_free_gb": 0.0,
                 "gpu_util": 0,
                 "comfy_url": "",
+                "comfy_worker_urls": [],
                 "tts_url": "",
                 "control_url": "",
                 "control_token": "",
@@ -1385,7 +1442,14 @@ class ColabComputeManager:
                 self._append_log(f"已重置/顺延闲置自动关机计时 (+{minutes} 分钟)")
         return self.get_status()
 
-    def bind_manual(self, comfy_url: str, control_url: str = "", control_token: str = "", tts_url: str = "") -> dict[str, Any]:
+    def bind_manual(
+        self,
+        comfy_url: str,
+        control_url: str = "",
+        control_token: str = "",
+        tts_url: str = "",
+        comfy_worker_urls: list[str] | None = None,
+    ) -> dict[str, Any]:
         url = (comfy_url or "").strip().rstrip("/")
         if not url.startswith(("http://", "https://")):
             raise ValueError("ComfyUI 地址必须以 http:// 或 https:// 开头")
@@ -1393,17 +1457,23 @@ class ColabComputeManager:
         if not info.get("ok"):
             raise RuntimeError(f"无法连接目标 ComfyUI: {info.get('error', '不可达')}")
         clean_tts = (tts_url or "").strip().rstrip("/")
+        workers: list[str] = [url]
+        for wu in (comfy_worker_urls or []):
+            cu = (wu or "").strip().rstrip("/")
+            if cu and cu.startswith(("http://", "https://")) and cu not in workers:
+                workers.append(cu)
         now = time.time()
         with self._lock:
             self._state.update({
                 "status": "ready",
-                "stage": "已接入远端 ComfyUI 算力",
+                "stage": f"已接入远端 ComfyUI 算力 ({len(workers)} 路 Worker)" if len(workers) > 1 else "已接入远端 ComfyUI 算力",
                 "provider": "manual",
                 "gpu": info.get("gpu", ""),
                 "vram_total_gb": float(info.get("vram_total_gb", 0.0)),
                 "vram_free_gb": float(info.get("vram_free_gb", 0.0)),
                 "comfy_version": info.get("comfy_version", ""),
                 "comfy_url": url,
+                "comfy_worker_urls": workers,
                 "tts_url": clean_tts,
                 "control_url": (control_url or "").strip().rstrip("/"),
                 "control_token": (control_token or "").strip(),
@@ -1414,7 +1484,7 @@ class ColabComputeManager:
                 "error": "",
             })
             self._missed_health = 0
-        self._apply_comfy_host(url)
+        self._apply_comfy_host(url, worker_urls=workers)
         if clean_tts:
             self._apply_colab_tts(clean_tts)
         self._save_persisted()
@@ -1512,6 +1582,7 @@ class ColabComputeManager:
                 "vram_free_gb": 0.0,
                 "gpu_util": 0,
                 "comfy_url": "",
+                "comfy_worker_urls": [],
                 "tts_url": "",
                 "control_url": "",
                 "control_token": "",
@@ -1619,6 +1690,8 @@ class ColabComputeManager:
         with_indextts = bool(st_cfg.get("compute_with_indextts", False)) or (
             (st_cfg.get("tts_engine") or "").strip() == "indextts"
         )
+        dual_worker = bool(st_cfg.get("compute_dual_worker", True))
+        enable_h3_safe_sage = bool(st_cfg.get("compute_h3_safe_sage_attention", False))
         tts_tag = " + IndexTTS-2 配音引擎" if with_indextts else ""
         self._set_stage(
             "booting",
@@ -1632,6 +1705,7 @@ class ColabComputeManager:
                 use_gdrive_cache=use_gdrive,
                 gdrive_cache_dir=gdrive_dir,
                 with_indextts=with_indextts,
+                enable_h3_safe_sage=enable_h3_safe_sage,
             ),
         )
         setup_info = self._run_and_parse(mcp, setup_cid, "FILMKIT_SETUP:", timeout=1200.0)
@@ -1651,10 +1725,13 @@ class ColabComputeManager:
             f"ComfyUI 与 {total_models} 个模型权重就绪 (命中缓存 {cache_hits}/{total_models}，{gd_tag}{patch_tag}{tts_status_tag}，耗时 {setup_info.get('elapsed_s', 0)}s)"
         )
 
-        # 阶段 3: 拉起 ComfyUI + IndexTTS-2 + 安全控制通道 + Cloudflare 隧道
+        # 阶段 3: 拉起 ComfyUI (+ >=75GB 大显存双路 Worker) + IndexTTS-2 + 安全控制通道 + Cloudflare 隧道
         self._set_stage("booting", "正在启动 ComfyUI、IndexTTS-2 服务与 Cloudflare 加密隧道…" if with_indextts else "正在启动 ComfyUI 服务与 Cloudflare 加密隧道…")
         control_token = secrets.token_urlsafe(24)
-        launch_cid = self._add_cell(mcp, 2, _build_launch_code(control_token, with_indextts=with_indextts))
+        launch_cid = self._add_cell(
+            mcp, 2,
+            _build_launch_code(control_token, with_indextts=with_indextts, dual_worker=dual_worker),
+        )
         ready_info = self._run_and_parse(mcp, launch_cid, "FILMKIT_READY:", timeout=180.0)
         if self._cancel_boot.is_set():
             return
@@ -1663,6 +1740,10 @@ class ColabComputeManager:
         if comfy_url:
             self._set_stage("booting", "等待 Cloudflare 隧道 DNS 生效并校验模型列表…")
             self._wait_tunnel_ready(comfy_url, expect_models=bool(model_keys), timeout=45.0)
+        for extra_url in (ready_info.get("comfy_worker_urls") or [])[1:]:
+            eu = (extra_url or "").strip().rstrip("/")
+            if eu:
+                self._wait_tunnel_ready(eu, expect_models=False, timeout=25.0)
         self._mark_ready(ready_info)
 
     def _wait_tunnel_ready(self, comfy_url: str, *, expect_models: bool = True, timeout: float = 45.0) -> bool:
@@ -1699,17 +1780,25 @@ class ColabComputeManager:
         comfy_url = (info.get("comfy_url") or "").strip().rstrip("/")
         if not comfy_url:
             raise RuntimeError("启动脚本未返回有效的 ComfyUI 隧道地址")
+        raw_workers = info.get("comfy_worker_urls") or [comfy_url]
+        worker_urls: list[str] = []
+        for u in [comfy_url, *raw_workers]:
+            cu = (u or "").strip().rstrip("/")
+            if cu and cu not in worker_urls:
+                worker_urls.append(cu)
         tts_url = (info.get("tts_url") or "").strip().rstrip("/")
         now = time.time()
+        dual_tag = f"（{len(worker_urls)} 路并行 Worker）" if len(worker_urls) > 1 else ""
         with self._lock:
             self._state.update({
                 "status": "ready",
-                "stage": "云端 GPU 算力（含 IndexTTS-2 配音）就绪，可直接出片" if tts_url else "云端 GPU 算力就绪，可直接提交出片任务",
+                "stage": f"云端 GPU 算力{dual_tag}（含 IndexTTS-2 配音）就绪，可直接出片" if tts_url else f"云端 GPU 算力{dual_tag}就绪，可直接提交出片任务",
                 "gpu": info.get("gpu") or self._state["gpu"],
                 "vram_total_gb": float(info.get("vram_total_gb") or self._state["vram_total_gb"] or 0.0),
                 "vram_free_gb": float(info.get("vram_free_gb") or self._state["vram_free_gb"] or 0.0),
                 "comfy_version": info.get("comfy_version") or "",
                 "comfy_url": comfy_url,
+                "comfy_worker_urls": worker_urls,
                 "tts_url": tts_url,
                 "control_url": (info.get("control_url") or "").strip().rstrip("/"),
                 "control_token": (info.get("control_token") or "").strip(),
@@ -1719,11 +1808,11 @@ class ColabComputeManager:
                 "error": "",
             })
             self._missed_health = 0
-        self._apply_comfy_host(comfy_url)
+        self._apply_comfy_host(comfy_url, worker_urls=worker_urls)
         if tts_url:
             self._apply_colab_tts(tts_url)
         self._save_persisted()
-        self._append_log(f"云算力已就绪并自动回填 comfy_host -> {comfy_url}")
+        self._append_log(f"云算力已就绪并自动回填 comfy_host -> {comfy_url}" + (f" (共 {len(worker_urls)} 路 Worker)" if len(worker_urls) > 1 else ""))
 
     def _apply_colab_tts(self, tts_url: str):
         if not self.studio or not tts_url:
@@ -1761,10 +1850,13 @@ class ColabComputeManager:
         except Exception as e:
             self._append_log(f"回退离线 TTS 配置失败: {e}", "warn")
 
-    def _apply_comfy_host(self, comfy_url: str):
+    def _apply_comfy_host(self, comfy_url: str, worker_urls: list[str] | None = None):
         if self.studio:
             try:
-                self.studio.update_settings({"comfy_host": comfy_url})
+                patch: dict[str, Any] = {"comfy_host": comfy_url}
+                if worker_urls is not None:
+                    patch["comfy_worker_hosts"] = ",".join(u for u in worker_urls if u)
+                self.studio.update_settings(patch)
             except Exception as e:
                 self._append_log(f"写回 comfy_host 失败: {e}", "warn")
         if self.scheduler:
@@ -1897,6 +1989,7 @@ class ColabComputeManager:
                         "status": "offline",
                         "stage": "云端实例已断开",
                         "comfy_url": "",
+                        "comfy_worker_urls": [],
                         "tts_url": "",
                         "control_url": "",
                         "control_token": "",

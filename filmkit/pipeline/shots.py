@@ -177,10 +177,15 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
     else:
         text = (cfg.get("style", "") or "") + raw_prompt
     engine = cfg.get("engine", "h3")
+    eff_cfg = cfg
+    if engine == "h3" and cfg.get("h3_safe_sage_attention"):
+        has_sage_node = bool(hasattr(client, "has_node") and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch"))
+        if not has_sage_node:
+            eff_cfg = dict(cfg, h3_safe_sage_attention=False)
     use_ref2va = engine == "h3" and (bool(ref_audio_names) or (bool(ref_names) and not first_frame))
     if use_ref2va:
         graph = graphs.h3_reference_graph(
-            cfg, models, text, shot.get("seed", 1000 + index), length,
+            eff_cfg, models, text, shot.get("seed", 1000 + index), length,
             ref_names or [], f"filmkit/{cfg['title']}_shot{index:02d}",
             ref_audio_names=ref_audio_names, first_frame=first_frame,
         )
@@ -196,11 +201,11 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
     else:
         build = graphs.ltx25_graph if engine == "ltx25" else graphs.h3_graph
         if engine == "ltx25":
-            graph = build(cfg, models, text, shot.get("seed", 1000 + index), length,
+            graph = build(eff_cfg, models, text, shot.get("seed", 1000 + index), length,
                           f"filmkit/{cfg['title']}_shot{index:02d}")
         else:
             # LTX-2.5 没有 first_frame 输入,首尾帧/静帧首帧锚定只支持 h3
-            graph = build(cfg, models, text, shot.get("seed", 1000 + index), length,
+            graph = build(eff_cfg, models, text, shot.get("seed", 1000 + index), length,
                           f"filmkit/{cfg['title']}_shot{index:02d}", first_frame=first_frame)
         width = graphs.snap_dim(cfg["width"], engine)
         height = graphs.snap_dim(cfg["height"], engine)

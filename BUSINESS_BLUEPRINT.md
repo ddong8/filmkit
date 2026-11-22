@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 2（✅ 1 · ⚠️ 1 · ❌ 0）· 流程 3 · 术语 11 · 状态 7
-- 核对：全部通过 · ⚠️ 1 条待补（详见末尾「自动核对」）
+- 汇总：规则 2（✅ 2 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 11 · 状态 7
+- 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L78 |
 | 2. 关键流程 | L80-L112 |
-| 3. 业务规则 | L114-L129 |
-| 4. 状态归属 | L131-L173 |
-| 自动核对 (Auto Check) | L176-L210 |
+| 3. 业务规则 | L114-L128 |
+| 4. 状态归属 | L130-L172 |
+| 自动核对 (Auto Check) | L175-L209 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -103,23 +103,22 @@
 8. 取回剧集成片（支持 Range 拖动）— `filmkit/serve/studio_api.py#episode_video`
 - 测试: `scripts/test_short_drama_edition.py#batch-animate + automatic last-frame chaining`, `scripts/test_studio_api.py#studio episode compile -> ASS + BGM ducking render -> stream`
 
-### F-STORY-THEN-UPSCALE 先定剧情、确认后再超分（现行做法）
-- 说明: 这是 R-STORY-BEFORE-UPSCALE 目前能走通的做法，靠人按步骤执行，代码没有「剧情已确认」门槛。下方「要求」保证 CLI 的不超分开关一直存在。
-1. 不超分出片看剧情：`python make_film.py <cfg> --no-upscale`（同分辨率同目录）— `make_film.py#main`
-2. 用户看片确认剧情（人工环节，代码不记录确认状态）
-3. 去掉 `--no-upscale` 重跑：已有 gen/lips 跳过，只跑超分趟再拼片 — `make_film.py#main`, `filmkit/pipeline/shots.py#upscale_shot`
-4. Studio 等价做法：设置里先关 upscale_enabled，批量图生视频并渲染出不超分版；确认后打开开关，在 engine=h3 的剧集上重新渲染，已选 clip 作为外部素材进入超分趟、不重新生成 — `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/pipeline/shots.py#is_external_shot`
-- 要求: `"--no-upscale"` @ `make_film.py`; `and not args.no_upscale` @ `make_film.py`
+### F-STORY-THEN-UPSCALE 先定剧情、确认后再超分（系统硬门槛闭环）
+- 说明: 这是 R-STORY-BEFORE-UPSCALE 的标准执行路径：CLI 与 Studio 均默认不超分，必须显式确认剧情后才解锁超分（大显存 G4 自动双路并发 1080P 超分）。
+1. CLI 先出不超分剧情版：`python make_film.py <cfg>`（默认 `upscale: False`；也可显式加 `--no-upscale`）— `make_film.py#main`
+2. 用户看片确认剧情，CLI 加上 `--upscale`（或配置 `upscale: true`）重跑：已有 gen/lips 跳过，仅补跑超分趟（支持多 Worker 并发）— `make_film.py#main`, `filmkit/pipeline/shots.py#upscale_shot`
+3. Studio 先跑批量转动态出 576P 原生音画剧情版（自动提取角色声纹锚点），此时无论是否开启 `upscale_enabled` 都不会超分 — `filmkit/serve/studio_api.py#batch_animate_episode`
+4. 用户在演播台点击「确认剧情」（`POST /api/studio/episodes/{eid}/confirm-story`），解锁「一键 1080P 超分」（`POST /api/studio/episodes/{eid}/batch-upscale`）或超分渲染，复用已有动态片段双路并发超分、不重新生成 — `filmkit/serve/studio_store.py#confirm_episode_story`, `filmkit/serve/studio_api.py#batch_upscale_episode`, `filmkit/serve/studio_store.py#compile_episode_config`
+- 要求: `"--no-upscale"` @ `make_film.py`; `and not args.no_upscale` @ `make_film.py`; `confirm_episode_story` @ `filmkit/serve/studio_api.py`; `batch_upscale_episode` @ `filmkit/serve/studio_api.py`
 
 ## 3. 业务规则
 
 ### R-STORY-BEFORE-UPSCALE 先完成剧情，确认无误后再超分
 - 来源: 用户 2026-11-21「视频制作先完成剧情，确认剧情无误后再做超分」
-- 代码: `make_film.py#main`, `make_film.py#DEFAULTS`, `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`, `filmkit/serve/engines.py#_animate_via_comfy_h3`, `filmkit/serve/studio_api.py#batch_animate_episode`
-- 说明: 日期取本次登记业务蓝图时用户给出这条项目规则的日期（2026-11-21）；记忆库里没检索到更早的原话出处。
-- 说明: 已有的支撑：CLI 有 `--no-upscale` / `--proxy` 先出不超分的片；stage_major 保证同一次运行里所有镜生成完才进超分趟；Studio 设置有 upscale_enabled 开关；批量图生视频把 H3 生成和超分拆成两个阶段。具体走法见 F-STORY-THEN-UPSCALE。
-- 说明: 代码还没落实「确认剧情」这一步：1) 剧集表没有「剧情已确认」状态，超分前也不检查；2) 默认值与规则相反：CLI 的 DEFAULTS 是 `upscale: True`，Studio 的 DEFAULT_SETTINGS 是 `upscale_enabled: True`，单镜图生视频（`_animate_via_comfy_h3`）每镜生成完立刻超分，批量图生视频阶段一结束直接进阶段二超分，中间没有确认点；3) `scripts/test_v3_pipeline_polish.py` 的 test_studio_store_compile_modes 断言 `DEFAULT_SETTINGS["upscale_enabled"] is True`，把与规则相反的默认值写进了测试；4) engine=external 的剧集编译时强制 `upscale: False`，已确认的外部片段在这类剧集里没有超分入口；5) 没有任何测试证明「确认剧情前不会超分」。
-- 说明: 建议补齐：剧集加「剧情已确认」标记（打标记、留确认时间），超分入口（单镜 animate、batch-animate 阶段二、render 编译 upscale）在未确认时不跑超分；默认关闭超分；新增「只对已确认片段超分」的入口，复用已选 clip 不重新生成；补对应测试并改掉上面那条默认值断言。
+- 代码: `make_film.py#DEFAULTS`, `make_film.py#main`, `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`, `filmkit/serve/studio_store.py#confirm_episode_story`, `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/serve/studio_api.py#animate_shot`, `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/studio_api.py#batch_upscale_episode`
+- 测试: `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
+- 要求: `"upscale": False` @ `make_film.py`; `"upscale_enabled": False` @ `filmkit/serve/studio_store.py`; `story_confirmed` @ `filmkit/serve/studio_api.py`
+- 说明: 已全面落实系统级硬门槛：1) CLI 默认 `upscale: False`（确认后传 `--upscale`），Studio 默认 `upscale_enabled: False`；2) `episodes` 表新增 `story_confirmed` / `story_confirmed_at` 字段，重新拆镜覆盖分镜时自动清零；3) 未确认剧情时，单镜 `animate_shot`、批量 `batch_animate_episode`、渲染编译 `compile_episode_config` 一律不跑超分，`batch-upscale` 直接返回 HTTP 400 拦截；4) 确认剧情后开放独立 `POST /api/studio/episodes/{eid}/batch-upscale` 入口（含 `engine=external` 已选 clip），直接复用已有片段走 G4 双路并行超分。
 
 ### R-STORY-DRIVEN-LIGHTING 画面光影按具体剧情与题材决定，不全局写死明亮画风
 - 来源: 用户 2026-11-22「明亮的这个前提去掉吧，我想了下可能还是要根据具体的剧情来定，不能全局定死了」（撤回同日早先「以后短剧一律默认明亮高照度」的全局前提）
@@ -177,7 +176,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 2（✅ 1 · ⚠️ 1 · ❌ 0）· 流程 3 · 术语 11 · 状态 7
+- 汇总：规则 2（✅ 2 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 11 · 状态 7
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -194,8 +193,8 @@
 | `T-FILMKIT-ROOT` | 数据落盘根目录 | 3/3 | — | — | ✅ |
 | `F-CLI-RENDER` | 命令行一键出片 | 10/10 | 1/1 | — | ✅ |
 | `F-STUDIO-EPISODE` | Studio 剧集从剧情到成片 | 13/13 | 2/2 | — | ✅ |
-| `F-STORY-THEN-UPSCALE` | 先定剧情、确认后再超分（现行做法） | 5/5 | — | 2/2 | ✅ |
-| `R-STORY-BEFORE-UPSCALE` | 先完成剧情，确认无误后再超分 | 5/5 | — | — | ⚠️ |
+| `F-STORY-THEN-UPSCALE` | 先定剧情、确认后再超分（系统硬门槛闭环） | 7/7 | — | 4/4 | ✅ |
+| `R-STORY-BEFORE-UPSCALE` | 先完成剧情，确认无误后再超分 | 8/8 | 1/1 | 3/3 | ✅ |
 | `R-STORY-DRIVEN-LIGHTING` | 画面光影按具体剧情与题材决定，不全局写死明亮画风 | 2/2 | — | 3/3 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
@@ -207,5 +206,5 @@
 
 ### 需要处理
 
-- ⚠️ `R-STORY-BEFORE-UPSCALE` 先完成剧情，确认无误后再超分（L116）：没有测试或检查保证
+- 没有。
 <!-- memento:business-check:end -->
