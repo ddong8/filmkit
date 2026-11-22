@@ -10,9 +10,9 @@
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L78 |
 | 2. 关键流程 | L80-L112 |
-| 3. 业务规则 | L114-L128 |
-| 4. 状态归属 | L130-L172 |
-| 自动核对 (Auto Check) | L175-L209 |
+| 3. 业务规则 | L114-L129 |
+| 4. 状态归属 | L131-L173 |
+| 自动核对 (Auto Check) | L176-L210 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -121,11 +121,12 @@
 - 说明: 代码还没落实「确认剧情」这一步：1) 剧集表没有「剧情已确认」状态，超分前也不检查；2) 默认值与规则相反：CLI 的 DEFAULTS 是 `upscale: True`，Studio 的 DEFAULT_SETTINGS 是 `upscale_enabled: True`，单镜图生视频（`_animate_via_comfy_h3`）每镜生成完立刻超分，批量图生视频阶段一结束直接进阶段二超分，中间没有确认点；3) `scripts/test_v3_pipeline_polish.py` 的 test_studio_store_compile_modes 断言 `DEFAULT_SETTINGS["upscale_enabled"] is True`，把与规则相反的默认值写进了测试；4) engine=external 的剧集编译时强制 `upscale: False`，已确认的外部片段在这类剧集里没有超分入口；5) 没有任何测试证明「确认剧情前不会超分」。
 - 说明: 建议补齐：剧集加「剧情已确认」标记（打标记、留确认时间），超分入口（单镜 animate、batch-animate 阶段二、render 编译 upscale）在未确认时不跑超分；默认关闭超分；新增「只对已确认片段超分」的入口，复用已选 clip 不重新生成；补对应测试并改掉上面那条默认值断言。
 
-### R-BRIGHT-HIGHKEY-VISUALS 短剧画面默认明亮通透，优先高照度日景与亮堂布景
-- 来源: 用户 2026-11-22「画面明亮一些更能吸引流量，以后的短剧都记住这一点」
+### R-STORY-DRIVEN-LIGHTING 画面光影按具体剧情与题材决定，不全局写死明亮画风
+- 来源: 用户 2026-11-22「明亮的这个前提去掉吧，我想了下可能还是要根据具体的剧情来定，不能全局定死了」（撤回同日早先「以后短剧一律默认明亮高照度」的全局前提）
 - 代码: `filmkit/serve/engines.py#PROJECT_PRESETS`, `filmkit/serve/engines.py#run_ai_breakdown`
-- 要求: `bright high-key luminous` @ `filmkit/serve/engines.py`; `[Bright High-Key Visual Lighting Rule` @ `filmkit/serve/engines.py`
-- 说明: 真人短剧与都市情感剧默认选用白天自然光、阳光充足的明亮室内或高照度通透布景，面部补光干净、整体画面亮堂不沉闷，避免大段低照度暗场或阴暗雨夜影响移动端信息流点击率与完播率。
+- 禁止: `bright high-key luminous` @ `filmkit/serve/engines.py`; `[Bright High-Key Visual Lighting Rule` @ `filmkit/serve/engines.py`
+- 要求: `[Story-Driven Lighting & Visual Atmosphere]` @ `filmkit/serve/engines.py`
+- 说明: 项目预设（`live_action_drama` / `urban_romance`）与 AI 拆镜提示词不再强制锁死白天高照度或明亮画风，而是由每部剧的具体剧情、题材和场景氛围自然决定日景/夜景与明暗基调；无论亮场或暗场，保持人物面部布光清晰可辨、避免浑浊发灰即可。
 
 ## 4. 状态归属
 
@@ -195,7 +196,7 @@
 | `F-STUDIO-EPISODE` | Studio 剧集从剧情到成片 | 13/13 | 2/2 | — | ✅ |
 | `F-STORY-THEN-UPSCALE` | 先定剧情、确认后再超分（现行做法） | 5/5 | — | 2/2 | ✅ |
 | `R-STORY-BEFORE-UPSCALE` | 先完成剧情，确认无误后再超分 | 5/5 | — | — | ⚠️ |
-| `R-BRIGHT-HIGHKEY-VISUALS` | 短剧画面默认明亮通透，优先高照度日景与亮堂布景 | 2/2 | — | 2/2 | ✅ |
+| `R-STORY-DRIVEN-LIGHTING` | 画面光影按具体剧情与题材决定，不全局写死明亮画风 | 2/2 | — | 3/3 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 8/8 | 1/1 | — | ✅ |
