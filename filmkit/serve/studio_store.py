@@ -154,8 +154,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_provider": "colab_mcp",         # colab_mcp | manual
     "compute_colab_mcp_bin": "",
     "compute_models": "h3,h3_ref2va,seedvr2_fp16",  # 默认预装 H3 + ref2va 声纹锁 + SeedVR2 7B FP16
-    "compute_dual_worker": True,             # >=75GB 大显存 GPU（如 G4 96GB / A100 80GB）自动启双路 Worker 2x 并行超分
-    "compute_h3_safe_sage_attention": False, # 实验性：安装并启用 H3 SafeSageAttention 加速补丁（建议实机试听确认音质后再开）
+    "compute_dual_worker": True,             # >=75GB 大显存 GPU（如 G4 96GB / A100 80GB）自动启双路 Worker（跨集双路 H3 + 2x 并行超分）
+    "compute_h3_safe_sage_attention": True,  # 提速档 B：自动安装并启用 H3 SafeSageAttention 加速补丁（节点不存在时自动回退）
+    "h3_steps": 20,                          # MiniMax-H3 剧情版默认采样步数（官方 20 步基准，可按需调至 24-30）
     "compute_with_indextts": False,          # H3 原生音画模式默认不装 IndexTTS-2（省 2 分钟冷启）；切 InfiniteTalk/IndexTTS 时可勾选
     "compute_gdrive_cache": True,            # 默认开启 Colab Google Drive 模型缓存，下次免重下
     "compute_gdrive_dir": "/content/drive/MyDrive/filmkit_models",

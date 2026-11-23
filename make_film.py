@@ -25,7 +25,8 @@ from filmkit.comfy import ComfyClient, ComfyError  # noqa: E402
 
 DEFAULTS = {
     "engine": "h3",                                # h3 | ltx25
-    "width": 1344, "height": 768, "length": 124, "fps": 24, "steps": 30,
+    "width": 1344, "height": 768, "length": 124, "fps": 24, "steps": 20,
+    "h3_safe_sage_attention": True,                # 提速档 B：节点存在时自动启用 SafeSageAttention，不存在自动回退
     "sampler": "res_multistep", "scheduler": "simple",
     "diffusion": "pruned_int8", "encoder": "nvfp4",
     # 默认先出原分辨率剧情版，确认剧情无误后再通过 --upscale 或配置 upscale: true 补跑 1080P 超分 (R-STORY-BEFORE-UPSCALE)

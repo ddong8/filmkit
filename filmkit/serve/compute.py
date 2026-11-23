@@ -1691,7 +1691,7 @@ class ColabComputeManager:
             (st_cfg.get("tts_engine") or "").strip() == "indextts"
         )
         dual_worker = bool(st_cfg.get("compute_dual_worker", True))
-        enable_h3_safe_sage = bool(st_cfg.get("compute_h3_safe_sage_attention", False))
+        enable_h3_safe_sage = bool(st_cfg.get("compute_h3_safe_sage_attention", True))
         tts_tag = " + IndexTTS-2 配音引擎" if with_indextts else ""
         self._set_stage(
             "booting",

@@ -811,11 +811,12 @@ def _animate_via_comfy_h3(
     upscale: bool | None = None,
     voice_ref_path: Path | None = None,
     ref_image_paths: list[Path] | None = None,
+    comfy_host: str | None = None,
 ) -> tuple[Path, str]:
     from filmkit.comfy import ComfyClient
     from filmkit import graphs
 
-    host = (settings.get("comfy_host") or "").strip()
+    host = (comfy_host or settings.get("comfy_host") or "").strip()
     if not host:
         raise RuntimeError("尚未配置 ComfyUI 地址，请先点击顶栏「云算力」一键启动 Colab GPU 或在设置中填写地址。")
     release_remote_tts_vram(settings)
@@ -865,15 +866,16 @@ def _animate_via_comfy_h3(
         has_bgm=has_bgm,
         has_voice_ref=use_voice_lock,
     )
+    h3_steps = max(12, min(30, int(settings.get("h3_steps") or 20)))
     cfg = {
         "width": dims[0],
         "height": dims[1],
         "fps": fps,
-        "steps": 24,
+        "steps": h3_steps,
         "sampler": "res_multistep",
         "scheduler": "simple",
         "h3_safe_sage_attention": bool(
-            settings.get("compute_h3_safe_sage_attention", False)
+            settings.get("compute_h3_safe_sage_attention", True)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
         ),
     }
@@ -1002,6 +1004,7 @@ def animate_shot_i2v(
     upscale: bool | None = None,
     voice_ref_path: Path | None = None,
     ref_image_paths: list[Path] | None = None,
+    comfy_host: str | None = None,
 ) -> tuple[Path, str]:
     """将单镜静态首帧转为动态视频候选 (ComfyUI MiniMax-H3 原生音画 / ref2va 声纹锁 + SeedVR2 / FlashVSR 1080P，或商业网关)。"""
     if not image_path.is_file():
@@ -1023,6 +1026,7 @@ def animate_shot_i2v(
         upscale=upscale,
         voice_ref_path=voice_ref_path,
         ref_image_paths=ref_image_paths,
+        comfy_host=comfy_host,
     )
 
 

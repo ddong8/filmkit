@@ -129,6 +129,7 @@ export interface StudioSettings {
   compute_models?: string;
   compute_dual_worker?: boolean;
   compute_h3_safe_sage_attention?: boolean;
+  h3_steps?: number;
   compute_with_indextts?: boolean;
   compute_gdrive_cache?: boolean;
   compute_gdrive_dir?: string;

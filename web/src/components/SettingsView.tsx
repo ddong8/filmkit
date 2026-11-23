@@ -421,6 +421,21 @@ export function SettingsView({ onUnauthorized }: Props) {
             />
             H3 自动角色声纹锚定（首个说话镜头自动截取 3~4.5s 原声写入角色库，后续同角色自动切换 ref2va 锁死声线）
           </label>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              MiniMax-H3 剧情版采样步数（默认 20 步官方提速档，12~30）
+            </label>
+            <input
+              type="number"
+              min={12}
+              max={30}
+              value={form.h3_steps ?? 20}
+              onChange={(e) =>
+                setForm({ ...form, h3_steps: Math.max(12, Math.min(30, Number(e.target.value) || 20)) })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
+          </div>
           <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
@@ -428,16 +443,16 @@ export function SettingsView({ onUnauthorized }: Props) {
               onChange={(e) => setForm({ ...form, compute_dual_worker: e.target.checked })}
               className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            大显存 GPU（&gt;=75GB，如 Colab G4 96GB）自动启动双路 ComfyUI Worker（8188 + 8189）实现 2x 并行超分
+            提速档 A：大显存 GPU（&gt;=75GB，如 Colab G4 96GB / A100 80GB）自动启动双路 ComfyUI Worker（8188 + 8189），支持跨集双路并发 H3 与 2x 并行超分
           </label>
           <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
-              checked={Boolean(form.compute_h3_safe_sage_attention)}
+              checked={form.compute_h3_safe_sage_attention ?? true}
               onChange={(e) => setForm({ ...form, compute_h3_safe_sage_attention: e.target.checked })}
               className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            实验性：云端部署 H3 SafeSageAttention 推理加速补丁（开启前建议先单镜试听核验音画无损）
+            提速档 B：默认启用 H3 SafeSageAttention 推理加速补丁（未装节点时自动安全回退）
           </label>
           <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
             <input

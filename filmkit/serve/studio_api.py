@@ -87,6 +87,12 @@ class BatchUpscaleReq(BaseModel):
     force: bool = False
 
 
+class ProjectBatchAnimateReq(BaseModel):
+    episode_ids: list[str] = Field(default_factory=list)
+    force: bool = False
+    chain_frames: bool = False
+
+
 class BreakdownReq(BaseModel):
     story_text: str
     shots: int = 6
@@ -188,6 +194,7 @@ class SettingsPatchReq(BaseModel):
     compute_models: str | None = None
     compute_dual_worker: bool | None = None
     compute_h3_safe_sage_attention: bool | None = None
+    h3_steps: int | None = None
     compute_with_indextts: bool | None = None
     compute_gdrive_cache: bool | None = None
     compute_gdrive_dir: str | None = None
@@ -1415,9 +1422,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             and bool(ep.get("story_confirmed"))
             and bool(st_cfg.get("upscale_enabled", False))
         )
-        workers = 1 if (use_chain or not is_cloud_api) else max(1, min(3, int(body.max_workers or 3)))
+        comfy_workers = _resolve_worker_hosts(st_cfg) if not is_cloud_api else []
+        use_dual_comfy_h3 = (not is_cloud_api) and (not use_chain) and len(comfy_workers) >= 2
+        workers = (
+            len(comfy_workers)
+            if use_dual_comfy_h3
+            else (1 if (use_chain or not is_cloud_api) else max(1, min(3, int(body.max_workers or 3))))
+        )
 
-        def _anim_one(s: dict[str, Any]) -> tuple[str, Path, str]:
+        def _anim_one(s: dict[str, Any], host_override: str | None = None) -> tuple[str, Path, str]:
             fresh = studio.get_shot(s["id"]) or s
             if (body.chain_frames and fresh.get("link_prev")) and fresh["sort_order"] > 1:
                 try:
@@ -1458,6 +1471,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 has_bgm=has_bgm,
                 upscale=False,
                 voice_ref_path=voice_ref_abs,
+                comfy_host=host_override,
             )
             _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars, st_cfg)
             studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
@@ -1516,8 +1530,58 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
         def _runner():
             raw_outputs: list[tuple[dict[str, Any], Path, str]] = []
+            raw_lock = threading.Lock()
             try:
-                if workers == 1:
+                if use_dual_comfy_h3:
+                    # 提速档 A：同集非首尾帧串联场景下，把分镜分发到多路 ComfyUI Worker（8188 + 8189）并发跑 H3，OOM 时 W2 自动退回 W1
+                    import queue as _q
+                    active_hosts = comfy_workers[:max(1, len(targets))]
+                    with batch_lock:
+                        state["workers"] = len(active_hosts)
+                    shot_q: _q.Queue[dict[str, Any]] = _q.Queue()
+                    for s in targets:
+                        shot_q.put(s)
+                    w2_disabled = threading.Event()
+                    h3_done_ev = threading.Event()
+
+                    def _h3_worker(wi: int, host_url: str):
+                        if wi > 0:
+                            h3_done_ev.wait(timeout=6.0)
+                        while True:
+                            if wi > 0 and w2_disabled.is_set():
+                                return
+                            try:
+                                s = shot_q.get_nowait()
+                            except _q.Empty:
+                                h3_done_ev.set()
+                                return
+                            with batch_lock:
+                                state["current_shot"] = s["sort_order"]
+                                state["updated_at"] = time.time()
+                            try:
+                                _, out_abs, src_tag = _anim_one(s, host_override=host_url)
+                                with raw_lock:
+                                    raw_outputs.append((s, out_abs, src_tag))
+                                with batch_lock:
+                                    state["succeeded"] += 1
+                                    state["done"] += 1
+                                    state["updated_at"] = time.time()
+                            except Exception as e:
+                                if wi > 0 and ("OutOfMemory" in str(e) or "CUDA" in str(e)):
+                                    w2_disabled.set()
+                                    shot_q.put(s)
+                                    return
+                                with batch_lock:
+                                    state["failed"] += 1
+                                    state["done"] += 1
+                                    state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+                                    state["updated_at"] = time.time()
+
+                    with ThreadPoolExecutor(max_workers=len(active_hosts)) as pool:
+                        futs = [pool.submit(_h3_worker, wi, h) for wi, h in enumerate(active_hosts)]
+                        for fut in as_completed(futs):
+                            fut.result()
+                elif workers == 1:
                     for s in targets:
                         with batch_lock:
                             state["current_shot"] = s["sort_order"]
@@ -1568,6 +1632,182 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["updated_at"] = time.time()
 
         threading.Thread(target=_runner, daemon=True).start()
+        return {"batch": dict(state)}
+
+    project_batch_jobs: dict[str, dict[str, Any]] = {}
+
+    @router.get("/projects/{pid}/batch-animate-status")
+    def get_project_batch_animate_status(pid: str):
+        with batch_lock:
+            st = dict(project_batch_jobs.get(pid) or {
+                "running": False, "mode": "", "workers": 1,
+                "total_episodes": 0, "done_episodes": 0,
+                "total_shots": 0, "done_shots": 0,
+                "succeeded": 0, "failed": 0, "errors": [],
+            })
+        return {"batch": st}
+
+    @router.post("/projects/{pid}/batch-animate-episodes")
+    def batch_animate_project_episodes(pid: str, body: ProjectBatchAnimateReq | None = None):
+        """提速档 A：跨集双路并发 H3（大显存 G4 96GB / A100 80GB 将不同剧集分配到 W1(8188) + W2(8189) 同时跑，每集内保持首尾帧衔接与声纹锁，OOM 自动退回单路）。"""
+        import queue as _q
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        proj = studio.get_project(pid)
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        all_eps = studio.list_episodes(pid)
+        wanted = set(body.episode_ids) if (body and body.episode_ids) else set()
+        target_eps = [e for e in all_eps if (not wanted or e["id"] in wanted)]
+        if not target_eps:
+            raise HTTPException(status_code=400, detail="没有可执行的剧集")
+
+        force = bool(body and body.force)
+        chain_frames = bool(body and body.chain_frames)
+        st_cfg = studio.get_settings()
+        is_cloud_api = (st_cfg.get("video_i2v_engine") or "comfy_h3") == "openai_compat"
+        worker_hosts = _resolve_worker_hosts(st_cfg) if not is_cloud_api else [""]
+        if not worker_hosts:
+            raise HTTPException(status_code=400, detail="尚未配置或启动 ComfyUI 云算力")
+        active_hosts = worker_hosts[:max(1, len(target_eps))]
+
+        ep_plans: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        total_shots = 0
+        for ep in target_eps:
+            shots = studio.list_shots(ep["id"])
+            todo = [
+                s for s in shots
+                if force or not (s.get("active_candidate") and s["active_candidate"].get("kind") == "clip")
+            ]
+            if todo:
+                ep_plans.append((ep, todo))
+                total_shots += len(todo)
+
+        with batch_lock:
+            cur = project_batch_jobs.get(pid)
+            if cur and cur.get("running"):
+                raise HTTPException(status_code=409, detail="该项目已有跨集批量任务正在运行")
+            state: dict[str, Any] = {
+                "running": bool(ep_plans),
+                "mode": "project_animate",
+                "workers": len(active_hosts),
+                "total_episodes": len(ep_plans),
+                "done_episodes": 0,
+                "total_shots": total_shots,
+                "done_shots": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "errors": [],
+                "updated_at": time.time(),
+            }
+            project_batch_jobs[pid] = state
+
+        if not ep_plans:
+            return {"batch": dict(state)}
+
+        ep_q: _q.Queue[tuple[dict[str, Any], list[dict[str, Any]]]] = _q.Queue()
+        for plan in ep_plans:
+            ep_q.put(plan)
+        w2_disabled = threading.Event()
+        ep_done_ev = threading.Event()
+        chars_lock = threading.Lock()
+
+        def _ep_worker(wi: int, host_url: str):
+            if wi > 0:
+                ep_done_ev.wait(timeout=6.0)
+            while True:
+                if wi > 0 and w2_disabled.is_set():
+                    return
+                try:
+                    ep, todo = ep_q.get_nowait()
+                except _q.Empty:
+                    ep_done_ev.set()
+                    return
+                bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
+                has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
+                remaining = list(todo)
+                for idx_pos, s in enumerate(remaining):
+                    if wi > 0 and w2_disabled.is_set():
+                        ep_q.put((ep, remaining[idx_pos:]))
+                        return
+                    try:
+                        fresh = studio.get_shot(s["id"]) or s
+                        if (chain_frames and fresh.get("link_prev")) and fresh["sort_order"] > 1:
+                            try:
+                                fresh, _ = _extract_prev_frame_for_shot(fresh, ep, proj)
+                            except Exception:
+                                pass
+                        active = fresh.get("active_candidate")
+                        img_cand = active if (active and active.get("kind") == "image") else next(
+                            (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
+                        )
+                        if not img_cand or not img_cand.get("path"):
+                            raise RuntimeError(f"{ep['slug']} #{fresh['sort_order']} 缺少静态首帧图")
+                        src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
+                        dial = (fresh.get("dialogue") or "").strip()
+                        spk_name, _ = engines._split_dialogue_speaker(dial)
+                        with chars_lock:
+                            chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+                            spk_char = chars.get(spk_name)
+                        voice_ref_abs = (
+                            (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
+                            if (spk_char and spk_char.get("voice_ref_path")) else None
+                        )
+                        full_prompt = engines.compose_shot_prompt(
+                            proj.get("style", ""), fresh.get("prompt", ""),
+                            fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
+                        )
+                        out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
+                        out_abs = (srv.root / out_rel).resolve()
+                        _, source = engines.animate_shot_i2v(
+                            src_img, full_prompt, ep["aspect"], float(fresh.get("duration") or 4.0), st_cfg, out_abs,
+                            dialogue=dial,
+                            acting=fresh.get("acting") or "",
+                            speaker_info=spk_char,
+                            other_cast=fresh.get("cast") or [],
+                            sfx=fresh.get("sfx") or "",
+                            voice_space=fresh.get("voice_space") or "",
+                            preset=proj.get("preset") or "live_action_drama",
+                            motion=fresh.get("motion") or "",
+                            has_bgm=has_bgm,
+                            upscale=False,
+                            voice_ref_path=voice_ref_abs,
+                            comfy_host=host_url or None,
+                        )
+                        with chars_lock:
+                            chars_latest = {c["name"]: c for c in studio.list_characters(proj["id"])}
+                            _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars_latest, st_cfg)
+                        studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
+                        with batch_lock:
+                            state["succeeded"] += 1
+                            state["done_shots"] += 1
+                            state["updated_at"] = time.time()
+                    except Exception as e:
+                        if wi > 0 and ("OutOfMemory" in str(e) or "CUDA" in str(e)):
+                            w2_disabled.set()
+                            ep_q.put((ep, remaining[idx_pos:]))
+                            return
+                        with batch_lock:
+                            state["failed"] += 1
+                            state["done_shots"] += 1
+                            state["errors"].append(f"{ep['slug']} #{s['sort_order']}: {str(e)[:100]}")
+                            state["updated_at"] = time.time()
+                with batch_lock:
+                    state["done_episodes"] += 1
+                    state["updated_at"] = time.time()
+
+        def _proj_runner():
+            try:
+                with ThreadPoolExecutor(max_workers=len(active_hosts)) as pool:
+                    futs = [pool.submit(_ep_worker, wi, h) for wi, h in enumerate(active_hosts)]
+                    for fut in as_completed(futs):
+                        fut.result()
+            finally:
+                with batch_lock:
+                    state["running"] = False
+                    state["updated_at"] = time.time()
+
+        threading.Thread(target=_proj_runner, daemon=True).start()
         return {"batch": dict(state)}
 
     @router.post("/episodes/{eid}/batch-upscale")
