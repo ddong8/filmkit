@@ -213,7 +213,7 @@ def detect_persons_and_speaker(
 
     try:
         key = api_key or gs._api_key()
-    except SystemExit:
+    except gs.MissingApiKey:
         return {"person_count": 0, "multi_person": False, "persons": [], "speaker_boxes": [], "other_boxes": []}
 
     mime = mimetypes.guess_type(str(image_path))[0] or "image/png"

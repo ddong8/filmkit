@@ -27,12 +27,17 @@ EXCLUDED_MODEL_TOKENS = (
 )
 
 
+class MissingApiKey(RuntimeError):
+    """没有 Gemini Key。服务端和库代码按普通异常处理（走规则模板等回退），只有命令行入口才退出进程。"""
+
+
 def _api_key(explicit=None):
     key = explicit or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if not key and SECRET_FILE.is_file():
         key = SECRET_FILE.read_text(encoding="utf-8").strip()
     if not key:
-        sys.exit(
+        # 原来是 sys.exit：SystemExit 不是 Exception，服务端各处 except Exception 的回退全被跳过
+        raise MissingApiKey(
             f"缺少 Gemini API Key: 请设置 GEMINI_API_KEY / GOOGLE_API_KEY, 写入 {SECRET_FILE}, 或传入 --api-key。"
         )
     return key.strip()
@@ -266,7 +271,10 @@ def main():
     args = parser.parse_args()
 
     story_text = Path(args.input).read_text(encoding="utf-8") if args.input else args.topic
-    key = _api_key(args.api_key)
+    try:
+        key = _api_key(args.api_key)
+    except MissingApiKey as e:
+        sys.exit(str(e))
     models = rank_gemini_models(key, args.model)
     print(f"候选模型顺序: {', '.join(models[:4])}", flush=True)
 

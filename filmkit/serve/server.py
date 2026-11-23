@@ -467,7 +467,10 @@ def create_app(srv: "FilmServer") -> FastAPI:
         engine = body.engine if body.engine in ("external", "h3", "ltx25") else "external"
         num_shots = max(1, min(30, body.shots))
 
-        key = gs._api_key()
+        try:
+            key = gs._api_key()
+        except gs.MissingApiKey as e:
+            raise HTTPException(status_code=400, detail=str(e))
         models = gs.rank_gemini_models(key, body.model or None)
         chars = {}
         if body.characters_file.strip():
