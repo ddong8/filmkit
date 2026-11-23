@@ -6,6 +6,7 @@ import {
   FolderPlus,
   LayoutGrid,
   LogOut,
+  Send,
   Settings,
   Users,
 } from "lucide-react";
@@ -21,12 +22,13 @@ import { AnalyticsView } from "./components/AnalyticsView";
 import { CharacterBible } from "./components/CharacterBible";
 import { ComputeControlBar } from "./components/ComputeControlBar";
 import { LoginModal } from "./components/LoginModal";
+import { PublishCenter } from "./components/PublishCenter";
 import { SettingsView } from "./components/SettingsView";
 import { StoryboardStudio } from "./components/StoryboardStudio";
 import { TaskDetailPanel } from "./components/TaskDetailPanel";
 import { TaskQueuePanel } from "./components/TaskQueuePanel";
 
-type NavKey = "studio" | "characters" | "theater" | "analytics" | "settings";
+type NavKey = "studio" | "characters" | "theater" | "publish" | "analytics" | "settings";
 
 export function App() {
   const [authChecked, setAuthChecked] = useState(false);
@@ -208,6 +210,7 @@ export function App() {
       badge: epDetail?.characters.length || 0,
     },
     { key: "theater", label: "渲染与成片", shortLabel: "成片", icon: Film, badge: runningCount || tasks.length },
+    { key: "publish", label: "多平台分发", shortLabel: "分发", icon: Send },
     { key: "analytics", label: "数据与成本", shortLabel: "数据", icon: BarChart3 },
     { key: "settings", label: "引擎设置", shortLabel: "设置", icon: Settings },
   ];
@@ -299,8 +302,8 @@ export function App() {
         )}
       </header>
 
-      {/* 移动端吸顶五宫格导航 */}
-      <nav className="sticky top-0 z-10 grid grid-cols-5 gap-1 border-b border-slate-800 bg-slate-900/95 p-1 backdrop-blur lg:hidden">
+      {/* 移动端吸顶导航 */}
+      <nav className="sticky top-0 z-10 grid grid-cols-6 gap-1 border-b border-slate-800 bg-slate-900/95 p-1 backdrop-blur lg:hidden">
         {navItems.map(({ key, shortLabel, icon: Icon, badge }) => (
           <button
             key={key}
@@ -387,6 +390,15 @@ export function App() {
                 <TaskDetailPanel task={selectedTask} logs={logs} onAction={handleTaskAction} />
               </div>
             </div>
+          )}
+
+          {nav === "publish" && activeProject && (
+            <PublishCenter
+              episodes={episodes}
+              activeEpisodeId={activeEpId}
+              onSelectEpisode={handleSelectEpisode}
+              onUnauthorized={handleUnauthorized}
+            />
           )}
 
           {nav === "analytics" && <AnalyticsView onUnauthorized={handleUnauthorized} />}

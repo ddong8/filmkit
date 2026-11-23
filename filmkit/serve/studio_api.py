@@ -198,6 +198,38 @@ class SettingsPatchReq(BaseModel):
     default_transition: str | None = None
     default_subtitle_preset: str | None = None
     default_export_profile: str | None = None
+    publish_agent_url: str | None = None
+    publish_agent_token: str | None = None
+    publish_default_mode: str | None = None
+    publish_dedup_remux: bool | None = None
+
+
+class PublishPrepareReq(BaseModel):
+    platforms: list[str] = Field(default_factory=lambda: ["weixin_channels", "douyin", "xiaohongshu", "kuaishou", "bilibili"])
+    mode: str = ""
+    force_copy: bool = False
+
+
+class PublishJobPatchReq(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    cover_path: str | None = None
+    mode: str | None = None
+    scheduled_at: str | None = None
+
+
+class PublishDispatchReq(BaseModel):
+    force: bool = False
+
+
+class PublishBatchDispatchReq(BaseModel):
+    job_ids: list[str] = Field(default_factory=list)
+    force: bool = False
+
+
+class PublishAgentLoginReq(BaseModel):
+    platform: str
 
 
 class ComfyProbeReq(BaseModel):
@@ -365,7 +397,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             or __import__("os").getenv("GOOGLE_API_KEY")
         )
         safe = dict(st)
-        for sk in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key"):
+        for sk in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key", "publish_agent_token"):
             safe[f"{sk}_set"] = bool(safe.get(sk))
             safe[sk] = ""
         safe["gemini_key_set"] = gemini_key_set
@@ -375,7 +407,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     def update_settings(body: SettingsPatchReq):
         patch = {k: v for k, v in body.model_dump().items() if v is not None}
         # 留空表示不覆盖已有密钥
-        for secret_key in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key"):
+        for secret_key in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key", "publish_agent_token"):
             if patch.get(secret_key) == "":
                 patch.pop(secret_key, None)
         studio.update_settings(patch)
@@ -1650,5 +1682,391 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
         threading.Thread(target=_runner, daemon=True).start()
         return {"batch": dict(state)}
+
+    # ---------- Multi-Platform Video Publish Center (一期差异化包装 + 二期本机 Mac 分发代理桥接) ----------
+    def _agent_request(
+        method: str,
+        path: str,
+        st_cfg: dict[str, Any],
+        payload: dict[str, Any] | None = None,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        import json as _json
+        import urllib.error
+        import urllib.request
+
+        base = (st_cfg.get("publish_agent_url") or "").strip().rstrip("/")
+        if not base:
+            raise RuntimeError("尚未配置本机分发代理地址 (publish_agent_url)")
+        headers: dict[str, str] = {}
+        tok = (st_cfg.get("publish_agent_token") or "").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        data = None
+        if payload is not None:
+            data = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return _json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"本机分发代理返回 HTTP {e.code}: {raw}") from e
+        except Exception as e:
+            raise RuntimeError(f"无法连接本机分发代理 ({base}): {e}") from e
+
+    @router.get("/publish/platforms")
+    def get_publish_platforms():
+        from filmkit.publish.packager import PLATFORM_ORDER, PLATFORMS
+
+        st_cfg = studio.get_settings()
+        agent_url = (st_cfg.get("publish_agent_url") or "").strip().rstrip("/")
+        agent_info: dict[str, Any] = {
+            "online": False,
+            "url": agent_url,
+            "playwright": False,
+            "biliup": False,
+            "chrome": False,
+            "error": "",
+            "platform_status": {},
+        }
+        if agent_url:
+            try:
+                res = _agent_request("GET", "/health", st_cfg, timeout=4.0)
+                agent_info["online"] = bool(res.get("ok"))
+                agent_info["playwright"] = bool(res.get("playwright"))
+                agent_info["biliup"] = bool(res.get("biliup"))
+                agent_info["chrome"] = bool(res.get("chrome"))
+                for ps in res.get("platforms") or []:
+                    if isinstance(ps, dict) and ps.get("platform"):
+                        agent_info["platform_status"][ps["platform"]] = ps
+            except Exception as e:
+                agent_info["error"] = str(e)
+
+        platforms_out = []
+        for pid in PLATFORM_ORDER:
+            meta = dict(PLATFORMS[pid])
+            meta["agent_status"] = agent_info["platform_status"].get(pid) or None
+            platforms_out.append(meta)
+        return {"platforms": platforms_out, "agent": agent_info}
+
+    @router.post("/publish/agent/login")
+    def trigger_publish_agent_login(body: PublishAgentLoginReq):
+        from filmkit.publish.packager import PLATFORMS
+
+        if body.platform not in PLATFORMS:
+            raise HTTPException(status_code=400, detail=f"不支持的平台: {body.platform}")
+        st_cfg = studio.get_settings()
+        try:
+            return _agent_request("POST", f"/platforms/{body.platform}/login", st_cfg, payload={}, timeout=15.0)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.get("/episodes/{eid}/publish")
+    def get_episode_publish_overview(eid: str):
+        from filmkit.publish.packager import resolve_episode_video
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+        vid_path = resolve_episode_video(srv.root, proj, ep, last_task)
+        slug_name = f"{proj['slug']}_{ep['slug']}"
+        covers_dir = (srv.root / "films" / slug_name / "publish" / "covers").resolve()
+        covers = []
+        if covers_dir.is_dir():
+            for p in sorted(covers_dir.glob("cover_*.jpg")):
+                rel = p.relative_to(srv.root.resolve()).as_posix()
+                covers.append({"name": p.name, "path": rel, "url": f"/api/assets?path={rel}"})
+        zip_path = (srv.root / "films" / slug_name / "publish" / f"{slug_name}_publish_bundle.zip").resolve()
+        jobs = studio.list_publish_jobs(episode_id=eid)
+        for j in jobs:
+            j["already_published"] = bool(studio.has_completed_publish(eid, j["platform"]))
+        video_info = None
+        if vid_path:
+            try:
+                vrel = vid_path.relative_to(srv.root.resolve()).as_posix()
+            except ValueError:
+                vrel = ""
+            video_info = {
+                "name": vid_path.name,
+                "path": vrel,
+                "size_bytes": vid_path.stat().st_size,
+                "url": f"/api/studio/episodes/{eid}/video",
+            }
+        return {
+            "episode": ep,
+            "video": video_info,
+            "covers": covers,
+            "jobs": jobs,
+            "has_zip": zip_path.is_file(),
+            "zip_url": f"/api/studio/episodes/{eid}/publish/bundle.zip" if zip_path.is_file() else "",
+        }
+
+    @router.post("/episodes/{eid}/publish/prepare")
+    def prepare_episode_publish(eid: str, body: PublishPrepareReq):
+        """一键为剧集成片抽取候选封面、AI 生成各平台差异化标题/文案/标签、执行 FFmpeg 无损去重重封并打包 ZIP。"""
+        from filmkit import video as vid
+        from filmkit.publish.packager import (
+            PLATFORMS,
+            build_publish_zip,
+            dedup_remux_video,
+            extract_cover_candidates,
+            generate_platform_copy,
+            resolve_episode_video,
+        )
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        shots = studio.list_shots(eid)
+        last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+        vid_path = resolve_episode_video(srv.root, proj, ep, last_task)
+        if not vid_path:
+            raise HTTPException(status_code=400, detail="该剧集尚未渲染出成片 MP4，请先完成渲染后再生成多平台发布包")
+
+        selected = [p for p in (body.platforms or []) if p in PLATFORMS]
+        if not selected:
+            raise HTTPException(status_code=400, detail="请至少选择一个目标发布平台")
+
+        st_cfg = studio.get_settings()
+        mode = (body.mode or st_cfg.get("publish_default_mode") or "draft").strip()
+        if mode not in ("draft", "publish"):
+            mode = "draft"
+        enable_dedup = bool(st_cfg.get("publish_dedup_remux", True))
+
+        slug_name = f"{proj['slug']}_{ep['slug']}"
+        pub_root = (srv.root / "films" / slug_name / "publish").resolve()
+        covers_dir = pub_root / "covers"
+        ffmpeg = vid.find_ffmpeg(None)
+        ffprobe = vid.find_ffprobe(ffmpeg)
+
+        cover_paths = extract_cover_candidates(vid_path, covers_dir, ffmpeg=ffmpeg, ffprobe=ffprobe, count=3)
+        cover_rels = [p.relative_to(srv.root.resolve()).as_posix() for p in cover_paths]
+        default_cover_rel = cover_rels[0] if cover_rels else ""
+
+        copies = generate_platform_copy(proj, ep, shots, selected, st_cfg)
+
+        existing = {
+            j["platform"]: j
+            for j in studio.list_publish_jobs(episode_id=eid)
+            if j.get("status") == "prepared"
+        }
+
+        created_or_updated: list[dict[str, Any]] = []
+        for idx_p, pid in enumerate(selected):
+            plat_dir = pub_root / pid
+            dst_mp4 = plat_dir / f"{slug_name}_{pid}.mp4"
+            remux_info = dedup_remux_video(
+                vid_path, dst_mp4, pid, slug_name,
+                ffmpeg=ffmpeg, ffprobe=ffprobe, enable_dedup=enable_dedup,
+            )
+            vid_rel = dst_mp4.relative_to(srv.root.resolve()).as_posix()
+            # 不同平台默认轮换不同候选封面，进一步降低跨平台封面撞脸
+            pick_cover = cover_rels[idx_p % len(cover_rels)] if cover_rels else default_cover_rel
+            cp = copies.get(pid) or {"title": ep["title"], "description": ep.get("story_text") or "", "tags": []}
+
+            prev_job = existing.get(pid)
+            if prev_job and not body.force_copy:
+                j = studio.update_publish_job(
+                    prev_job["id"],
+                    mode=mode,
+                    title=prev_job["title"] or cp["title"],
+                    description=prev_job["description"] or cp["description"],
+                    tags=prev_job["tags"] or cp["tags"],
+                    cover_path=prev_job["cover_path"] or pick_cover,
+                    video_path=vid_rel,
+                    video_sha256=remux_info["sha256"],
+                )
+            elif prev_job:
+                j = studio.update_publish_job(
+                    prev_job["id"],
+                    mode=mode,
+                    title=cp["title"],
+                    description=cp["description"],
+                    tags=cp["tags"],
+                    cover_path=pick_cover,
+                    video_path=vid_rel,
+                    video_sha256=remux_info["sha256"],
+                )
+            else:
+                j = studio.create_publish_job(
+                    project_id=proj["id"],
+                    episode_id=eid,
+                    platform=pid,
+                    mode=mode,
+                    title=cp["title"],
+                    description=cp["description"],
+                    tags=cp["tags"],
+                    cover_path=pick_cover,
+                    video_path=vid_rel,
+                    video_sha256=remux_info["sha256"],
+                )
+            if j:
+                j["already_published"] = bool(studio.has_completed_publish(eid, pid))
+                created_or_updated.append(j)
+
+        zip_path = pub_root / f"{slug_name}_publish_bundle.zip"
+        build_publish_zip(srv.root, created_or_updated, zip_path)
+
+        return {
+            "covers": [{"name": Path(r).name, "path": r, "url": f"/api/assets?path={r}"} for r in cover_rels],
+            "jobs": created_or_updated,
+            "zip_url": f"/api/studio/episodes/{eid}/publish/bundle.zip",
+            "dedup_remux": enable_dedup,
+        }
+
+    @router.patch("/publish/jobs/{jid}")
+    def patch_publish_job(jid: str, body: PublishJobPatchReq):
+        j = studio.update_publish_job(jid, **body.model_dump())
+        if not j:
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        return {"job": j}
+
+    @router.delete("/publish/jobs/{jid}")
+    def delete_publish_job(jid: str):
+        if not studio.delete_publish_job(jid):
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        return {"ok": True}
+
+    def _dispatch_single_publish_job(jid: str, request: Request, force: bool = False) -> dict[str, Any]:
+        j = studio.get_publish_job(jid)
+        if not j:
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        prior = studio.has_completed_publish(j["episode_id"], j["platform"])
+        if prior and prior["id"] != jid and not force:
+            raise HTTPException(
+                status_code=409,
+                detail=f"该剧集已在 {j['platform']} 存在已保存草稿/已发布记录 ({prior['id']})，如需重复推送请勾选强制重发",
+            )
+        st_cfg = studio.get_settings()
+        vrel = (j.get("video_path") or "").lstrip("/")
+        vabs = (srv.root / vrel).resolve() if vrel else None
+        if not vabs or not vabs.is_file():
+            raise HTTPException(status_code=400, detail="待发布视频文件不存在，请先点击「生成差异化发布包」")
+        crel = (j.get("cover_path") or "").lstrip("/")
+        cabs = (srv.root / crel).resolve() if crel else None
+
+        base_url = str(request.base_url).rstrip("/")
+        dl_headers: dict[str, str] = {}
+        if srv.auth_password:
+            dl_headers["Authorization"] = f"Bearer {srv.auth_password}"
+        payload = {
+            "job_id": j["id"],
+            "platform": j["platform"],
+            "mode": j.get("mode") or "draft",
+            "title": j.get("title") or "",
+            "description": j.get("description") or "",
+            "tags": j.get("tags") or [],
+            "scheduled_at": j.get("scheduled_at") or "",
+            "video_path": str(vabs),
+            "video_url": f"{base_url}/api/assets?path={vrel}",
+            "cover_path": str(cabs) if (cabs and cabs.is_file()) else "",
+            "cover_url": f"{base_url}/api/assets?path={crel}" if (crel and cabs and cabs.is_file()) else "",
+            "download_headers": dl_headers,
+        }
+        try:
+            res = _agent_request("POST", "/jobs", st_cfg, payload=payload, timeout=20.0)
+        except Exception as e:
+            studio.update_publish_job(jid, status="failed", error=str(e))
+            raise HTTPException(status_code=400, detail=str(e))
+        aj = res.get("job") or {}
+        updated = studio.update_publish_job(
+            jid,
+            status=aj.get("status") or "queued",
+            agent_job_id=aj.get("id") or j["id"],
+            error="",
+            logs=aj.get("logs") or [],
+        )
+        return updated
+
+    @router.post("/publish/jobs/{jid}/dispatch")
+    def dispatch_publish_job(jid: str, request: Request, body: PublishDispatchReq | None = None):
+        updated = _dispatch_single_publish_job(jid, request, force=bool(body and body.force))
+        return {"job": updated}
+
+    @router.post("/episodes/{eid}/publish/dispatch-batch")
+    def dispatch_batch_publish(eid: str, request: Request, body: PublishBatchDispatchReq | None = None):
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        all_jobs = studio.list_publish_jobs(episode_id=eid)
+        if body and body.job_ids:
+            wanted_ids = set(body.job_ids)
+            targets = [j for j in all_jobs if j["id"] in wanted_ids]
+        else:
+            targets = [j for j in all_jobs if j["status"] == "prepared"]
+        if not targets:
+            raise HTTPException(status_code=400, detail="没有可推送的待发任务，请先生成差异化发布包")
+        dispatched, errors = [], []
+        for j in targets:
+            try:
+                dispatched.append(_dispatch_single_publish_job(j["id"], request, force=bool(body and body.force)))
+            except HTTPException as he:
+                errors.append({"job_id": j["id"], "platform": j["platform"], "detail": he.detail})
+        return {"dispatched": dispatched, "errors": errors}
+
+    @router.get("/publish/jobs/{jid}/sync")
+    def sync_publish_job(jid: str):
+        j = studio.get_publish_job(jid)
+        if not j:
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        ajid = (j.get("agent_job_id") or "").strip()
+        if not ajid:
+            return {"job": j}
+        st_cfg = studio.get_settings()
+        try:
+            res = _agent_request("GET", f"/jobs/{ajid}", st_cfg, timeout=10.0)
+        except Exception as e:
+            return {"job": j, "sync_error": str(e)}
+        aj = res.get("job") or {}
+        updated = studio.update_publish_job(
+            jid,
+            status=aj.get("status") or j["status"],
+            published_url=aj.get("published_url") if aj.get("published_url") is not None else j["published_url"],
+            error=aj.get("error") if aj.get("error") is not None else j["error"],
+            logs=aj.get("logs") if aj.get("logs") is not None else j["logs"],
+        )
+        return {"job": updated}
+
+    @router.post("/publish/jobs/{jid}/confirm")
+    def confirm_publish_job(jid: str):
+        j = studio.get_publish_job(jid)
+        if not j:
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        ajid = (j.get("agent_job_id") or j["id"]).strip()
+        st_cfg = studio.get_settings()
+        try:
+            res = _agent_request("POST", f"/jobs/{ajid}/confirm", st_cfg, payload={}, timeout=10.0)
+            aj = res.get("job") or {}
+            updated = studio.update_publish_job(jid, logs=aj.get("logs") or j["logs"])
+            return {"job": updated}
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.get("/episodes/{eid}/publish/bundle.zip")
+    def download_publish_bundle(eid: str):
+        from fastapi.responses import FileResponse
+        from filmkit.publish.packager import build_publish_zip
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        slug_name = f"{proj['slug']}_{ep['slug']}"
+        zip_path = (srv.root / "films" / slug_name / "publish" / f"{slug_name}_publish_bundle.zip").resolve()
+        jobs = studio.list_publish_jobs(episode_id=eid)
+        if jobs:
+            # 每次下载前按最新编辑的标题/标签/封面重新封装 manifest 与文案，确保所见即所得
+            latest_by_plat: dict[str, dict[str, Any]] = {}
+            for j in jobs:
+                latest_by_plat.setdefault(j["platform"], j)
+            build_publish_zip(srv.root, list(latest_by_plat.values()), zip_path)
+        if not zip_path.is_file():
+            raise HTTPException(status_code=404, detail="尚未生成多平台发布包，请先点击「生成差异化发布包」")
+        return FileResponse(path=str(zip_path), media_type="application/zip", filename=zip_path.name)
 
     return router

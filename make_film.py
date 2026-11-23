@@ -163,8 +163,8 @@ from filmkit.pipeline.budget import report as budget_report              # noqa:
 
 def main():
     parser = argparse.ArgumentParser(description="H3 + SeedVR2 一键出片(全程走 ComfyUI API)")
-    parser.add_argument("config", nargs="?", help="分镜配置 yaml;传 setup 做环境自检 / verify <成片> 做质量自检")
-    parser.add_argument("target", nargs="?", help="verify 时的成片 mp4 路径")
+    parser.add_argument("config", nargs="?", help="分镜配置 yaml;传 setup/verify/serve/publish-agent/publish-login")
+    parser.add_argument("target", nargs="?", help="verify 时的成片 mp4 路径，或 publish-login 时的平台 ID")
     parser.add_argument("--host", help="ComfyUI 地址,默认自动找本机 8188/8189/8000(也可用 $COMFY_HOST)")
     parser.add_argument("--extra-hosts", help="额外 ComfyUI Worker 地址(逗号分隔，如双路 G4 8189 隧道，用于并发超分)")
     parser.add_argument("--workdir", help="产物目录,默认 films/<title>")
@@ -178,7 +178,8 @@ def main():
     parser.add_argument("--proxy", action="store_true",
                         help="预览档:低分辨率+短镜+不超分,几十秒出片,用来先确认构图和运镜")
     parser.add_argument("--check", action="store_true", help="只做连通性/权重/ffmpeg 预检,不出片")
-    parser.add_argument("--port", type=int, default=8765, help="serve:Web 面板端口")
+    parser.add_argument("--port", type=int, default=8765, help="serve:Web 面板端口 (publish-agent 默认 8776)")
+    parser.add_argument("--tunnel", action="store_true", help="publish-agent:同时开启 cloudflared 临时加密隧道供线上演播台连接")
     parser.add_argument("--workers", type=int, default=2, help="serve:最多同时跑几个出片任务(同实例仍最多 1 个)")
     parser.add_argument("--max-attempts", type=int, default=3,
                         help="serve:一个任务最多自动跑几次(含首次),失败自动重试兜瞬态故障")
@@ -194,6 +195,31 @@ def main():
         root = (os.environ.get("FILMKIT_ROOT") or "").strip() or str(Path(__file__).resolve().parent)
         serve(root, port=args.port, workers=args.workers, max_attempts=args.max_attempts,
               vram_check=not args.no_vram_check, vram_margin_gb=args.vram_margin)
+        return
+
+    # publish-agent: 在本机 Mac 启动多平台视频分发代理（Cookie 与真实 Chrome 留在本地，绝不上云端）
+    if args.config == "publish-agent":
+        from filmkit.publish.agent import run_publisher_agent
+        bind_port = 8776 if args.port == 8765 else args.port
+        bind_host = (args.host or "127.0.0.1").strip()
+        run_publisher_agent(host=bind_host, port=bind_port, with_tunnel=bool(args.tunnel))
+        return
+
+    # publish-login: 打开本机可见 Chrome / biliup 交互式扫码登录指定平台
+    if args.config == "publish-login":
+        from filmkit.publish.adapters import launch_interactive_login
+        from filmkit.publish.packager import PLATFORM_ORDER
+        if not args.target:
+            parser.error(f"请指定平台 ID（可选: {', '.join(PLATFORM_ORDER)}），如: python make_film.py publish-login weixin_channels")
+        res = launch_interactive_login(args.target.strip())
+        print(res.get("message") or res, flush=True)
+        # 给后台浏览器线程保留运行时间直到用户关闭登录窗口
+        if res.get("platform") not in ("youtube",):
+            print("请在弹出窗口完成扫码登录后按 Ctrl+C 结束或等待窗口自动保存。", flush=True)
+            try:
+                time.sleep(185)
+            except KeyboardInterrupt:
+                pass
         return
 
     # setup:环境/权重/插件一次性自检(读 filmkit/models.yaml),不需要分镜配置

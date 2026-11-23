@@ -550,7 +550,11 @@ def create_app(srv: "FilmServer") -> FastAPI:
         p = (srv.root / "configs" / rel).resolve()
         if not p.is_file():
             p = (srv.root / rel).resolve()
-        allowed = (str((srv.root / "assets").resolve()), str((srv.root / "references").resolve()))
+        allowed = (
+            str((srv.root / "assets").resolve()),
+            str((srv.root / "references").resolve()),
+            str((srv.root / "films").resolve()),
+        )
         if not any(str(p).startswith(base) for base in allowed) or not p.is_file():
             raise HTTPException(status_code=404, detail="素材不存在")
         ctype = _CTYPES.get(p.suffix.lower()) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"

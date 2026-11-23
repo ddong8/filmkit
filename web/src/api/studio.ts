@@ -139,7 +139,79 @@ export interface StudioSettings {
   default_transition: string;
   default_subtitle_preset: string;
   default_export_profile?: "clean_film" | "standard";
+  publish_agent_url?: string;
+  publish_agent_token?: string;
+  publish_agent_token_set?: boolean;
+  publish_default_mode?: "draft" | "publish";
+  publish_dedup_remux?: boolean;
   gemini_key_set?: boolean;
+}
+
+export interface PublishPlatformAgentStatus {
+  platform: string;
+  name: string;
+  adapter: string;
+  ready: boolean;
+  logged_in: boolean;
+  profile_dir: string;
+  note: string;
+}
+
+export interface PublishPlatformMeta {
+  id: string;
+  name: string;
+  adapter: string;
+  login_url: string;
+  upload_url: string;
+  max_title: number;
+  max_desc: number;
+  max_tags: number;
+  supports_draft: boolean;
+  supports_schedule: boolean;
+  style_hint: string;
+  agent_status: PublishPlatformAgentStatus | null;
+}
+
+export interface PublishAgentInfo {
+  online: boolean;
+  url: string;
+  playwright: boolean;
+  biliup: boolean;
+  chrome: boolean;
+  error: string;
+  platform_status: Record<string, PublishPlatformAgentStatus>;
+}
+
+export interface PublishJob {
+  id: string;
+  project_id: string;
+  episode_id: string;
+  platform: string;
+  status: "prepared" | "queued" | "downloading" | "uploading" | "awaiting_user" | "draft_saved" | "published" | "failed" | string;
+  mode: "draft" | "publish";
+  title: string;
+  description: string;
+  tags: string[];
+  cover_path: string;
+  video_path: string;
+  video_sha256: string;
+  scheduled_at: string;
+  agent_job_id: string;
+  published_url: string;
+  error: string;
+  logs: string[];
+  already_published?: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface EpisodePublishOverview {
+  episode: Episode;
+  video: { name: string; path: string; size_bytes: number; url: string } | null;
+  covers: Array<{ name: string; path: string; url: string }>;
+  jobs: PublishJob[];
+  has_zip: boolean;
+  zip_url: string;
 }
 
 export interface ComputeLogEntry {
@@ -426,4 +498,36 @@ export const studioApi = {
       `/api/studio/episodes/${eid}/render`,
       { method: "POST" }
     ),
+
+  getPublishPlatforms: () =>
+    req<{ platforms: PublishPlatformMeta[]; agent: PublishAgentInfo }>("/api/studio/publish/platforms"),
+  triggerPublishLogin: (platform: string) =>
+    req<{ ok: boolean; platform: string; message: string }>(
+      "/api/studio/publish/agent/login",
+      jsonInit("POST", { platform })
+    ),
+  getEpisodePublish: (eid: string) =>
+    req<EpisodePublishOverview>(`/api/studio/episodes/${eid}/publish`),
+  prepareEpisodePublish: (eid: string, payload: { platforms: string[]; mode?: string; force_copy?: boolean }) =>
+    req<{
+      covers: Array<{ name: string; path: string; url: string }>;
+      jobs: PublishJob[];
+      zip_url: string;
+      dedup_remux: boolean;
+    }>(`/api/studio/episodes/${eid}/publish/prepare`, jsonInit("POST", payload)),
+  patchPublishJob: (jid: string, patch: Partial<Pick<PublishJob, "title" | "description" | "tags" | "cover_path" | "mode" | "scheduled_at">>) =>
+    req<{ job: PublishJob }>(`/api/studio/publish/jobs/${jid}`, jsonInit("PATCH", patch)),
+  deletePublishJob: (jid: string) =>
+    req<{ ok: boolean }>(`/api/studio/publish/jobs/${jid}`, { method: "DELETE" }),
+  dispatchPublishJob: (jid: string, force = false) =>
+    req<{ job: PublishJob }>(`/api/studio/publish/jobs/${jid}/dispatch`, jsonInit("POST", { force })),
+  dispatchBatchPublish: (eid: string, payload?: { job_ids?: string[]; force?: boolean }) =>
+    req<{ dispatched: PublishJob[]; errors: Array<{ job_id: string; platform: string; detail: string }> }>(
+      `/api/studio/episodes/${eid}/publish/dispatch-batch`,
+      jsonInit("POST", payload || {})
+    ),
+  syncPublishJob: (jid: string) =>
+    req<{ job: PublishJob; sync_error?: string }>(`/api/studio/publish/jobs/${jid}/sync`),
+  confirmPublishJob: (jid: string) =>
+    req<{ job: PublishJob }>(`/api/studio/publish/jobs/${jid}/confirm`, { method: "POST" }),
 };

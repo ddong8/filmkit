@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 2（✅ 2 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 11 · 状态 7
+- 汇总：规则 2（✅ 2 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 7
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
-| 1. 业务对象与术语 | L20-L78 |
-| 2. 关键流程 | L80-L112 |
-| 3. 业务规则 | L114-L128 |
-| 4. 状态归属 | L130-L172 |
-| 自动核对 (Auto Check) | L175-L209 |
+| 1. 业务对象与术语 | L20-L83 |
+| 2. 关键流程 | L85-L117 |
+| 3. 业务规则 | L119-L133 |
+| 4. 状态归属 | L135-L177 |
+| 自动核对 (Auto Check) | L180-L215 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -76,6 +76,11 @@
 - 定义: 环境变量 FILMKIT_ROOT 指定 serve 模式的数据根目录（队列库、Studio 库、assets、films、configs 都在它下面）；未设置时用仓库目录。容器镜像里设为 PVC 挂载路径，保证数据写进持久卷。
 - 代码: `make_film.py#main`, `filmkit/serve/server.py#FilmServer`, `deploy/k8s/deployment.yaml`
 - 说明: 镜像内默认值写在仓库根 Dockerfile 的 ENV 里。
+
+### T-PUBLISH-CENTER 多平台分发中心与本机代理
+- 定义: 多平台分发由两部分组成：1) Studio 侧差异化包装器（`filmkit/publish/packager.py`，抽 3 张封面、LLM 差异化文案、FFmpeg `-c copy` 生成各平台独立 SHA-256 视频、打包可下载 ZIP、落库 `publish_jobs` 防重发）；2) Mac 本机代理（`filmkit/publish/agent.py` + `adapters.py`，用本机 Chrome/Playwright 或 `biliup` / YouTube 官方 API 上传，登录态严格留在本地、遇扫码/验证码主动暂停等待用户亲自处理）。
+- 代码: `filmkit/publish/packager.py#dedup_remux_video`, `filmkit/publish/agent.py#create_publisher_app`, `filmkit/serve/studio_api.py#prepare_episode_publish`, `filmkit/serve/studio_api.py#dispatch_publish_job`
+- 测试: `scripts/test_v6_publish_center.py#test_publish_center_e2e_with_real_agent`
 
 ## 2. 关键流程
 
@@ -176,7 +181,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 2（✅ 2 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 11 · 状态 7
+- 汇总：规则 2（✅ 2 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 7
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -191,6 +196,7 @@
 | `T-COMPUTE` | 云算力会话与 ComfyUI 地址 | 2/2 | 1/1 | — | ✅ |
 | `T-FIRST-FRAME` | 首帧、参考图与尾帧衔接 | 3/3 | 1/1 | — | ✅ |
 | `T-FILMKIT-ROOT` | 数据落盘根目录 | 3/3 | — | — | ✅ |
+| `T-PUBLISH-CENTER` | 多平台分发中心与本机代理 | 4/4 | 1/1 | — | ✅ |
 | `F-CLI-RENDER` | 命令行一键出片 | 10/10 | 1/1 | — | ✅ |
 | `F-STUDIO-EPISODE` | Studio 剧集从剧情到成片 | 13/13 | 2/2 | — | ✅ |
 | `F-STORY-THEN-UPSCALE` | 先定剧情、确认后再超分（系统硬门槛闭环） | 7/7 | — | 4/4 | ✅ |

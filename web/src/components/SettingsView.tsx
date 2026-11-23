@@ -637,6 +637,58 @@ export function SettingsView({ onUnauthorized }: Props) {
         )}
       </div>
 
+      {/* 5. 多平台自动分发代理（Mac 本机代理） */}
+      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+        <h2 className="text-sm font-semibold text-slate-100">5. 多平台自动分发代理（本机 Mac 浏览器 / biliup 桥接）</h2>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <label className="mb-1 block text-xs text-slate-400">
+              本机分发代理地址（本机用 http://127.0.0.1:8776；线上演播台填 publish-agent --tunnel 隧道地址）
+            </label>
+            <input
+              value={form.publish_agent_url || ""}
+              onChange={(e) => setForm({ ...form, publish_agent_url: e.target.value })}
+              placeholder="http://127.0.0.1:8776 或 https://xxxx.trycloudflare.com"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              代理鉴权 Token {form.publish_agent_token_set ? "（已保存，留空则保持不变）" : "（见 ~/.secrets/filmkit_publish_token）"}
+            </label>
+            <input
+              type="password"
+              value={form.publish_agent_token || ""}
+              onChange={(e) => setForm({ ...form, publish_agent_token: e.target.value })}
+              placeholder={form.publish_agent_token_set ? "••••••••" : "Bearer Token"}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">默认分发推送模式</label>
+            <select
+              value={form.publish_default_mode || "draft"}
+              onChange={(e) =>
+                setForm({ ...form, publish_default_mode: e.target.value as StudioSettings["publish_default_mode"] })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="draft">自动上传填表保存草稿（推荐最稳，人工复核后发）</option>
+              <option value="publish">自动提交/定时发布</option>
+            </select>
+          </div>
+          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={form.publish_dedup_remux ?? true}
+              onChange={(e) => setForm({ ...form, publish_dedup_remux: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            为每个目标平台自动执行 FFmpeg 无损重封（独立容器指纹与 SHA-256，防止全网同文件判搬运限流）
+          </label>
+        </div>
+      </div>
+
       <div className="flex flex-wrap items-center gap-3">
         <button
           type="button"

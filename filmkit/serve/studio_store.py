@@ -101,6 +101,29 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     created_at   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS publish_jobs (
+    id            TEXT PRIMARY KEY,
+    project_id    TEXT NOT NULL,
+    episode_id    TEXT NOT NULL,
+    platform      TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'prepared',
+    mode          TEXT NOT NULL DEFAULT 'draft',
+    title         TEXT NOT NULL DEFAULT '',
+    description   TEXT NOT NULL DEFAULT '',
+    tags_json     TEXT NOT NULL DEFAULT '[]',
+    cover_path    TEXT NOT NULL DEFAULT '',
+    video_path    TEXT NOT NULL DEFAULT '',
+    video_sha256  TEXT NOT NULL DEFAULT '',
+    scheduled_at  TEXT NOT NULL DEFAULT '',
+    agent_job_id  TEXT NOT NULL DEFAULT '',
+    published_url TEXT NOT NULL DEFAULT '',
+    error         TEXT NOT NULL DEFAULT '',
+    logs_json     TEXT NOT NULL DEFAULT '[]',
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pub_ep ON publish_jobs(episode_id, created_at DESC);
 """
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -143,6 +166,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "default_transition": "fade",
     "default_subtitle_preset": "cinema_sub",
     "default_export_profile": "clean_film",  # clean_film（去说话人前缀/无片头尾卡/自然淡出）| standard（标准花字短剧）
+    "publish_agent_url": "http://127.0.0.1:8776",  # 本机 Mac 分发代理地址（跨集群使用时填 cloudflared 隧道地址）
+    "publish_agent_token": "",                     # 本机 Mac 分发代理 Bearer Token（与 ~/.secrets/filmkit_publish_token 一致）
+    "publish_default_mode": "draft",               # draft（自动上传填表保存草稿，最稳）| publish（自动提交/定时发布）
+    "publish_dedup_remux": True,                   # 为各平台做 FFmpeg -c copy 无损差异化重封，消除全网同 MD5 搬运限流
 }
 
 
@@ -591,6 +618,104 @@ class StudioStore:
     def delete_shot(self, sid: str) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM shots WHERE id=?", (sid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Multi-Platform Publish Jobs ----------
+    def _hydrate_publish_job(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["tags"] = json.loads(d.pop("tags_json", "[]") or "[]")
+        d["logs"] = json.loads(d.pop("logs_json", "[]") or "[]")
+        return d
+
+    def list_publish_jobs(self, episode_id: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock:
+            if episode_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM publish_jobs WHERE episode_id=? ORDER BY created_at DESC LIMIT ?",
+                    (episode_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM publish_jobs ORDER BY created_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [self._hydrate_publish_job(r) for r in rows]
+
+    def get_publish_job(self, jid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM publish_jobs WHERE id=?", (jid,)).fetchone()
+            return self._hydrate_publish_job(row) if row else None
+
+    def has_completed_publish(self, episode_id: str, platform: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM publish_jobs WHERE episode_id=? AND platform=? AND status IN ('published', 'draft_saved') "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (episode_id, platform),
+            ).fetchone()
+            return self._hydrate_publish_job(row) if row else None
+
+    def create_publish_job(
+        self,
+        *,
+        project_id: str,
+        episode_id: str,
+        platform: str,
+        mode: str = "draft",
+        title: str = "",
+        description: str = "",
+        tags: list[str] | None = None,
+        cover_path: str = "",
+        video_path: str = "",
+        video_sha256: str = "",
+        scheduled_at: str = "",
+        status: str = "prepared",
+    ) -> dict[str, Any]:
+        jid = uuid.uuid4().hex[:12]
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO publish_jobs(id,project_id,episode_id,platform,status,mode,title,description,"
+                "tags_json,cover_path,video_path,video_sha256,scheduled_at,agent_job_id,published_url,error,"
+                "logs_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    jid, project_id, episode_id, platform, status,
+                    mode if mode in ("draft", "publish") else "draft",
+                    title, description, json.dumps(list(tags or []), ensure_ascii=False),
+                    cover_path, video_path, video_sha256, scheduled_at,
+                    "", "", "", "[]", now, now,
+                ),
+            )
+            self._conn.commit()
+        return self.get_publish_job(jid)
+
+    def update_publish_job(self, jid: str, **fields) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {}
+        for k in (
+            "status", "mode", "title", "description", "cover_path", "video_path",
+            "video_sha256", "scheduled_at", "agent_job_id", "published_url", "error",
+        ):
+            if k in fields and fields[k] is not None:
+                updates[k] = fields[k]
+        if "mode" in updates and updates["mode"] not in ("draft", "publish"):
+            updates["mode"] = "draft"
+        if "tags" in fields and fields["tags"] is not None:
+            updates["tags_json"] = json.dumps(list(fields["tags"]), ensure_ascii=False)
+        if "logs" in fields and fields["logs"] is not None:
+            updates["logs_json"] = json.dumps(list(fields["logs"])[-100:], ensure_ascii=False)
+        if not updates:
+            return self.get_publish_job(jid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE publish_jobs SET {sql} WHERE id=?", (*updates.values(), jid))
+            self._conn.commit()
+        return self.get_publish_job(jid)
+
+    def delete_publish_job(self, jid: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM publish_jobs WHERE id=?", (jid,))
             self._conn.commit()
             return cur.rowcount > 0
 
