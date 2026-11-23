@@ -554,18 +554,10 @@ def render_all_shots(comfy_url: str, width: int = 480, height: int = 832, shots_
 def shutdown_colab(session: dict) -> None:
     ctrl_url = (session.get("control_url") or "").rstrip("/")
     ctrl_tok = session.get("control_token") or ""
-    if ctrl_url and ctrl_tok:
-        try:
-            req = urllib.request.Request(
-                f"{ctrl_url}/shutdown",
-                data=b"{}",
-                headers={"Authorization": f"Bearer {ctrl_tok}", "Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=15) as r:
-                print(f"[shutdown] Control channel shutdown -> HTTP {r.status} {r.read().decode()}", flush=True)
-        except Exception as e:
-            print(f"[shutdown] Control channel note: {e}", flush=True)
+    # 停 Colab 计费统一走 filmkit.serve.colab_release：发停机后核实机器真的释放
+    from filmkit.serve.colab_release import release_colab
+    if ctrl_url and ctrl_tok and release_colab(ctrl_url, ctrl_tok):
+        return
     # 二重保险：通过 colab-mcp 确认 runtime.unassign()
     try:
         cmd = compute.resolve_colab_mcp_cmd("")

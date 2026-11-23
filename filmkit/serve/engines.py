@@ -881,16 +881,28 @@ def _animate_via_comfy_h3(
     }
     seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"
-    if use_voice_lock:
-        graph = graphs.h3_reference_graph(
-            cfg, models, h3_prompt, seed, snapped_len,
-            uploaded_ref_imgs, prefix,
-            ref_audio_names=uploaded_audios, first_frame=uploaded,
-        )
-    else:
-        graph = graphs.h3_graph(cfg, models, h3_prompt, seed, snapped_len, prefix, first_frame=uploaded)
-    pid = client.submit(graph)
-    entry = client.wait(pid, timeout=1800)
+
+    def _build_h3_graph(cur_cfg: dict[str, Any]) -> dict[str, Any]:
+        if use_voice_lock:
+            return graphs.h3_reference_graph(
+                cur_cfg, models, h3_prompt, seed, snapped_len,
+                uploaded_ref_imgs, prefix,
+                ref_audio_names=uploaded_audios, first_frame=uploaded,
+            )
+        return graphs.h3_graph(cur_cfg, models, h3_prompt, seed, snapped_len, prefix, first_frame=uploaded)
+
+    try:
+        pid = client.submit(_build_h3_graph(cfg))
+        entry = client.wait(pid, timeout=1800)
+    except Exception as exc:
+        if cfg.get("h3_safe_sage_attention") and any(
+            k in str(exc) for k in ("SafeSageAttention", "per_channel_fp8", "KJNodes")
+        ):
+            cfg["h3_safe_sage_attention"] = False
+            pid = client.submit(_build_h3_graph(cfg))
+            entry = client.wait(pid, timeout=1800)
+        else:
+            raise
     outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
     if not outs:
         raise RuntimeError("ComfyUI H3 图生视频已完成但未产出视频文件。")

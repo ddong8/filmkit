@@ -791,15 +791,22 @@ if {bool(need_flashvsr_nodes)!r}:
 if {bool(need_h3_safe_sage)!r}:
     cn = comfy_dir / "custom_nodes"
     try:
-        subprocess.run("pip install -q sageattention", shell=True, check=False)
-        for name, url in [
-            ("ComfyUI-KJNodes", "https://github.com/kijai/ComfyUI-KJNodes.git"),
-            ("ComfyUI-MiniMaxH3-SafeSageAttention", "https://github.com/liaowu-boos/ComfyUI-MiniMaxH3-SafeSageAttention.git"),
-        ]:
-            d = cn / name
-            if not d.exists():
-                sh(f"git clone --depth 1 {{url}} {{d}}")
-        patches_applied.append("h3_safe_sage_attention")
+        subprocess.run("pip install -q --prefer-binary sageattention", shell=True, check=False, timeout=90)
+        _has_sage_fp8 = subprocess.run(
+            ["python3", "-c", "import sageattention as sa; assert hasattr(sa, 'sageattn_qk_int8_pv_fp8_cuda')"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if _has_sage_fp8:
+            for name, url in [
+                ("ComfyUI-KJNodes", "https://github.com/kijai/ComfyUI-KJNodes.git"),
+                ("ComfyUI-MiniMaxH3-SafeSageAttention", "https://github.com/liaowu-boos/ComfyUI-MiniMaxH3-SafeSageAttention.git"),
+            ]:
+                d = cn / name
+                if not d.exists():
+                    sh(f"git clone --depth 1 {{url}} {{d}}")
+            patches_applied.append("h3_safe_sage_attention")
+        else:
+            print("H3_SAFE_SAGE_SKIP: sageattention>=2.2 fp8 cuda unavailable, using native PyTorch SDPA", flush=True)
     except Exception as _se:
         print("H3_SAFE_SAGE_SKIP:", _se, flush=True)
 
@@ -978,6 +985,7 @@ from pathlib import Path
 
 CONTROL_TOKEN = {json.dumps(control_token)}
 STARTED_AT = time.time()
+SHUTDOWN_STATE = {{"requested_at": 0.0, "error": ""}}
 ENABLE_DUAL_WORKER = {bool(dual_worker)!r}
 
 # 1. 清理旧进程
@@ -1110,6 +1118,8 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
                 "comfy_alive": comfy_proc.poll() is None,
                 "tts_alive": (tts_proc is not None and tts_proc.poll() is None),
                 "uptime_sec": round(time.time() - STARTED_AT, 1),
+                "shutdown_requested_at": SHUTDOWN_STATE["requested_at"],
+                "shutdown_error": SHUTDOWN_STATE["error"],
                 **gpu,
             }})
         return self._json(404, {{"error": "not found"}})
@@ -1119,16 +1129,19 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
             return self._json(401, {{"error": "unauthorized"}})
         if self.path.split("?", 1)[0] == "/shutdown":
             self._json(200, {{"ok": True, "unassigning": True}})
+            SHUTDOWN_STATE["requested_at"] = time.time()
+            SHUTDOWN_STATE["error"] = ""
             def _do_shutdown():
                 time.sleep(0.6)
                 subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
                 subprocess.run("pkill -f '/content/index-tts/api_server.py' || true", shell=True)
-                subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+                # 隧道不先关：unassign 成功整台机器就没了，隧道跟着断；失败时隧道还在，
+                # 调用方从 /health 的 shutdown_error 看得到，而不是以为停了、实际还在计费
                 try:
                     from google.colab import runtime
                     runtime.unassign()
-                except Exception:
-                    pass
+                except Exception as e:
+                    SHUTDOWN_STATE["error"] = repr(e)[:300]
             threading.Thread(target=_do_shutdown, daemon=True).start()
             return
         return self._json(404, {{"error": "not found"}})
@@ -1518,22 +1531,13 @@ class ColabComputeManager:
             except Exception as e:
                 self._append_log(f"驱动关机异常: {e}", "warn")
         else:
-            # 保险 1: 通过云端控制通道远程触发 runtime.unassign()
+            # 保险 1: 通过云端控制通道远程触发 runtime.unassign()，并核实机器真的释放了
             if control_url and control_token:
+                from filmkit.serve.colab_release import release_colab
+
                 try:
-                    req = urllib.request.Request(
-                        f"{control_url}/shutdown",
-                        data=b"{}",
-                        headers={
-                            "Authorization": f"Bearer {control_token}",
-                            "Content-Type": "application/json",
-                        },
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=10) as r:
-                        if 200 <= r.status < 300:
-                            stopped_via.append("control_channel")
-                            self._append_log("已通过云端控制通道下发 runtime.unassign() 释放指令")
+                    if release_colab(control_url, control_token, log=self._append_log, attempts=2, verify_sec=45.0):
+                        stopped_via.append("control_channel")
                 except Exception as e:
                     self._append_log(f"云端控制通道关闭回退: {e}", "warn")
 

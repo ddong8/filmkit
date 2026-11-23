@@ -1,0 +1,78 @@
+"""停 Colab 计费的唯一入口：发 /shutdown 后核实机器真的没了。
+
+渲染脚本（本机）和它们放进 filmkit 容器跑的守护脚本都调这里，不再各写一份只发一次请求、不看结果的版本。
+控制通道（compute.py 里的 _FilmkitCtrlHandler）收到 /shutdown 先停 ComfyUI/TTS 再 runtime.unassign()：
+- 成功：整台机器释放，控制隧道随之断开（/health 连不上或 cloudflare 返回 5xx）→ 判定已停。
+- 失败：隧道还在，/health 里 shutdown_error 有值 → 重发，最后仍失败就大声报错，让人去 Colab 页面手动断开。
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+from typing import Callable
+
+
+def _post_shutdown(control_url: str, token: str, timeout: float = 20.0) -> str:
+    req = urllib.request.Request(
+        f"{control_url.rstrip('/')}/shutdown", data=b"{}",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return f"HTTP {r.status}"
+
+
+def _health(control_url: str, token: str, timeout: float = 10.0) -> dict | None:
+    """机器还在就返回 /health 内容；连不上（机器已释放、隧道已断）返回 None。"""
+    req = urllib.request.Request(
+        f"{control_url.rstrip('/')}/health", headers={"Authorization": f"Bearer {token}"}, method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+    except urllib.error.HTTPError as e:
+        # cloudflare 在源站没了时返回 502/530；401/404 说明控制端点还活着
+        return None if e.code >= 500 else {"ok": True, "http_status": e.code}
+    except Exception:
+        return None
+
+
+def release_colab(
+    control_url: str,
+    control_token: str,
+    *,
+    log: Callable[[str], None] = lambda m: print(m, flush=True),
+    attempts: int = 3,
+    verify_sec: float = 90.0,
+    poll_sec: float = 5.0,
+) -> bool:
+    """释放 Colab 运行时并核实。返回 True 表示确认已停止计费。"""
+    if not control_url or not control_token:
+        log("[colab] 没有控制通道地址/令牌，无法远程停机：请到 Colab 页面手动「断开连接并删除运行时」")
+        return False
+    for attempt in range(1, attempts + 1):
+        try:
+            log(f"[colab] 第 {attempt} 次下发停机：{_post_shutdown(control_url, control_token)}")
+        except Exception as e:
+            if _health(control_url, control_token) is None:
+                log(f"[colab] 控制通道已连不上（{e}），机器已释放")
+                return True
+            log(f"[colab] 下发停机失败：{e}")
+        deadline = time.time() + verify_sec
+        gone = 0
+        while time.time() < deadline:
+            time.sleep(poll_sec)
+            h = _health(control_url, control_token)
+            if h is None:
+                gone += 1
+                if gone >= 2:  # 连续两次连不上才算，避免隧道抖一下就误判
+                    log("[colab] 已确认 Colab 运行时释放，停止计费")
+                    return True
+                continue
+            gone = 0
+            if h.get("shutdown_error"):
+                log(f"[colab] runtime.unassign() 失败：{h['shutdown_error']}，重试")
+                break
+    log("[colab] !!! 没能确认 Colab 已停机，可能仍在计费：请立即到 Colab 页面手动「断开连接并删除运行时」")
+    return False

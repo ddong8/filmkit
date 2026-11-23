@@ -252,17 +252,9 @@ def boot_colab_h3_only() -> dict:
 
 
 def shutdown_colab(sess: dict):
-    try:
-        req = urllib.request.Request(
-            f"{sess['control_url']}/shutdown",
-            data=b"{}",
-            headers={"Authorization": f"Bearer {sess['control_token']}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=15) as r:
-            print(f"[colab] SHUTDOWN HTTP {r.status}: {r.read().decode()}", flush=True)
-    except Exception as e:
-        print(f"[colab] SHUTDOWN WARN: {e}", flush=True)
+    # 停 Colab 计费统一走 filmkit.serve.colab_release：发停机后核实机器真的释放，没停掉会大声报错
+    from filmkit.serve.colab_release import release_colab
+    return release_colab(sess['control_url'], sess['control_token'], log=print)
 
 
 def run_pod_render(sess: dict):

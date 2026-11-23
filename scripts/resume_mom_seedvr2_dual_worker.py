@@ -287,17 +287,9 @@ def log(msg: str):
     print(f"[{ts}] {msg}", flush=True)
 
 def shutdown_colab():
-    try:
-        req = urllib.request.Request(
-            f"{CONTROL_URL}/shutdown",
-            data=b"{}",
-            headers={"Authorization": f"Bearer {CONTROL_TOKEN}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=20) as r:
-            log(f"[colab] SHUTDOWN HTTP {r.status}: {r.read().decode(errors='replace')}")
-    except Exception as e:
-        log(f"[colab] SHUTDOWN WARN: {e}")
+    # 停 Colab 计费统一走 filmkit.serve.colab_release：发停机后核实机器真的释放，没停掉会大声报错
+    from filmkit.serve.colab_release import release_colab
+    return release_colab(CONTROL_URL, CONTROL_TOKEN, log=log)
 
 def upload_fast(host: str, path: Path, unique_name: str) -> str:
     """复制到全局唯一文件名后再上传 ComfyUI /input，彻底杜绝多集同 shot_NN 互相覆盖！"""
