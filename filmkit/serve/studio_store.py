@@ -167,7 +167,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "default_transition": "fade",
     "default_subtitle_preset": "cinema_sub",
     "default_export_profile": "clean_film",  # clean_film（去说话人前缀/无片头尾卡/自然淡出）| standard（标准花字短剧）
-    "publish_agent_url": "http://127.0.0.1:8776",  # 本机 Mac 分发代理地址（跨集群使用时填 cloudflared 隧道地址）
+    "publish_agent_url": "",                       # 可选：推模式下的本机分发代理地址；留空时由 Mac 代理主动来取任务（拉模式，推荐）
     "publish_agent_token": "",                     # 本机 Mac 分发代理 Bearer Token（与 ~/.secrets/filmkit_publish_token 一致）
     "publish_default_mode": "draft",               # draft（自动上传填表保存草稿，最稳）| publish（自动提交/定时发布）
     "publish_dedup_remux": True,                   # 为各平台做 FFmpeg -c copy 无损差异化重封，消除全网同 MD5 搬运限流
@@ -622,6 +622,49 @@ class StudioStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    # ---------- 命令行脚本出的成片自动登记成剧集 ----------
+    def register_external_film(
+        self,
+        *,
+        project_slug: str,
+        episode_slug: str,
+        title: str,
+        rel_path: str,
+        duration: float = 0.0,
+        aspect: str = "vertical",
+        project_name: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """把已放到 films/<项目>_<剧集>/ 下的成片登记成演播台剧集（已存在就更新）：
+        没有项目就建项目，没有剧集就建剧集，剧集只有一个整片镜头并选中它；清掉 last_task_id，
+        让播放走这份成片而不是旧的渲染任务。多次登记同一剧集只更新，不会重复建。"""
+        proj = next((p for p in self.list_projects() if p["slug"] == project_slug), None)
+        if not proj:
+            proj = self.create_project(project_name or project_slug, slug=project_slug, aspect=aspect)
+        ep = next((e for e in self.list_episodes(proj["id"]) if e["slug"] == episode_slug), None)
+        created = ep is None
+        if created:
+            ep = self.create_episode(proj["id"], title=title or episode_slug, slug=episode_slug, aspect=aspect,
+                                     engine="external", subtitle_preset="cinema_sub")
+        self.update_episode(ep["id"], title=title or ep["title"], last_task_id="")
+        shots = self.list_shots(ep["id"])
+        if not shots:
+            shots = self.replace_episode_shots(ep["id"], [{
+                "shot_type": "clip", "duration": round(float(duration or 0.0), 2), "motion": "none",
+                "dialogue": note or "整片成片", "subtitle": title or "", "prompt": f"external film {rel_path}",
+            }])
+        shot = shots[0]
+        same = next((c for c in shot["candidates"] if c.get("path") == rel_path), None)
+        if same:
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE shots SET active_candidate_id=?, updated_at=? WHERE id=?", (same["id"], time.time(), shot["id"])
+                )
+                self._conn.commit()
+        else:
+            self.add_shot_candidate(shot["id"], path=rel_path, kind="clip", source=note or "external_film")
+        return {"project": self.get_project(proj["id"]), "episode": self.get_episode(ep["id"]), "created": created}
+
     # ---------- Multi-Platform Publish Jobs ----------
     def _hydrate_publish_job(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -713,6 +756,34 @@ class StudioStore:
             self._conn.execute(f"UPDATE publish_jobs SET {sql} WHERE id=?", (*updates.values(), jid))
             self._conn.commit()
         return self.get_publish_job(jid)
+
+    def claim_publish_job(self, claim_tag: str) -> dict[str, Any] | None:
+        """拉模式：本机分发代理来取最早一条排队中的任务，原子地标成已认领。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM publish_jobs WHERE status='queued' AND agent_job_id='' ORDER BY updated_at ASC LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            now = time.time()
+            cur = self._conn.execute(
+                "UPDATE publish_jobs SET status='dispatched', agent_job_id=?, updated_at=? "
+                "WHERE id=? AND status='queued' AND agent_job_id=''",
+                (claim_tag, now, row["id"]),
+            )
+            self._conn.commit()
+            if cur.rowcount != 1:
+                return None
+        return self.get_publish_job(row["id"])
+
+    def list_claimed_publish_jobs(self, claim_prefix: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM publish_jobs WHERE agent_job_id LIKE ? AND status NOT IN "
+                "('published', 'draft_saved', 'failed', 'prepared', 'needs_publish_mode')",
+                (claim_prefix + "%",),
+            ).fetchall()
+            return [self._hydrate_publish_job(r) for r in rows]
 
     def delete_publish_job(self, jid: str) -> bool:
         with self._lock:

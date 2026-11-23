@@ -162,7 +162,25 @@ from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa
 from filmkit.pipeline.assemble import assemble                            # noqa: E402
 from filmkit.pipeline.budget import report as budget_report              # noqa: E402
 
+def _studio_sync_cli(argv: list[str]) -> None:
+    ap = argparse.ArgumentParser(prog="make_film.py studio-sync", description="把成片推到线上演播台并登记成剧集")
+    ap.add_argument("mp4")
+    ap.add_argument("--project", required=True, help="项目 slug（已有项目沿用，没有就新建）")
+    ap.add_argument("--episode", required=True, help="剧集 slug（如 full_3min、ep06）")
+    ap.add_argument("--title", required=True, help="剧集标题")
+    ap.add_argument("--project-name", default="", help="新建项目时用的中文名")
+    ap.add_argument("--aspect", default="vertical", choices=["vertical", "landscape"])
+    ap.add_argument("--note", default="")
+    a = ap.parse_args(argv)
+    from filmkit.studio_sync import push_film_to_studio
+    push_film_to_studio(a.mp4, project_slug=a.project, episode_slug=a.episode, title=a.title,
+                        project_name=a.project_name, aspect=a.aspect, note=a.note)
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "studio-sync":
+        _studio_sync_cli(sys.argv[2:])
+        return
     parser = argparse.ArgumentParser(description="H3 + SeedVR2 一键出片(全程走 ComfyUI API)")
     parser.add_argument("config", nargs="?", help="分镜配置 yaml;传 setup/verify/serve/publish-agent/publish-login")
     parser.add_argument("target", nargs="?", help="verify 时的成片 mp4 路径，或 publish-login 时的平台 ID")
@@ -181,6 +199,7 @@ def main():
     parser.add_argument("--check", action="store_true", help="只做连通性/权重/ffmpeg 预检,不出片")
     parser.add_argument("--port", type=int, default=8765, help="serve:Web 面板端口 (publish-agent 默认 8776)")
     parser.add_argument("--tunnel", action="store_true", help="publish-agent:同时开启 cloudflared 临时加密隧道供线上演播台连接")
+    parser.add_argument("--pull", action="store_true", help="publish-agent:拉模式，经 memento 主动领取任务（推荐，集群不需要能连到 Mac）")
     parser.add_argument("--workers", type=int, default=2, help="serve:最多同时跑几个出片任务(同实例仍最多 1 个)")
     parser.add_argument("--max-attempts", type=int, default=3,
                         help="serve:一个任务最多自动跑几次(含首次),失败自动重试兜瞬态故障")
@@ -200,6 +219,10 @@ def main():
 
     # publish-agent: 在本机 Mac 启动多平台视频分发代理（Cookie 与真实 Chrome 留在本地，绝不上云端）
     if args.config == "publish-agent":
+        if args.pull:
+            from filmkit.publish.agent import run_pull_agent
+            run_pull_agent()
+            return
         from filmkit.publish.agent import run_publisher_agent
         bind_port = 8776 if args.port == 8765 else args.port
         bind_host = (args.host or "127.0.0.1").strip()

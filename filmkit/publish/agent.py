@@ -89,6 +89,85 @@ def _download_media(url: str, dst: Path, headers: dict[str, str] | None = None) 
     return dst
 
 
+def execute_publish_job(
+    body: DispatchJobReq,
+    state: dict[str, Any],
+    lock: threading.RLock,
+    ev: threading.Event,
+    *,
+    profiles_root: Path,
+    staging_root: Path,
+    adapter_override: dict[str, Any] | None = None,
+) -> None:
+    """在本机执行一条分发任务：拉成片与封面 → 调对应平台适配器；状态和日志写进 state（推、拉两种模式共用）。"""
+    jid = state["id"]
+
+    def _log(msg: str):
+        with lock:
+            state["logs"].append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+            state["updated_at"] = time.time()
+
+    def _set_status(st_name: str, msg: str = ""):
+        with lock:
+            state["status"] = st_name
+            if msg:
+                state["logs"].append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+            state["updated_at"] = time.time()
+
+    try:
+        job_dir = staging_root / jid
+        job_dir.mkdir(parents=True, exist_ok=True)
+        vpath: Path | None = None
+        if body.video_path and Path(body.video_path).is_file():
+            vpath = Path(body.video_path).resolve()
+        elif body.video_url:
+            _set_status("downloading", "正在从演播台拉取成片至本机缓存…")
+            vpath = _download_media(body.video_url, job_dir / f"{body.platform}.mp4", body.download_headers)
+            _log(f"成片已拉到本机（{vpath.stat().st_size // 1024 // 1024} MB）")
+        if not vpath or not vpath.is_file():
+            raise RuntimeError("无法获取待发布视频文件")
+
+        cpath: Path | None = None
+        if body.cover_path and Path(body.cover_path).is_file():
+            cpath = Path(body.cover_path).resolve()
+        elif body.cover_url:
+            try:
+                cpath = _download_media(body.cover_url, job_dir / "cover.jpg", body.download_headers)
+            except Exception as ce:
+                _log(f"封面拉取跳过：{ce}")
+
+        payload = body.model_dump()
+        payload["id"] = jid
+        _set_status("uploading", f"开始执行 {PLATFORMS[body.platform]['name']} 适配器…")
+
+        if adapter_override and body.platform in adapter_override:
+            res = adapter_override[body.platform](payload, vpath, cpath, on_log=_log, on_status=_set_status)
+        else:
+            adapter_kind = PLATFORMS[body.platform]["adapter"]
+            if adapter_kind == "biliup":
+                res = publish_via_biliup(payload, vpath, cpath, profiles_root=profiles_root, on_log=_log)
+            elif adapter_kind == "youtube_api":
+                res = publish_via_youtube_api(payload, vpath, cpath, profiles_root=profiles_root, on_log=_log)
+            else:
+                res = publish_via_playwright(
+                    body.platform, payload, vpath, cpath,
+                    profiles_root=profiles_root, on_log=_log, on_status=_set_status, confirm_event=ev,
+                )
+        with lock:
+            state["status"] = res.get("status") or "failed"
+            state["published_url"] = res.get("published_url") or ""
+            state["screenshot_path"] = res.get("screenshot_path") or ""
+            if res.get("detail"):
+                state["logs"].append(f"[{time.strftime('%H:%M:%S')}] {res['detail']}")
+            state["updated_at"] = time.time()
+    except Exception as e:
+        with lock:
+            state["status"] = "failed"
+            state["error"] = str(e)
+            state["logs"].append(f"[{time.strftime('%H:%M:%S')}] 失败: {e}")
+            state["updated_at"] = time.time()
+
+
 def create_publisher_app(
     *,
     token: str = "",
@@ -206,61 +285,10 @@ def create_publisher_app(
                 state["updated_at"] = time.time()
 
         def _worker():
-            try:
-                job_dir = stage_root / jid
-                job_dir.mkdir(parents=True, exist_ok=True)
-                vpath: Path | None = None
-                if body.video_path and Path(body.video_path).is_file():
-                    vpath = Path(body.video_path).resolve()
-                elif body.video_url:
-                    _set_status("downloading", f"正在从演播台拉取成片至本机缓存…")
-                    vpath = _download_media(body.video_url, job_dir / f"{body.platform}.mp4", body.download_headers)
-                if not vpath or not vpath.is_file():
-                    raise RuntimeError("无法获取待发布视频文件")
-
-                cpath: Path | None = None
-                if body.cover_path and Path(body.cover_path).is_file():
-                    cpath = Path(body.cover_path).resolve()
-                elif body.cover_url:
-                    try:
-                        cpath = _download_media(body.cover_url, job_dir / "cover.jpg", body.download_headers)
-                    except Exception as ce:
-                        _log(f"封面拉取跳过：{ce}")
-
-                payload = body.model_dump()
-                payload["id"] = jid
-                _set_status("uploading", f"开始执行 {PLATFORMS[body.platform]['name']} 适配器…")
-
-                if adapter_override and body.platform in adapter_override:
-                    res = adapter_override[body.platform](payload, vpath, cpath, on_log=_log, on_status=_set_status)
-                else:
-                    adapter_kind = PLATFORMS[body.platform]["adapter"]
-                    if adapter_kind == "biliup":
-                        res = publish_via_biliup(payload, vpath, cpath, profiles_root=prof_root, on_log=_log)
-                    elif adapter_kind == "youtube_api":
-                        res = publish_via_youtube_api(payload, vpath, cpath, profiles_root=prof_root, on_log=_log)
-                    else:
-                        res = publish_via_playwright(
-                            body.platform,
-                            payload,
-                            vpath,
-                            cpath,
-                            profiles_root=prof_root,
-                            on_log=_log,
-                            on_status=_set_status,
-                            confirm_event=ev,
-                        )
-                with lock:
-                    state["status"] = res.get("status") or "draft_saved"
-                    state["published_url"] = res.get("published_url") or ""
-                    state["screenshot_path"] = res.get("screenshot_path") or ""
-                    state["updated_at"] = time.time()
-            except Exception as e:
-                with lock:
-                    state["status"] = "failed"
-                    state["error"] = str(e)
-                    state["logs"].append(f"[{time.strftime('%H:%M:%S')}] 失败: {e}")
-                    state["updated_at"] = time.time()
+            execute_publish_job(
+                body, state, lock, ev,
+                profiles_root=prof_root, staging_root=stage_root, adapter_override=adapter_override,
+            )
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"job": dict(state)}
@@ -302,3 +330,131 @@ def run_publisher_agent(host: str = "127.0.0.1", port: int = 8776, *, with_tunne
     finally:
         if tunnel_proc:
             tunnel_proc.terminate()
+
+
+_TERMINAL = ("published", "draft_saved", "failed", "needs_publish_mode")
+
+
+def _memento_credentials() -> tuple[str, str]:
+    """沿用本机 memento 客户端的服务器地址与设备令牌（~/.memento/collector.json），不另建账号。"""
+    cfg = json.loads((Path.home() / ".memento" / "collector.json").read_text(encoding="utf-8"))
+    base = str(cfg.get("server_url") or "").strip().rstrip("/")
+    tok = str(cfg.get("token") or "").strip()
+    if not base or not tok:
+        raise RuntimeError("~/.memento/collector.json 缺 server_url 或 token，先登录 memento 客户端")
+    return base, tok
+
+
+def _api(base: str, tok: str, path: str, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Collector-Token": tok, "User-Agent": "filmkit-publisher/1.1"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def run_pull_agent(
+    *,
+    server_url: str = "",
+    token: str = "",
+    agent_id: str = "mac",
+    asset_base: str = "",
+    poll_sec: float = 5.0,
+    heartbeat_sec: float = 20.0,
+    profiles_root: Path | None = None,
+    staging_root: Path | None = None,
+    stop_event: threading.Event | None = None,
+    adapter_override: dict[str, Any] | None = None,
+) -> None:
+    """拉模式：本机主动经 memento 心跳、领取任务、回报进度，集群不需要能连到这台 Mac。
+    一次只跑一条（同一个 Chrome 用户目录不能被两个任务同时打开）。"""
+    import importlib.util
+
+    if not server_url or not token:
+        server_url, token = _memento_credentials()
+    base = server_url.rstrip("/") + "/api/studio/publish/agent"
+    asset_base = asset_base or (server_url.rstrip("/") + "/api/studio/assets")
+    prof_root = Path(profiles_root or DEFAULT_PROFILES_ROOT)
+    stage_root = Path(staging_root or _STAGING_ROOT)
+    prof_root.mkdir(parents=True, exist_ok=True)
+    stage_root.mkdir(parents=True, exist_ok=True)
+    stop = stop_event or threading.Event()
+    lock = threading.RLock()
+    current: dict[str, Any] = {}
+    last_hb = 0.0
+    last_report = 0.0
+    print(f"=== filmkit 本机分发代理（拉模式）已启动，服务器 {server_url} ===", flush=True)
+
+    def _report(state: dict[str, Any]) -> None:
+        with lock:
+            snap = dict(state)
+            snap["logs"] = list(state["logs"])
+        _api(base, token, "/report", {
+            "job_id": snap["id"], "status": snap["status"], "published_url": snap.get("published_url") or "",
+            "error": snap.get("error") or "", "logs": snap["logs"], "screenshot_path": snap.get("screenshot_path") or "",
+        })
+
+    while not stop.is_set():
+        now = time.time()
+        try:
+            if now - last_hb >= heartbeat_sec:
+                hb = _api(base, token, "/heartbeat", {
+                    "agent_id": agent_id,
+                    "playwright": bool(importlib.util.find_spec("playwright")),
+                    "biliup": bool(find_biliup_binary()),
+                    "chrome": bool(find_chrome_binary()),
+                    "platforms": [detect_platform_status(p, prof_root) for p in PLATFORM_ORDER],
+                    "active_job_ids": [current["state"]["id"]] if current else [],
+                })
+                last_hb = now
+                for plat in hb.get("logins") or []:
+                    try:
+                        launch_interactive_login(plat, profiles_root=prof_root)
+                        print(f"  已弹出 {plat} 登录窗口", flush=True)
+                    except Exception as le:
+                        print(f"  打开 {plat} 登录失败: {le}", flush=True)
+
+            if current:
+                state = current["state"]
+                done = not current["thread"].is_alive()
+                if done or now - last_report >= 3.0:
+                    _report(state)
+                    last_report = now
+                if done:
+                    print(f"  任务 {state['id']} 结束：{state['status']}", flush=True)
+                    current.clear()
+                    last_hb = 0.0
+            else:
+                got = _api(base, token, "/claim", {"agent_id": agent_id}).get("job")
+                if got:
+                    from urllib.parse import quote
+                    body = DispatchJobReq(
+                        job_id=got["job_id"], platform=got["platform"], mode=got.get("mode") or "draft",
+                        title=got.get("title") or "", description=got.get("description") or "",
+                        tags=list(got.get("tags") or []), scheduled_at=got.get("scheduled_at") or "",
+                        video_url=f"{asset_base}?path={quote(got['video_rel'], safe='/')}",
+                        cover_url=f"{asset_base}?path={quote(got['cover_rel'], safe='/')}" if got.get("cover_rel") else "",
+                        download_headers={"X-Collector-Token": token},
+                    )
+                    state = {
+                        "id": body.job_id, "platform": body.platform, "mode": body.mode, "title": body.title,
+                        "status": "dispatched", "published_url": "", "screenshot_path": "", "error": "",
+                        "logs": [f"[{time.strftime('%H:%M:%S')}] Mac 已领取任务（{PLATFORMS[body.platform]['name']}，{'存草稿' if body.mode == 'draft' else '发布'}）"],
+                        "created_at": now, "updated_at": now,
+                    }
+                    th = threading.Thread(
+                        target=execute_publish_job,
+                        args=(body, state, lock, threading.Event()),
+                        kwargs={"profiles_root": prof_root, "staging_root": stage_root, "adapter_override": adapter_override},
+                        daemon=True,
+                    )
+                    current.update(state=state, thread=th)
+                    th.start()
+                    print(f"  领取任务 {body.job_id} → {body.platform}", flush=True)
+                    continue
+        except Exception as e:  # 网络抖动、服务器重启：下一轮重试
+            print(f"  [{time.strftime('%H:%M:%S')}] 与服务器通信失败: {e}", flush=True)
+        stop.wait(poll_sec)

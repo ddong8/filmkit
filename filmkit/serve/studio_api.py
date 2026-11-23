@@ -1,5 +1,6 @@
 """FastAPI APIRouter: 商业级 AI 漫剧工作室接口 (/api/studio/*)。"""
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -237,6 +238,39 @@ class PublishBatchDispatchReq(BaseModel):
 
 class PublishAgentLoginReq(BaseModel):
     platform: str
+
+
+class RegisterFilmReq(BaseModel):
+    project_slug: str
+    episode_slug: str
+    title: str = ""
+    rel_path: str
+    duration: float = 0.0
+    aspect: str = "vertical"
+    project_name: str = ""
+    note: str = ""
+
+
+class PublishAgentHeartbeatReq(BaseModel):
+    agent_id: str = "mac"
+    playwright: bool = False
+    biliup: bool = False
+    chrome: bool = False
+    platforms: list[dict[str, Any]] = Field(default_factory=list)
+    active_job_ids: list[str] = Field(default_factory=list)
+
+
+class PublishAgentClaimReq(BaseModel):
+    agent_id: str = "mac"
+
+
+class PublishAgentReportReq(BaseModel):
+    job_id: str
+    status: str
+    published_url: str | None = None
+    error: str | None = None
+    logs: list[str] | None = None
+    screenshot_path: str | None = None
 
 
 class ComfyProbeReq(BaseModel):
@@ -1171,6 +1205,51 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=404, detail="该剧集尚未渲染出成片")
         return FileResponse(path=str(cand), media_type="video/mp4", filename=cand.name)
 
+    @router.post("/films/register")
+    def register_film(body: RegisterFilmReq):
+        """命令行脚本出片后统一走这一步登记成剧集，并在后台压在线观看版。"""
+        from filmkit.serve.stream_copy import ensure_stream_copy
+
+        rel = body.rel_path.lstrip("/")
+        abs_path = (srv.root / rel).resolve()
+        if not str(abs_path).startswith(str((srv.root / "films").resolve()) + "/") or not abs_path.is_file():
+            raise HTTPException(status_code=400, detail=f"成片不在 films/ 下或不存在: {rel}")
+        if body.aspect not in ("vertical", "landscape"):
+            raise HTTPException(status_code=400, detail="aspect 只能是 vertical 或 landscape")
+        res = studio.register_external_film(
+            project_slug=make_slug(body.project_slug, "proj"), episode_slug=make_slug(body.episode_slug, "ep"),
+            title=body.title, rel_path=rel, duration=body.duration, aspect=body.aspect,
+            project_name=body.project_name, note=body.note,
+        )
+        ensure_stream_copy(abs_path)
+        return res
+
+    @router.get("/episodes/{eid}/stream-video")
+    def episode_stream_video(eid: str, check: bool = Query(False)):
+        """在线观看版（短边 720、约 1.4 Mbps）。还没压好时返回 404 并在后台开压，调用方先播原片。"""
+        from fastapi.responses import FileResponse
+
+        from filmkit.publish.packager import resolve_episode_video
+        from filmkit.serve.stream_copy import ensure_stream_copy
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+        src = resolve_episode_video(srv.root, proj, ep, last_task)
+        if not src:
+            raise HTTPException(status_code=404, detail="该剧集尚未渲染出成片")
+        ready = ensure_stream_copy(src)
+        if check:
+            # 播放页先问一次再定用哪个地址，避免同一个地址播到一半换成另一份文件
+            return {"ready": bool(ready), "variant": ("original" if ready == src else "stream") if ready else ""}
+        if not ready:
+            raise HTTPException(status_code=404, detail="在线观看版生成中，先播原片")
+        return FileResponse(path=str(ready), media_type="video/mp4", filename=ready.name)
+
     # ---------- Short-Drama Production Tools (首尾帧串联 / 单镜对口型 / 并发批量生图与批量 I2V) ----------
     batch_jobs: dict[str, dict[str, Any]] = {}
     import threading
@@ -1956,6 +2035,78 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         except Exception as e:
             raise RuntimeError(f"无法连接本机分发代理 ({base}): {e}") from e
 
+    # 拉模式：本机 Mac 分发代理经 memento 主动来心跳、认领任务、回报进度（不需要集群能连到 Mac）。
+    # filmkit 只有一个副本，代理在线状态放进程内即可（丢了下一次心跳 20 秒内补回）。
+    agent_state: dict[str, Any] = {"heartbeat": None, "pending_logins": []}
+    agent_lock = threading.Lock()
+    AGENT_ONLINE_SEC = 60.0
+    PUBLISH_TERMINAL = ("published", "draft_saved", "failed", "needs_publish_mode")
+
+    def _pull_agent_online() -> dict[str, Any] | None:
+        with agent_lock:
+            hb = agent_state["heartbeat"]
+        if hb and time.time() - hb["ts"] < AGENT_ONLINE_SEC:
+            return hb
+        return None
+
+    @router.post("/publish/agent/heartbeat")
+    def publish_agent_heartbeat(body: PublishAgentHeartbeatReq):
+        now = time.time()
+        claim_tag = f"pull:{body.agent_id}:"
+        # 代理重启后，原来认领、还没跑完的任务不会再有人回报：标成失败，用户可重新推送
+        active = set(body.active_job_ids)
+        for j in studio.list_claimed_publish_jobs(claim_tag):
+            if j["id"] not in active and now - float(j.get("updated_at") or 0) > 90:
+                studio.update_publish_job(
+                    j["id"], status="failed",
+                    error="本机分发代理重启，任务中断；可重新推送",
+                    logs=(j.get("logs") or []) + [f"[{time.strftime('%H:%M:%S')}] 本机分发代理重启，任务中断"],
+                )
+        with agent_lock:
+            agent_state["heartbeat"] = {**body.model_dump(), "ts": now}
+            logins = list(agent_state["pending_logins"])
+            agent_state["pending_logins"] = []
+        return {"ok": True, "logins": logins}
+
+    @router.post("/publish/agent/claim")
+    def publish_agent_claim(body: PublishAgentClaimReq):
+        j = studio.claim_publish_job(f"pull:{body.agent_id}:{uuid.uuid4().hex[:8]}")
+        if not j:
+            return {"job": None}
+        vrel = (j.get("video_path") or "").lstrip("/")
+        crel = (j.get("cover_path") or "").lstrip("/")
+        cabs = (srv.root / crel).resolve() if crel else None
+        studio.update_publish_job(
+            j["id"], logs=(j.get("logs") or []) + [f"[{time.strftime('%H:%M:%S')}] 本机分发代理已领取任务"],
+        )
+        return {"job": {
+            "job_id": j["id"],
+            "platform": j["platform"],
+            "mode": j.get("mode") or "draft",
+            "title": j.get("title") or "",
+            "description": j.get("description") or "",
+            "tags": j.get("tags") or [],
+            "scheduled_at": j.get("scheduled_at") or "",
+            "video_rel": vrel,
+            "cover_rel": crel if (cabs and cabs.is_file()) else "",
+        }}
+
+    @router.post("/publish/agent/report")
+    def publish_agent_report(body: PublishAgentReportReq):
+        j = studio.get_publish_job(body.job_id)
+        if not j:
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        if not str(j.get("agent_job_id") or "").startswith("pull:"):
+            raise HTTPException(status_code=409, detail="该任务不是由本机分发代理认领的")
+        updated = studio.update_publish_job(
+            body.job_id,
+            status=body.status,
+            published_url=body.published_url,
+            error=body.error,
+            logs=body.logs,
+        )
+        return {"job": updated}
+
     @router.get("/publish/platforms")
     def get_publish_platforms():
         from filmkit.publish.packager import PLATFORM_ORDER, PLATFORMS
@@ -1964,25 +2115,34 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         agent_url = (st_cfg.get("publish_agent_url") or "").strip().rstrip("/")
         agent_info: dict[str, Any] = {
             "online": False,
+            "mode": "pull",
             "url": agent_url,
             "playwright": False,
             "biliup": False,
             "chrome": False,
             "error": "",
+            "last_seen": None,
             "platform_status": {},
         }
-        if agent_url:
+        hb = _pull_agent_online()
+        res: dict[str, Any] | None = hb
+        if not hb and agent_url:
+            agent_info["mode"] = "push"
             try:
                 res = _agent_request("GET", "/health", st_cfg, timeout=4.0)
-                agent_info["online"] = bool(res.get("ok"))
-                agent_info["playwright"] = bool(res.get("playwright"))
-                agent_info["biliup"] = bool(res.get("biliup"))
-                agent_info["chrome"] = bool(res.get("chrome"))
-                for ps in res.get("platforms") or []:
-                    if isinstance(ps, dict) and ps.get("platform"):
-                        agent_info["platform_status"][ps["platform"]] = ps
             except Exception as e:
                 agent_info["error"] = str(e)
+        if res:
+            agent_info["online"] = bool(hb) or bool(res.get("ok"))
+            agent_info["playwright"] = bool(res.get("playwright"))
+            agent_info["biliup"] = bool(res.get("biliup"))
+            agent_info["chrome"] = bool(res.get("chrome"))
+            agent_info["last_seen"] = hb["ts"] if hb else None
+            for ps in res.get("platforms") or []:
+                if isinstance(ps, dict) and ps.get("platform"):
+                    agent_info["platform_status"][ps["platform"]] = ps
+        elif not agent_url:
+            agent_info["error"] = "本机分发代理不在线：在 Mac 上运行 make_film.py publish-agent --pull（已装成开机自启时会自动连上）"
 
         platforms_out = []
         for pid in PLATFORM_ORDER:
@@ -1997,6 +2157,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
         if body.platform not in PLATFORMS:
             raise HTTPException(status_code=400, detail=f"不支持的平台: {body.platform}")
+        if _pull_agent_online():
+            with agent_lock:
+                if body.platform not in agent_state["pending_logins"]:
+                    agent_state["pending_logins"].append(body.platform)
+            return {
+                "ok": True,
+                "platform": body.platform,
+                "message": f"已通知 Mac 打开 {PLATFORMS[body.platform]['name']} 登录窗口（20 秒内弹出），请在 Mac 上扫码",
+            }
         st_cfg = studio.get_settings()
         try:
             return _agent_request("POST", f"/platforms/{body.platform}/login", st_cfg, payload={}, timeout=15.0)
@@ -2187,6 +2356,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         vabs = (srv.root / vrel).resolve() if vrel else None
         if not vabs or not vabs.is_file():
             raise HTTPException(status_code=400, detail="待发布视频文件不存在，请先点击「生成差异化发布包」")
+        if _pull_agent_online() or not (st_cfg.get("publish_agent_url") or "").strip():
+            # 拉模式：排进队列，Mac 上的分发代理几秒内来领；代理不在线时任务留在队列里，上线后自动执行
+            online = bool(_pull_agent_online())
+            note = "已排队，本机分发代理几秒内领取" if online else "已排队，等待 Mac 上的本机分发代理上线后自动执行"
+            return studio.update_publish_job(
+                jid, status="queued", agent_job_id="", error="",
+                logs=(j.get("logs") or []) + [f"[{time.strftime('%H:%M:%S')}] {note}"],
+            )
         crel = (j.get("cover_path") or "").lstrip("/")
         cabs = (srv.root / crel).resolve() if crel else None
 
@@ -2266,7 +2443,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not j:
             raise HTTPException(status_code=404, detail="发布任务不存在")
         ajid = (j.get("agent_job_id") or "").strip()
-        if not ajid:
+        if not ajid or ajid.startswith("pull:"):
             return {"job": j}
         st_cfg = studio.get_settings()
         try:
@@ -2289,6 +2466,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not j:
             raise HTTPException(status_code=404, detail="发布任务不存在")
         ajid = (j.get("agent_job_id") or j["id"]).strip()
+        if ajid.startswith("pull:"):
+            return {"job": j}
         st_cfg = studio.get_settings()
         try:
             res = _agent_request("POST", f"/jobs/{ajid}/confirm", st_cfg, payload={}, timeout=10.0)
