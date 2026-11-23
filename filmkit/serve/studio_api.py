@@ -1950,10 +1950,21 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         crel = (j.get("cover_path") or "").lstrip("/")
         cabs = (srv.root / crel).resolve() if crel else None
 
-        base_url = str(request.base_url).rstrip("/")
-        dl_headers: dict[str, str] = {}
-        if srv.auth_password:
-            dl_headers["Authorization"] = f"Bearer {srv.auth_password}"
+        from urllib.parse import quote
+
+        pub_asset_base = (request.headers.get("x-public-asset-base") or "").strip().rstrip("/")
+        pub_asset_auth = (request.headers.get("x-public-asset-auth") or "").strip()
+        if pub_asset_base:
+            asset_base = pub_asset_base
+            dl_headers: dict[str, str] = {"Authorization": pub_asset_auth} if pub_asset_auth else {}
+            local_vpath = ""
+            local_cpath = ""
+        else:
+            base_url = str(request.base_url).rstrip("/")
+            asset_base = f"{base_url}/api/assets"
+            dl_headers = {"Authorization": f"Bearer {srv.auth_password}"} if srv.auth_password else {}
+            local_vpath = str(vabs)
+            local_cpath = str(cabs) if (cabs and cabs.is_file()) else ""
         payload = {
             "job_id": j["id"],
             "platform": j["platform"],
@@ -1962,10 +1973,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             "description": j.get("description") or "",
             "tags": j.get("tags") or [],
             "scheduled_at": j.get("scheduled_at") or "",
-            "video_path": str(vabs),
-            "video_url": f"{base_url}/api/assets?path={vrel}",
-            "cover_path": str(cabs) if (cabs and cabs.is_file()) else "",
-            "cover_url": f"{base_url}/api/assets?path={crel}" if (crel and cabs and cabs.is_file()) else "",
+            "video_path": local_vpath,
+            "video_url": f"{asset_base}?path={quote(vrel, safe='/')}",
+            "cover_path": local_cpath,
+            "cover_url": f"{asset_base}?path={quote(crel, safe='/')}" if (crel and cabs and cabs.is_file()) else "",
             "download_headers": dl_headers,
         }
         try:

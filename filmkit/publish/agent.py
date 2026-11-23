@@ -77,7 +77,10 @@ class DispatchJobReq(BaseModel):
 
 def _download_media(url: str, dst: Path, headers: dict[str, str] | None = None) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
+    req_headers = {"User-Agent": "filmkit-publisher/1.0"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
     with urllib.request.urlopen(req, timeout=300) as r:
         tmp = dst.with_suffix(dst.suffix + ".part")
         with open(tmp, "wb") as f:
