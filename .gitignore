@@ -31,3 +31,7 @@ logs/
 # web
 web/node_modules/
 filmkit/serve/web_dist/
+
+# 本机 kubectl 缓存与前端增量编译产物
+.kube/
+*.tsbuildinfo

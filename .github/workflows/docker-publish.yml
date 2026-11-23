@@ -22,7 +22,39 @@ permissions:
   packages: write
 
 jobs:
+  # 测试不过不出镜像。脚本式测试逐个跑（filmkit 不用 pytest）；test_h3_ep01_samples 要真实 Colab、
+  # test_lips 要真实 ComfyUI，属实机测试，不在这里跑。依赖和 Dockerfile 运行时一致。
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk fontconfig
+
+      - name: Install Python deps (same as Dockerfile)
+        run: pip install pyyaml edge-tts fastapi "uvicorn[standard]" python-multipart
+
+      - name: Run offline tests
+        run: |
+          fail=0
+          for f in scripts/test_*.py; do
+            case "$f" in *test_h3_ep01_samples.py|*test_lips.py) continue;; esac
+            echo "::group::$f"
+            if python -I "$f"; then echo "PASS $f"; else echo "::error::FAIL $f"; fail=1; fi
+            echo "::endgroup::"
+          done
+          exit $fail
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
