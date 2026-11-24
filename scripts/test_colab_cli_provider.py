@@ -384,6 +384,32 @@ def test_account_overview_parsers_and_session_stop():
     print("[PASS] colab account quota parser, bracketed sessions, and 1-click cloud session stop verified")
 
 
+def test_single_shape_gpus_omit_high_mem_and_retry_without_hm():
+    from filmkit.serve.colab_cli import ColabCli, SINGLE_SHAPE_GPUS
+
+    assert {"G4", "H100", "L4"}.issubset(SINGLE_SHAPE_GPUS)
+    calls: list[list[str]] = []
+
+    cli = ColabCli("/usr/bin/true", log=lambda _m: None)
+    def _fake_run(args, *, timeout=120, input_text=None):
+        calls.append(list(args))
+        if "--gpu" in args and args[args.index("--gpu") + 1] == "G4":
+            assert "--high-mem" not in args, f"G4 must not pass --high-mem: {args}"
+            return 0, "ok"
+        if "--gpu" in args and args[args.index("--gpu") + 1] == "A100":
+            if "--high-mem" in args:
+                return 1, "[colab] Backend rejected accelerator 'A100' shape."
+            return 0, "ok"
+        return 1, "fail"
+
+    cli._run = _fake_run  # type: ignore[method-assign]
+    assert cli.new("filmkit", "G4,A100", high_mem=True) == "G4"
+    calls.clear()
+    assert cli.new("filmkit", "A100", high_mem=True) == "A100"
+    assert len(calls) == 2 and "--high-mem" in calls[0] and "--high-mem" not in calls[1], calls
+    print("[PASS] single-shape GPUs (G4/H100/L4) omit --high-mem; A100 retries without --high-mem on failure")
+
+
 if __name__ == "__main__":
     test_full_lifecycle_with_gpu_fallback()
     test_unverified_release_is_reported()
@@ -393,4 +419,5 @@ if __name__ == "__main__":
     test_render_gpu_session_and_release()
     test_keyring_symlink_defaults_and_cross_host_release()
     test_account_overview_parsers_and_session_stop()
+    test_single_shape_gpus_omit_high_mem_and_retry_without_hm()
     print("ALL_COLAB_CLI_PROVIDER_TESTS_PASSED")

@@ -20,6 +20,8 @@ from typing import Callable
 from filmkit.serve.colab_keyring import ensure_colab_config_dir
 
 GPU_FALLBACK_DEFAULT = "G4,A100,H100"
+# Google Colab 后端对单一内存规格卡型（G4/H100/L4/TPU）传入 shape=hm (--high-mem) 会直接 HTTP 400 拒签
+SINGLE_SHAPE_GPUS = frozenset({"G4", "H100", "L4", "V5E1", "V6E1"})
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 
@@ -125,17 +127,27 @@ class ColabCli:
         for gpu in [g.strip().upper() for g in gpu_order.split(",") if g.strip()]:
             if cancelled and cancelled():
                 raise ColabCliError("已取消")
-            args = ["new", "-s", name, "--gpu", gpu]
-            if high_mem and gpu not in ("L4",):
-                args.append("--high-mem")
-            self.log(f"向 Colab 申请 {gpu}{'（高内存）' if '--high-mem' in args else ''} 运行时…")
-            rc, out = self._run(args, timeout=900)
-            if rc == 0:
-                self.log(f"已拿到 Colab {gpu} 运行时（会话 {name}）")
-                return gpu
-            msg = out.strip().splitlines()[-1] if out.strip() else f"退出码 {rc}"
-            errors.append(f"{gpu}: {msg[:200]}")
-            self.log(f"{gpu} 申请失败：{msg[:200]}")
+            use_hm = bool(high_mem and gpu not in SINGLE_SHAPE_GPUS)
+            attempts = [True, False] if use_hm else [False]
+            last_msg = ""
+            for hm_flag in attempts:
+                if cancelled and cancelled():
+                    raise ColabCliError("已取消")
+                args = ["new", "-s", name, "--gpu", gpu]
+                if hm_flag:
+                    args.append("--high-mem")
+                self.log(f"向 Colab 申请 {gpu}{'（高内存）' if hm_flag else ''} 运行时…")
+                rc, out = self._run(args, timeout=900)
+                if rc == 0:
+                    self.log(f"已拿到 Colab {gpu} 运行时（会话 {name}）")
+                    return gpu
+                last_msg = out.strip().splitlines()[-1] if out.strip() else f"退出码 {rc}"
+                self.log(f"{gpu}{'（高内存）' if hm_flag else ''} 申请失败：{last_msg[:200]}")
+                # 仅在疑似 shape/--high-mem 被拒时去掉 --high-mem 重试同卡型；纯容量不足直接切下一款 GPU
+                low = out.lower()
+                if not hm_flag or not any(k in low for k in ("rejected", "shape", "high-mem", "high_mem", "entitlement")):
+                    break
+            errors.append(f"{gpu}: {last_msg[:200]}")
         raise ColabCliError("所有候选 GPU 都没申请到（可能是容量不足、额度或计算单元用完）：" + "；".join(errors))
 
     def exec_code(self, name: str, code: str, *, idle_timeout: float = 0, overall_timeout: float = 1800) -> str:
