@@ -14,16 +14,18 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .adapters import (
+    login_window_open,
     DEFAULT_PROFILES_ROOT,
     detect_platform_status,
     find_biliup_binary,
@@ -73,19 +75,66 @@ class DispatchJobReq(BaseModel):
     cover_url: str = ""
     download_headers: dict[str, str] = Field(default_factory=dict)
     bilibili_tid: str = "183"
+    video_sha256: str = ""
 
 
-def _download_media(url: str, dst: Path, headers: dict[str, str] | None = None) -> Path:
+class JobCancelled(Exception):
+    """认领已失效（被重新推送/重排），这一份不再继续。"""
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _download_media(
+    url: str,
+    dst: Path,
+    headers: dict[str, str] | None = None,
+    *,
+    on_progress: Callable[[int, int, float], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> Path:
+    """下载到 dst；断了接着 .part 续传（Range），每过约 10% 回调一次进度。"""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    req_headers = {"User-Agent": "filmkit-publisher/1.0"}
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    have = tmp.stat().st_size if tmp.is_file() else 0
+    req_headers = {"User-Agent": "filmkit-publisher/1.1"}
     if headers:
         req_headers.update(headers)
+    if have:
+        req_headers["Range"] = f"bytes={have}-"
     req = urllib.request.Request(url, headers=req_headers, method="GET")
     with urllib.request.urlopen(req, timeout=300) as r:
-        tmp = dst.with_suffix(dst.suffix + ".part")
-        with open(tmp, "wb") as f:
-            shutil.copyfileobj(r, f, length=1024 * 512)
-        os.replace(tmp, dst)
+        if have and r.status != 206:
+            have = 0  # 服务端不支持续传，从头来
+        remain = int(r.headers.get("Content-Length") or 0)
+        total = have + remain if remain else 0
+        done = have
+        t0 = time.time()
+        next_mark = 0.1
+        with open(tmp, "ab" if have else "wb") as f:
+            while True:
+                if cancelled and cancelled():
+                    raise JobCancelled()
+                chunk = r.read(1024 * 512)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if on_progress and total and done / total >= next_mark:
+                    speed = (done - have) / max(0.001, time.time() - t0)
+                    on_progress(done, total, speed)
+                    while next_mark <= done / total:
+                        next_mark += 0.1
+    if total and done < total:
+        raise RuntimeError(f"下载不完整（{done}/{total} 字节），下次领取时续传")
+    os.replace(tmp, dst)
     return dst
 
 
@@ -114,16 +163,37 @@ def execute_publish_job(
                 state["logs"].append(f"[{time.strftime('%H:%M:%S')}] {msg}")
             state["updated_at"] = time.time()
 
+    def _cancelled() -> bool:
+        with lock:
+            return bool(state.get("cancelled"))
+
+    def _progress(done: int, total: int, speed: float) -> None:
+        mb = 1024 * 1024
+        left = (total - done) / speed if speed > 0 else 0
+        _log(f"拉取成片 {done * 100 // total}%（{done // mb}/{total // mb} MB，{speed / mb:.1f} MB/s，约剩 {int(left // 60)} 分 {int(left % 60)} 秒）")
+
     try:
         job_dir = staging_root / jid
         job_dir.mkdir(parents=True, exist_ok=True)
         vpath: Path | None = None
+        want_sha = str(getattr(body, "video_sha256", "") or "").lower()
+        cached = job_dir / f"{body.platform}.mp4"
         if body.video_path and Path(body.video_path).is_file():
             vpath = Path(body.video_path).resolve()
+        elif want_sha and cached.is_file() and _sha256_file(cached) == want_sha:
+            vpath = cached
+            _log(f"本机已有同一份成片（{cached.stat().st_size // 1024 // 1024} MB），不再重复拉取")
         elif body.video_url:
             _set_status("downloading", "正在从演播台拉取成片至本机缓存…")
-            vpath = _download_media(body.video_url, job_dir / f"{body.platform}.mp4", body.download_headers)
+            if cached.is_file():
+                cached.unlink()
+            vpath = _download_media(
+                body.video_url, cached, body.download_headers, on_progress=_progress, cancelled=_cancelled,
+            )
             _log(f"成片已拉到本机（{vpath.stat().st_size // 1024 // 1024} MB）")
+            if want_sha and _sha256_file(vpath) != want_sha:
+                vpath.unlink(missing_ok=True)
+                raise RuntimeError("拉到的成片校验不一致（SHA256 不符），已删除，请重新推送")
         if not vpath or not vpath.is_file():
             raise RuntimeError("无法获取待发布视频文件")
 
@@ -136,6 +206,16 @@ def execute_publish_job(
             except Exception as ce:
                 _log(f"封面拉取跳过：{ce}")
 
+        if _cancelled():
+            raise JobCancelled()
+        login_wait_until = time.time() + 600
+        while login_window_open(body.platform):
+            # 登录窗口和上传任务用同一个 Chrome 用户目录，等登录窗口关了再开始
+            if time.time() > login_wait_until:
+                raise RuntimeError("登录窗口一直没关，任务没开始；关掉登录窗口后重新推送")
+            if _cancelled():
+                raise JobCancelled()
+            time.sleep(2)
         payload = body.model_dump()
         payload["id"] = jid
         _set_status("uploading", f"开始执行 {PLATFORMS[body.platform]['name']} 适配器…")
@@ -159,6 +239,10 @@ def execute_publish_job(
             state["screenshot_path"] = res.get("screenshot_path") or ""
             if res.get("detail"):
                 state["logs"].append(f"[{time.strftime('%H:%M:%S')}] {res['detail']}")
+            state["updated_at"] = time.time()
+    except JobCancelled:
+        with lock:
+            state["status"] = "cancelled"
             state["updated_at"] = time.time()
     except Exception as e:
         with lock:
@@ -393,7 +477,7 @@ def run_pull_agent(
             snap = dict(state)
             snap["logs"] = list(state["logs"])
         _api(base, token, "/report", {
-            "job_id": snap["id"], "status": snap["status"], "published_url": snap.get("published_url") or "",
+            "job_id": snap["id"], "claim_tag": snap.get("claim_tag") or "", "status": snap["status"], "published_url": snap.get("published_url") or "",
             "error": snap.get("error") or "", "logs": snap["logs"], "screenshot_path": snap.get("screenshot_path") or "",
         })
 
@@ -420,15 +504,39 @@ def run_pull_agent(
             if current:
                 state = current["state"]
                 done = not current["thread"].is_alive()
+                with lock:
+                    dropped = bool(state.get("cancelled"))
+                if dropped:
+                    if done:
+                        current.clear()
+                        last_hb = 0.0
+                    stop.wait(1.0)
+                    continue
                 if done or now - last_report >= 3.0:
-                    _report(state)
+                    try:
+                        _report(state)
+                    except urllib.error.HTTPError as he:
+                        if he.code not in (404, 409):
+                            raise
+                        # 任务被重新推送/删除，这份认领作废：停掉本机这一份，别再回报，也别去平台上传
+                        with lock:
+                            state["cancelled"] = True
+                            if state["status"] not in _TERMINAL:
+                                state["status"] = "cancelled"
+                        print(f"  任务 {state['id']} 的认领已失效（HTTP {he.code}），本机放弃这一份", flush=True)
+                        last_hb = 0.0
+                        continue
                     last_report = now
                 if done:
                     print(f"  任务 {state['id']} 结束：{state['status']}", flush=True)
                     current.clear()
                     last_hb = 0.0
             else:
-                got = _api(base, token, "/claim", {"agent_id": agent_id}).get("job")
+                ready = [
+                    p for p in PLATFORM_ORDER
+                    if detect_platform_status(p, prof_root).get("logged_in") and not login_window_open(p)
+                ]
+                got = _api(base, token, "/claim", {"agent_id": agent_id, "platforms": ready}).get("job")
                 if got:
                     from urllib.parse import quote
                     body = DispatchJobReq(
@@ -438,11 +546,13 @@ def run_pull_agent(
                         video_url=f"{asset_base}?path={quote(got['video_rel'], safe='/')}",
                         cover_url=f"{asset_base}?path={quote(got['cover_rel'], safe='/')}" if got.get("cover_rel") else "",
                         download_headers={"X-Collector-Token": token},
+                        video_sha256=got.get("video_sha256") or "",
                     )
                     state = {
                         "id": body.job_id, "platform": body.platform, "mode": body.mode, "title": body.title,
                         "status": "dispatched", "published_url": "", "screenshot_path": "", "error": "",
-                        "logs": [f"[{time.strftime('%H:%M:%S')}] Mac 已领取任务（{PLATFORMS[body.platform]['name']}，{'存草稿' if body.mode == 'draft' else '发布'}）"],
+                        "claim_tag": got.get("claim_tag") or "",
+                        "logs": list(got.get("logs") or []) + [f"[{time.strftime('%H:%M:%S')}] Mac 已领取任务（{PLATFORMS[body.platform]['name']}，{'存草稿' if body.mode == 'draft' else '发布'}）"],
                         "created_at": now, "updated_at": now,
                     }
                     th = threading.Thread(

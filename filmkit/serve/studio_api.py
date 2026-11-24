@@ -262,10 +262,13 @@ class PublishAgentHeartbeatReq(BaseModel):
 
 class PublishAgentClaimReq(BaseModel):
     agent_id: str = "mac"
+    # 本机已登录、可以马上执行的平台；None 表示旧版代理没报（不按平台过滤）
+    platforms: list[str] | None = None
 
 
 class PublishAgentReportReq(BaseModel):
     job_id: str
+    claim_tag: str = ""
     status: str
     published_url: str | None = None
     error: str | None = None
@@ -2040,7 +2043,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     agent_state: dict[str, Any] = {"heartbeat": None, "pending_logins": []}
     agent_lock = threading.Lock()
     AGENT_ONLINE_SEC = 60.0
-    PUBLISH_TERMINAL = ("published", "draft_saved", "failed", "needs_publish_mode")
+    PUBLISH_ACTIVE = ("dispatched", "downloading", "uploading", "awaiting_user")
+    from filmkit.publish.packager import PLATFORMS as PLATFORMS_META
+
+    def _agent_platform_logged_in(hb: dict[str, Any] | None, platform: str) -> bool:
+        for p in (hb or {}).get("platforms") or []:
+            if p.get("platform") == platform:
+                return bool(p.get("logged_in"))
+        return False
 
     def _pull_agent_online() -> dict[str, Any] | None:
         with agent_lock:
@@ -2070,7 +2080,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     @router.post("/publish/agent/claim")
     def publish_agent_claim(body: PublishAgentClaimReq):
-        j = studio.claim_publish_job(f"pull:{body.agent_id}:{uuid.uuid4().hex[:8]}")
+        claim_tag = f"pull:{body.agent_id}:{uuid.uuid4().hex[:8]}"
+        j = studio.claim_publish_job(claim_tag, platforms=body.platforms)
         if not j:
             return {"job": None}
         vrel = (j.get("video_path") or "").lstrip("/")
@@ -2081,6 +2092,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         )
         return {"job": {
             "job_id": j["id"],
+            "claim_tag": claim_tag,
+            "logs": (j.get("logs") or []) + [f"[{time.strftime('%H:%M:%S')}] 本机分发代理已领取任务"],
+            "video_sha256": j.get("video_sha256") or "",
             "platform": j["platform"],
             "mode": j.get("mode") or "draft",
             "title": j.get("title") or "",
@@ -2096,8 +2110,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         j = studio.get_publish_job(body.job_id)
         if not j:
             raise HTTPException(status_code=404, detail="发布任务不存在")
-        if not str(j.get("agent_job_id") or "").startswith("pull:"):
+        ajid = str(j.get("agent_job_id") or "")
+        if not ajid.startswith("pull:"):
             raise HTTPException(status_code=409, detail="该任务不是由本机分发代理认领的")
+        if body.claim_tag and body.claim_tag != ajid:
+            # 认领已失效（被重新推送/重排过）：让代理放弃这一份，别再回报，也别去平台上传
+            raise HTTPException(status_code=409, detail="claim_lost")
         updated = studio.update_publish_job(
             body.job_id,
             status=body.status,
@@ -2356,10 +2374,26 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         vabs = (srv.root / vrel).resolve() if vrel else None
         if not vabs or not vabs.is_file():
             raise HTTPException(status_code=400, detail="待发布视频文件不存在，请先点击「生成差异化发布包」")
-        if _pull_agent_online() or not (st_cfg.get("publish_agent_url") or "").strip():
+        hb_now = _pull_agent_online()
+        ajid_now = str(j.get("agent_job_id") or "")
+        if ajid_now.startswith("pull:") and j["status"] in PUBLISH_ACTIVE:
+            # 已经在 Mac 上跑（拉成片/上传/等确认）：重复点推送不重排，否则正在跑的那份回报不进来、平台上还会重复上传
+            if hb_now and j["id"] in (hb_now.get("active_job_ids") or []):
+                return j
+            if time.time() - float(j.get("updated_at") or 0) < 90:
+                return j
+        if j["status"] == "queued" and not ajid_now:
+            return j
+        if hb_now or not (st_cfg.get("publish_agent_url") or "").strip():
             # 拉模式：排进队列，Mac 上的分发代理几秒内来领；代理不在线时任务留在队列里，上线后自动执行
-            online = bool(_pull_agent_online())
-            note = "已排队，本机分发代理几秒内领取" if online else "已排队，等待 Mac 上的本机分发代理上线后自动执行"
+            online = bool(hb_now)
+            pname = PLATFORMS_META.get(j["platform"], {}).get("name", j["platform"])
+            if not online:
+                note = "已排队，等待 Mac 上的本机分发代理上线后自动执行"
+            elif not _agent_platform_logged_in(hb_now, j["platform"]):
+                note = f"已排队；Mac 上{pname}还没登录，点该平台的「扫码登录」扫完后自动开始"
+            else:
+                note = "已排队，本机分发代理几秒内领取"
             return studio.update_publish_job(
                 jid, status="queued", agent_job_id="", error="",
                 logs=(j.get("logs") or []) + [f"[{time.strftime('%H:%M:%S')}] {note}"],

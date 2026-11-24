@@ -757,12 +757,18 @@ class StudioStore:
             self._conn.commit()
         return self.get_publish_job(jid)
 
-    def claim_publish_job(self, claim_tag: str) -> dict[str, Any] | None:
-        """拉模式：本机分发代理来取最早一条排队中的任务，原子地标成已认领。"""
+    def claim_publish_job(self, claim_tag: str, platforms: list[str] | None = None) -> dict[str, Any] | None:
+        """拉模式：本机分发代理来取最早一条排队中的任务，原子地标成已认领。
+        platforms 给了就只领这些平台的（没登录的平台的任务留在队列里，扫码后自动开始）。"""
+        if platforms is not None and not platforms:
+            return None
         with self._lock:
-            row = self._conn.execute(
-                "SELECT id FROM publish_jobs WHERE status='queued' AND agent_job_id='' ORDER BY updated_at ASC LIMIT 1"
-            ).fetchone()
+            sql = "SELECT id FROM publish_jobs WHERE status='queued' AND agent_job_id=''"
+            args: tuple[Any, ...] = ()
+            if platforms is not None:
+                sql += f" AND platform IN ({','.join('?' * len(platforms))})"
+                args = tuple(platforms)
+            row = self._conn.execute(sql + " ORDER BY updated_at ASC LIMIT 1", args).fetchone()
             if not row:
                 return None
             now = time.time()

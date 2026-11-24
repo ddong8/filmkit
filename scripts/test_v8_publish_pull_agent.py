@@ -5,6 +5,9 @@
 3) 代理在线时平台列表显示在线；扫码登录请求经心跳下发给代理
 4) 代理重启后，认领了但没跑完的任务被标成失败（可重推）
 5) B站存草稿如实返回 needs_publish_mode，不假装成功
+6) 平台没登录时任务留在队列里不领，扫码登录后自动开始
+7) 正在 Mac 上跑的任务再点推送不重排；认领被作废后代理放弃这一份、不再上传
+8) 拉成片有进度日志，同一份成片不重复拉
 """
 from __future__ import annotations
 
@@ -87,18 +90,27 @@ def test_pull_agent_end_to_end():
             disp = _req_json(base, "POST", f"/api/studio/publish/jobs/{job['id']}/dispatch", {})["job"]
             assert disp["status"] == "queued" and disp["agent_job_id"] == "", disp
 
-            # 2) 代理上线后领取并跑完
+            # 2) 代理上线后：抖音没登录，任务留在队列里不领
             th = threading.Thread(target=agent_mod.run_pull_agent, kwargs={
                 "server_url": base, "token": "dev-tok", "asset_base": f"{base}/api/assets",
                 "poll_sec": 0.2, "heartbeat_sec": 0.5, "profiles_root": root / "profiles",
                 "staging_root": root / "staging", "stop_event": stop, "adapter_override": {"douyin": _mock},
             }, daemon=True)
             th.start()
+            _wait(lambda: _req_json(base, "GET", "/api/studio/publish/platforms")["agent"]["online"])
+            time.sleep(1.0)
+            assert srv.studio.get_publish_job(job["id"])["status"] == "queued" and not seen
+            redisp = _req_json(base, "POST", f"/api/studio/publish/jobs/{job['id']}/dispatch", {})["job"]
+            assert redisp["status"] == "queued"
+            # 扫码登录完成（登录窗口写下 login_ok.json）后自动开始
+            (root / "profiles" / "douyin").mkdir(parents=True, exist_ok=True)
+            (root / "profiles" / "douyin" / "login_ok.json").write_text("{}", encoding="utf-8")
             done = _wait(lambda: (lambda j: j if j["status"] == "draft_saved" else None)(srv.studio.get_publish_job(job["id"])))
             assert done["published_url"] == "https://creator.example/douyin/1"
             assert done["agent_job_id"].startswith("pull:mac:")
             assert any("Mac 已领取任务" in line for line in done["logs"]), done["logs"]
             assert seen == [{"platform": "douyin", "has_cover": True}], seen
+            assert any("已排队" in line for line in done["logs"]), done["logs"]  # 服务端原有日志不被代理覆盖
 
             # 3) 在线状态与扫码登录下发
             plat = _req_json(base, "GET", "/api/studio/publish/platforms")["agent"]
@@ -124,6 +136,73 @@ def test_pull_agent_end_to_end():
         assert j2b["status"] == "failed" and "重启" in j2b["error"], j2b
         srv.stop()
     print("[PASS] pull agent: queue -> heartbeat -> claim -> assets -> report -> login relay -> restart recovery")
+
+
+def test_redispatch_while_running_and_claim_lost():
+    ffmpeg = vid.find_ffmpeg(None)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        gate = threading.Event()
+        uploads: list[str] = []
+
+        def _slow(payload, vpath: Path, cpath, on_log, on_status):
+            uploads.append(payload["id"])
+            gate.wait(20)
+            return {"status": "draft_saved", "published_url": "https://creator.example/x"}
+
+        srv = FilmServer(root, port=0, auth_password="")
+        srv.start()
+        threading.Thread(target=srv.run_forever, daemon=True).start()
+        time.sleep(0.35)
+        base = f"http://127.0.0.1:{srv.port}"
+        stop = threading.Event()
+        try:
+            pres = _req_json(base, "POST", "/api/studio/projects", {"name": "重复推送测试"})
+            proj, ep = pres["project"], pres["default_episode"]
+            slug = f"{proj['slug']}_{ep['slug']}"
+            mp4 = root / "films" / slug / f"{slug}_final.mp4"
+            mp4.parent.mkdir(parents=True, exist_ok=True)
+            vid.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=24:duration=3.0",
+                     "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)])
+            job = _req_json(base, "POST", f"/api/studio/episodes/{ep['id']}/publish/prepare",
+                            {"platforms": ["kuaishou"], "mode": "draft"})["jobs"][0]
+            (root / "profiles" / "kuaishou").mkdir(parents=True, exist_ok=True)
+            (root / "profiles" / "kuaishou" / "login_ok.json").write_text("{}", encoding="utf-8")
+            _req_json(base, "POST", f"/api/studio/publish/jobs/{job['id']}/dispatch", {})
+            th = threading.Thread(target=agent_mod.run_pull_agent, kwargs={
+                "server_url": base, "token": "dev-tok", "asset_base": f"{base}/api/assets",
+                "poll_sec": 0.2, "heartbeat_sec": 0.5, "profiles_root": root / "profiles",
+                "staging_root": root / "staging", "stop_event": stop, "adapter_override": {"kuaishou": _slow},
+            }, daemon=True)
+            th.start()
+            running = _wait(lambda: (lambda j: j if j["status"] == "uploading" else None)(srv.studio.get_publish_job(job["id"])))
+            tag = running["agent_job_id"]
+            assert any("拉取成片" in line and "%" in line for line in running["logs"]), running["logs"]
+
+            # 7a) 跑的过程中再点推送：原样返回，不重排、不换认领
+            again = _req_json(base, "POST", f"/api/studio/publish/jobs/{job['id']}/dispatch", {})["job"]
+            assert again["agent_job_id"] == tag and again["status"] == "uploading", again
+
+            # 7b) 认领被作废（模拟旧版本的重排）：回报 409，代理放弃这一份
+            try:
+                _req_json(base, "POST", "/api/studio/publish/agent/report",
+                          {"job_id": job["id"], "claim_tag": "pull:mac:stale", "status": "failed"})
+                raise AssertionError("过期认领的回报应被拒")
+            except urllib.error.HTTPError as he:
+                assert he.code == 409
+            srv.studio.update_publish_job(job["id"], status="queued", agent_job_id="")
+            time.sleep(1.0)
+            gate.set()
+            # 代理放弃旧的那份后重新领取：同一份成片不再拉第二次，第二次跑完
+            done = _wait(lambda: (lambda j: j if j["status"] == "draft_saved" else None)(srv.studio.get_publish_job(job["id"])), timeout=20)
+            assert done["agent_job_id"] != tag
+            assert any("不再重复拉取" in line for line in done["logs"]), done["logs"]
+            assert len(uploads) == 2, uploads
+        finally:
+            gate.set()
+            stop.set()
+            srv.stop()
+    print("[PASS] re-dispatch while running keeps the claim; stale claim is dropped; cached film reused")
 
 
 def test_bilibili_draft_is_honest():
@@ -193,6 +272,7 @@ def test_register_external_film_and_stream_copy():
 
 if __name__ == "__main__":
     test_pull_agent_end_to_end()
+    test_redispatch_while_running_and_claim_lost()
     test_bilibili_draft_is_honest()
     test_register_external_film_and_stream_copy()
     print("ALL_V8_PUBLISH_PULL_TESTS_PASSED")

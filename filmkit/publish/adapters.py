@@ -123,6 +123,16 @@ def _parse_schedule_ts(scheduled_at: str | None) -> int | None:
         return None
 
 
+# 正开着登录窗口的平台：同一个 Chrome 用户目录不能同时被登录窗口和上传任务打开
+_LOGIN_WINDOWS: set[str] = set()
+_LOGIN_WINDOWS_LOCK = threading.Lock()
+
+
+def login_window_open(platform: str) -> bool:
+    with _LOGIN_WINDOWS_LOCK:
+        return platform in _LOGIN_WINDOWS
+
+
 def launch_interactive_login(
     platform: str,
     *,
@@ -172,7 +182,26 @@ def launch_interactive_login(
     if not _has_playwright():
         raise RuntimeError("本机未安装 playwright，请先运行 pip install playwright")
 
+    with _LOGIN_WINDOWS_LOCK:
+        if platform in _LOGIN_WINDOWS:
+            return {
+                "ok": True,
+                "platform": platform,
+                "message": f"{meta['name']} 登录窗口已经开着，请在 Mac 上扫码",
+                "profile_dir": str(pdir),
+            }
+        _LOGIN_WINDOWS.add(platform)
+
     def _open_login_browser():
+        try:
+            _open_login_browser_inner()
+        except Exception as e:
+            print(f"  {meta['name']} 登录窗口出错: {e}", flush=True)
+        finally:
+            with _LOGIN_WINDOWS_LOCK:
+                _LOGIN_WINDOWS.discard(platform)
+
+    def _open_login_browser_inner():
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as pw:
@@ -188,18 +217,24 @@ def launch_interactive_login(
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 page.goto(meta["login_url"], wait_until="domcontentloaded", timeout=45_000)
                 deadline = time.time() + max(30, int(timeout_sec))
+                ok_streak = 0
                 while time.time() < deadline:
                     if not ctx.pages:
                         break
-                    cur_url = (page.url or "").lower()
-                    if (
-                        cur_url.startswith("http")
-                        and not _page_has_challenge_or_login(page)
-                    ):
+                    try:
+                        cur_url = (page.url or "").lower()
+                        logged = cur_url.startswith("http") and not _page_has_challenge_or_login(page)
+                    except Exception:
+                        break  # 用户关了窗口
+                    ok_streak = ok_streak + 1 if logged else 0
+                    if ok_streak >= 3:
+                        # 连续几次都已进入创作者后台才算登录成功；记下来后自动关窗口，让排队的任务马上开始
                         (pdir / "login_ok.json").write_text(
                             json.dumps({"platform": platform, "url": page.url, "ts": time.time()}, ensure_ascii=False),
                             encoding="utf-8",
                         )
+                        time.sleep(2)
+                        break
                     time.sleep(1.5)
             finally:
                 try:
