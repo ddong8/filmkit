@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -25,6 +27,89 @@ from typing import Any, Callable
 from .packager import PLATFORMS
 
 DEFAULT_PROFILES_ROOT = Path.home() / ".filmkit" / "publisher_profiles"
+
+# 各可见 Chrome 平台的真实登录会话 Cookie 判据（仅检查关键登录态 Cookie，不把普通访客 Cookie 误判为已登录）
+# 每条规则为 (域名后缀, 需同时存在或任一存在的 Cookie 名集合, 是否全部要求)
+_AUTH_COOKIE_RULES: dict[str, tuple[str, tuple[str, ...], bool]] = {
+    "weixin_channels": ("channels.weixin.qq.com", ("sessionid", "wxuin"), True),
+    "douyin": ("douyin.com", ("sessionid", "sessionid_ss", "sid_tt"), False),
+    "xiaohongshu": ("xiaohongshu.com", ("web_session",), True),
+    "kuaishou": ("kuaishou.com", ("passToken", "kuaishou.web.cp.api_st"), False),
+}
+
+# 各平台创作者后台已登录页面特征文案（防止像微信视频号登录后仍停留在 /platform/login URL 被误判为未登录）
+_LOGGED_IN_MARKERS: dict[str, tuple[str, ...]] = {
+    "weixin_channels": ("视频号ID", "发表视频", "发表动态", "昨日数据", "视频管理"),
+    "douyin": ("发布视频", "作品管理", "创作者服务平台"),
+    "xiaohongshu": ("发布笔记", "上传视频", "笔记管理"),
+    "kuaishou": ("发布视频", "作品管理", "创作者服务平台"),
+}
+
+
+def _has_auth_cookies(platform: str, pdir: Path) -> bool:
+    """只读检查本机 Chrome Profile 的 Cookies SQLite 是否已有该平台未过期的真实登录态 Cookie。"""
+    rule = _AUTH_COOKIE_RULES.get(platform)
+    if not rule:
+        return False
+    domain_suffix, cookie_names, require_all = rule
+    cookies_db = pdir / "Default" / "Cookies"
+    if not cookies_db.is_file() or cookies_db.stat().st_size == 0:
+        return False
+    # Chromium expires_utc: microseconds since 1601-01-01 UTC (0 = session cookie)
+    now_webkit_us = int((time.time() + 11644473600) * 1_000_000)
+    try:
+        conn = sqlite3.connect(f"file:{cookies_db}?mode=ro", uri=True, timeout=1.5)
+        try:
+            rows = conn.execute(
+                "SELECT host_key, name, expires_utc, length(encrypted_value), length(value) FROM cookies"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    found: set[str] = set()
+    for host_key, name, expires_utc, enc_len, val_len in rows:
+        host = str(host_key or "").lstrip(".").lower()
+        if not (host == domain_suffix or host.endswith("." + domain_suffix)):
+            continue
+        if name not in cookie_names:
+            continue
+        if (enc_len or 0) <= 0 and (val_len or 0) <= 0:
+            continue
+        if expires_utc and int(expires_utc) < now_webkit_us:
+            continue
+        found.add(name)
+    if require_all:
+        return all(n in found for n in cookie_names)
+    return bool(found)
+
+
+def _ctx_has_auth_cookies(ctx: Any, platform: str) -> bool:
+    """检查运行中的 Playwright BrowserContext 内存 Cookie 是否已写入该平台登录态。"""
+    rule = _AUTH_COOKIE_RULES.get(platform)
+    if not rule:
+        return False
+    domain_suffix, cookie_names, require_all = rule
+    try:
+        cookies = ctx.cookies()
+    except Exception:
+        return False
+    now = time.time()
+    found: set[str] = set()
+    for ck in cookies:
+        host = str(ck.get("domain") or "").lstrip(".").lower()
+        if not (host == domain_suffix or host.endswith("." + domain_suffix)):
+            continue
+        name = str(ck.get("name") or "")
+        if name not in cookie_names or not ck.get("value"):
+            continue
+        exp = float(ck.get("expires") or -1)
+        if exp > 0 and exp < now:
+            continue
+        found.add(name)
+    if require_all:
+        return all(n in found for n in cookie_names)
+    return bool(found)
 
 
 def find_chrome_binary() -> str:
@@ -91,8 +176,8 @@ def detect_platform_status(platform: str, profiles_root: Path | None = None) -> 
     # Playwright headed Chrome persistent profile
     has_pw = _has_playwright()
     has_chrome = bool(find_chrome_binary())
-    # 只认登录窗口里确认过的登录（Chrome 打开过任何页面都会有 Cookies 文件，不能拿它当已登录）
-    cookies_marker = (pdir / "login_ok.json").is_file()
+    # 登录窗口写下的 login_ok.json，或 Chrome Profile 中已存在该平台未过期的真实会话 Cookie（如 sessionid + wxuin）
+    cookies_marker = (pdir / "login_ok.json").is_file() or _has_auth_cookies(platform, pdir)
     return {
         "platform": platform,
         "name": meta["name"],
@@ -218,22 +303,27 @@ def launch_interactive_login(
                 page.goto(meta["login_url"], wait_until="domcontentloaded", timeout=45_000)
                 deadline = time.time() + max(30, int(timeout_sec))
                 ok_streak = 0
+                last_url = meta["login_url"]
                 while time.time() < deadline:
                     if not ctx.pages:
                         break
                     try:
                         cur_url = (page.url or "").lower()
-                        logged = cur_url.startswith("http") and not _page_has_challenge_or_login(page)
+                        last_url = page.url or last_url
+                        logged = (
+                            cur_url.startswith("http")
+                            and (not _page_has_challenge_or_login(page, platform) or _ctx_has_auth_cookies(ctx, platform))
+                        )
                     except Exception:
                         break  # 用户关了窗口
                     ok_streak = ok_streak + 1 if logged else 0
-                    if ok_streak >= 3:
-                        # 连续几次都已进入创作者后台才算登录成功；记下来后自动关窗口，让排队的任务马上开始
+                    if ok_streak >= 2:
+                        # 连续确认已进入创作者后台或拿到真实登录态 Cookie：记下来后自动关窗口，让排队的任务马上开始
                         (pdir / "login_ok.json").write_text(
-                            json.dumps({"platform": platform, "url": page.url, "ts": time.time()}, ensure_ascii=False),
+                            json.dumps({"platform": platform, "url": last_url, "ts": time.time()}, ensure_ascii=False),
                             encoding="utf-8",
                         )
-                        time.sleep(2)
+                        time.sleep(1.5)
                         break
                     time.sleep(1.5)
             finally:
@@ -241,6 +331,12 @@ def launch_interactive_login(
                     ctx.close()
                 except Exception:
                     pass
+                # 兜底：若用户扫完码立刻手动关闭了窗口，Chrome 落盘后只要已有真实登录态 Cookie 也补写 login_ok.json
+                if not (pdir / "login_ok.json").is_file() and _has_auth_cookies(platform, pdir):
+                    (pdir / "login_ok.json").write_text(
+                        json.dumps({"platform": platform, "url": meta["login_url"], "ts": time.time(), "via": "cookies"}, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
 
     threading.Thread(target=_open_login_browser, daemon=True).start()
     return {
@@ -423,13 +519,16 @@ def publish_via_youtube_api(
 # ---------- 国内四大平台本机可见 Chrome (Playwright) 诚实半自动适配器 ----------
 _PLATFORM_SELECTORS: dict[str, dict[str, Any]] = {
     "weixin_channels": {
+        "entry_buttons": ["button:has-text('发表视频')"],
         "file_input": "input[type='file'][accept*='video'], input[type='file']",
         "title_inputs": [
             "input[placeholder*='短标题']",
             "input[placeholder*='标题']",
         ],
         "desc_inputs": [
-            "div.input-editor[contenteditable='true']",
+            "div.input-editor[contenteditable]",
+            "div[data-placeholder*='添加描述']",
+            "div.input-editor",
             "div[contenteditable='true']",
             "textarea",
         ],
@@ -480,16 +579,35 @@ _PLATFORM_SELECTORS: dict[str, dict[str, Any]] = {
 }
 
 
-def _page_has_challenge_or_login(page: Any) -> str:
+def _sanitize_weixin_short_title(title: str) -> str:
+    """微信视频号短标题要求 6~16 字且仅支持中英文、数字及少量符号（《》“”:+?%°）；不合法标点替换为空格。"""
+    raw = str(title or "").strip()
+    if not raw:
+        return ""
+    cleaned = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9《》“”:+?%°\s]", " ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > 16:
+        cleaned = cleaned[:16].strip()
+    if len(cleaned) < 6:
+        return ""
+    return cleaned
+
+
+def _page_has_challenge_or_login(page: Any, platform: str = "") -> str:
     url = (page.url or "").lower()
+    body_txt = _body_text(page)[:2500]
+    if any(k in body_txt for k in ("请完成安全验证", "滑块验证", "验证手机号")):
+        return "challenge"
+    if any(k in body_txt for k in ("扫码登录", "微信扫码", "请使用微信扫描", "手机扫码")):
+        return "login"
+    # 微信视频号等平台登录后可能仍保留 /platform/login 地址但已渲染创作者后台主界面
+    markers = _LOGGED_IN_MARKERS.get(platform) or (
+        _LOGGED_IN_MARKERS["weixin_channels"] if "channels.weixin.qq.com" in url else ()
+    )
+    if markers and any(m in body_txt for m in markers):
+        return ""
     if any(k in url for k in ("login", "passport", "auth", "signin")):
         return "login"
-    try:
-        body_txt = (page.inner_text("body") or "")[:1200]
-        if any(k in body_txt for k in ("请完成安全验证", "滑块验证", "扫码登录", "微信扫码", "验证手机号")):
-            return "challenge"
-    except Exception:
-        pass
     return ""
 
 
@@ -505,30 +623,74 @@ def _fill_first_matching(page: Any, selectors: list[str], value: str) -> bool:
                 if tag in ("input", "textarea"):
                     loc.fill(value, timeout=3000)
                 else:
-                    loc.type(value, delay=15, timeout=15_000)
+                    loc.type(value, delay=10, timeout=20_000)
                 return True
         except Exception:
             continue
     return False
 
 
-_UPLOADING_MARKERS = ("上传中", "正在上传", "上传进度", "视频上传中")
-_SUCCESS_MARKERS = ("发布成功", "发表成功", "保存成功", "已保存", "草稿保存成功", "已存草稿", "提交成功")
+_UPLOADING_MARKERS = ("上传中", "正在上传", "上传进度", "视频上传中", "取消上传", "转码中", "视频解析中")
+_SUCCESS_MARKERS = ("发布成功", "发表成功", "保存成功", "已保存", "草稿保存成功", "已存草稿", "提交成功", "已存入草稿箱")
 
 
 def _body_text(page: Any) -> str:
+    """采集页面可见文本，同时穿透 <wujie-app> 等开放 Shadow DOM。"""
+    try:
+        txt = page.evaluate("""() => {
+            const parts = [];
+            function walk(root, depth) {
+                if (!root || depth > 5) return;
+                if (root.body && root.body.innerText) parts.push(root.body.innerText);
+                else if (root.host && root.textContent) {
+                    const container = root.querySelector('body, #app, main, .main') || root;
+                    if (container.innerText) parts.push(container.innerText);
+                }
+                const hosts = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                for (const el of hosts) {
+                    if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+                }
+            }
+            walk(document, 0);
+            return parts.join('\\n');
+        }""")
+        if isinstance(txt, str) and txt.strip():
+            return txt
+    except Exception:
+        pass
     try:
         return page.inner_text("body") or ""
     except Exception:
         return ""
 
 
+def _button_really_enabled(btn: Any) -> bool:
+    """除原生 disabled 属性外，同时排除 weui-desktop-btn_disabled / is-disabled / aria-disabled 等前端视觉禁用态。"""
+    try:
+        if not btn.is_visible(timeout=800) or not btn.is_enabled(timeout=800):
+            return False
+        return bool(btn.evaluate("""el => {
+            if (el.disabled) return false;
+            if (el.getAttribute('aria-disabled') === 'true') return false;
+            const cls = (el.className || '').toString();
+            if (/(^|[\\s_-])disabled($|[\\s_-])/i.test(cls)) return false;
+            const st = window.getComputedStyle(el);
+            if (st && st.pointerEvents === 'none') return false;
+            return true;
+        }"""))
+    except Exception:
+        return False
+
+
 def _first_enabled_button(page: Any, selectors: list[str]) -> Any | None:
     for bsel in selectors:
         try:
-            btn = page.locator(bsel).first
-            if btn.count() > 0 and btn.is_visible(timeout=1000) and btn.is_enabled(timeout=1000):
-                return btn
+            locs = page.locator(bsel)
+            cnt = min(locs.count(), 6)
+            for idx in range(cnt):
+                btn = locs.nth(idx)
+                if _button_really_enabled(btn):
+                    return btn
         except Exception:
             continue
     return None
@@ -616,7 +778,7 @@ def publish_via_playwright(
             time.sleep(2.5)
 
             # 1) 若需要扫码登录或平台安全验证，暂停等待用户在可见 Chrome 中亲自完成
-            blocker = _page_has_challenge_or_login(page)
+            blocker = _page_has_challenge_or_login(page, platform)
             if blocker:
                 msg = (
                     f"{meta['name']} 需要重新扫码登录，请在弹出的 Chrome 窗口中亲自登录"
@@ -629,14 +791,35 @@ def publish_via_playwright(
                 while time.time() < deadline:
                     if confirm_event and confirm_event.is_set():
                         confirm_event.clear()
-                    if not _page_has_challenge_or_login(page):
+                    if not _page_has_challenge_or_login(page, platform):
                         break
                     time.sleep(2.0)
-                if _page_has_challenge_or_login(page):
+                if _page_has_challenge_or_login(page, platform):
                     raise RuntimeError(f"等待用户在可见 Chrome 完成 {meta['name']} 登录/验证超时 (180s)")
                 if meta["upload_url"].split("?")[0] not in (page.url or ""):
                     page.goto(meta["upload_url"], wait_until="domcontentloaded", timeout=45_000)
-                    time.sleep(2.0)
+                    time.sleep(2.5)
+
+            # 确认登录有效后补齐 login_ok.json
+            if not (pdir / "login_ok.json").is_file():
+                (pdir / "login_ok.json").write_text(
+                    json.dumps({"platform": platform, "url": page.url, "ts": time.time()}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+            # 1.5) 部分平台（如微信视频号）直达 upload_url 会先落在首页，需等 SPA 渲染后点击「发表视频」才加载上传表单
+            if sels.get("entry_buttons"):
+                entry_deadline = time.time() + 15.0
+                while time.time() < entry_deadline:
+                    if page.locator(sels["file_input"]).count() > 0:
+                        break
+                    entry_btn = _first_enabled_button(page, sels["entry_buttons"])
+                    if entry_btn is not None:
+                        on_log(f"点击入口按钮进入 {meta['name']} 视频上传表单…")
+                        entry_btn.click(timeout=5000)
+                        time.sleep(3.5)
+                        break
+                    time.sleep(1.0)
 
             # 2) 上传差异化去重视频
             on_status("uploading", f"正在上传视频至 {meta['name']} ({video_path.name})…")
@@ -647,19 +830,24 @@ def publish_via_playwright(
             time.sleep(4.0)
 
             # 3) 填入标题与简介+话题
-            if title and _fill_first_matching(page, sels["title_inputs"], title):
-                on_log(f"已填入标题：{title}")
+            fill_title = _sanitize_weixin_short_title(title) if platform == "weixin_channels" else title
+            if platform == "weixin_channels" and title and title not in full_desc:
+                full_desc = f"{title}\n{full_desc}".strip()[: meta["max_desc"]]
+            if platform == "weixin_channels" and tags and not full_desc.endswith(" "):
+                full_desc = full_desc + " "
+            if fill_title and _fill_first_matching(page, sels["title_inputs"], fill_title):
+                on_log(f"已填入标题：{fill_title}")
             if full_desc and _fill_first_matching(page, sels["desc_inputs"], full_desc):
                 on_log(f"已填入简介与话题（共 {len(tags)} 个标签）")
             time.sleep(2.0)
 
             # 4) 二次检测是否有弹窗验证
-            if _page_has_challenge_or_login(page):
+            if _page_has_challenge_or_login(page, platform):
                 msg = f"{meta['name']} 弹出安全校验，请在可见 Chrome 中亲自完成"
                 on_status("awaiting_user", msg)
                 on_log(msg)
                 deadline = time.time() + 180
-                while time.time() < deadline and _page_has_challenge_or_login(page):
+                while time.time() < deadline and _page_has_challenge_or_login(page, platform):
                     time.sleep(2.0)
                 on_status("uploading", "安全校验已通过，继续")
 

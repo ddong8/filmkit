@@ -324,10 +324,68 @@ def test_register_external_film_and_stream_copy():
     print("[PASS] external film registration is idempotent and gets a 720p online copy")
 
 
+def test_weixin_login_cookie_and_short_title_fixes():
+    import sqlite3
+    from filmkit.publish import adapters as ad
+
+    with tempfile.TemporaryDirectory() as td:
+        prof_root = Path(td)
+        pdir = prof_root / "weixin_channels" / "Default"
+        pdir.mkdir(parents=True)
+        # 1) 空目录或只有普通 Cookie 不算已登录
+        assert ad.detect_platform_status("weixin_channels", prof_root)["logged_in"] is False
+        db = pdir / "Cookies"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, expires_utc INTEGER, encrypted_value BLOB, value TEXT)")
+        future_us = int((time.time() + 86400 + 11644473600) * 1_000_000)
+        past_us = int((time.time() - 3600 + 11644473600) * 1_000_000)
+        conn.execute("INSERT INTO cookies VALUES (?, ?, ?, ?, ?)", ("channels.weixin.qq.com", "visitor", future_us, b"abc", ""))
+        conn.commit()
+        assert ad.detect_platform_status("weixin_channels", prof_root)["logged_in"] is False
+        # 2) 过期的 sessionid + wxuin 不算已登录
+        conn.execute("INSERT INTO cookies VALUES (?, ?, ?, ?, ?)", ("channels.weixin.qq.com", "sessionid", past_us, b"old", ""))
+        conn.execute("INSERT INTO cookies VALUES (?, ?, ?, ?, ?)", ("channels.weixin.qq.com", "wxuin", past_us, b"old", ""))
+        conn.commit()
+        assert ad.detect_platform_status("weixin_channels", prof_root)["logged_in"] is False
+        # 3) 未过期的 sessionid + wxuin 立刻识别为已登录（即使无 login_ok.json）
+        conn.execute("DELETE FROM cookies")
+        conn.execute("INSERT INTO cookies VALUES (?, ?, ?, ?, ?)", ("channels.weixin.qq.com", "sessionid", future_us, b"enc_sid", ""))
+        conn.execute("INSERT INTO cookies VALUES (?, ?, ?, ?, ?)", ("channels.weixin.qq.com", "wxuin", future_us, b"enc_uin", ""))
+        conn.commit()
+        conn.close()
+        assert ad.detect_platform_status("weixin_channels", prof_root)["logged_in"] is True
+
+    # 4) 微信视频号登录后仍停留在 /platform/login URL 时不被误判为未登录
+    class _FakePage:
+        def __init__(self, url: str, body: str):
+            self.url = url
+            self._body = body
+        def evaluate(self, _script: str):
+            return self._body
+        def inner_text(self, _sel: str):
+            return self._body
+
+    assert ad._page_has_challenge_or_login(
+        _FakePage("https://channels.weixin.qq.com/platform/login", "视频号 · 助手\n蜡笔小心fly\n视频号ID: sph123\n昨日数据"),
+        "weixin_channels",
+    ) == ""
+    assert ad._page_has_challenge_or_login(
+        _FakePage("https://channels.weixin.qq.com/platform/login", "微信扫码登录视频号助手"),
+        "weixin_channels",
+    ) == "login"
+
+    # 5) 短标题清洗符合微信视频号 6~16 字与禁用标点规范
+    st = ad._sanitize_weixin_short_title("离婚协议签在金婚前夜 3分半完整微电影版：3分半完整微电影母")
+    assert 6 <= len(st) <= 16 and "：" not in st, st
+    assert ad._sanitize_weixin_short_title("太短") == ""
+    print("[PASS] weixin_channels cookie login detection, /platform/login SPA recognition, and short title sanitizer verified")
+
+
 if __name__ == "__main__":
     test_pull_agent_end_to_end()
     test_redispatch_while_running_and_claim_lost()
     test_lan_route_first_then_public()
     test_bilibili_draft_is_honest()
     test_register_external_film_and_stream_copy()
+    test_weixin_login_cookie_and_short_title_fixes()
     print("ALL_V8_PUBLISH_PULL_TESTS_PASSED")

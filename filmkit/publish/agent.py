@@ -618,6 +618,7 @@ def run_pull_agent(
     current: dict[str, Any] = {}
     last_hb = 0.0
     last_report = 0.0
+    last_ready_set: tuple[str, ...] = ()
     print(f"=== filmkit 本机分发代理（拉模式）已启动，服务器 {server_url} ===", flush=True)
 
     def _report(state: dict[str, Any]) -> None:
@@ -684,6 +685,10 @@ def run_pull_agent(
                     p for p in PLATFORM_ORDER
                     if detect_platform_status(p, prof_root).get("logged_in") and not login_window_open(p)
                 ]
+                ready_tuple = tuple(ready)
+                if ready_tuple != last_ready_set:
+                    last_ready_set = ready_tuple
+                    last_hb = 0.0  # 登录状态刚变化时立刻上报心跳，让前端秒级刷新为「已登录」
                 got = _call("/claim", {"agent_id": agent_id, "platforms": ready}).get("job")
                 if got:
                     from urllib.parse import quote

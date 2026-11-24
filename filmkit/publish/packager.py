@@ -33,7 +33,7 @@ PLATFORMS: dict[str, dict[str, Any]] = {
         "id": "weixin_channels",
         "name": "微信视频号",
         "adapter": "playwright",
-        "login_url": "https://channels.weixin.qq.com/platform/login",
+        "login_url": "https://channels.weixin.qq.com/platform",
         "upload_url": "https://channels.weixin.qq.com/platform/post/create",
         "max_title": 30,
         "max_desc": 1000,

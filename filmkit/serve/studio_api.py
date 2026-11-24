@@ -2397,6 +2397,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             if time.time() - float(j.get("updated_at") or 0) < 90:
                 return j
         if j["status"] == "queued" and not ajid_now:
+            if hb_now and _agent_platform_logged_in(hb_now, j["platform"]):
+                logs_now = list(j.get("logs") or [])
+                if not logs_now or "还没登录" in logs_now[-1]:
+                    return studio.update_publish_job(
+                        jid,
+                        logs=logs_now + [f"[{time.strftime('%H:%M:%S')}] 已排队，本机分发代理几秒内领取"],
+                    )
             return j
         if hb_now or not (st_cfg.get("publish_agent_url") or "").strip():
             # 拉模式：排进队列，Mac 上的分发代理几秒内来领；代理不在线时任务留在队列里，上线后自动执行
