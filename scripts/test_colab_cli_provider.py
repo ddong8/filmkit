@@ -33,6 +33,7 @@ state_path = os.environ["FAKE_COLAB_STATE"]
 st = json.load(open(state_path)) if os.path.exists(state_path) else {"sessions": [], "calls": []}
 args = sys.argv[1:]
 st["calls"].append(args)
+st["https_proxy"] = os.environ.get("HTTPS_PROXY", "")
 mode = st.get("mode", {})
 def save():
     json.dump(st, open(state_path, "w"))
@@ -317,17 +318,27 @@ def test_keyring_symlink_defaults_and_cross_host_release():
             else:
                 os.environ["FILMKIT_COLAB_CLI_DIR"] = old_dir
 
-        # 4) 跨主机停机：本地 not found 不误判成功；给了云端 endpoint 则通过 --config 精准释放并核实
+        # 4) 跨主机停机：本地 not found 不误判成功；给了云端 endpoint 则通过 --config 精准释放并核实；FILMKIT_COLAB_PROXY 透传
         _, state = _setup(td, {"not_found": ["filmkit-render"]})
         st = json.loads(state.read_text())
         st["sessions"] = ["? | m-s-crosshost99 | G4"]
         state.write_text(json.dumps(st))
-        cli = ColabCli(log=lambda m: None)
-        assert cli.stop("filmkit-render", verify_sec=1, poll_sec=0.2) is False
-        assert json.loads(state.read_text())["sessions"] == ["? | m-s-crosshost99 | G4"]
-        ok = release_colab("", "", cli_session="filmkit-render", cli_endpoint="m-s-crosshost99", log=lambda m: None, verify_sec=2, poll_sec=0.2)
-        assert ok is True
-        assert json.loads(state.read_text())["sessions"] == []
+        old_px = os.environ.get("FILMKIT_COLAB_PROXY")
+        os.environ["FILMKIT_COLAB_PROXY"] = "http://fleet-proxy.test:10809"
+        try:
+            cli = ColabCli(log=lambda m: None)
+            assert cli.stop("filmkit-render", verify_sec=1, poll_sec=0.2) is False
+            assert json.loads(state.read_text())["sessions"] == ["? | m-s-crosshost99 | G4"]
+            ok = release_colab("", "", cli_session="filmkit-render", cli_endpoint="m-s-crosshost99", log=lambda m: None, verify_sec=2, poll_sec=0.2)
+            assert ok is True
+            final_st = json.loads(state.read_text())
+            assert final_st["sessions"] == []
+            assert final_st["https_proxy"] == "http://fleet-proxy.test:10809"
+        finally:
+            if old_px is None:
+                os.environ.pop("FILMKIT_COLAB_PROXY", None)
+            else:
+                os.environ["FILMKIT_COLAB_PROXY"] = old_px
     print("[PASS] dangling symlink heal + FileKeyring 0600 + G4,A100,H100 default + cross-host endpoint stop verified")
 
 

@@ -64,6 +64,11 @@ class ColabCli:
             cur_pp = env.get("PYTHONPATH", "")
             if _REPO_ROOT not in cur_pp.split(os.pathsep):
                 env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{cur_pp}" if cur_pp else _REPO_ROOT
+        colab_proxy = (os.environ.get("FILMKIT_COLAB_PROXY") or "").strip()
+        if colab_proxy:
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                env.setdefault(k, colab_proxy)
+            env.setdefault("NO_PROXY", "127.0.0.1,localhost,.svc,.cluster.local,10.0.0.0/8,192.168.0.0/16")
         try:
             p = subprocess.run(
                 self._base() + args,
