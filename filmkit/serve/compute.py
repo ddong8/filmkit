@@ -1245,6 +1245,9 @@ class ColabComputeManager:
         }
         self._logs: list[dict[str, Any]] = []
         self._missed_health = 0
+        self._account_lock = threading.Lock()
+        self._account_cache: tuple[float, dict[str, Any]] | None = None
+        self._boot_gpus_override: str = ""
 
         try:
             from filmkit.serve.colab_keyring import ensure_colab_config_dir
@@ -1408,7 +1411,7 @@ class ColabComputeManager:
             "logs": logs,
         }
 
-    def start(self, models: str | None = None) -> dict[str, Any]:
+    def start(self, models: str | None = None, gpus: str | None = None) -> dict[str, Any]:
         with self._lock:
             cur = self._state["status"]
             if cur in ("connecting", "awaiting_gpu", "booting", "ready"):
@@ -1418,19 +1421,20 @@ class ColabComputeManager:
             st_cfg = self.studio.get_settings() if self.studio else {}
             provider = (st_cfg.get("compute_provider") or "auto").strip()
             if provider == "manual":
-                raise RuntimeError("当前算力模式为「手动固定 ComfyUI」，请先在引擎设置切回 Colab MCP 托管模式")
+                raise RuntimeError("当前算力模式为「手动固定 ComfyUI」，请先在算力配置中切回自动或 Colab CLI 模式")
             raw_models = (models or st_cfg.get("compute_models") or "h3,h3_ref2va,seedvr2_fp16").strip()
             model_keys = [m.strip().lower() for m in raw_models.split(",") if m.strip().lower() in MODEL_BUNDLES]
             if not model_keys:
                 model_keys = ["h3", "h3_ref2va", "seedvr2_fp16"]
 
+            self._boot_gpus_override = (gpus or "").strip()
             self._cancel_boot.clear()
             self._check_gpu_now.clear()
             self._missed_health = 0
             now = time.time()
             self._state.update({
                 "status": "connecting",
-                "stage": "正在通过本地 colab-mcp 拉起并连接 Chrome 中的 Colab 会话…",
+                "stage": "正在准备并连接 Colab 云端算力…",
                 "provider": provider,
                 "gpu": "",
                 "vram_total_gb": 0.0,
@@ -1449,10 +1453,57 @@ class ColabComputeManager:
             })
             self._logs = []
 
+        self.invalidate_account_cache()
         self._append_log(f"开始按需拉起 Colab 云算力 (模型包: {', '.join(model_keys)})")
         self._boot_thread = threading.Thread(target=self._boot_worker, args=(model_keys,), daemon=True)
         self._boot_thread.start()
         return self.get_status()
+
+    def invalidate_account_cache(self) -> None:
+        with self._account_lock:
+            self._account_cache = None
+
+    def get_account_overview(self, *, force: bool = False, cache_ttl: float = 20.0) -> dict[str, Any]:
+        """从官方 Colab CLI 查询真实账号计算单元余额、当前消耗速率与全部云端活跃实例（带短缓存）。"""
+        now = time.time()
+        if not force:
+            with self._account_lock:
+                if self._account_cache and (now - self._account_cache[0]) < cache_ttl:
+                    return dict(self._account_cache[1])
+        from filmkit.serve.colab_cli import ColabCli
+
+        st_cfg = self.studio.get_settings() if self.studio else {}
+        cli = ColabCli(st_cfg.get("compute_colab_cli_bin", ""), log=lambda _m: None)
+        info = cli.account_overview()
+        with self._account_lock:
+            self._account_cache = (time.time(), dict(info))
+        return info
+
+    def stop_cloud_session(self, name: str = "", endpoint: str = "") -> dict[str, Any]:
+        """在工作台直接释放指定云端 Colab 实例（支持清理外部脚本遗留的孤立实例），返回核实后的账户概览。"""
+        name = (name or "").strip()
+        endpoint = (endpoint or "").strip()
+        if not name and not endpoint:
+            raise ValueError("必须提供会话名或云端 endpoint ID")
+        with self._lock:
+            cur_cli_session = self._state.get("cli_session") or ""
+            cur_status = self._state.get("status") or "offline"
+        if cur_cli_session and name == cur_cli_session and cur_status != "offline":
+            st = self.stop(reason="manual")
+            self.invalidate_account_cache()
+            acc = self.get_account_overview(force=True)
+            return {"ok": not bool(st.get("error")), "compute": st, "account": acc}
+        from filmkit.serve.colab_cli import ColabCli
+
+        st_cfg = self.studio.get_settings() if self.studio else {}
+        cli = ColabCli(st_cfg.get("compute_colab_cli_bin", ""), log=self._append_log)
+        if not cli.installed or not cli.authorized():
+            raise RuntimeError("Colab CLI 未安装或未授权，无法远程释放云端实例")
+        self._append_log(f"手动释放云端 Colab 实例（name={name or '-'}, endpoint={endpoint or '-'}）…")
+        ok = cli.stop(name, endpoint=endpoint, verify_sec=60, poll_sec=3)
+        self.invalidate_account_cache()
+        acc = self.get_account_overview(force=True)
+        return {"ok": bool(ok), "compute": self.get_status(), "account": acc}
 
     def trigger_gpu_check(self) -> dict[str, Any]:
         self._check_gpu_now.set()
@@ -1633,6 +1684,7 @@ class ColabComputeManager:
             })
         self._restore_fallback_tts(old_tts_url)
         self._save_persisted()
+        self.invalidate_account_cache()
         if release_verified is False:
             self._append_log(
                 f"!!! 没能确认 Colab 会话 {cli_session or ''} 已释放，可能仍在计费：请到 colab.research.google.com 手动断开，"
@@ -1715,7 +1767,7 @@ class ColabComputeManager:
         """官方命令行工具：直接要 GPU 机器、不经浏览器，全程无人值守。"""
         st_cfg = self.studio.get_settings() if self.studio else {}
         name = (st_cfg.get("compute_colab_session") or "filmkit").strip() or "filmkit"
-        gpu_order = (st_cfg.get("compute_colab_gpus") or "G4,A100,H100").strip()
+        gpu_order = (self._boot_gpus_override or st_cfg.get("compute_colab_gpus") or "G4,A100,H100").strip()
         high_mem = bool(st_cfg.get("compute_colab_high_mem", True))
         with self._lock:
             self._state["provider"] = "colab_cli"

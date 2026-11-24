@@ -101,7 +101,7 @@ class ColabCli:
 
     def session_exists(self, name: str) -> bool:
         out = self.sessions_text()
-        return bool(re.search(rf"(^|[\s│|]){re.escape(name)}([\s│|]|$)", out, re.M))
+        return bool(re.search(rf"(^|[\s│|\[]){re.escape(name)}([\s│|\]]|$)", out, re.M))
 
     def get_session_endpoint(self, name: str) -> str:
         """从本机 colab-cli 的 sessions.json 读取会话对应的云端 endpoint ID（如 m-s-xxxx），便于跨机核实停机。"""
@@ -240,3 +240,130 @@ class ColabCli:
     def usage_text(self) -> str:
         rc, out = self._run(["usage"], timeout=40)
         return out.strip() if rc == 0 else ""
+
+    def account_overview(self) -> dict[str, object]:
+        """从 Google Colab 服务端实时获取计算单元余额、消耗速率与全部活跃实例。"""
+        now = time.time()
+        base: dict[str, object] = {
+            "cli_installed": self.installed,
+            "cli_authorized": False,
+            "balance_cu": None,
+            "usage_rate_per_hr": None,
+            "active_assignments": 0,
+            "sessions": [],
+            "checked_at": now,
+            "error": "",
+        }
+        if not self.installed:
+            base["error"] = "未安装 google-colab-cli"
+            return base
+        try:
+            rc_s, out_s = self._run(["sessions"], timeout=35)
+        except ColabCliError as e:
+            base["error"] = str(e)
+            return base
+        if rc_s != 0 or "authorize" in out_s.lower() or "authorization code" in out_s.lower():
+            base["error"] = "Colab CLI 尚未完成 OAuth 授权"
+            return base
+        base["cli_authorized"] = True
+        sessions = parse_sessions_text(out_s)
+        base["sessions"] = sessions
+        base["active_assignments"] = len(sessions)
+        try:
+            rc_u, out_u = self._run(["usage"], timeout=35)
+            if rc_u == 0 and out_u.strip():
+                u = parse_usage_text(out_u)
+                base["balance_cu"] = u["balance_cu"]
+                base["usage_rate_per_hr"] = u["usage_rate_per_hr"]
+                if u["active_assignments"] is not None:
+                    base["active_assignments"] = u["active_assignments"]
+        except ColabCliError as e:
+            base["error"] = str(e)
+        return base
+
+
+def parse_usage_text(txt: str) -> dict[str, object]:
+    """解析 `colab usage` 输出的余额、每小时消耗速率与活跃分配数。"""
+    balance: float | None = None
+    rate: float | None = None
+    active: int | None = None
+    m_bal = re.search(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)", txt, re.I)
+    if m_bal:
+        balance = float(m_bal.group(1))
+    m_rate = re.search(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)", txt, re.I)
+    if m_rate:
+        rate = float(m_rate.group(1))
+    m_act = re.search(r"Active assignments:\s*(\d+)", txt, re.I)
+    if m_act:
+        active = int(m_act.group(1))
+    return {
+        "balance_cu": balance,
+        "usage_rate_per_hr": rate,
+        "active_assignments": active,
+        "raw": txt.strip(),
+    }
+
+
+def parse_sessions_text(txt: str) -> list[dict[str, str]]:
+    """解析 `colab sessions` 输出：支持官方 `[name] endpoint | Hardware: X | Shape: Y | Variant: Z` 与简化表格。"""
+    out: list[dict[str, str]] = []
+    for raw_line in (txt or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if (
+            "no active sessions" in low
+            or low.startswith("name ")
+            or low.startswith("name\t")
+            or line.startswith("─")
+            or line.startswith("╭")
+            or line.startswith("╰")
+        ):
+            continue
+        # 官方 0.8+ 格式: [filmkit] m-s-abc123 | Hardware: G4 | Shape: High-RAM | Variant: GPU
+        m = re.match(r"^\[([^\]]+)\]\s+(\S+)(?:\s*\|\s*(.*))?$", line)
+        if m:
+            name, endpoint, rest = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "")
+            fields: dict[str, str] = {}
+            for part in rest.split("|"):
+                if ":" in part:
+                    k, v = part.split(":", 1)
+                    fields[k.strip().lower()] = v.strip()
+            out.append({
+                "name": "" if name == "?" else name,
+                "endpoint": endpoint,
+                "hardware": fields.get("hardware", ""),
+                "shape": fields.get("shape", ""),
+                "variant": fields.get("variant", ""),
+                "status": fields.get("status", "ACTIVE"),
+                "raw": line,
+            })
+            continue
+        # 兼容自定义/测试简化格式: "? | m-s-abc | G4" 或 "filmkit  GPU"
+        if "|" in line:
+            cols = [c.strip() for c in line.split("|") if c.strip()]
+            if len(cols) >= 2:
+                nm = "" if cols[0] == "?" else cols[0]
+                out.append({
+                    "name": nm,
+                    "endpoint": cols[1],
+                    "hardware": cols[2] if len(cols) > 2 else "",
+                    "shape": cols[3] if len(cols) > 3 else "",
+                    "variant": "GPU",
+                    "status": "ACTIVE",
+                    "raw": line,
+                })
+                continue
+        parts = line.split()
+        if len(parts) >= 2 and not parts[0].startswith("["):
+            out.append({
+                "name": parts[0],
+                "endpoint": "",
+                "hardware": parts[1],
+                "shape": "",
+                "variant": parts[1],
+                "status": "ACTIVE",
+                "raw": line,
+            })
+    return out

@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { UnauthorizedError } from "../api/client";
-import { studioApi, type ComputeState } from "../api/studio";
+import { studioApi, type ColabAccountOverview, type ComputeState } from "../api/studio";
 
 interface Props {
   authenticated: boolean;
@@ -48,6 +48,7 @@ const MODEL_PRESETS = [
 
 export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
   const [state, setState] = useState<ComputeState | null>(null);
+  const [account, setAccount] = useState<ColabAccountOverview | null>(null);
   const [open, setOpen] = useState(false);
   const [models, setModels] = useState("h3,h3_ref2va,seedvr2_fp16");
   const [busyAction, setBusyAction] = useState<string>("");
@@ -67,10 +68,21 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
     }
   }, [onUnauthorized]);
 
+  const fetchAccount = useCallback(async (refresh = false) => {
+    try {
+      const res = await studioApi.computeAccount(refresh);
+      setAccount(res.account);
+      setState(res.compute);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) onUnauthorized();
+    }
+  }, [onUnauthorized]);
+
   useEffect(() => {
     if (!authenticated) return;
     fetchStatus();
-  }, [authenticated, fetchStatus]);
+    fetchAccount(false);
+  }, [authenticated, fetchStatus, fetchAccount]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -192,6 +204,64 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
 
             {/* 内容滚动区 */}
             <div className="flex-1 space-y-4 overflow-y-auto p-4">
+              {/* Colab 账户真实额度与活跃云端实例 */}
+              {account && (
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="text-slate-300">
+                        Colab 余额：
+                        <strong className="ml-1 font-semibold tabular-nums text-emerald-300">
+                          {account.balance_cu != null ? `${account.balance_cu.toFixed(2)} CU` : "--"}
+                        </strong>
+                      </span>
+                      <span className="tabular-nums text-slate-400">
+                        速率：{account.usage_rate_per_hr != null ? `${account.usage_rate_per_hr.toFixed(2)} CU/时` : "--"}
+                      </span>
+                      <span className="tabular-nums text-slate-400">
+                        在线实例：{account.active_assignments} 台
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => fetchAccount(true)}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300 hover:border-blue-500"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      同步额度
+                    </button>
+                  </div>
+                  {account.sessions.length > 0 && (
+                    <div className="space-y-1.5 border-t border-slate-800 pt-2">
+                      {account.sessions.map((s) => (
+                        <div key={s.endpoint || s.name} className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="min-w-0 truncate text-slate-300">
+                            {s.name || "云端实例"} · {s.hardware || "GPU"} ({s.endpoint || s.raw})
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busyAction !== ""}
+                            onClick={async () => {
+                              setBusyAction("stop-sess");
+                              try {
+                                const r = await studioApi.computeStopSession(s.name, s.endpoint);
+                                setState(r.compute);
+                                setAccount(r.account);
+                              } finally {
+                                setBusyAction("");
+                              }
+                            }}
+                            className="shrink-0 rounded bg-red-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                          >
+                            释放停表
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* 实时资源卡 */}
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">

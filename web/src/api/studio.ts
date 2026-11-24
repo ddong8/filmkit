@@ -252,6 +252,27 @@ export interface ComputeState {
   logs: ComputeLogEntry[];
 }
 
+export interface ColabSessionItem {
+  name: string;
+  endpoint: string;
+  hardware: string;
+  shape: string;
+  variant: string;
+  status: string;
+  raw: string;
+}
+
+export interface ColabAccountOverview {
+  cli_installed: boolean;
+  cli_authorized: boolean;
+  balance_cu: number | null;
+  usage_rate_per_hr: number | null;
+  active_assignments: number;
+  sessions: ColabSessionItem[];
+  checked_at: number;
+  error: string;
+}
+
 export interface BgmItem {
   name: string;
   path: string;
@@ -358,10 +379,19 @@ export const studioApi = {
     ),
 
   computeStatus: () => req<{ compute: ComputeState }>("/api/studio/compute/status"),
-  computeStart: (models?: string) =>
+  computeAccount: (refresh = false) =>
+    req<{ account: ColabAccountOverview; compute: ComputeState }>(
+      `/api/studio/compute/account?refresh=${refresh ? "true" : "false"}`
+    ),
+  computeStopSession: (name: string, endpoint: string) =>
+    req<{ ok: boolean; compute: ComputeState; account: ColabAccountOverview }>(
+      "/api/studio/compute/sessions/stop",
+      jsonInit("POST", { name, endpoint })
+    ),
+  computeStart: (models?: string, gpus?: string) =>
     req<{ compute: ComputeState }>(
       "/api/studio/compute/start",
-      jsonInit("POST", models ? { models } : {})
+      jsonInit("POST", { ...(models ? { models } : {}), ...(gpus ? { gpus } : {}) })
     ),
   computeStop: () => req<{ compute: ComputeState }>("/api/studio/compute/stop", { method: "POST" }),
   computeCheckGpu: () =>

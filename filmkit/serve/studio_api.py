@@ -294,6 +294,12 @@ class ListGatewayModelsReq(BaseModel):
 
 class ComputeStartReq(BaseModel):
     models: str | None = None
+    gpus: str | None = None
+
+
+class ComputeStopSessionReq(BaseModel):
+    name: str = ""
+    endpoint: str = ""
 
 
 class ComputeExtendReq(BaseModel):
@@ -490,11 +496,38 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     def get_compute_status():
         return {"compute": srv.compute.get_status()}
 
+    @router.get("/compute/account")
+    def get_compute_account(refresh: bool = False):
+        st_cfg = studio.get_settings()
+        return {
+            "account": srv.compute.get_account_overview(force=bool(refresh)),
+            "compute": srv.compute.get_status(),
+            "config": {
+                "compute_provider": st_cfg.get("compute_provider") or "auto",
+                "compute_colab_gpus": st_cfg.get("compute_colab_gpus") or "G4,A100,H100",
+                "compute_colab_high_mem": bool(st_cfg.get("compute_colab_high_mem", True)),
+                "compute_colab_session": st_cfg.get("compute_colab_session") or "filmkit",
+                "compute_models": st_cfg.get("compute_models") or "h3,h3_ref2va,seedvr2_fp16",
+                "compute_auto_shutdown_min": int(st_cfg.get("compute_auto_shutdown_min") or 0),
+                "compute_dual_worker": bool(st_cfg.get("compute_dual_worker", True)),
+                "compute_gdrive_cache": bool(st_cfg.get("compute_gdrive_cache", True)),
+                "compute_hourly_cu_rate": float(st_cfg.get("compute_hourly_cu_rate") or 12.0),
+            },
+        }
+
+    @router.post("/compute/sessions/stop")
+    def stop_compute_session(body: ComputeStopSessionReq):
+        try:
+            return srv.compute.stop_cloud_session(name=body.name, endpoint=body.endpoint)
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
     @router.post("/compute/start")
     def start_compute(body: ComputeStartReq | None = None):
         try:
             models = body.models if body else None
-            return {"compute": srv.compute.start(models=models)}
+            gpus = body.gpus if body else None
+            return {"compute": srv.compute.start(models=models, gpus=gpus)}
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 

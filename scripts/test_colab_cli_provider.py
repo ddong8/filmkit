@@ -69,6 +69,11 @@ if cmd == "exec":
     save(); sys.exit(0)
 if cmd == "drivemount":
     save(); print("mounted"); sys.exit(0)
+if cmd == "usage":
+    act = len(st["sessions"])
+    rate = 11.9 * act
+    print(f"Current balance: 896.56 compute units\nUsage rate: {rate:.2f}/hr\nActive assignments: {act}")
+    save(); sys.exit(0)
 if cmd == "stop":
     name = opt("-s")
     if cfg_path and os.path.isfile(cfg_path):
@@ -342,6 +347,43 @@ def test_keyring_symlink_defaults_and_cross_host_release():
     print("[PASS] dangling symlink heal + FileKeyring 0600 + G4,A100,H100 default + cross-host endpoint stop verified")
 
 
+def test_account_overview_parsers_and_session_stop():
+    from filmkit.serve.colab_cli import ColabCli, parse_sessions_text, parse_usage_text
+
+    u = parse_usage_text("Current balance: 896.56 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n")
+    assert u["balance_cu"] == 896.56 and u["usage_rate_per_hr"] == 0.0 and u["active_assignments"] == 0, u
+
+    s = parse_sessions_text(
+        "[filmkit] m-s-abc123 | Hardware: G4 | Shape: High-RAM | Variant: GPU\n"
+        "[?] m-s-orphan99 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"
+    )
+    assert len(s) == 2, s
+    assert s[0]["name"] == "filmkit" and s[0]["endpoint"] == "m-s-abc123" and s[0]["hardware"] == "G4"
+    assert s[1]["name"] == "" and s[1]["endpoint"] == "m-s-orphan99" and s[1]["hardware"] == "A100"
+    assert parse_sessions_text("[colab] No active sessions found on server.") == []
+
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        studio, state = _setup(td, {"not_found": ["orphan-alias"]})
+        st = json.loads(state.read_text())
+        st["sessions"] = ["[?] m-s-orphan99 | Hardware: G4 | Shape: High-RAM | Variant: GPU"]
+        state.write_text(json.dumps(st))
+
+        cli = ColabCli(log=lambda m: None)
+        assert cli.session_exists("m-s-orphan99") is True
+        cm = ColabComputeManager(td, studio)
+        try:
+            acc = cm.get_account_overview(force=True)
+            assert acc["cli_authorized"] is True and acc["balance_cu"] == 896.56 and acc["active_assignments"] == 1, acc
+            assert len(acc["sessions"]) == 1 and acc["sessions"][0]["endpoint"] == "m-s-orphan99"
+
+            res = cm.stop_cloud_session(name="orphan-alias", endpoint="m-s-orphan99")
+            assert res["ok"] is True and res["account"]["active_assignments"] == 0 and res["account"]["sessions"] == [], res
+        finally:
+            cm.shutdown_local()
+    print("[PASS] colab account quota parser, bracketed sessions, and 1-click cloud session stop verified")
+
+
 if __name__ == "__main__":
     test_full_lifecycle_with_gpu_fallback()
     test_unverified_release_is_reported()
@@ -350,4 +392,5 @@ if __name__ == "__main__":
     test_unauthorized_falls_back_or_explains()
     test_render_gpu_session_and_release()
     test_keyring_symlink_defaults_and_cross_host_release()
+    test_account_overview_parsers_and_session_stop()
     print("ALL_COLAB_CLI_PROVIDER_TESTS_PASSED")
