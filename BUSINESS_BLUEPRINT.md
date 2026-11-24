@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 2（✅ 2 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 7
+- 汇总：规则 3（✅ 3 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 7
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L83 |
 | 2. 关键流程 | L85-L117 |
-| 3. 业务规则 | L119-L133 |
-| 4. 状态归属 | L135-L177 |
-| 自动核对 (Auto Check) | L180-L215 |
+| 3. 业务规则 | L119-L141 |
+| 4. 状态归属 | L143-L185 |
+| 自动核对 (Auto Check) | L188-L224 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -132,6 +132,14 @@
 - 要求: `[Story-Driven Lighting & Visual Atmosphere]` @ `filmkit/serve/engines.py`
 - 说明: 项目预设（`live_action_drama` / `urban_romance`）与 AI 拆镜提示词不再强制锁死白天高照度或明亮画风，而是由每部剧的具体剧情、题材和场景氛围自然决定日景/夜景与明暗基调；无论亮场或暗场，保持人物面部布光清晰可辨、避免浑浊发灰即可。
 
+### R-NATURAL-DEAI-REALISM 制作视频时画面与音画表演保持真实实拍质感，尽量让观众看不出是 AI 生成的
+- 来源: 用户 2026-11-25「我感觉现在的视频AI感太强了，能不能再自然一点，尽量让观众看不出是AI视频」
+- 代码: `filmkit/serve/engines.py#PROJECT_PRESETS`, `filmkit/serve/engines.py#run_ai_breakdown`, `filmkit/serve/engines.py#build_h3_multimodal_prompt`, `filmkit/video.py#resolve_film_finish_filter`, `filmkit/video.py#trim_clip_dead_air`, `filmkit/video.py#concat_audio`, `filmkit/serve/studio_store.py#compile_episode_config`
+- 测试: `scripts/test_v10_natural_realism.py#test_natural_live_action_presets_and_h3_prompt`, `scripts/test_v10_natural_realism.py#test_natural_optical_finish_room_tone_and_dead_air_trim_e2e`
+- 禁止: `porcelain-ivory skin` @ `filmkit/serve/engines.py`; `studio butterfly beauty` @ `filmkit/serve/engines.py`; `luminous smooth fair complexion` @ `filmkit/serve/engines.py`
+- 要求: `[Natural Live-Action De-AI Directing Rules]` @ `filmkit/serve/engines.py`; `"natural"` @ `filmkit/serve/studio_store.py`; `def trim_clip_dead_air` @ `filmkit/video.py`
+- 说明: 全链路去 AI 塑料感标准：1) 真人预设去磨皮/瓷白美颜词，使用 ARRI Alexa / Sony FX6 实拍镜头与自然皮肤微肌理（毛孔、细纹、实景生活道具与前景景深）；2) H3 实拍默认关闭逐镜独立 AI 配乐（改为纯现场人声与环境声）并加入有机手持呼吸运镜，统一配乐留至成片母带；3) 母带阶段真人短剧默认启用无暗角自然 35mm 细颗粒收口（`film_finish="natural"`）、全片连续片场环境底噪缝合（`natural_audio_glue=True`）及原生对白去首尾发呆留白剪辑（`trim_dead_air=True`）。
+
 ## 4. 状态归属
 
 ### S-STORY-SHOTS 剧情文本与分镜
@@ -181,7 +189,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 2（✅ 2 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 7
+- 汇总：规则 3（✅ 3 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 7
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -202,6 +210,7 @@
 | `F-STORY-THEN-UPSCALE` | 先定剧情、确认后再超分（系统硬门槛闭环） | 7/7 | — | 4/4 | ✅ |
 | `R-STORY-BEFORE-UPSCALE` | 先完成剧情，确认无误后再超分 | 8/8 | 1/1 | 3/3 | ✅ |
 | `R-STORY-DRIVEN-LIGHTING` | 画面光影按具体剧情与题材决定，不全局写死明亮画风 | 2/2 | — | 3/3 | ✅ |
+| `R-NATURAL-DEAI-REALISM` | 制作视频时画面与音画表演保持真实实拍质感，尽量让观众看不出是 AI 生成的 | 7/7 | 2/2 | 6/6 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 8/8 | 1/1 | — | ✅ |

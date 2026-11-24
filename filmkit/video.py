@@ -643,9 +643,117 @@ def concat_video(ffmpeg, workdir, segments, out_name):
     return list_name
 
 
-def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
+def resolve_film_finish_filter(film_finish):
+    """按模式返回母带光学收口滤镜：
+    - False / None / 'none' / 'off': 不叠加
+    - 'natural': 真人实拍去 AI 感光学收口（细微动态 35mm 亮度颗粒 + 轻微抑制 AI 过饱和，绝不加暗角压暗）
+    - True / 'cinematic' / 'suspense': 悬疑暗黑电影收口（带暗角与较强胶片颗粒）
+    """
+    if not film_finish:
+        return None
+    if isinstance(film_finish, str):
+        mode = film_finish.strip().lower()
+        if mode in ("", "none", "off", "false", "0"):
+            return None
+        if mode in ("natural", "live_action", "deai", "real"):
+            return "eq=contrast=1.015:saturation=0.985,noise=c0s=2:c0f=t+u:c1s=1:c1f=t+u"
+    return "eq=contrast=1.03:saturation=1.04,vignette=PI/6.5,noise=alls=3:allf=t+u"
+
+
+def trim_clip_dead_air(ffmpeg, src, dst, *, ffprobe=None, lead_max=0.22, tail_keep=0.38,
+                       min_dur=1.8, noise_db=-34.0, crf=18, preset="medium", threads=1):
+    """安全裁去原生音画片段首部 AI 预热冻结与尾部长静默发呆，保留自然表演气口。
+
+    返回 (out_path, duration, trimmed_bool)。
+    纯静默空镜、总长过短或可裁余量不足 0.28s 时保持原片不动（零重编码损耗）。
+    """
+    src = Path(src)
+    dst = Path(dst)
+    total = probe_duration(src, ffmpeg, ffprobe)
+    if total <= float(min_dur) + 0.35 or not has_audio(src, ffmpeg, ffprobe):
+        return src, total, False
+
+    proc = subprocess.run(
+        [ffmpeg, "-v", "info", "-i", str(src),
+         "-af", f"silencedetect=noise={float(noise_db):.1f}dB:d=0.20", "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace",
+    )
+    silences = []
+    open_start = None
+    for line in (proc.stderr or "").splitlines():
+        if "silence_start:" in line:
+            try:
+                open_start = max(0.0, float(line.split("silence_start:")[1].split()[0]))
+            except (IndexError, ValueError):
+                open_start = None
+        elif "silence_end:" in line:
+            try:
+                end_t = min(total, float(line.split("silence_end:")[1].split()[0]))
+                st_t = open_start if open_start is not None else 0.0
+                if end_t > st_t:
+                    silences.append((st_t, end_t))
+            except (IndexError, ValueError):
+                pass
+            open_start = None
+    if open_start is not None and total > open_start:
+        silences.append((open_start, total))
+
+    # 反转静音区间得到真实有声表演区间
+    speech = []
+    cur = 0.0
+    for st_t, end_t in sorted(silences):
+        if st_t - cur >= 0.08:
+            speech.append((cur, st_t))
+        cur = max(cur, end_t)
+    if total - cur >= 0.08:
+        speech.append((cur, total))
+    if not speech:
+        return src, total, False
+
+    first_voice = speech[0][0]
+    last_voice = speech[-1][1]
+    trim_start = min(float(lead_max), max(0.0, first_voice - 0.10))
+    if trim_start < 0.08:
+        trim_start = 0.0
+    trim_end = min(total, last_voice + float(tail_keep))
+    if total - trim_end < 0.25:
+        trim_end = total
+
+    span = trim_end - trim_start
+    if span < float(min_dur):
+        trim_end = min(total, trim_start + float(min_dur))
+        span = trim_end - trim_start
+        if span < float(min_dur):
+            trim_start = max(0.0, trim_end - float(min_dur))
+            span = trim_end - trim_start
+
+    saved = trim_start + (total - trim_end)
+    if saved < 0.28 or span >= total - 0.28:
+        return src, total, False
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        ffmpeg, "-y", "-v", "error",
+        "-i", str(src),
+        "-ss", f"{trim_start:.3f}", "-t", f"{span:.3f}",
+        "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+        "-threads", str(threads), "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+        "-movflags", "+faststart", str(dst),
+    ])
+    new_dur = probe_duration(dst, ffmpeg, ffprobe)
+    if new_dur <= 0.5:
+        return src, total, False
+    return dst, new_dur, True
+
+
+def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *,
+                 room_tone=False, room_tone_amp=0.0010):
     """拼原生音轨。每段先解码重写成**诚实的 PCM wav**(不足视频时长的补齐静音),
     再拼接。返回 out_name 或 None。
+
+    room_tone=True 时在全片铺一层极轻连续室内空气底噪（90-850Hz 粉红噪声 -65dBFS 级），
+    消除镜头切换处的数字绝对静音断层感，让多镜拼片听起来像同一真实片场连续收音。
 
     为什么不能直接 concat m4a:口型片这类「容器时长=视频长、音频数据更短」的
     撒谎容器,concat 出来仍是声称长/数据短的脏轨,下游 amix 会被卡死在它的
@@ -663,9 +771,9 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
         if ok:
             af_parts = [f"apad=whole_dur={duration:.3f}", f"atrim=0:{duration:.3f}", "highpass=f=55"]
             if duration > 0.25:
-                fade_out_st = max(0.0, duration - 0.045)
-                af_parts.append("afade=t=in:st=0:d=0.035")
-                af_parts.append(f"afade=t=out:st={fade_out_st:.3f}:d=0.045")
+                fade_out_st = max(0.0, duration - 0.040)
+                af_parts.append("afade=t=in:st=0:d=0.030")
+                af_parts.append(f"afade=t=out:st={fade_out_st:.3f}:d=0.040")
             args += ["-i", segment, "-vn", "-af", ",".join(af_parts)]
         else:
             args += ["-f", "lavfi", "-t", f"{duration:.3f}",
@@ -674,8 +782,27 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None):
         run(args, cwd=workdir)
         pieces.append(piece)
     (workdir / "_alist.txt").write_text("".join(f"file '{p}'\n" for p in pieces), encoding="utf-8")
-    run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_alist.txt",
-         "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name], cwd=workdir)
+    total_dur = sum(float(d or 0.0) for d in durations)
+    if room_tone and total_dur > 0.6:
+        fade_out_st = max(0.0, total_dur - 0.35)
+        amp = max(0.0002, min(0.005, float(room_tone_amp or 0.0010)))
+        fc = (
+            f"[1:a]highpass=f=90,lowpass=f=850,aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"afade=t=in:st=0:d=0.20,afade=t=out:st={fade_out_st:.3f}:d=0.35[rt];"
+            f"[0:a][rt]amix=inputs=2:duration=first:normalize=0,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo[a]"
+        )
+        run([
+            ffmpeg, "-y",
+            "-f", "concat", "-safe", "0", "-i", "_alist.txt",
+            "-f", "lavfi", "-t", f"{total_dur:.3f}",
+            "-i", f"anoisesrc=color=pink:sample_rate=48000:amplitude={amp:.5f}",
+            "-filter_complex", fc, "-map", "[a]",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name,
+        ], cwd=workdir)
+    else:
+        run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_alist.txt",
+             "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name], cwd=workdir)
     return out_name
 
 
@@ -777,7 +904,7 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
 
     chains, video_label = [], "0:v"
     # 电影统一收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出放在字幕之后
-    finish_filter = "eq=contrast=1.03:saturation=1.04,vignette=PI/6.5,noise=alls=3:allf=t+u" if film_finish else None
+    finish_filter = resolve_film_finish_filter(film_finish)
     vfade_filter = None
     vfade_dur = float(video_fade_out or 0.0)
     if vfade_dur > 0.05 and total and float(total) > vfade_dur + 0.1:

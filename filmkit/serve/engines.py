@@ -243,18 +243,18 @@ def _call_openai_compat_storyboard(prompt: str, settings: dict[str, Any]) -> tup
 
 PROJECT_PRESETS: dict[str, dict[str, str]] = {
     "live_action_drama": {
-        "label": "真人写实短剧（国产 S+ 影视级）",
-        "style": "high-budget contemporary mainland Chinese S+ streaming television drama cinematography, authentic Chinese East Asian beauty aesthetic, refined harmonious East Asian facial bone structure, luminous smooth fair complexion, soft diffused studio butterfly beauty key lighting, clean refined luxury color grading matching the scene atmosphere, subtle natural Chinese editorial makeup, restrained authentic micro-expressions, shot on 85mm cinema prime lens, shallow depth of field, photorealistic, no harsh facial shadows, no aged gritty skin, no Western-stereotype Asian features",
+        "label": "真人写实短剧（国产 S+ 实拍级）",
+        "style": "high-budget contemporary mainland Chinese S+ streaming television drama shot on ARRI Alexa Mini and Sony FX6 with 35mm, 50mm, and 85mm cinema prime lenses, authentic natural Chinese East Asian faces with realistic human skin micro-texture, subtle pores, fine natural expression lines, and organic skin tone variation, zero airbrushing or beauty-filter smoothing, natural unstyled hair texture and tactile real woven fabrics, lived-in realistic everyday interiors with practical props and foreground depth, story-driven natural lighting with organic shadow falloff, restrained candid micro-expressions, subtle organic 35mm film grain, true live-action cinematography, no Western-stereotype Asian features",
         "subtitle_preset": "cinema_sub",
     },
     "urban_romance": {
-        "label": "都市情感爽剧（高端国产剧）",
-        "style": "top-tier modern Shanghai urban Chinese romance television drama (Tencent/iQIYI S+ quality), attractive contemporary Chinese actors with delicate East Asian bone structure, luminous porcelain-ivory skin, soft flattering diffused key lighting, sleek metropolitan interiors with scene-appropriate lighting, quiet-luxury modern Chinese styling, restrained natural micro-expressions, shallow depth of field, photorealistic, no harsh shadows, no greasy hair, no yellow documentary tint",
+        "label": "都市情感短剧（电影感实拍）",
+        "style": "contemporary Shanghai urban Chinese romance television drama (Tencent/iQIYI S+ live-action cinematography), shot on Sony FX6 cinema camera with 35mm and 50mm cinema primes, authentic contemporary Chinese actors with realistic human skin micro-texture, subtle pores, understated natural makeup, and organic facial planes, zero plastic gloss or beauty-filter skin smoothing, authentic lived-in metropolitan apartments and offices with real everyday props and foreground depth, story-driven natural daylight or warm practical interior lighting, restrained candid human micro-expressions, subtle 35mm film grain, true live-action footage",
         "subtitle_preset": "manga_gold",
     },
     "costume_drama": {
-        "label": "古装仙侠短剧（东方美学实拍）",
-        "style": "high-budget Chinese historical costume xianxia/wuxia television drama, classical Oriental Chinese beauty aesthetic, refined fair East Asian features, soft misty natural beauty lighting, exquisite authentic silk hanfu embroidery, poetic Jiangnan/palace cinematography, shallow depth of field, photorealistic live-action, no harsh gritty shadows",
+        "label": "古装仙侠短剧（东方实拍质感）",
+        "style": "high-budget Chinese historical costume xianxia/wuxia television drama shot on ARRI Alexa LF cinema camera with anamorphic prime lenses, authentic live-action East Asian actors with realistic human skin micro-texture and subtle pores, zero airbrushed CGI look, tactile real silk, linen, and hand-stitched embroidery textures, authentic weathered wood and stone architectural details, story-driven natural daylight, mist, or warm candlelight with organic shadow falloff, restrained human micro-expressions, subtle 35mm film grain, true live-action cinematography",
         "subtitle_preset": "manga_gold",
     },
     "suspense_anime": {
@@ -312,11 +312,11 @@ def run_ai_breakdown(
         "- `lip_sync`: boolean (`true` when a character speaks on-camera in `closeup`/`medium`/`ots`, `false` for voiceover/establishing shots)\n"
         "- `link_prev`: boolean (`true` when this shot continues directly in the exact same location & action from the previous shot)\n"
         "- `acting`: concise Chinese/English vocal acting direction for MiniMax-H3 / TTS (e.g. `冷漠沉稳，霸气讽刺` or `calm and subtly ironic`)\n"
-        "- `duration`: set realistic spoken duration `5.0`–`8.0` seconds for dialogue shots (~4.5 Chinese chars/sec + 1.5s acting breath) and `3.5`–`5.0` seconds for silent/establishing shots (matching MiniMax-H3 native audio-video pacing)\n"
+        "- `duration`: vary shot pacing organically like real TV drama editing — `3.5`–`6.5` seconds for punchy conversational dialogue shots (10–22 Chinese chars, ~4.8 chars/sec + 1.2s natural breath) and `2.5`–`4.0` seconds for silent reaction/insert/establishing beats (never robotic equal durations or long 30-char stage recitations)\n"
         "- `voice_space`: one of `indoor_room`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry`\n"
         "- `transition`: one of `cut`, `flash`, `fade`\n"
         "- `sfx`: optional sound cue (`page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
-        "For live-action Chinese dramas, describe characters with authentic contemporary mainland Chinese S+ drama aesthetics (youthful harmonious East Asian facial proportions, soft diffused beauty key lighting, clean modern hairstyles without greasy pomade, restrained cinematic micro-expressions — NEVER exaggerated cartoon wide-eyed shock or grimaces).\n"
+        "For live-action Chinese dramas, describe characters as real human actors photographed on location with ARRI Alexa / Sony FX6 cinema lenses (authentic natural human skin texture with subtle pores and creases, natural everyday hair and woven fabric texture, lived-in interiors with real practical props, restrained candid micro-expressions — NEVER airbrushed doll-like beauty-filter skin, sterile empty showrooms, or exaggerated cartoon shock).\n"
         "[Story-Driven Lighting & Visual Atmosphere]\n"
         "- Choose time of day, lighting key, and color atmosphere strictly according to the specific plot, genre, and scene mood (e.g., bright sunlit daylight for warm/modern daytime conflicts; atmospheric low-key, warm practical lamps, rain, neon, or candlelight for suspense, mystery, or emotional night scenes) — never force a single global bright or dark look.\n"
         "- Whether a scene is high-key or low-key, keep characters' faces clearly legible with well-shaped cinematic key/rim lighting and avoid muddy, flat underexposure.\n"
@@ -324,6 +324,10 @@ def run_ai_breakdown(
         "- NEVER place two characters standing stiffly side-by-side staring straight into the camera like cut-out portraits.\n"
         "- Use real television drama blocking with foreground/midground depth, natural interpersonal proximity (allies/couples stand close or angled together; rivals confront across a table via Over-The-Shoulder OTS framing where one character's blurred shoulder anchors the foreground edge while focus locks onto the speaker across from them).\n"
         "- Enforce matched eye-lines (180-degree rule): characters look off-camera toward their scene partner or at each other — NEVER have a defeated rival stand awkwardly behind the seated protagonist staring blankly forward.\n"
+        "[Natural Live-Action De-AI Directing Rules]\n"
+        "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
+        "- Physical micro-actions while speaking: anchor characters in real lived-in spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
+        "- Candid camera & depth: alternate 45-degree OTS dialogue angles, foreground-occluded medium shots, reaction close-ups, and tactile prop inserts (`extreme_closeup`) with subtle organic handheld camera breathing; avoid static front-on tripod symmetry.\n"
     )
     prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
@@ -520,27 +524,28 @@ def release_remote_tts_vram(settings: dict[str, Any] | None) -> bool:
 
 
 _H3_MOTION_HINTS = {
-    "zoom_in": "The camera pushes in with small amplitude at slow speed.",
-    "zoom_in_handheld": "The camera pushes in gently with subtle organic handheld breathing.",
-    "shock_zoom": "The camera pushes in decisively with sharp dramatic tension.",
-    "zoom_out": "The camera pulls back smoothly at slow speed.",
-    "pan_left": "The camera pans smoothly to the left at slow speed.",
-    "pan_right": "The camera pans smoothly to the right at slow speed.",
-    "static": "The camera holds steady on a locked tripod with subtle natural micro-movement.",
+    "zoom_in": "The camera pushes in slowly with subtle organic handheld breathing on a 50mm cinema lens.",
+    "zoom_in_handheld": "The camera pushes in gently with subtle organic handheld camera breathing.",
+    "shock_zoom": "The camera pushes in decisively with natural handheld tension.",
+    "zoom_out": "The camera pulls back gently with subtle organic operator breathing.",
+    "pan_left": "The camera pans smoothly to the left with subtle organic handheld feel.",
+    "pan_right": "The camera pans smoothly to the right with subtle organic handheld feel.",
+    "static": "The camera holds steady with very faint organic operator breathing, never artificially frozen.",
 }
 
 _H3_SOUNDSCAPE_HINTS = {
-    "indoor_room": "Crisp natural modern indoor room acoustics with subtle ambient reverb and faint clothing rustle.",
+    "indoor_room": "Authentic live-set indoor room tone with natural off-axis boom microphone presence, subtle clothing rustle, faint natural breathing, and realistic everyday room acoustics.",
     "close_whisper": "Intimate quiet indoor room acoustics with close microphone presence and soft natural breath.",
     "behind_door_ghost": "Eerie damp indoor corridor ambiance with distant night rain and hollow spatial echo.",
     "cemetery_outdoor": "Open-air outdoor environmental acoustics with light wind breeze and crisp natural footsteps.",
-    "dry": "Clean quiet indoor room tone with crisp natural vocal clarity.",
+    "dry": "Clean quiet indoor room tone with natural on-set vocal clarity.",
 }
 
+# 真人实拍默认禁止逐镜生成独立 AI 配乐（避免剪辑切镜时每 5-6 秒音乐突变露馅）；统一配乐留到整片母带阶段叠加
 _H3_PRESET_MUSIC = {
-    "live_action_drama": "Very subtle restrained modern luxury urban television drama cello and piano tension underscore, low in volume beneath the clear dialogue.",
-    "urban_romance": "Subtle sleek contemporary urban drama piano and warm strings underscore, very low beneath the clear dialogue.",
-    "costume_drama": "Subtle classical Chinese guzheng and strings cinematic underscore, very low beneath the clear dialogue.",
+    "live_action_drama": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle clothing movement, and authentic indoor room tone only.",
+    "urban_romance": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle clothing movement, and authentic indoor room tone only.",
+    "costume_drama": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle fabric rustle, and authentic spatial ambience only.",
     "suspense_anime": "Subtle dark atmospheric suspense drone and low cello tension underscore, low beneath the dialogue.",
 }
 
@@ -639,7 +644,7 @@ def build_h3_multimodal_prompt(
         return out
 
     composed_visual = compose_shot_prompt(style, raw_visual, shot_scale, camera_angle)
-    cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with natural cinematic steadiness.")
+    cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with organic handheld cinema breathing.")
     speaker, line = _split_dialogue_speaker(dialogue)
 
     desc_parts = [f"[Shot 1] {composed_visual}.", cam_hint]

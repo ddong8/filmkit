@@ -1036,8 +1036,10 @@ class StudioStore:
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
         if sub_preset not in ("cinema_sub", "manga_gold", "cyber_neon", "classic_srt"):
             sub_preset = "cinema_sub"
-        # 国产 S+ 真人短剧保持通透锐利画面，仅暗黑悬疑漫剧叠加暗角/颗粒胶片收口
-        film_finish = proj_preset == "suspense_anime"
+        # 暗黑悬疑漫剧用带暗角电影收口；真人写实短剧默认启用无暗角自然胶片收口（破除 AI 磨皮光滑感、不压暗）+ 连贯片场底噪 + 原生对白去发呆剪辑
+        film_finish: Any = "cinematic" if proj_preset == "suspense_anime" else "natural"
+        natural_audio_glue = proj_preset != "suspense_anime"
+        trim_dead_air = bool(ep.get("trim_dead_air", use_native_dialogue and proj_preset != "suspense_anime"))
 
         # R-STORY-BEFORE-UPSCALE 硬门槛：仅当本集「剧情已确认」且开启超分开关时才允许进超分趟；
         # 并且已确认的 external 动态片段（含 clip）同样开放超分入口
@@ -1074,6 +1076,8 @@ class StudioStore:
             "loudnorm": True,
             "target_lufs": -15.0,
             "film_finish": film_finish,
+            "natural_audio_glue": natural_audio_glue,
+            "trim_dead_air": trim_dead_air,
             "duck_bgm": bool(ep.get("duck_bgm", True)),
             "bgm_volume": float(ep.get("bgm_volume") or 0.32),
             "native_volume": 1.0 if use_native_dialogue else 0.6,

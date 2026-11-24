@@ -135,9 +135,12 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     mode = cfg.get("audio_mode", "mix")
     native = None
     if mode in ("mix", "native"):
-        native = vid.concat_audio(ffmpeg, workdir, segments, durations, "_cat_audio.m4a", ffprobe)
+        native = vid.concat_audio(
+            ffmpeg, workdir, segments, durations, "_cat_audio.m4a", ffprobe,
+            room_tone=bool(cfg.get("natural_audio_glue", False)),
+        )
         if native:
-            log("  原生音效已提取")
+            log("  原生音效已提取" + ("（已融合连贯片场环境底噪）" if cfg.get("natural_audio_glue") else ""))
     bgm = cfg.get("bgm") if mode in ("mix", "bgm") else None
     if bgm and not Path(bgm).is_file():
         log(f"  ! 找不到 BGM {bgm},跳过")
@@ -167,7 +170,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        duck_bgm=bool(cfg.get("duck_bgm", True)),
                        loudnorm=bool(cfg.get("loudnorm", True)),
                        target_lufs=float(cfg.get("target_lufs", -15.0)),
-                       film_finish=bool(cfg.get("film_finish", True)),
+                       film_finish=cfg.get("film_finish", True),
                        video_fade_out=video_fade_out)
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])

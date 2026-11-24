@@ -43,6 +43,7 @@ DEFAULTS = {
     "candidates": 1,
     "color_correction": "lab", "keep_native_audio": True,
     "audio_mode": "mix", "bgm_volume": 0.35, "native_volume": 0.6, "fade_out": 2.5,
+    "film_finish": "natural", "natural_audio_glue": True, "trim_dead_air": False,
     # 镜间转场:none(硬切) | fade(淡出到黑再淡入)。用淡化而不是交叉溶解,是因为
     # 溶解会让相邻镜重叠、总时长缩短 (N-1)*dur,而字幕和原生音轨的时间轴是按累计
     # 时长预先算好的,一缩短就全体错位。淡化不改时长,也正是漫剧分场常用的转场。
@@ -653,6 +654,7 @@ def main():
 
     segments, kept_durations, kept_shot_indices, subtitles, subtitle_shot_indices, clock = [], [], [], [], [], 0.0
     shot_starts = {}
+    trim_dead_air = bool(cfg.get("trim_dead_air", False)) and not dial_lines
     for index, shot in enumerate(shots, 1):
         gen = workdir / "video" / f"{cfg['title']}_shot{index:02d}_gen.mp4"
         lips = workdir / "video" / f"{cfg['title']}_shot{index:02d}_lips.mp4"
@@ -661,12 +663,26 @@ def main():
         path = up if do_upscale else (lips if lip else gen)
         if not ready(path):
             continue
-        dur = actual_dur[index - 1] or vid.probe_duration(path, ffmpeg, ffprobe)
+        sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
+        if trim_dead_air and sub and vid.has_audio(path, ffmpeg, ffprobe):
+            trim_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_trim.mp4"
+            trimmed, new_dur, did_trim = vid.trim_clip_dead_air(
+                ffmpeg, path, trim_path, ffprobe=ffprobe,
+                crf=cfg.get("crf", 18), preset=cfg.get("preset", "medium"),
+                threads=int(cfg.get("encode_threads", 1)),
+            )
+            if did_trim:
+                log(f"  [自然剪辑] shot{index:02d} 裁去首尾 AI 发呆留白 -> {new_dur:.2f}s")
+                path = trimmed
+                dur = new_dur
+            else:
+                dur = actual_dur[index - 1] or new_dur
+        else:
+            dur = actual_dur[index - 1] or vid.probe_duration(path, ffmpeg, ffprobe)
         segments.append(path.relative_to(workdir).as_posix())
         kept_durations.append(dur)
         kept_shot_indices.append(index)
         shot_starts[index] = clock
-        sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
         if sub:
             subtitles.append((clock + 0.14, clock + dur - 0.12, sub))
             subtitle_shot_indices.append(index)

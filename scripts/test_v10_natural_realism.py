@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""v10 Real-Camera 2.0 去 AI 感实拍升级端到端回归测试：
+1) 真人预设去磨皮/瓷白词，切换 ARRI/Sony FX6 实拍肌理与故事驱动光影（兼容 R-STORY-DRIVEN-LIGHTING）
+2) AI 拆镜注入 [Natural Live-Action De-AI Directing Rules] + 保留 [Story-Driven Lighting & Visual Atmosphere]
+3) H3 实拍默认关闭逐镜随机 AI 配乐（纯现场人声 + 环境声），启用有机手持呼吸运镜
+4) 无暗角自然胶片收口 resolve_film_finish_filter("natural") + 连续片场底噪 concat_audio(room_tone=True)
+5) 安全去首尾 AI 发呆留白 trim_clip_dead_air()（对白镜裁去长尾发呆、纯空镜与紧凑镜零损耗跳过）
+6) Studio 编译预设映射（真人 -> natural / room_tone / trim_dead_air；悬疑漫剧 -> cinematic）+ 渲染脚本声纹锚点调用签名防回归
+"""
+from __future__ import annotations
+
+import ast
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from filmkit import video as vid
+from filmkit.pipeline.assemble import assemble
+from filmkit.pipeline.verify import verify
+from filmkit.serve import engines
+from filmkit.serve.studio_store import StudioStore
+
+
+def test_natural_live_action_presets_and_h3_prompt():
+    # 1) 真人预设不含美颜/瓷白塑料词，也不触发 R-STORY-DRIVEN-LIGHTING 禁用词
+    forbidden_tokens = (
+        "porcelain-ivory skin",
+        "studio butterfly beauty",
+        "luminous smooth fair complexion",
+        "bright high-key luminous",
+    )
+    for key in ("live_action_drama", "urban_romance", "costume_drama"):
+        st = engines.PROJECT_PRESETS[key]["style"]
+        low = st.lower()
+        for bad in forbidden_tokens:
+            assert bad not in low, f"{key} preset still contains forbidden token {bad!r}"
+        assert "skin micro-texture" in low and "pores" in low, f"{key} missing natural skin micro-texture cues"
+        assert "35mm film grain" in low, f"{key} missing organic 35mm film grain cue"
+
+    # 2) AI 拆镜同时包含剧情驱动光影规则与去 AI 感实拍导演规则
+    captured: dict[str, str] = {}
+
+    def _fake_openai_storyboard(prompt: str, settings: dict):
+        captured["prompt"] = prompt
+        return "mock-model", {"style": "", "voices": {}, "shots": [{"prompt": "test", "duration": 4.0}]}
+
+    with patch.object(engines, "_call_openai_compat_storyboard", side_effect=_fake_openai_storyboard):
+        engines.run_ai_breakdown(
+            "测试剧情", 3, [], "h3", "vertical",
+            {"llm_provider": "openai_compat", "llm_base_url": "http://mock", "llm_api_key": "k"},
+            preset="live_action_drama",
+        )
+    bd_prompt = captured.get("prompt", "")
+    assert "[Story-Driven Lighting & Visual Atmosphere]" in bd_prompt
+    assert "[Natural Live-Action De-AI Directing Rules]" in bd_prompt
+    assert "[Bright High-Key Visual Lighting Rule" not in bd_prompt
+
+    # 3) H3 实拍 Prompt 默认禁止逐镜随机 AI 配乐、使用有机手持呼吸运镜
+    p_live = engines.build_h3_multimodal_prompt(
+        "Over-the-shoulder candid conversation in an apartment living room",
+        style=engines.PROJECT_PRESETS["live_action_drama"]["style"],
+        shot_scale="ots",
+        camera_angle="eye_level",
+        motion="zoom_in",
+        dialogue="林晚：房本在我包里，你自己看清楚。",
+        acting="克制冷静，带一点疲惫的讽刺",
+        preset="live_action_drama",
+        has_first_frame=True,
+        has_bgm=False,
+    )
+    assert "non_diegetic_music: None. Zero background music" in p_live, p_live
+    assert "handheld" in p_live.lower(), p_live
+
+    p_bgm = engines.build_h3_multimodal_prompt(
+        "Close-up reaction",
+        dialogue="林晚：走吧。",
+        preset="live_action_drama",
+        has_bgm=True,
+    )
+    assert "non_diegetic_music: N/A" in p_bgm
+    print("[PASS] natural live-action presets, breakdown rules & pure live-set H3 prompt verified")
+
+
+def test_natural_optical_finish_room_tone_and_dead_air_trim_e2e():
+    # 1) 光学收口模式映射：natural 不带 vignette，cinematic 保留 vignette，False/off 关闭
+    f_nat = vid.resolve_film_finish_filter("natural")
+    assert f_nat and "noise=" in f_nat and "vignette" not in f_nat, f_nat
+    f_cin = vid.resolve_film_finish_filter("cinematic")
+    assert f_cin and "vignette=" in f_cin, f_cin
+    assert vid.resolve_film_finish_filter(False) is None
+    assert vid.resolve_film_finish_filter("off") is None
+
+    ffmpeg = vid.find_ffmpeg(None)
+    ffprobe = vid.find_ffprobe(ffmpeg)
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+
+        # 2) trim_clip_dead_air：构造「0.45s 静音前摇 + 1.8s 语音 + 2.75s 末尾发呆」= 5.0s 片段
+        stare_mp4 = work / "stare.mp4"
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=288x512:rate=24:duration=5.0",
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000:duration=0.45",
+            "-f", "lavfi", "-i", "sine=frequency=340:sample_rate=48000:duration=1.80",
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000:duration=2.75",
+            "-filter_complex", "[1:a][2:a][3:a]concat=n=3:v=0:a=1[a]",
+            "-map", "0:v", "-map", "[a]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", "5.0",
+            str(stare_mp4),
+        ])
+        trimmed_path, trimmed_dur, did_trim = vid.trim_clip_dead_air(
+            ffmpeg, stare_mp4, work / "stare_trim.mp4", ffprobe=ffprobe,
+        )
+        assert did_trim is True, "Long trailing dead-air clip must be trimmed"
+        assert trimmed_path == work / "stare_trim.mp4" and trimmed_path.is_file()
+        assert 2.1 <= trimmed_dur <= 3.1, f"Expected trimmed duration ~2.4s, got {trimmed_dur:.2f}s"
+
+        # 纯静默空镜不得被裁毁
+        silent_mp4 = work / "silent_est.mp4"
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=288x512:rate=24:duration=3.5",
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000:duration=3.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", "3.5",
+            str(silent_mp4),
+        ])
+        s_out, s_dur, s_did = vid.trim_clip_dead_air(
+            ffmpeg, silent_mp4, work / "silent_trim.mp4", ffprobe=ffprobe,
+        )
+        assert s_did is False and s_out == silent_mp4 and s_dur >= 3.4
+
+        # 全程紧致有声片段零损耗跳过
+        tight_mp4 = work / "tight.mp4"
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=288x512:rate=24:duration=2.6",
+            "-f", "lavfi", "-i", "sine=frequency=320:sample_rate=48000:duration=2.6",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", "2.6",
+            str(tight_mp4),
+        ])
+        t_out, _t_dur, t_did = vid.trim_clip_dead_air(
+            ffmpeg, tight_mp4, work / "tight_trim.mp4", ffprobe=ffprobe,
+        )
+        assert t_did is False and t_out == tight_mp4
+
+        # 3) assemble 端到端走 natural 光学收口 + 连续片场环境底噪 + verify 自检通过
+        cfg = {
+            "title": "natural_e2e",
+            "width": 288,
+            "height": 512,
+            "fps": 24,
+            "export_profile": "clean_film",
+            "subtitle_preset": "cinema_sub",
+            "transition": "cut",
+            "audio_mode": "native",
+            "film_finish": "natural",
+            "natural_audio_glue": True,
+            "shots": [{"dialogue": "林晚：房本在我手里。"}, {"dialogue": "周明远：不可能。"}],
+        }
+        out = assemble(
+            cfg, work, ffmpeg, ffprobe,
+            segments=["stare_trim.mp4", "tight.mp4"],
+            durations=[trimmed_dur, 2.6],
+            subtitles=[(0.12, max(0.6, trimmed_dur - 0.15), "林晚：房本在我手里。"), (trimmed_dur + 0.12, trimmed_dur + 2.4, "周明远：不可能。")],
+        )
+        assert out.is_file() and out.stat().st_size > 20_000
+        ok, errs, _warns = verify(out, ffmpeg, ffprobe)
+        assert ok, f"Natural realism assemble verify failed: {errs}"
+    print("[PASS] natural optical finish, room-tone audio glue & dead-air trim E2E verified")
+
+
+def test_studio_store_natural_realism_defaults_and_voice_anchor_scripts():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        store = StudioStore(root / "studio.db")
+        try:
+            # 真人短剧 -> natural + room_tone + trim_dead_air
+            p_live = store.create_project("实拍去AI测试", preset="live_action_drama")
+            e_live = store.create_episode(p_live["id"], "第1集", engine="h3")
+            store.replace_episode_shots(e_live["id"], [{"duration": 4.0, "dialogue": "林晚：开拍。", "prompt": "shot 1"}])
+            cfg_live, _ = store.compile_episode_config(root, e_live["id"])
+            assert cfg_live["film_finish"] == "natural"
+            assert cfg_live["natural_audio_glue"] is True
+            assert cfg_live["trim_dead_air"] is True
+
+            # 暗黑悬疑漫剧 -> cinematic + 关闭自然底噪与去发呆剪辑
+            p_anime = store.create_project("暗黑国漫测试", preset="suspense_anime")
+            e_anime = store.create_episode(p_anime["id"], "第1集", engine="h3")
+            store.replace_episode_shots(e_anime["id"], [{"duration": 4.0, "dialogue": "顾渊：别开门。", "prompt": "shot 1"}])
+            cfg_anime, _ = store.compile_episode_config(root, e_anime["id"])
+            assert cfg_anime["film_finish"] == "cinematic"
+            assert cfg_anime["natural_audio_glue"] is False
+            assert cfg_anime["trim_dead_air"] is False
+        finally:
+            store.close()
+
+    # 校验所有 render_*.py 中 extract_voice_anchor 调用签名合法（杜绝 max_sec= 错参回归）
+    for script in sorted((ROOT / "scripts").glob("render_*.py")):
+        tree = ast.parse(script.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "extract_voice_anchor":
+                assert len(node.args) == 3, f"{script.name}:{node.lineno} extract_voice_anchor must take 3 positional args (ffmpeg, src, dst)"
+                bad_kw = [kw.arg for kw in node.keywords if kw.arg not in ("start", "duration", "ffprobe")]
+                assert not bad_kw, f"{script.name}:{node.lineno} invalid extract_voice_anchor kwargs: {bad_kw}"
+    print("[PASS] Studio natural-realism compile mapping & render script voice-anchor AST check verified")
+
+
+if __name__ == "__main__":
+    test_natural_live_action_presets_and_h3_prompt()
+    test_natural_optical_finish_room_tone_and_dead_air_trim_e2e()
+    test_studio_store_natural_realism_defaults_and_voice_anchor_scripts()
+    print("ALL V10 NATURAL REALISM TESTS PASSED!")

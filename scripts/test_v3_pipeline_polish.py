@@ -169,7 +169,9 @@ def test_studio_store_compile_modes():
             assert cfg_h3["tts"] == "none", f"H3 must skip external TTS, got {cfg_h3.get('tts')}"
             assert cfg_h3["upscale"] is True and cfg_h3["upscale_model"] == "7b_fp16"
             assert cfg_h3["native_volume"] == 1.0
-            assert cfg_h3["film_finish"] is False
+            assert cfg_h3["film_finish"] == "natural"
+            assert cfg_h3["natural_audio_glue"] is True
+            assert cfg_h3["trim_dead_air"] is True
             sh0 = cfg_h3["shots"][0]
             assert sh0.get("first_frame") == f"../{img_rel}"
             assert "image" not in sh0, "H3 shot with static keyframe must export first_frame, not image"
