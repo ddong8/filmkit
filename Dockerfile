@@ -32,6 +32,12 @@ RUN pip install --no-cache-dir \
         "uvicorn[standard]" \
         python-multipart
 
+# 官方 Colab 命令行工具：演播台「启动算力」直接申请 GPU，不需要浏览器。
+# 一次性 OAuth 授权的令牌放在数据卷里（/data/filmkit/.filmkit_serve/colab-cli），镜像里只放软链接，不含任何凭证。
+RUN pip install --no-cache-dir google-colab-cli \
+    && mkdir -p /root/.config \
+    && ln -s /data/filmkit/.filmkit_serve/colab-cli /root/.config/colab-cli
+
 RUN mkdir -p /data/filmkit/assets /data/filmkit/configs /data/filmkit/films /data/filmkit/.filmkit_serve
 WORKDIR /data/filmkit
 VOLUME ["/data/filmkit"]

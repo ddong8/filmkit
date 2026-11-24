@@ -76,6 +76,8 @@ class DispatchJobReq(BaseModel):
     download_headers: dict[str, str] = Field(default_factory=dict)
     bilibili_tid: str = "183"
     video_sha256: str = ""
+    # 优先尝试的下载地址（局域网直连），失败再用 video_url / cover_url：[{"video_url","cover_url","headers"}]
+    alt_sources: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class JobCancelled(Exception):
@@ -138,6 +140,42 @@ def _download_media(
     return dst
 
 
+def _download_with_retry(
+    url: str,
+    dst: Path,
+    headers: dict[str, str] | None,
+    *,
+    on_progress: Callable[[int, int, float], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    on_retry: Callable[[str], None] | None = None,
+    max_wait_sec: float = 600.0,
+) -> Path:
+    """演播台更新重启、网络抖动时原地等一会儿再从断点续传，最多等 max_wait_sec；4xx 直接失败。"""
+    deadline = time.time() + max_wait_sec
+    delay = 5.0
+    while True:
+        try:
+            return _download_media(url, dst, headers, on_progress=on_progress, cancelled=cancelled)
+        except JobCancelled:
+            raise
+        except urllib.error.HTTPError as he:
+            if he.code < 500 or time.time() + delay > deadline:
+                raise
+            reason = f"HTTP {he.code}"
+        except Exception as e:
+            if time.time() + delay > deadline:
+                raise
+            reason = str(e)[:120]
+        if on_retry:
+            on_retry(f"拉取中断（{reason}），{int(delay)} 秒后从断点续传")
+        end = time.time() + delay
+        while time.time() < end:
+            if cancelled and cancelled():
+                raise JobCancelled()
+            time.sleep(0.5)
+        delay = min(delay * 2, 60.0)
+
+
 def execute_publish_job(
     body: DispatchJobReq,
     state: dict[str, Any],
@@ -187,9 +225,26 @@ def execute_publish_job(
             _set_status("downloading", "正在从演播台拉取成片至本机缓存…")
             if cached.is_file():
                 cached.unlink()
-            vpath = _download_media(
-                body.video_url, cached, body.download_headers, on_progress=_progress, cancelled=_cancelled,
-            )
+            vpath = None
+            for alt in body.alt_sources:
+                if not alt.get("video_url"):
+                    continue
+                try:
+                    vpath = _download_media(
+                        alt["video_url"], cached, {**body.download_headers, **(alt.get("headers") or {})},
+                        on_progress=_progress, cancelled=_cancelled,
+                    )
+                    _log("经家里局域网直连拉取")
+                    break
+                except JobCancelled:
+                    raise
+                except Exception as le:
+                    _log(f"局域网直连拉取中断（{le}），改走公网续传")
+            if vpath is None:
+                vpath = _download_with_retry(
+                    body.video_url, cached, body.download_headers,
+                    on_progress=_progress, cancelled=_cancelled, on_retry=_log,
+                )
             _log(f"成片已拉到本机（{vpath.stat().st_size // 1024 // 1024} MB）")
             if want_sha and _sha256_file(vpath) != want_sha:
                 vpath.unlink(missing_ok=True)
@@ -201,10 +256,17 @@ def execute_publish_job(
         if body.cover_path and Path(body.cover_path).is_file():
             cpath = Path(body.cover_path).resolve()
         elif body.cover_url:
-            try:
-                cpath = _download_media(body.cover_url, job_dir / "cover.jpg", body.download_headers)
-            except Exception as ce:
-                _log(f"封面拉取跳过：{ce}")
+            for alt in [*body.alt_sources, {"cover_url": body.cover_url, "headers": {}}]:
+                if not alt.get("cover_url"):
+                    continue
+                try:
+                    cpath = _download_media(
+                        alt["cover_url"], job_dir / "cover.jpg", {**body.download_headers, **(alt.get("headers") or {})},
+                    )
+                    break
+                except Exception as ce:
+                    cpath = None
+                    _log(f"封面拉取失败：{ce}")
 
         if _cancelled():
             raise JobCancelled()
@@ -429,15 +491,83 @@ def _memento_credentials() -> tuple[str, str]:
     return base, tok
 
 
-def _api(base: str, tok: str, path: str, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+def _api(
+    base: str, tok: str, path: str, payload: dict[str, Any], timeout: float = 20.0,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    headers = {"Content-Type": "application/json", "X-Collector-Token": tok, "User-Agent": "filmkit-publisher/1.2"}
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(
         f"{base}{path}",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Collector-Token": tok, "User-Agent": "filmkit-publisher/1.1"},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def _load_lan_url() -> str:
+    """家里局域网直连集群入口的地址（如 http://192.168.1.53:8088）：环境变量 FILMKIT_LAN_URL 或 ~/.filmkit/publisher.json 的 lan_url。"""
+    env = (os.environ.get("FILMKIT_LAN_URL") or "").strip()
+    if env:
+        return env.rstrip("/")
+    cfg = Path.home() / ".filmkit" / "publisher.json"
+    try:
+        return str(json.loads(cfg.read_text(encoding="utf-8")).get("lan_url") or "").strip().rstrip("/")
+    except Exception:
+        return ""
+
+
+class _Routes:
+    """先走局域网直连（同一个 memento 入口，只是不绕阿里云），不通就回落公网，60 秒后再试局域网。"""
+
+    def __init__(self, public_url: str, lan_url: str = "") -> None:
+        from urllib.parse import urlparse
+
+        self.public = public_url.rstrip("/")
+        self.lan = lan_url.rstrip("/")
+        self.host = urlparse(self.public).netloc
+        self._lan_ok_until = 0.0
+        self._lan_bad_until = 0.0
+        self._announced = ""
+
+    def _lan_alive(self) -> bool:
+        if not self.lan:
+            return False
+        now = time.time()
+        if now < self._lan_ok_until:
+            return True
+        if now < self._lan_bad_until:
+            return False
+        try:
+            req = urllib.request.Request(f"{self.lan}/health", headers={"Host": self.host})
+            with urllib.request.urlopen(req, timeout=2.5) as r:
+                ok = r.status == 200 and b'"ok"' in r.read(512)
+        except Exception:
+            ok = False
+        if ok:
+            self._lan_ok_until = now + 60
+        else:
+            self._lan_bad_until = now + 60
+        state = "lan" if ok else "public"
+        if state != self._announced:
+            self._announced = state
+            print(f"  线路：{'局域网直连 ' + self.lan if ok else '公网 ' + self.public}", flush=True)
+        return ok
+
+    def mark_lan_bad(self) -> None:
+        self._lan_ok_until = 0.0
+        self._lan_bad_until = time.time() + 60
+
+    def candidates(self) -> list[tuple[str, dict[str, str]]]:
+        """[(base_url, 额外请求头)]，按优先级。"""
+        out: list[tuple[str, dict[str, str]]] = []
+        if self._lan_alive():
+            out.append((self.lan, {"Host": self.host}))
+        out.append((self.public, {}))
+        return out
 
 
 def run_pull_agent(
@@ -452,6 +582,7 @@ def run_pull_agent(
     staging_root: Path | None = None,
     stop_event: threading.Event | None = None,
     adapter_override: dict[str, Any] | None = None,
+    lan_url: str | None = None,
 ) -> None:
     """拉模式：本机主动经 memento 心跳、领取任务、回报进度，集群不需要能连到这台 Mac。
     一次只跑一条（同一个 Chrome 用户目录不能被两个任务同时打开）。"""
@@ -459,8 +590,25 @@ def run_pull_agent(
 
     if not server_url or not token:
         server_url, token = _memento_credentials()
-    base = server_url.rstrip("/") + "/api/studio/publish/agent"
+    routes = _Routes(server_url, _load_lan_url() if lan_url is None else lan_url)
+    agent_path = "/api/studio/publish/agent"
     asset_base = asset_base or (server_url.rstrip("/") + "/api/studio/assets")
+    from urllib.parse import urlparse as _urlparse
+
+    asset_path = _urlparse(asset_base).path or "/api/studio/assets"
+
+    def _call(path: str, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+        cands = routes.candidates()
+        for i, (b, hdr) in enumerate(cands):
+            try:
+                return _api(b + agent_path, token, path, payload, timeout=timeout, extra_headers=hdr)
+            except urllib.error.HTTPError:
+                raise  # 服务端明确答复（409/404 等）不换线路
+            except Exception:
+                if i == len(cands) - 1:
+                    raise
+                routes.mark_lan_bad()
+        raise RuntimeError("no route")
     prof_root = Path(profiles_root or DEFAULT_PROFILES_ROOT)
     stage_root = Path(staging_root or _STAGING_ROOT)
     prof_root.mkdir(parents=True, exist_ok=True)
@@ -476,7 +624,7 @@ def run_pull_agent(
         with lock:
             snap = dict(state)
             snap["logs"] = list(state["logs"])
-        _api(base, token, "/report", {
+        _call("/report", {
             "job_id": snap["id"], "claim_tag": snap.get("claim_tag") or "", "status": snap["status"], "published_url": snap.get("published_url") or "",
             "error": snap.get("error") or "", "logs": snap["logs"], "screenshot_path": snap.get("screenshot_path") or "",
         })
@@ -485,7 +633,7 @@ def run_pull_agent(
         now = time.time()
         try:
             if now - last_hb >= heartbeat_sec:
-                hb = _api(base, token, "/heartbeat", {
+                hb = _call("/heartbeat", {
                     "agent_id": agent_id,
                     "playwright": bool(importlib.util.find_spec("playwright")),
                     "biliup": bool(find_biliup_binary()),
@@ -536,7 +684,7 @@ def run_pull_agent(
                     p for p in PLATFORM_ORDER
                     if detect_platform_status(p, prof_root).get("logged_in") and not login_window_open(p)
                 ]
-                got = _api(base, token, "/claim", {"agent_id": agent_id, "platforms": ready}).get("job")
+                got = _call("/claim", {"agent_id": agent_id, "platforms": ready}).get("job")
                 if got:
                     from urllib.parse import quote
                     body = DispatchJobReq(
@@ -547,6 +695,14 @@ def run_pull_agent(
                         cover_url=f"{asset_base}?path={quote(got['cover_rel'], safe='/')}" if got.get("cover_rel") else "",
                         download_headers={"X-Collector-Token": token},
                         video_sha256=got.get("video_sha256") or "",
+                        alt_sources=[
+                            {
+                                "video_url": f"{lan_b}{asset_path}?path={quote(got['video_rel'], safe='/')}",
+                                "cover_url": f"{lan_b}{asset_path}?path={quote(got['cover_rel'], safe='/')}" if got.get("cover_rel") else "",
+                                "headers": hdr,
+                            }
+                            for lan_b, hdr in routes.candidates() if hdr
+                        ],
                     )
                     state = {
                         "id": body.job_id, "platform": body.platform, "mode": body.mode, "title": body.title,

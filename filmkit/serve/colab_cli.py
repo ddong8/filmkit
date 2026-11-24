@@ -1,0 +1,159 @@
+"""官方 Google Colab 命令行工具（google-colab-cli）驱动层。
+
+和 colab-mcp 的区别：不需要本机开着 Chrome、不用手动把运行时切到 GPU，直接 `colab new --gpu A100`
+要一台 GPU 机器；`colab exec` 在同一个内核里跑代码（后台线程在 exec 之间一直活着）；`colab stop`
+释放机器，再用 `colab sessions` 核实已经没了。授权是一次性的 OAuth（令牌在 ~/.config/colab-cli/）。
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable
+
+GPU_FALLBACK_DEFAULT = "A100,L4"
+
+
+def resolve_colab_cli(configured: str = "") -> str:
+    cand = (configured or os.environ.get("FILMKIT_COLAB_CLI") or "").strip()
+    if cand and Path(cand).expanduser().is_file():
+        return str(Path(cand).expanduser())
+    default = Path.home() / ".local" / "bin" / "colab"
+    if default.is_file():
+        return str(default)
+    found = shutil.which("colab")
+    return found or ""
+
+
+class ColabCliError(RuntimeError):
+    pass
+
+
+class ColabCli:
+    def __init__(self, binary: str = "", *, log: Callable[[str], None] = print, config_path: str = "") -> None:
+        self.bin = resolve_colab_cli(binary)
+        self.log = log
+        self.config_path = config_path or os.environ.get("FILMKIT_COLAB_CLI_CONFIG", "")
+
+    @property
+    def installed(self) -> bool:
+        return bool(self.bin)
+
+    def _base(self) -> list[str]:
+        cmd = [self.bin]
+        if self.config_path:
+            cmd += ["--config", self.config_path]
+        return cmd
+
+    def _run(self, args: list[str], *, timeout: float, input_text: str | None = None) -> tuple[int, str]:
+        if not self.bin:
+            raise ColabCliError("本机没有装 Colab 命令行工具：uv tool install google-colab-cli")
+        try:
+            p = subprocess.run(
+                self._base() + args,
+                input=input_text if input_text is not None else "",
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env={**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"},
+            )
+        except subprocess.TimeoutExpired as e:
+            out = (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else ""
+            raise ColabCliError(f"colab {args[0]} 超时（{int(timeout)} 秒）：{out[-300:]}") from e
+        return p.returncode, (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
+
+    def authorized(self) -> bool:
+        """已做过一次性 OAuth 授权：sessions 能直接列出，不再要授权码。"""
+        if not self.bin:
+            return False
+        try:
+            rc, out = self._run(["sessions"], timeout=30)
+        except ColabCliError:
+            return False
+        return rc == 0 and "authorize" not in out.lower() and "authorization code" not in out.lower()
+
+    def sessions_text(self) -> str:
+        rc, out = self._run(["sessions"], timeout=40)
+        if rc != 0:
+            raise ColabCliError(f"colab sessions 失败：{out[-300:]}")
+        return out
+
+    def session_exists(self, name: str) -> bool:
+        out = self.sessions_text()
+        return bool(re.search(rf"(^|[\s│|]){re.escape(name)}([\s│|]|$)", out, re.M))
+
+    def new(self, name: str, gpu_order: str = GPU_FALLBACK_DEFAULT, *, high_mem: bool = True,
+            cancelled: Callable[[], bool] | None = None) -> str:
+        """按顺序要 GPU（默认 A100，没容量/额度就换 L4），返回拿到的型号。"""
+        errors: list[str] = []
+        for gpu in [g.strip().upper() for g in gpu_order.split(",") if g.strip()]:
+            if cancelled and cancelled():
+                raise ColabCliError("已取消")
+            args = ["new", "-s", name, "--gpu", gpu]
+            if high_mem and gpu not in ("L4",):
+                args.append("--high-mem")
+            self.log(f"向 Colab 申请 {gpu}{'（高内存）' if '--high-mem' in args else ''} 运行时…")
+            rc, out = self._run(args, timeout=900)
+            if rc == 0:
+                self.log(f"已拿到 Colab {gpu} 运行时（会话 {name}）")
+                return gpu
+            msg = out.strip().splitlines()[-1] if out.strip() else f"退出码 {rc}"
+            errors.append(f"{gpu}: {msg[:200]}")
+            self.log(f"{gpu} 申请失败：{msg[:200]}")
+        raise ColabCliError("所有候选 GPU 都没申请到（可能是容量不足、额度或计算单元用完）：" + "；".join(errors))
+
+    def exec_code(self, name: str, code: str, *, idle_timeout: float = 0, overall_timeout: float = 1800) -> str:
+        """在会话内核里执行一段代码，返回输出。idle_timeout=0 表示长时间没输出也不判失败。"""
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write(code)
+            path = f.name
+        try:
+            rc, out = self._run(["exec", "-s", name, "-f", path, "--timeout", str(float(idle_timeout))],
+                                timeout=overall_timeout)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if rc != 0:
+            raise ColabCliError(f"云端执行失败（退出码 {rc}）：{out.strip()[-500:]}")
+        return out
+
+    def drivemount(self, name: str, path: str = "/content/drive") -> bool:
+        try:
+            rc, out = self._run(["drivemount", "-s", name, path], timeout=120)
+        except ColabCliError as e:
+            self.log(f"挂载 Google Drive 超时，改用临时盘：{e}")
+            return False
+        if rc != 0:
+            self.log(f"挂载 Google Drive 失败，改用临时盘：{out.strip()[-200:]}")
+            return False
+        return True
+
+    def stop(self, name: str, *, verify_sec: float = 60, poll_sec: float = 5) -> bool:
+        """释放运行时并核实它已从会话列表消失；核实不了返回 False（可能仍在计费）。"""
+        try:
+            rc, out = self._run(["stop", "-s", name], timeout=120)
+            if rc != 0:
+                self.log(f"colab stop 返回 {rc}：{out.strip()[-200:]}")
+        except ColabCliError as e:
+            self.log(f"colab stop 出错：{e}")
+        deadline = time.time() + verify_sec
+        while True:
+            try:
+                if not self.session_exists(name):
+                    self.log(f"已核实 Colab 会话 {name} 已释放，不再计费")
+                    return True
+            except ColabCliError as e:
+                self.log(f"核实释放时查询会话失败：{e}")
+            if time.time() >= deadline:
+                return False
+            time.sleep(poll_sec)
+
+    def usage_text(self) -> str:
+        rc, out = self._run(["usage"], timeout=40)
+        return out.strip() if rc == 0 else ""

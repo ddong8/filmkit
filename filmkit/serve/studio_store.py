@@ -151,8 +151,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "video_api_model": "kling-3.0",
     "comfy_host": "http://127.0.0.1:8188",
     "comfy_worker_hosts": "",                # 多 Worker 并发超分地址（逗号分隔，大显存 GPU 双路启动时自动回填）
-    "compute_provider": "colab_mcp",         # colab_mcp | manual
+    # auto：装了官方 Colab 命令行工具且授权过就用它（无人值守），否则用浏览器 colab-mcp；也可固定 colab_cli / colab_mcp / manual
+    "compute_provider": "auto",
     "compute_colab_mcp_bin": "",
+    "compute_colab_cli_bin": "",
+    "compute_colab_gpus": "A100,L4",         # 按顺序申请，前一个没容量/额度就换下一个
+    "compute_colab_high_mem": True,
+    "compute_colab_session": "filmkit",
     "compute_models": "h3,h3_ref2va,seedvr2_fp16",  # 默认预装 H3 + ref2va 声纹锁 + SeedVR2 7B FP16
     "compute_dual_worker": True,             # >=75GB 大显存 GPU（如 G4 96GB / A100 80GB）自动启双路 Worker（跨集双路 H3 + 2x 并行超分）
     "compute_h3_safe_sage_attention": True,  # 提速档 B：自动安装并启用 H3 SafeSageAttention 加速补丁（节点不存在时自动回退）

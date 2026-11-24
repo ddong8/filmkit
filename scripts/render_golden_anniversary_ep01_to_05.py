@@ -18,7 +18,6 @@ import secrets
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +27,7 @@ if str(ROOT) not in sys.path:
 from filmkit import video as vid
 from filmkit.pipeline.dialogue import detect_speech_pauses
 from filmkit.serve import compute
+from filmkit import colab_session
 
 SERIES_SLUG = "golden_anniversary_divorce"
 SERIES_NAME = "离婚协议签在金婚前夜"
@@ -973,44 +973,11 @@ print("FILMKIT_READY:" + json.dumps({{
 
 def boot_colab_and_launch_daemon(with_upscale: bool = False):
     """提速档 A（双路跨集并发 H3）+ 提速档 B（SafeSageAttention + 20 步）+ 自动声纹锚点锁死声线。"""
-    cmd = compute.resolve_colab_mcp_cmd("")
-    mcp = compute.McpStdioClient(cmd, on_log=lambda m: print(m, flush=True))
-    mcp.start(timeout=25.0)
+    sess = colab_session.open_gpu_session(log=lambda m: print(m, flush=True))
     try:
-        conn = compute._extract_mcp_text(mcp.call_tool("open_colab_browser_connection", {}, timeout=120.0))
-        if "true" not in conn.lower():
-            raise RuntimeError(f"Colab browser connect failed: {conn}")
-        cells = json.loads(compute._extract_mcp_text(mcp.call_tool("get_cells", {"includeOutputs": False}, timeout=20.0))).get("cells") or []
+        run_cell = sess.run_cell
 
-        def run_cell(idx: int, code: str, marker: str, timeout: float):
-            if idx < len(cells) and cells[idx].get("cell_type") == "code" and cells[idx].get("id"):
-                cid = cells[idx]["id"]
-                mcp.call_tool("update_cell", {"cellId": cid, "content": code}, timeout=20.0)
-            else:
-                res = mcp.call_tool("add_code_cell", {"cellIndex": idx, "language": "python", "code": code}, timeout=20.0)
-                cid = json.loads(compute._extract_mcp_text(res))["newCellId"]
-                cells.append({"id": cid, "cell_type": "code"})
-            r = mcp.call_tool("run_code_cell", {"cellId": cid}, timeout=timeout)
-            out, err = compute._extract_cell_stdout(r)
-            if err:
-                raise RuntimeError(f"Colab cell error: {err}\n{out[-600:]}")
-            parsed = compute._parse_marker_json(out, marker)
-            if parsed is None:
-                raise RuntimeError(f"Marker {marker} missing: {out[-600:]}")
-            return parsed
-
-        env = run_cell(0, _build_env_check_code(), "FILMKIT_ENV:", 180.0)
-        print(f"[colab] ENV: {env}", flush=True)
-        deadline = time.time() + 600.0
-        while not env.get("has_gpu"):
-            if time.time() > deadline:
-                raise RuntimeError("AWAITING_GPU_TIMEOUT: 请在 Colab 切换为 G4/A100 GPU 后重试。")
-            print("[colab] AWAITING_GPU: 当前为 CPU 运行时，请在 Chrome 中将 Colab 切换为 G4/A100 GPU，每 4 秒自动接管…", flush=True)
-            time.sleep(4.0)
-            try:
-                env = run_cell(0, _build_env_check_code(), "FILMKIT_ENV:", 90.0)
-            except Exception:
-                env = {"has_gpu": False}
+        env = sess.wait_for_gpu(_build_env_check_code(), min_vram_gb=float(os.environ.get("FILMKIT_MIN_VRAM_GB", "20")))
 
         extra_torch_fix = ""
         if not env.get("cuda_ok"):
@@ -1041,7 +1008,7 @@ def boot_colab_and_launch_daemon(with_upscale: bool = False):
         SESSION_FILE.write_text(json.dumps(ready, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[colab] READY: urls={ready['comfy_urls']} gpu={ready['gpu']} vram={ready['vram_total_gb']}GB dual={ready['dual_workers']}", flush=True)
     finally:
-        mcp.close()
+        sess.close()
 
     # 推送清单与集群独立守护进程到 k3s-nas（脱终端防断流，结束自动停表）
     kube, pod = _kube_pod()

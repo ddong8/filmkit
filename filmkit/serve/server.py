@@ -643,6 +643,7 @@ class FilmServer:
         asyncio.run(self._server.serve(sockets=[self._sock]))
 
     def stop(self):
+        self._stopping = True
         self.compute.shutdown_local()
         self.scheduler.stop()
         if self._server:

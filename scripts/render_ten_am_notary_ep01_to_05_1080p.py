@@ -21,7 +21,6 @@ import secrets
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,8 +28,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from filmkit import video as vid
+from filmkit.script_common import _build_env_check_code, _kube_pod
 from filmkit.pipeline.dialogue import detect_speech_pauses
 from filmkit.serve import compute
+from filmkit import colab_session
 
 SESSION_FILE = Path("/tmp/colab_ten_am_notary_session.json")
 ARTIFACT_DIR = Path("/Users/haixingdong/.gemini/antigravity-cli/brain/79bd668f-9a95-4a72-829e-712184af9fe3")
@@ -659,15 +660,6 @@ def _find_keyframe(ep_num: int, idx: int) -> Path:
     return cands[0]
 
 
-def _kube_pod() -> tuple[str, str]:
-    kube = os.path.expanduser("~/.kube/config-nas.yaml")
-    pod = subprocess.check_output(
-        ["kubectl", "--kubeconfig", kube, "-n", "memento", "get", "pod", "-l", "app=filmkit", "-o", "jsonpath={.items[0].metadata.name}"],
-        text=True,
-    ).strip()
-    return kube, pod
-
-
 def stage_all_keyframes_to_pod():
     """启动 Colab GPU 前预先推送全季 5 集 40 张明亮关键帧 + 5 位角色定妆照到 k3s-nas 并同步线上 Studio。"""
     kube, pod = _kube_pod()
@@ -757,32 +749,6 @@ print('STUDIO_NOTARY_STAGE_SYNCED: 5 episodes x 8 shots')
 """
     subprocess.run(["kubectl", "--kubeconfig", kube, "-n", "memento", "exec", pod, "--", "python3", "-c", init_py], check=True)
     print(f"[stage] ALL {count} BRIGHT KEYFRAMES STAGED ON POD & SYNCED TO STUDIO.", flush=True)
-
-
-def _build_env_check_code() -> str:
-    return (
-        "import json, shutil, torch\n"
-        "has_gpu = bool(torch.cuda.is_available())\n"
-        "gpu = torch.cuda.get_device_name(0) if has_gpu else ''\n"
-        "cap = list(torch.cuda.get_device_capability(0)) if has_gpu else []\n"
-        "vram_free, vram_total = (0.0, 0.0)\n"
-        "cuda_ok = False\n"
-        "cuda_err = ''\n"
-        "if has_gpu:\n"
-        "    try:\n"
-        "        free_b, total_b = torch.cuda.mem_get_info(0)\n"
-        "        vram_free, vram_total = round(free_b / 1024**3, 1), round(total_b / 1024**3, 1)\n"
-        "        x = torch.zeros(1, device='cuda'); _ = (x + 1).item(); cuda_ok = True\n"
-        "    except Exception as e:\n"
-        "        cuda_err = str(e)[:200]\n"
-        "info = {\n"
-        "    'has_gpu': has_gpu, 'gpu': gpu, 'cap': cap, 'cuda_ok': cuda_ok, 'cuda_err': cuda_err,\n"
-        "    'torch': torch.__version__, 'cuda': torch.version.cuda,\n"
-        "    'vram_total_gb': vram_total, 'vram_free_gb': vram_free,\n"
-        "    'disk_free_gb': round(shutil.disk_usage('/content').free / 1024**3, 1),\n"
-        "}\n"
-        "print('FILMKIT_ENV:' + json.dumps(info), flush=True)\n"
-    )
 
 
 def _build_dual_launch_code(token: str, enable_dual: bool) -> str:
@@ -882,47 +848,11 @@ print("FILMKIT_READY:" + json.dumps({{
 
 
 def boot_colab_and_launch_daemon(with_upscale: bool = True):
-    cmd = compute.resolve_colab_mcp_cmd("")
-    mcp = compute.McpStdioClient(cmd, on_log=lambda m: print(m, flush=True))
-    mcp.start(timeout=25.0)
+    sess = colab_session.open_gpu_session(log=lambda m: print(m, flush=True))
     try:
-        conn = compute._extract_mcp_text(mcp.call_tool("open_colab_browser_connection", {}, timeout=120.0))
-        if "true" not in conn.lower():
-            raise RuntimeError(f"Colab browser connect failed: {conn}")
-        cells = json.loads(compute._extract_mcp_text(mcp.call_tool("get_cells", {"includeOutputs": False}, timeout=20.0))).get("cells") or []
+        run_cell = sess.run_cell
 
-        def run_cell(idx: int, code: str, marker: str, timeout: float):
-            if idx < len(cells) and cells[idx].get("cell_type") == "code" and cells[idx].get("id"):
-                cid = cells[idx]["id"]
-                mcp.call_tool("update_cell", {"cellId": cid, "content": code}, timeout=20.0)
-            else:
-                res = mcp.call_tool("add_code_cell", {"cellIndex": idx, "language": "python", "code": code}, timeout=20.0)
-                cid = json.loads(compute._extract_mcp_text(res))["newCellId"]
-                cells.append({"id": cid, "cell_type": "code"})
-            r = mcp.call_tool("run_code_cell", {"cellId": cid}, timeout=timeout)
-            out, err = compute._extract_cell_stdout(r)
-            if err:
-                raise RuntimeError(f"Colab cell error: {err}\n{out[-600:]}")
-            parsed = compute._parse_marker_json(out, marker)
-            if parsed is None:
-                raise RuntimeError(f"Marker {marker} missing: {out[-600:]}")
-            return parsed
-
-        env = run_cell(0, _build_env_check_code(), "FILMKIT_ENV:", 180.0)
-        print(f"[colab] ENV: {env}", flush=True)
-        deadline = time.time() + 600.0
-        while not env.get("has_gpu"):
-            if time.time() > deadline:
-                raise RuntimeError("AWAITING_GPU_TIMEOUT: 等待切换 GPU 超时 (10 分钟)，请在 Colab 切换为 G4 后重试。")
-            print("[colab] AWAITING_GPU: 当前连接的 Colab 标签页为 CPU 运行时，请在 Chrome 中将本页切换为 G4 GPU，系统每 4 秒自动探测接管…", flush=True)
-            time.sleep(4.0)
-            try:
-                env = run_cell(0, _build_env_check_code(), "FILMKIT_ENV:", 90.0)
-                if env.get("has_gpu"):
-                    print(f"[colab] GPU_DETECTED: {env}", flush=True)
-            except Exception as e:
-                print(f"[colab] WAIT_KERNEL_RESTART: {e}", flush=True)
-                env = {"has_gpu": False}
+        env = sess.wait_for_gpu(_build_env_check_code(), min_vram_gb=float(os.environ.get("FILMKIT_MIN_VRAM_GB", "20")))
 
         extra_torch_fix = ""
         if not env.get("cuda_ok"):
@@ -941,7 +871,7 @@ def boot_colab_and_launch_daemon(with_upscale: bool = True):
         SESSION_FILE.write_text(json.dumps(ready, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[colab] READY: urls={ready['comfy_urls']} gpu={ready['gpu']} dual={enable_dual}", flush=True)
     finally:
-        mcp.close()
+        sess.close()
 
     # 推送任务清单与独立集群守护进程到 k3s-nas 并脱终端启动
     kube, pod = _kube_pod()

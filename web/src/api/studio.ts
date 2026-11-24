@@ -124,8 +124,12 @@ export interface StudioSettings {
   video_api_model?: string;
   comfy_host: string;
   comfy_worker_hosts?: string;
-  compute_provider?: "colab_mcp" | "manual";
+  compute_provider?: "auto" | "colab_cli" | "colab_mcp" | "manual";
   compute_colab_mcp_bin?: string;
+  compute_colab_cli_bin?: string;
+  compute_colab_gpus?: string;
+  compute_colab_high_mem?: boolean;
+  compute_colab_session?: string;
   compute_models?: string;
   compute_dual_worker?: boolean;
   compute_h3_safe_sage_attention?: boolean;

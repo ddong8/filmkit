@@ -1241,6 +1241,7 @@ class ColabComputeManager:
             "last_active_at": 0.0,
             "last_health_at": 0.0,
             "error": "",
+            "cli_session": "",            # 官方 Colab 命令行工具的会话名（provider=colab_cli 时）
         }
         self._logs: list[dict[str, Any]] = []
         self._missed_health = 0
@@ -1260,7 +1261,9 @@ class ColabComputeManager:
     def _save_persisted(self):
         with self._lock:
             st = self._state
-            if st["status"] in ("ready", "booting", "stopping") and (st["comfy_url"] or st["control_url"]):
+            if st["status"] in ("ready", "booting", "stopping", "connecting", "awaiting_gpu") and (
+                st["comfy_url"] or st["control_url"] or st.get("cli_session")
+            ):
                 data = {
                     "provider": st["provider"],
                     "gpu": st["gpu"],
@@ -1276,6 +1279,7 @@ class ColabComputeManager:
                     "started_at": st["started_at"],
                     "ready_at": st["ready_at"],
                     "last_active_at": st["last_active_at"],
+                    "cli_session": st.get("cli_session") or "",
                 }
                 self._state_file.parent.mkdir(parents=True, exist_ok=True)
                 self._state_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1295,6 +1299,12 @@ class ColabComputeManager:
             return
         comfy_url = (data.get("comfy_url") or "").strip()
         control_url = (data.get("control_url") or "").strip()
+        cli_session = (data.get("cli_session") or "").strip()
+        if cli_session and not comfy_url:
+            # 上次启动到一半服务就重启了：机器可能已经分到、在计费，却没人管，直接释放
+            self._append_log(f"上次启动中途中断，正在释放遗留的 Colab 会话 {cli_session} 以免空转计费", "warn")
+            threading.Thread(target=self._release_orphan_cli_session, args=(cli_session,), daemon=True).start()
+            return
         if not comfy_url and not control_url:
             return
         with self._lock:
@@ -1315,6 +1325,7 @@ class ColabComputeManager:
                 "started_at": float(data.get("started_at") or time.time()),
                 "ready_at": float(data.get("ready_at") or time.time()),
                 "last_active_at": float(data.get("last_active_at") or time.time()),
+                "cli_session": cli_session,
             })
         self._append_log(f"检测到上次未关闭的云端算力 ({comfy_url})，已接管监控")
 
@@ -1367,6 +1378,7 @@ class ColabComputeManager:
             "status": s["status"],
             "stage": s["stage"],
             "provider": s["provider"],
+            "cli_session": s.get("cli_session") or "",
             "gpu": s["gpu"],
             "vram_total_gb": s["vram_total_gb"],
             "vram_free_gb": s["vram_free_gb"],
@@ -1399,7 +1411,7 @@ class ColabComputeManager:
             if cur == "stopping":
                 raise RuntimeError("云算力正在关闭中，请稍候再启动")
             st_cfg = self.studio.get_settings() if self.studio else {}
-            provider = (st_cfg.get("compute_provider") or "colab_mcp").strip()
+            provider = (st_cfg.get("compute_provider") or "auto").strip()
             if provider == "manual":
                 raise RuntimeError("当前算力模式为「手动固定 ComfyUI」，请先在引擎设置切回 Colab MCP 托管模式")
             raw_models = (models or st_cfg.get("compute_models") or "h3,h3_ref2va,seedvr2_fp16").strip()
@@ -1517,6 +1529,7 @@ class ColabComputeManager:
             old_tts_url = self._state["tts_url"]
             started_at = self._state["started_at"]
             gpu_name = self._state["gpu"]
+            cli_session = self._state.get("cli_session") or ""
             self._state["status"] = "stopping"
             self._state["stage"] = "正在停止 ComfyUI / IndexTTS-2 并释放 Colab 运行时…"
 
@@ -1524,6 +1537,21 @@ class ColabComputeManager:
         self._append_log(f"触发关闭云算力 ({reason_label})…")
 
         stopped_via = []
+        release_verified: bool | None = None  # None：这条通道没法核实
+        if cli_session and self._driver is None:
+            # 官方命令行：colab stop 后在会话列表里核实机器已经没了，这是最可靠的释放方式
+            from filmkit.serve.colab_cli import ColabCli
+
+            cli = ColabCli((self.studio.get_settings() if self.studio else {}).get("compute_colab_cli_bin", ""),
+                           log=self._append_log)
+            try:
+                release_verified = cli.stop(cli_session, verify_sec=90)
+            except Exception as e:
+                release_verified = False
+                self._append_log(f"colab stop 出错: {e}", "warn")
+            if release_verified:
+                stopped_via.append("colab_cli")
+                control_url = control_token = ""  # 机器已没了，不用再走控制通道
         if self._driver is not None:
             try:
                 self._driver.stop()
@@ -1538,6 +1566,8 @@ class ColabComputeManager:
                 try:
                     if release_colab(control_url, control_token, log=self._append_log, attempts=2, verify_sec=45.0):
                         stopped_via.append("control_channel")
+                        if release_verified is None or cli_session:
+                            release_verified = True
                 except Exception as e:
                     self._append_log(f"云端控制通道关闭回退: {e}", "warn")
 
@@ -1593,11 +1623,18 @@ class ColabComputeManager:
                 "started_at": 0.0,
                 "ready_at": 0.0,
                 "last_active_at": 0.0,
-                "error": "",
+                "error": "" if release_verified is not False else "没能确认 Colab 已释放，可能仍在计费",
+                "cli_session": "" if release_verified is not False else cli_session,
             })
         self._restore_fallback_tts(old_tts_url)
         self._save_persisted()
-        self._append_log("云算力已释放并停止计费")
+        if release_verified is False:
+            self._append_log(
+                f"!!! 没能确认 Colab 会话 {cli_session or ''} 已释放，可能仍在计费：请到 colab.research.google.com 手动断开，"
+                "或在 Mac 上运行 colab stop -s " + (cli_session or "filmkit"), "error",
+            )
+        else:
+            self._append_log("云算力已释放并停止计费")
         return self.get_status()
 
     # ---------- 后台启动工作线程 ----------
@@ -1606,6 +1643,21 @@ class ColabComputeManager:
             if self._driver is not None:
                 self._boot_via_custom_driver(model_keys)
                 return
+            st_cfg = self.studio.get_settings() if self.studio else {}
+            provider = (st_cfg.get("compute_provider") or "auto").strip()
+            if provider in ("auto", "colab_cli"):
+                from filmkit.serve.colab_cli import ColabCli
+
+                cli = ColabCli(st_cfg.get("compute_colab_cli_bin", ""), log=self._append_log)
+                if cli.installed and cli.authorized():
+                    self._boot_via_colab_cli(cli, model_keys)
+                    return
+                if provider == "colab_cli":
+                    raise RuntimeError(
+                        "Colab 命令行工具未安装或未授权：在 Mac 上双击 ~/.filmkit/colab_login.command 完成一次授权"
+                        if cli.installed else "没有安装 Colab 命令行工具：uv tool install google-colab-cli"
+                    )
+                self._append_log("Colab 命令行工具不可用（未安装或未授权），改用浏览器 colab-mcp 方式")
             self._boot_via_colab_mcp(model_keys)
         except Exception as e:
             if self._cancel_boot.is_set():
@@ -1616,6 +1668,12 @@ class ColabComputeManager:
                 self._state["status"] = "error"
                 self._state["stage"] = "启动失败"
                 self._state["error"] = msg
+                orphan = self._state.get("cli_session") or ""
+            if orphan:
+                # 机器可能已经分到并在计费：启动失败也要释放
+                self._release_orphan_cli_session(orphan)
+                with self._lock:
+                    self._state["cli_session"] = ""
             if self._mcp:
                 self._mcp.close()
                 self._mcp = None
@@ -1633,6 +1691,105 @@ class ColabComputeManager:
                 self._state["status"] = status
                 self._state["stage"] = stage
         self._append_log(stage)
+
+    def _release_orphan_cli_session(self, name: str) -> None:
+        from filmkit.serve.colab_cli import ColabCli
+
+        st_cfg = self.studio.get_settings() if self.studio else {}
+        cli = ColabCli(st_cfg.get("compute_colab_cli_bin", ""), log=self._append_log)
+        try:
+            ok = cli.stop(name, verify_sec=90)
+        except Exception as e:
+            ok = False
+            self._append_log(f"释放遗留 Colab 会话出错: {e}", "error")
+        if not ok:
+            self._append_log(f"!!! 没能确认遗留的 Colab 会话 {name} 已释放，可能仍在计费，请到 Colab 页面手动断开", "error")
+        self._save_persisted()
+
+    def _boot_via_colab_cli(self, cli: Any, model_keys: list[str]):
+        """官方命令行工具：直接要 GPU 机器、不经浏览器，全程无人值守。"""
+        st_cfg = self.studio.get_settings() if self.studio else {}
+        name = (st_cfg.get("compute_colab_session") or "filmkit").strip() or "filmkit"
+        gpu_order = (st_cfg.get("compute_colab_gpus") or "A100,L4").strip()
+        high_mem = bool(st_cfg.get("compute_colab_high_mem", True))
+        with self._lock:
+            self._state["provider"] = "colab_cli"
+            self._state["cli_session"] = name
+        try:
+            if cli.session_exists(name):
+                self._append_log(f"发现同名 Colab 会话 {name} 还开着，先释放再重新申请", "warn")
+                cli.stop(name, verify_sec=60)
+        except Exception:
+            pass
+        self._set_stage("connecting", f"正在通过 Colab 命令行申请 GPU（优先顺序 {gpu_order}）…")
+        got = cli.new(name, gpu_order, high_mem=high_mem, cancelled=self._cancel_boot.is_set)
+        self._save_persisted()  # 机器一到手就记下来：服务中途重启也能把它释放掉
+        if self._cancel_boot.is_set():
+            # 申请过程中用户点了关闭：stop() 当时机器还没到手，这里补一次释放，免得刚分到的机器空转计费
+            self._release_orphan_cli_session(name)
+            return
+
+        env_out = cli.exec_code(name, _build_env_check_code(), idle_timeout=120, overall_timeout=300)
+        env_info = _parse_marker_json(env_out, "FILMKIT_ENV:") or {}
+        if not env_info.get("has_gpu"):
+            raise RuntimeError(f"申请到的 {got} 运行时里没检测到 GPU：{env_out.strip()[-300:]}")
+        with self._lock:
+            self._state["gpu"] = env_info.get("gpu", got)
+            self._state["vram_total_gb"] = float(env_info.get("vram_total_gb") or 0.0)
+            self._state["vram_free_gb"] = float(env_info.get("vram_free_gb") or 0.0)
+            self._state["ram_gb"] = float(env_info.get("ram_gb") or 0.0)
+            self._state["disk_free_gb"] = float(env_info.get("disk_free_gb") or 0.0)
+        self._append_log(
+            f"检测到云端 GPU: {env_info.get('gpu')} ({env_info.get('vram_total_gb')} GB 显存 / {env_info.get('ram_gb')} GB 内存)"
+        )
+
+        use_gdrive = bool(st_cfg.get("compute_gdrive_cache", True))
+        gdrive_dir = (st_cfg.get("compute_gdrive_dir") or "/content/drive/MyDrive/filmkit_models").strip()
+        if use_gdrive:
+            use_gdrive = cli.drivemount(name)
+        with_indextts = bool(st_cfg.get("compute_with_indextts", False)) or (
+            (st_cfg.get("tts_engine") or "").strip() == "indextts"
+        )
+        dual_worker = bool(st_cfg.get("compute_dual_worker", True))
+        enable_h3_safe_sage = bool(st_cfg.get("compute_h3_safe_sage_attention", True))
+        self._set_stage("booting", f"正在云端安装 ComfyUI 并拉取模型 ({', '.join(model_keys)})…")
+        setup_out = cli.exec_code(
+            name,
+            _build_setup_code(model_keys, use_gdrive_cache=use_gdrive, gdrive_cache_dir=gdrive_dir,
+                              with_indextts=with_indextts, enable_h3_safe_sage=enable_h3_safe_sage),
+            idle_timeout=0, overall_timeout=2400,
+        )
+        setup_info = _parse_marker_json(setup_out, "FILMKIT_SETUP:")
+        if setup_info is None:
+            raise RuntimeError(f"云端安装没有返回完成标记：{setup_out.strip()[-400:]}")
+        if self._cancel_boot.is_set():
+            return
+        self._append_log(
+            f"ComfyUI 与 {len(setup_info.get('models') or [])} 个模型就绪（命中缓存 {setup_info.get('cache_hits', 0)}，"
+            f"{'Google Drive 缓存' if setup_info.get('gdrive_mounted') else '临时盘'}，耗时 {setup_info.get('elapsed_s', 0)}s）"
+        )
+
+        self._set_stage("booting", "正在启动 ComfyUI 服务与 Cloudflare 加密隧道…")
+        control_token = secrets.token_urlsafe(24)
+        launch_out = cli.exec_code(
+            name, _build_launch_code(control_token, with_indextts=with_indextts, dual_worker=dual_worker),
+            idle_timeout=240, overall_timeout=600,
+        )
+        ready_info = _parse_marker_json(launch_out, "FILMKIT_READY:")
+        if ready_info is None:
+            raise RuntimeError(f"ComfyUI 启动没有返回就绪标记：{launch_out.strip()[-400:]}")
+        if self._cancel_boot.is_set():
+            return
+        ready_info["control_token"] = control_token
+        comfy_url = (ready_info.get("comfy_url") or "").strip().rstrip("/")
+        if comfy_url:
+            self._set_stage("booting", "等待 Cloudflare 隧道生效并校验模型列表…")
+            self._wait_tunnel_ready(comfy_url, expect_models=bool(model_keys), timeout=60.0)
+        for extra_url in (ready_info.get("comfy_worker_urls") or [])[1:]:
+            eu = (extra_url or "").strip().rstrip("/")
+            if eu:
+                self._wait_tunnel_ready(eu, expect_models=False, timeout=25.0)
+        self._mark_ready(ready_info)
 
     def _boot_via_colab_mcp(self, model_keys: list[str]):
         st_cfg = self.studio.get_settings() if self.studio else {}

@@ -337,7 +337,7 @@ export function SettingsView({ onUnauthorized }: Props) {
           <div>
             <label className="mb-1 block text-xs text-slate-400">云算力调度方式</label>
             <select
-              value={form.compute_provider || "colab_mcp"}
+              value={form.compute_provider || "auto"}
               onChange={(e) =>
                 setForm({
                   ...form,
@@ -346,9 +346,20 @@ export function SettingsView({ onUnauthorized }: Props) {
               }
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
-              <option value="colab_mcp">Colab Pro 本机 MCP 按需托管（可一键启停）</option>
+              <option value="auto">自动（优先官方 Colab 命令行，无人值守；未授权时用浏览器 MCP）</option>
+              <option value="colab_cli">官方 Colab 命令行（直接申请 GPU，不需要浏览器）</option>
+              <option value="colab_mcp">Colab Pro 本机浏览器 MCP（需开着 Chrome、手动切 GPU）</option>
               <option value="manual">仅手动固定 ComfyUI 地址</option>
             </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">申请 GPU 的优先顺序（没容量或额度就换下一个）</label>
+            <input
+              value={form.compute_colab_gpus ?? "A100,L4"}
+              onChange={(e) => setForm({ ...form, compute_colab_gpus: e.target.value })}
+              placeholder="A100,L4"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            />
           </div>
           <div>
             <label className="mb-1 block text-xs text-slate-400">

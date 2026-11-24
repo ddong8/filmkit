@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 from filmkit import video as vid
 from filmkit.pipeline.dialogue import detect_speech_pauses
 from filmkit.serve import compute
+from filmkit import colab_session
 from scripts import render_golden_anniversary_ep01_to_05 as base_mod
 
 SERIES_SLUG = "sunday_3pm_voice_message"
@@ -687,33 +688,9 @@ print('SUNDAY3PM_META:' + json.dumps({{'project_id': pid, 'episode_ids': ep_ids}
 
 
 def boot_colab_and_launch_daemon(with_upscale: bool = False, sr_only: bool = False):
-    cmd = compute.resolve_colab_mcp_cmd("")
-    mcp = compute.McpStdioClient(cmd, on_log=lambda m: print(m, flush=True))
-    mcp.start(timeout=25.0)
+    sess = colab_session.open_gpu_session(log=lambda m: print(m, flush=True))
     try:
-        conn = compute._extract_mcp_text(mcp.call_tool("open_colab_browser_connection", {}, timeout=120.0))
-        if "true" not in conn.lower():
-            raise RuntimeError(f"Colab browser connect failed: {conn}")
-        cells = json.loads(compute._extract_mcp_text(mcp.call_tool("get_cells", {"includeOutputs": False}, timeout=20.0))).get("cells") or []
-
-        def run_cell(idx: int, code: str, marker: str, timeout: float):
-            nonlocal cells
-            if idx < len(cells) and cells[idx].get("cell_type") == "code" and cells[idx].get("id"):
-                cid = cells[idx]["id"]
-                mcp.call_tool("update_cell", {"cellId": cid, "content": code}, timeout=20.0)
-            else:
-                res = mcp.call_tool("add_code_cell", {"cellIndex": idx, "language": "python", "code": code}, timeout=20.0)
-                cid = json.loads(compute._extract_mcp_text(res))["newCellId"]
-                cells.append({"id": cid, "cell_type": "code"})
-            r = mcp.call_tool("run_code_cell", {"cellId": cid}, timeout=timeout)
-            out, err = compute._extract_cell_stdout(r)
-            if err:
-                raise RuntimeError(f"Colab cell error: {err}\n{out[-600:]}")
-            parsed = compute._parse_marker_json(out, marker)
-            if parsed is None:
-                raw_txt = compute._extract_mcp_text(r)
-                raise RuntimeError(f"Marker {marker} missing.\nSTDOUT:\n{out[-800:]}\nRAW:\n{raw_txt[-800:]}")
-            return parsed
+        run_cell = sess.run_cell
 
         env_banner = (
             "# ==================================================================\n"
@@ -724,27 +701,7 @@ def boot_colab_and_launch_daemon(with_upscale: bool = False, sr_only: bool = Fal
         env_code = env_banner + base_mod._build_env_check_code()
 
         def wait_for_target_gpu() -> dict:
-            cur = run_cell(0, env_code, "FILMKIT_ENV:", 180.0)
-            print(f"[colab] ENV: {cur}", flush=True)
-            deadline = time.time() + 900.0
-            while not (cur.get("has_gpu") and float(cur.get("vram_total_gb") or 0.0) >= min_vram_gb):
-                if time.time() > deadline:
-                    raise RuntimeError(f"AWAITING_GPU_TIMEOUT: 请在 Colab 切换为 >= {min_vram_gb:.0f}GB GPU (G4/A100) 后重试。")
-                if cur.get("has_gpu"):
-                    print(f"[colab] AWAITING_BIG_GPU: 检测到 {cur.get('gpu')} ({cur.get('vram_total_gb')}GB < {min_vram_gb:.0f}GB)，等待切换 G4/A100…", flush=True)
-                else:
-                    print("[colab] AWAITING_GPU: 当前为 CPU 运行时，请在 Chrome 绑定页切换为 G4 (96GB) 或 A100 (80GB)…", flush=True)
-                time.sleep(5.0)
-                try:
-                    nonlocal cells
-                    cells = json.loads(compute._extract_mcp_text(mcp.call_tool("get_cells", {"includeOutputs": False}, timeout=20.0))).get("cells") or []
-                    cur = run_cell(0, env_code, "FILMKIT_ENV:", 90.0)
-                    if cur.get("has_gpu") and float(cur.get("vram_total_gb") or 0.0) >= min_vram_gb:
-                        print(f"[colab] GPU_DETECTED: {cur}", flush=True)
-                except Exception as exc:
-                    print(f"[colab] WAIT_GPU_RETRY: {exc}", flush=True)
-                    cur = {"has_gpu": False, "vram_total_gb": 0.0}
-            return cur
+            return sess.wait_for_gpu(env_code, min_vram_gb=min_vram_gb)
 
         env = wait_for_target_gpu()
         extra_torch_fix = ""
@@ -776,7 +733,7 @@ def boot_colab_and_launch_daemon(with_upscale: bool = False, sr_only: bool = Fal
         SESSION_FILE.write_text(json.dumps(ready, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[colab] READY: urls={ready['comfy_urls']} gpu={ready['gpu']} vram={ready['vram_total_gb']}GB dual={ready['dual_workers']}", flush=True)
     finally:
-        mcp.close()
+        sess.close()
 
     launch_pod_daemon_from_session(ready)
 

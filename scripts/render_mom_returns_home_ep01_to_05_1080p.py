@@ -18,12 +18,10 @@ MiniMax-H3 原生音画 + 真 SeedVR2 7B FP16 1080P 全流程连贯制片脚本�
 from __future__ import annotations
 
 import json
-import os
 import secrets
 import shutil
 import subprocess
 import sys
-import time
 import urllib.request
 from pathlib import Path
 
@@ -32,6 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from filmkit import video as vid
+from filmkit.script_common import _build_env_and_blackwell_check_code, _kube_pod
 from filmkit.pipeline.dialogue import detect_speech_pauses
 from filmkit.serve import compute
 
@@ -662,15 +661,6 @@ def _find_keyframe(ep_num: int, idx: int) -> Path:
     return cands[0]
 
 
-def _kube_pod() -> tuple[str, str]:
-    kube = os.path.expanduser("~/.kube/config-nas.yaml")
-    pod = subprocess.check_output(
-        ["kubectl", "--kubeconfig", kube, "-n", "memento", "get", "pod", "-l", "app=filmkit", "-o", "jsonpath={.items[0].metadata.name}"],
-        text=True,
-    ).strip()
-    return kube, pod
-
-
 def stage_all_keyframes_to_pod():
     """启动 Colab GPU 前预先把 5 集 40 张关键帧 + 5 张角色图全部推送到 k3s-nas 并写入 Studio 分镜表。"""
     kube, pod = _kube_pod()
@@ -774,32 +764,6 @@ print('STUDIO_STAGE_SYNCED: 5 episodes x 8 shots')
 """
     subprocess.run(["kubectl", "--kubeconfig", kube, "-n", "memento", "exec", pod, "--", "python3", "-c", init_py], check=True)
     print(f"[stage] ALL {count} KEYFRAMES STAGED ON POD & SYNCED TO STUDIO.", flush=True)
-
-
-def _build_env_and_blackwell_check_code() -> str:
-    return (
-        "import json, shutil, torch\n"
-        "has_gpu = bool(torch.cuda.is_available())\n"
-        "gpu = torch.cuda.get_device_name(0) if has_gpu else ''\n"
-        "cap = list(torch.cuda.get_device_capability(0)) if has_gpu else []\n"
-        "vram_free, vram_total = (0.0, 0.0)\n"
-        "cuda_ok = False\n"
-        "cuda_err = ''\n"
-        "if has_gpu:\n"
-        "    try:\n"
-        "        free_b, total_b = torch.cuda.mem_get_info(0)\n"
-        "        vram_free, vram_total = round(free_b / 1024**3, 1), round(total_b / 1024**3, 1)\n"
-        "        x = torch.zeros(1, device='cuda'); _ = (x + 1).item(); cuda_ok = True\n"
-        "    except Exception as e:\n"
-        "        cuda_err = str(e)[:200]\n"
-        "info = {\n"
-        "    'has_gpu': has_gpu, 'gpu': gpu, 'cap': cap, 'cuda_ok': cuda_ok, 'cuda_err': cuda_err,\n"
-        "    'torch': torch.__version__, 'cuda': torch.version.cuda,\n"
-        "    'vram_total_gb': vram_total, 'vram_free_gb': vram_free,\n"
-        "    'disk_free_gb': round(shutil.disk_usage('/content').free / 1024**3, 1),\n"
-        "}\n"
-        "print('FILMKIT_ENV:' + json.dumps(info), flush=True)\n"
-    )
 
 
 def boot_colab_h3_and_seedvr2_once() -> dict:

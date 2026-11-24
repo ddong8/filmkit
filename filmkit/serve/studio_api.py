@@ -1,4 +1,6 @@
 """FastAPI APIRouter: 商业级 AI 漫剧工作室接口 (/api/studio/*)。"""
+import json as _json
+import os
 import re
 import threading
 import time
@@ -192,6 +194,10 @@ class SettingsPatchReq(BaseModel):
     comfy_worker_hosts: str | None = None
     compute_provider: str | None = None
     compute_colab_mcp_bin: str | None = None
+    compute_colab_cli_bin: str | None = None
+    compute_colab_gpus: str | None = None
+    compute_colab_high_mem: bool | None = None
+    compute_colab_session: str | None = None
     compute_models: str | None = None
     compute_dual_worker: bool | None = None
     compute_h3_safe_sage_attention: bool | None = None
@@ -1174,7 +1180,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     hasattr(srv, "compute")
                     and bool(st.get("compute_auto_start"))
                     and c_state.get("status") == "offline"
-                    and (st.get("compute_provider") or "colab_mcp") != "manual"
+                    and (st.get("compute_provider") or "auto") != "manual"
                 ):
                     try:
                         srv.compute.start()
@@ -1255,8 +1261,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     # ---------- Short-Drama Production Tools (首尾帧串联 / 单镜对口型 / 并发批量生图与批量 I2V) ----------
     batch_jobs: dict[str, dict[str, Any]] = {}
-    import threading
     batch_lock = threading.Lock()
+    resume_file = srv.root / ".filmkit_serve" / "batch_resume.json"
+
+    def _track_resume(state: dict[str, Any], fn_name: str, body: Any) -> None:
+        """记下怎么重新发起这个批量：filmkit 更新重启后自动续跑（已完成的分镜会被跳过）。"""
+        state["resume"] = {"fn": fn_name, "body": body.model_dump() if body is not None else {}}
 
     def _extract_prev_frame_for_shot(shot: dict[str, Any], ep: dict[str, Any], proj: dict[str, Any]) -> tuple[dict[str, Any], str]:
         import shutil
@@ -1453,6 +1463,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["running"] = False
                     state["updated_at"] = time.time()
 
+        _track_resume(state, "batch_generate_episode", body)
         threading.Thread(target=_runner, daemon=True).start()
         return {"batch": dict(state)}
 
@@ -1713,6 +1724,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["running"] = False
                     state["updated_at"] = time.time()
 
+        _track_resume(state, "batch_animate_episode", body)
         threading.Thread(target=_runner, daemon=True).start()
         return {"batch": dict(state)}
 
@@ -1889,6 +1901,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["running"] = False
                     state["updated_at"] = time.time()
 
+        _track_resume(state, "batch_animate_project_episodes", body)
         threading.Thread(target=_proj_runner, daemon=True).start()
         return {"batch": dict(state)}
 
@@ -2002,6 +2015,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["running"] = False
                     state["updated_at"] = time.time()
 
+        _track_resume(state, "batch_upscale_episode", body)
         threading.Thread(target=_runner, daemon=True).start()
         return {"batch": dict(state)}
 
@@ -2532,5 +2546,76 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not zip_path.is_file():
             raise HTTPException(status_code=404, detail="尚未生成多平台发布包，请先点击「生成差异化发布包」")
         return FileResponse(path=str(zip_path), media_type="application/zip", filename=zip_path.name)
+
+    # ---------- 批量任务跨重启续跑 ----------
+    resume_fns: dict[str, Any] = {
+        "batch_generate_episode": (batch_generate_episode, BatchGenerateReq),
+        "batch_animate_episode": (batch_animate_episode, BatchAnimateReq),
+        "batch_upscale_episode": (batch_upscale_episode, BatchUpscaleReq),
+        "batch_animate_project_episodes": (batch_animate_project_episodes, ProjectBatchAnimateReq),
+    }
+
+    def _running_resume_entries() -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        with batch_lock:
+            for scope, jobs in (("episode", batch_jobs), ("project", project_batch_jobs)):
+                for key, st in jobs.items():
+                    if st.get("running") and st.get("resume"):
+                        out[f"{scope}:{key}"] = {"scope": scope, "id": key, **st["resume"]}
+        return out
+
+    def _resume_sync_loop() -> None:
+        last = None
+        while not getattr(srv, "_stopping", False):
+            try:
+                cur = _running_resume_entries()
+                if cur != last:
+                    resume_file.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = resume_file.with_suffix(".tmp")
+                    tmp.write_text(_json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp, resume_file)
+                    last = cur
+            except Exception:
+                pass
+            time.sleep(5)
+
+    def _resume_after_restart(entries: dict[str, dict[str, Any]], wait_sec: float) -> None:
+        time.sleep(wait_sec)  # 等云算力状态从持久化文件接回来
+        try:
+            ready = (srv.compute.get_status() or {}).get("status") == "ready"
+        except Exception:
+            ready = False
+        for ent in entries.values():
+            fn_body = resume_fns.get(ent.get("fn") or "")
+            if not fn_body:
+                continue
+            fn, model = fn_body
+            body_d = {**(ent.get("body") or {}), "force": False}
+            jobs = batch_jobs if ent.get("scope") == "episode" else project_batch_jobs
+            if not ready:
+                with batch_lock:
+                    jobs[ent["id"]] = {
+                        "running": False, "mode": "", "total": 0, "done": 0, "succeeded": 0, "failed": 0,
+                        "errors": ["上次批量因演播台更新中断，云算力未就绪没有自动续跑；启动算力后再点一次批量即可接着做（已完成的会跳过）"],
+                        "interrupted": True, "updated_at": time.time(),
+                    }
+                continue
+            try:
+                fn(ent["id"], model(**body_d))
+                srv.log(f"  已自动续跑更新前中断的批量任务 {ent['fn']} {ent['id']}")
+            except Exception as e:
+                srv.log(f"  续跑批量任务 {ent['fn']} {ent['id']} 失败: {e}")
+
+    try:
+        pending_resume = _json.loads(resume_file.read_text(encoding="utf-8")) if resume_file.is_file() else {}
+    except Exception:
+        pending_resume = {}
+    if pending_resume:
+        threading.Thread(
+            target=_resume_after_restart,
+            args=(pending_resume, float(os.environ.get("FILMKIT_RESUME_WAIT_SEC") or 45)),
+            daemon=True,
+        ).start()
+    threading.Thread(target=_resume_sync_loop, daemon=True).start()
 
     return router

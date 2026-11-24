@@ -8,6 +8,7 @@
 6) 平台没登录时任务留在队列里不领，扫码登录后自动开始
 7) 正在 Mac 上跑的任务再点推送不重排；认领被作废后代理放弃这一份、不再上传
 8) 拉成片有进度日志，同一份成片不重复拉
+9) 局域网直连优先：公网不通时心跳/领取/拉素材全走局域网；局域网不通时回落公网
 """
 from __future__ import annotations
 
@@ -205,6 +206,59 @@ def test_redispatch_while_running_and_claim_lost():
     print("[PASS] re-dispatch while running keeps the claim; stale claim is dropped; cached film reused")
 
 
+def test_lan_route_first_then_public():
+    ffmpeg = vid.find_ffmpeg(None)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        seen: list[str] = []
+
+        def _ok(payload, vpath: Path, cpath, on_log, on_status):
+            seen.append(payload["id"])
+            return {"status": "draft_saved", "published_url": "https://creator.example/lan"}
+
+        srv = FilmServer(root, port=0, auth_password="")
+        srv.start()
+        threading.Thread(target=srv.run_forever, daemon=True).start()
+        time.sleep(0.35)
+        base = f"http://127.0.0.1:{srv.port}"
+        try:
+            pres = _req_json(base, "POST", "/api/studio/projects", {"name": "局域网直连测试"})
+            proj, ep = pres["project"], pres["default_episode"]
+            slug = f"{proj['slug']}_{ep['slug']}"
+            mp4 = root / "films" / slug / f"{slug}_final.mp4"
+            mp4.parent.mkdir(parents=True, exist_ok=True)
+            vid.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=24:duration=2.0",
+                     "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)])
+            (root / "profiles" / "xiaohongshu").mkdir(parents=True, exist_ok=True)
+            (root / "profiles" / "xiaohongshu" / "login_ok.json").write_text("{}", encoding="utf-8")
+            for case, (public, lan) in {
+                "lan_only": ("http://127.0.0.1:9", base),       # 公网不通，全靠局域网
+                "public_fallback": (base, "http://127.0.0.1:9"),  # 局域网不通，回落公网
+            }.items():
+                job = _req_json(base, "POST", f"/api/studio/episodes/{ep['id']}/publish/prepare",
+                                {"platforms": ["xiaohongshu"], "mode": "draft"})["jobs"][0]
+                _req_json(base, "POST", f"/api/studio/publish/jobs/{job['id']}/dispatch", {"force": True})
+                stop = threading.Event()
+                threading.Thread(target=agent_mod.run_pull_agent, kwargs={
+                    "server_url": public, "token": "dev-tok", "lan_url": lan,
+                    "asset_base": f"{public}/api/assets",
+                    "poll_sec": 0.2, "heartbeat_sec": 0.5, "profiles_root": root / "profiles",
+                    "staging_root": root / f"staging_{case}", "stop_event": stop,
+                    "adapter_override": {"xiaohongshu": _ok},
+                }, daemon=True).start()
+                try:
+                    done = _wait(lambda: (lambda j: j if j["status"] == "draft_saved" else None)(srv.studio.get_publish_job(job["id"])), timeout=25)
+                finally:
+                    stop.set()
+                    time.sleep(0.6)
+                lan_used = any("局域网直连拉取" in line for line in done["logs"])
+                assert lan_used == (case == "lan_only"), (case, done["logs"])
+            assert len(seen) == 2
+        finally:
+            srv.stop()
+    print("[PASS] LAN route preferred, public fallback works")
+
+
 def test_bilibili_draft_is_honest():
     with tempfile.TemporaryDirectory() as td:
         prof = Path(td)
@@ -273,6 +327,7 @@ def test_register_external_film_and_stream_copy():
 if __name__ == "__main__":
     test_pull_agent_end_to_end()
     test_redispatch_while_running_and_claim_lost()
+    test_lan_route_first_then_public()
     test_bilibili_draft_is_honest()
     test_register_external_film_and_stream_copy()
     print("ALL_V8_PUBLISH_PULL_TESTS_PASSED")

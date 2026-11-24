@@ -47,7 +47,15 @@ def release_colab(
     verify_sec: float = 90.0,
     poll_sec: float = 5.0,
 ) -> bool:
-    """释放 Colab 运行时并核实。返回 True 表示确认已停止计费。"""
+    """释放 Colab 运行时并核实。返回 True 表示确认已停止计费。
+
+    如果这台机器是用官方 Colab 命令行申请的（filmkit.colab_session 记下了会话名），先用 `colab stop`
+    释放并在会话列表里核实，这比控制通道更可靠；核实不了再走控制通道。"""
+    from filmkit.colab_session import release_recorded_cli_session
+
+    cli_ok = release_recorded_cli_session(log=log)
+    if cli_ok:
+        return True
     if not control_url or not control_token:
         log("[colab] 没有控制通道地址/令牌，无法远程停机：请到 Colab 页面手动「断开连接并删除运行时」")
         return False

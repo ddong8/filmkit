@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""官方 Colab 命令行工具算力托管回归（用假 colab 程序模拟，不花计算单元）：
+1) auto 模式优先用命令行：A100 没容量自动换 L4，装好 ComfyUI、拿到隧道地址、回填 comfy_host
+2) 关闭时 colab stop 后在会话列表里核实已释放，才说「停止计费」
+3) 释放核实不了：如实报「可能仍在计费」，不假装成功
+4) 启动到一半失败：已分到的机器自动释放
+5) 服务在启动中途重启：遗留会话在恢复时被释放
+6) 未授权时 auto 回落到 colab-mcp，colab_cli 模式直接报授权指引
+7) 渲染脚本共用的 GpuSession：显存不够自动换下一个 GPU；release_colab 用 colab stop 释放并核实
+"""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import socketserver
+import stat
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from filmkit.serve.compute import ColabComputeManager
+from filmkit.serve.studio_store import StudioStore
+
+FAKE_COLAB = r'''#!/usr/bin/env python3
+import json, os, sys
+state_path = os.environ["FAKE_COLAB_STATE"]
+st = json.load(open(state_path)) if os.path.exists(state_path) else {"sessions": [], "calls": []}
+args = sys.argv[1:]
+st["calls"].append(args)
+mode = st.get("mode", {})
+def save():
+    json.dump(st, open(state_path, "w"))
+def opt(name):
+    return args[args.index(name) + 1] if name in args else ""
+cmd = args[0] if args else ""
+if not st.get("authorized", True):
+    print("To authorize colab-cli, visit this URL in any browser:"); print("Enter the authorization code:"); save(); sys.exit(1)
+if cmd == "sessions":
+    print("NAME  ACCELERATOR")
+    for s in st["sessions"]:
+        print(f"{s}  GPU")
+    save(); sys.exit(0)
+if cmd == "new":
+    gpu = opt("--gpu")
+    if gpu in mode.get("no_capacity", []):
+        print("FAILED_PRECONDITION: no capacity for " + gpu, file=sys.stderr); save(); sys.exit(2)
+    st["sessions"].append(opt("-s")); st["gpu"] = gpu; save(); print("created"); sys.exit(0)
+if cmd == "exec":
+    code = open(opt("-f"), encoding="utf-8").read()
+    if "FILMKIT_ENV:" in code:
+        print("FILMKIT_ENV:" + json.dumps({"has_gpu": True, "gpu": "NVIDIA " + st.get("gpu", "L4"), "vram_total_gb": {"A100": 80.0, "H100": 80.0, "G4": 96.0}.get(st.get("gpu", "L4"), 22.5), "vram_free_gb": 22.0, "ram_gb": 53, "disk_free_gb": 180}))
+    elif "FILMKIT_SETUP:" in code:
+        if mode.get("setup_fail"):
+            print("Traceback: pip exploded", file=sys.stderr); save(); sys.exit(1)
+        print("FILMKIT_SETUP:" + json.dumps({"models": ["a", "b"], "cache_hits": 1, "gdrive_mounted": False, "elapsed_s": 3}))
+    elif "FILMKIT_READY:" in code:
+        print("FILMKIT_READY:" + json.dumps({"comfy_url": os.environ["FAKE_COMFY_URL"], "control_url": "", "gpu": "NVIDIA L4"}))
+    save(); sys.exit(0)
+if cmd == "drivemount":
+    save(); print("mounted"); sys.exit(0)
+if cmd == "stop":
+    name = opt("-s")
+    if not mode.get("stop_noop"):
+        st["sessions"] = [s for s in st["sessions"] if s != name]
+    save(); print("stopped"); sys.exit(0)
+save(); sys.exit(0)
+'''
+
+
+class _FakeComfy:
+    def __init__(self):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/object_info/UNETLoader"):
+                    body = {"UNETLoader": {"input": {"required": {"unet_name": [["wan.safetensors"]]}}}}
+                else:
+                    body = {"system": {"comfyui_version": "test"}, "devices": [{"vram_total": 1, "vram_free": 1}]}
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def _setup(td: Path, mode: dict, authorized: bool = True):
+    fake = td / "colab"
+    fake.write_text(FAKE_COLAB, encoding="utf-8")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    state = td / "colab_state.json"
+    state.write_text(json.dumps({"sessions": [], "calls": [], "mode": mode, "authorized": authorized}), encoding="utf-8")
+    os.environ["FAKE_COLAB_STATE"] = str(state)
+    os.environ["FILMKIT_COLAB_CLI"] = str(fake)
+    studio = StudioStore(td / ".filmkit_serve" / "studio.db")
+    studio.update_settings({"compute_provider": "auto", "compute_gdrive_cache": True, "compute_colab_gpus": "A100,L4"})
+    return studio, state
+
+
+def _wait(fn, timeout=20.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.1)
+    raise AssertionError("等待超时")
+
+
+def _logs(cm) -> str:
+    return "\n".join(x["message"] if isinstance(x, dict) else str(x) for x in cm._logs)
+
+
+def test_full_lifecycle_with_gpu_fallback():
+    comfy = _FakeComfy()
+    os.environ["FAKE_COMFY_URL"] = comfy.url
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        studio, state = _setup(td, {"no_capacity": ["A100"]})
+        cm = ColabComputeManager(td, studio)
+        try:
+            cm.start()
+            st = _wait(lambda: (lambda s: s if s["status"] in ("ready", "error") else None)(cm.get_status()))
+            assert st["status"] == "ready", (st, _logs(cm))
+            assert st["provider"] == "colab_cli" and st["comfy_url"] == comfy.url, st
+            assert studio.get_settings()["comfy_host"] == comfy.url
+            calls = json.loads(state.read_text())["calls"]
+            news = [c for c in calls if c[0] == "new"]
+            assert [c[c.index("--gpu") + 1] for c in news] == ["A100", "L4"], news
+            assert "--high-mem" in news[0] and "--high-mem" not in news[1]
+            assert any(c[0] == "drivemount" for c in calls)
+            persisted = json.loads((td / ".filmkit_serve" / "compute_state.json").read_text())
+            assert persisted["cli_session"] == "filmkit"
+
+            st2 = cm.stop()
+            assert st2["status"] == "offline" and not st2["error"], st2
+            assert json.loads(state.read_text())["sessions"] == []
+            assert "已核实 Colab 会话 filmkit 已释放" in _logs(cm) and "云算力已释放并停止计费" in _logs(cm)
+        finally:
+            cm.shutdown_local()
+            comfy.close()
+    print("[PASS] colab cli: A100->L4 fallback, ready, verified release")
+
+
+def test_unverified_release_is_reported():
+    comfy = _FakeComfy()
+    os.environ["FAKE_COMFY_URL"] = comfy.url
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        studio, state = _setup(td, {"stop_noop": True})
+        import filmkit.serve.colab_cli as cc
+
+        orig_stop = cc.ColabCli.stop
+        cc.ColabCli.stop = lambda self, name, verify_sec=60, poll_sec=5: orig_stop(self, name, verify_sec=1, poll_sec=0.2)
+        cm = ColabComputeManager(td, studio)
+        try:
+            cm.start()
+            _wait(lambda: cm.get_status()["status"] == "ready")
+            st = cm.stop()
+            assert "可能仍在计费" in st["error"], st
+            assert "可能仍在计费" in _logs(cm) and "云算力已释放并停止计费" not in _logs(cm)
+            assert st["cli_session"] == "filmkit"
+        finally:
+            cc.ColabCli.stop = orig_stop
+            cm.shutdown_local()
+            comfy.close()
+    print("[PASS] colab cli: unverified release reported honestly")
+
+
+def test_boot_failure_releases_machine():
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        studio, state = _setup(td, {"setup_fail": True})
+        cm = ColabComputeManager(td, studio)
+        try:
+            cm.start()
+            st = _wait(lambda: (lambda s: s if s["status"] == "error" else None)(cm.get_status()))
+            assert "pip exploded" in st["error"], st
+            _wait(lambda: json.loads(state.read_text())["sessions"] == [])
+            assert any(c[0] == "stop" for c in json.loads(state.read_text())["calls"])
+        finally:
+            cm.shutdown_local()
+    print("[PASS] colab cli: boot failure releases the allocated machine")
+
+
+def test_restart_mid_boot_releases_orphan():
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        studio, state = _setup(td, {})
+        st = json.loads(state.read_text())
+        st["sessions"] = ["filmkit"]
+        state.write_text(json.dumps(st))
+        (td / ".filmkit_serve" / "compute_state.json").write_text(json.dumps({"provider": "colab_cli", "cli_session": "filmkit"}))
+        cm = ColabComputeManager(td, studio)
+        try:
+            _wait(lambda: json.loads(state.read_text())["sessions"] == [])
+            assert cm.get_status()["status"] == "offline"
+        finally:
+            cm.shutdown_local()
+    print("[PASS] colab cli: orphan session from an interrupted boot is released on restart")
+
+
+def test_unauthorized_falls_back_or_explains():
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        studio, _ = _setup(td, {}, authorized=False)
+        studio.update_settings({"compute_provider": "colab_cli"})
+        cm = ColabComputeManager(td, studio)
+        try:
+            cm.start()
+            st = _wait(lambda: (lambda s: s if s["status"] == "error" else None)(cm.get_status()))
+            assert "colab_login.command" in st["error"], st
+        finally:
+            cm.shutdown_local()
+    print("[PASS] colab cli: unauthorized -> clear login instruction")
+
+
+def test_render_gpu_session_and_release():
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        _, state = _setup(td, {})
+        os.environ["FILMKIT_COLAB_SESSION_FILE"] = str(td / "colab_cli_session")
+        import importlib
+
+        import filmkit.colab_session as cs
+        importlib.reload(cs)
+        sess = cs.open_gpu_session(log=lambda m: None, gpu_order="L4,A100", session="render-x")
+        assert sess.mode == "cli"
+        env = sess.wait_for_gpu("print('FILMKIT_ENV:')", min_vram_gb=38)
+        assert env["vram_total_gb"] == 80.0, env
+        calls = json.loads(state.read_text())["calls"]
+        assert [c[c.index("--gpu") + 1] for c in calls if c[0] == "new"] == ["L4", "A100"]
+        assert any(c[0] == "stop" for c in calls)  # L4 显存不够被释放
+        out = sess.run_cell(1, "print('FILMKIT_SETUP:')", "FILMKIT_SETUP:", 1500)
+        assert out["cache_hits"] == 1
+        assert (td / "colab_cli_session").read_text() == "render-x"
+
+        import filmkit.serve.colab_cli as cc
+        orig_stop = cc.ColabCli.stop
+        cc.ColabCli.stop = lambda self, name, verify_sec=60, poll_sec=5: orig_stop(self, name, verify_sec=2, poll_sec=0.2)
+        try:
+            from filmkit.serve.colab_release import release_colab
+            assert release_colab("", "", log=lambda m: None) is True
+        finally:
+            cc.ColabCli.stop = orig_stop
+        assert json.loads(state.read_text())["sessions"] == []
+        assert not (td / "colab_cli_session").exists()
+    print("[PASS] render GpuSession: VRAM-based GPU fallback and verified release via colab stop")
+
+
+if __name__ == "__main__":
+    test_full_lifecycle_with_gpu_fallback()
+    test_unverified_release_is_reported()
+    test_boot_failure_releases_machine()
+    test_restart_mid_boot_releases_orphan()
+    test_unauthorized_falls_back_or_explains()
+    test_render_gpu_session_and_release()
+    print("ALL_COLAB_CLI_PROVIDER_TESTS_PASSED")
