@@ -378,7 +378,70 @@ def test_weixin_login_cookie_and_short_title_fixes():
     st = ad._sanitize_weixin_short_title("离婚协议签在金婚前夜 3分半完整微电影版：3分半完整微电影母")
     assert 6 <= len(st) <= 16 and "：" not in st, st
     assert ad._sanitize_weixin_short_title("太短") == ""
-    print("[PASS] weixin_channels cookie login detection, /platform/login SPA recognition, and short title sanitizer verified")
+
+    # 6) 微信视频号文案/话题防限流硬过滤（拦截短剧/好剧/反转剧情/开源短剧工厂/nosr，并保留最多 3 个安全标签）
+    from filmkit.publish.packager import sanitize_weixin_copy
+
+    t_out, d_out, tags_out, removed = sanitize_weixin_copy(
+        "周日下午三点的未读语音 3分20秒完整微电影版（nosr）",
+        "3分20秒完整微电影母版（nosr）\n看完这3分钟记得给爸妈打个电话 #开源短剧工厂 #好剧推荐",
+        ["AI", "开源短剧工厂", "人性故事", "反转剧情", "家庭情感", "好剧推荐"],
+    )
+    assert t_out == "周日下午三点的未读语音", t_out
+    assert "nosr" not in d_out.lower() and "开源短剧工厂" not in d_out and "好剧推荐" not in d_out, d_out
+    assert len(tags_out) <= 3 and "AI影像" in tags_out and "人性故事" in tags_out and "家庭情感" in tags_out, tags_out
+    assert set(removed) == {"开源短剧工厂", "反转剧情", "好剧推荐"}, removed
+
+    # 若全部都是高危标签，自动回退安全情感/AI影像标签
+    _, _, fallback_tags, removed2 = sanitize_weixin_copy("测试故事", "正文", ["开源短剧工厂", "反转剧情", "好剧推荐"])
+    assert len(fallback_tags) == 3 and all("剧" not in x and "工厂" not in x for x in fallback_tags), fallback_tags
+    assert len(removed2) == 3
+
+    # 7) 微信视频号「视频标注 -> 内容由AI生成」自动选择验证（模拟下拉展开 + 选中）
+    class _FakeLoc:
+        def __init__(self, visible: bool, on_click):
+            self._visible = visible
+            self._on_click = on_click
+            self.first = self
+        def count(self):
+            return 1 if self._visible else 0
+        def is_visible(self, timeout=1000):
+            return self._visible
+        def scroll_into_view_if_needed(self, timeout=1000):
+            return None
+        def click(self, timeout=1000):
+            self._on_click()
+
+    class _FakeAiPage:
+        def __init__(self):
+            self.opened = False
+            self.picked = False
+        def evaluate(self, _js: str, _arg=None):
+            return False
+        def locator(self, sel: str):
+            if "选择视频标注" in sel:
+                return _FakeLoc(True, lambda: setattr(self, "opened", True))
+            if self.opened and "内容由AI生成" in sel and sel.startswith("li:"):
+                return _FakeLoc(True, lambda: setattr(self, "picked", True))
+            return _FakeLoc(False, lambda: None)
+
+    ai_logs: list[str] = []
+    fp = _FakeAiPage()
+    assert ad._select_weixin_ai_declaration(fp, ai_logs.append) is True
+    assert fp.opened and fp.picked and any("内容由AI生成" in m for m in ai_logs), ai_logs
+
+    # 页面无视频标注控件时诚实提示而不中断上传
+    class _MissingAiPage:
+        def evaluate(self, _js: str, _arg=None):
+            return False
+        def locator(self, _sel: str):
+            return _FakeLoc(False, lambda: None)
+
+    miss_logs: list[str] = []
+    assert ad._select_weixin_ai_declaration(_MissingAiPage(), miss_logs.append) is False
+    assert any("手动勾选" in m for m in miss_logs), miss_logs
+
+    print("[PASS] weixin_channels cookie login detection, /platform/login SPA recognition, anti-throttle copy guard, and AI label auto-select verified")
 
 
 if __name__ == "__main__":

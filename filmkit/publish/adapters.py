@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .packager import PLATFORMS
+from .packager import PLATFORMS, sanitize_weixin_copy
 
 DEFAULT_PROFILES_ROOT = Path.home() / ".filmkit" / "publisher_profiles"
 
@@ -579,6 +579,178 @@ _PLATFORM_SELECTORS: dict[str, dict[str, Any]] = {
 }
 
 
+_WEIXIN_AI_LABEL_TRIGGERS: tuple[str, ...] = (
+    "text=选择视频标注",
+    "input[placeholder*='视频标注']",
+    "[placeholder*='视频标注']",
+    "text=添加标注",
+    "text=内容声明",
+    "text=添加声明",
+)
+
+_WEIXIN_AI_OPTION_KEYWORDS: tuple[str, ...] = (
+    "内容由AI生成",
+    "含有AI生成内容",
+    "含AI生成内容",
+    "作品由AI生成",
+    "由AI生成",
+    "使用AI创作",
+    "AI生成",
+)
+
+
+def _select_weixin_ai_declaration(
+    page: Any,
+    on_log: Callable[[str], None] = lambda _m: None,
+) -> bool:
+    """尝试在微信视频号发表页底部「视频标注」下拉框自动勾选「内容由AI生成」（兼容 <wujie-app> Shadow DOM）。"""
+    # 1) 若页面已在标注栏选中 AI 声明则直接跳过
+    try:
+        already = page.evaluate("""(kws) => {
+            function walk(root, depth) {
+                if (!root || depth > 5) return false;
+                const els = root.querySelectorAll ? root.querySelectorAll('div, span, input') : [];
+                for (const el of els) {
+                    const txt = (el.innerText || el.value || '').trim();
+                    if (txt && txt.includes('视频标注') && txt.length < 120) {
+                        for (const k of kws) {
+                            if (txt.includes(k)) return true;
+                        }
+                    }
+                    if (el.shadowRoot && walk(el.shadowRoot, depth + 1)) return true;
+                }
+                return false;
+            }
+            return walk(document, 0);
+        }""", list(_WEIXIN_AI_OPTION_KEYWORDS))
+        if already:
+            on_log("微信视频号「视频标注」已包含 AI 生成声明")
+            return True
+    except Exception:
+        pass
+
+    # 2) 找到并点击「选择视频标注」触发器展开下拉菜单
+    opened = False
+    for sel in _WEIXIN_AI_LABEL_TRIGGERS:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=1500):
+                try:
+                    loc.scroll_into_view_if_needed(timeout=2000)
+                except Exception:
+                    pass
+                loc.click(timeout=2500)
+                opened = True
+                break
+        except Exception:
+            continue
+
+    if not opened:
+        # 兜底：穿透 Shadow DOM 查找含「视频标注」行内的下拉控件
+        try:
+            opened = bool(page.evaluate("""() => {
+                function walk(root, depth) {
+                    if (!root || depth > 5) return false;
+                    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                    for (const el of nodes) {
+                        const txt = (el.innerText || '').trim();
+                        if (txt === '选择视频标注' || txt === '添加标注') {
+                            el.scrollIntoView({block: 'center'});
+                            el.click();
+                            return true;
+                        }
+                        if (el.shadowRoot && walk(el.shadowRoot, depth + 1)) return true;
+                    }
+                    return false;
+                }
+                return walk(document, 0);
+            }"""))
+        except Exception:
+            opened = False
+
+    if not opened:
+        on_log("未在发表页定位到「视频标注」下拉框，请在草稿箱发表前手动勾选「内容由AI生成」")
+        return False
+
+    time.sleep(0.8)
+
+    # 3) 在展开的下拉列表中按优先级点击 AI 生成声明选项
+    picked_label = ""
+    for kw in _WEIXIN_AI_OPTION_KEYWORDS:
+        for opt_sel in (
+            f"li:has-text('{kw}')",
+            f"[role='option']:has-text('{kw}')",
+            f".weui-desktop-dropdown__list-ele:has-text('{kw}')",
+            f"label:has-text('{kw}')",
+            f"span:has-text('{kw}')",
+            f"div:text-is('{kw}')",
+        ):
+            try:
+                opt = page.locator(opt_sel).first
+                if opt.count() > 0 and opt.is_visible(timeout=900):
+                    opt.click(timeout=2000)
+                    picked_label = kw
+                    break
+            except Exception:
+                continue
+        if picked_label:
+            break
+
+    if not picked_label:
+        # 兜底：穿透 Shadow DOM 点击最短匹配项
+        try:
+            picked_label = str(page.evaluate("""(kws) => {
+                function walk(root, depth, out) {
+                    if (!root || depth > 5) return;
+                    const els = root.querySelectorAll ? root.querySelectorAll('li, label, span, div') : [];
+                    for (const el of els) {
+                        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                        if (!r || r.width === 0 || r.height === 0) continue;
+                        const txt = (el.innerText || '').trim();
+                        if (txt && txt.length <= 40) {
+                            for (const k of kws) {
+                                if (txt.includes(k)) {
+                                    out.push({el, len: txt.length, kw: k});
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                    for (const el of all) if (el.shadowRoot) walk(el.shadowRoot, depth + 1, out);
+                }
+                const matches = [];
+                walk(document, 0, matches);
+                matches.sort((a, b) => a.len - b.len);
+                if (matches.length > 0) {
+                    matches[0].el.click();
+                    return matches[0].kw;
+                }
+                return '';
+            }""", list(_WEIXIN_AI_OPTION_KEYWORDS)) or "")
+        except Exception:
+            picked_label = ""
+
+    if not picked_label:
+        on_log("展开「视频标注」后未找到 AI 声明选项，请在草稿箱发表前手动勾选「内容由AI生成」")
+        return False
+
+    time.sleep(0.5)
+    # 若勾选后弹出二级确认框（「确定」/「完成」），顺手点确认
+    for confirm_sel in ("button:text-is('确定')", "button:text-is('完成')"):
+        try:
+            cbtn = page.locator(confirm_sel).first
+            if cbtn.count() > 0 and cbtn.is_visible(timeout=500):
+                cbtn.click(timeout=1500)
+                time.sleep(0.4)
+                break
+        except Exception:
+            continue
+
+    on_log(f"已自动勾选微信视频号官方「视频标注 -> {picked_label}」（未勾选声明原创，符合 AI 内容规范）")
+    return True
+
+
 def _sanitize_weixin_short_title(title: str) -> str:
     """微信视频号短标题要求 6~16 字且仅支持中英文、数字及少量符号（《》“”:+?%°）；不合法标点替换为空格。"""
     raw = str(title or "").strip()
@@ -756,9 +928,21 @@ def publish_via_playwright(
     pdir = profile_dir_for(platform, profiles_root)
     mode = str(job.get("mode") or "draft").strip().lower()
     title = str(job.get("title") or "")[: meta["max_title"]]
+    raw_desc = str(job.get("description") or "").strip()
     tags = list(job.get("tags") or [])[: meta["max_tags"]]
+    if platform == "weixin_channels":
+        title, raw_desc, tags, removed_tags = sanitize_weixin_copy(
+            title,
+            raw_desc,
+            job.get("tags") or [],
+            max_title=meta["max_title"],
+            max_desc=meta["max_desc"],
+            max_tags=meta["max_tags"],
+        )
+        if removed_tags:
+            on_log(f"视频号防限流校验：已自动剔除易触发短剧限流的高敏话题 {' '.join('#' + t for t in removed_tags)}")
     tags_suffix = (" " + " ".join(f"#{t}" for t in tags)) if tags else ""
-    full_desc = (str(job.get("description") or "").strip() + tags_suffix).strip()[: meta["max_desc"]]
+    full_desc = (raw_desc + tags_suffix).strip()[: meta["max_desc"]]
 
     shot_path = pdir / f"last_publish_{job.get('id', 'job')}.png"
     on_log(f"正在本机启动可见 Chrome 打开 {meta['name']} 官方创作者后台…")
@@ -839,7 +1023,12 @@ def publish_via_playwright(
                 on_log(f"已填入标题：{fill_title}")
             if full_desc and _fill_first_matching(page, sels["desc_inputs"], full_desc):
                 on_log(f"已填入简介与话题（共 {len(tags)} 个标签）")
-            time.sleep(2.0)
+            time.sleep(1.5)
+
+            # 3.5) 微信视频号：自动选择官方「视频标注 -> 内容由AI生成」（绝不误勾声明原创）
+            if platform == "weixin_channels":
+                _select_weixin_ai_declaration(page, on_log)
+            time.sleep(1.0)
 
             # 4) 二次检测是否有弹窗验证
             if _page_has_challenge_or_login(page, platform):

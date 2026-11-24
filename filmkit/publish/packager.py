@@ -37,10 +37,14 @@ PLATFORMS: dict[str, dict[str, Any]] = {
         "upload_url": "https://channels.weixin.qq.com/platform/post/create",
         "max_title": 30,
         "max_desc": 1000,
-        "max_tags": 5,
+        "max_tags": 3,
         "supports_draft": True,
         "supports_schedule": True,
-        "style_hint": "完整独立微电影视角、情感共鸣与现实话题，避免「第X集/追更/合集」等易触发短剧组件误判的词",
+        "style_hint": (
+            "真实生活情感或社会观察口吻（去短剧化），正文以一句能引发评论共鸣的真诚提问收尾；"
+            "严禁出现「短剧/微短剧/好剧/剧情/反转剧情/微电影/第X集/追更/合集/大结局/工厂」等易触发视频号短剧组件限流的词；"
+            "话题标签最多 3 个，仅限生活/亲情/温暖/AI影像类垂直词"
+        ),
     },
     "douyin": {
         "id": "douyin",
@@ -229,6 +233,105 @@ def dedup_remux_video(
     }
 
 
+# 微信视频号强风控高敏词（命中极易被机审归类为“未通过官方合规短剧组件承载”而限流）
+WEIXIN_FORBIDDEN_TAG_SUBSTRINGS: tuple[str, ...] = (
+    "短剧",
+    "微短剧",
+    "好剧",
+    "剧情",
+    "剧集",
+    "热剧",
+    "爆剧",
+    "追剧",
+    "追更",
+    "微电影",
+    "大结局",
+    "合集",
+    "工厂",
+    "切片",
+    "推剧",
+)
+WEIXIN_SAFE_FALLBACK_TAGS: tuple[str, ...] = ("亲情故事", "温暖人间", "AI影像")
+
+_INTERNAL_BUILD_NOISE_RE = re.compile(
+    r"(?:[（(][^）)]*(?:nosr|1080p|576p|720p|无分集|视频号纯净版|纯净版|母版|完整版)[^）)]*[）)])"
+    r"|(?:\d+\s*分(?:\s*\d+\s*秒|半)?\s*完整(?:微电影|短片|成片)?(?:母版|版)?)"
+    r"|(?:完整微电影(?:母版|版)?|视频号纯净版|纯净电影版|微电影母版|母版)"
+    r"|(?:\b(?:nosr|1080p|576p|full_movie|clean_film)\b)",
+    re.IGNORECASE,
+)
+_WEIXIN_TEXT_DRAMA_RE = re.compile(
+    r"(?:第\s*\d+\s*[集话期章节])"
+    r"|(?:开源短剧工厂|微短剧|短剧|好剧推荐|反转剧情|热剧|爆剧|追剧|追更|微电影|大结局|未完待续|下集更精彩|合集)",
+    re.IGNORECASE,
+)
+
+
+def _strip_internal_build_noise(text: str) -> str:
+    s = _INTERNAL_BUILD_NOISE_RE.sub(" ", str(text or ""))
+    s = re.sub(r"[\s·|/｜\-_:：]+", " ", s).strip()
+    return s
+
+
+def _is_weixin_forbidden_tag(tag: str) -> bool:
+    t = str(tag or "").strip()
+    if not t:
+        return True
+    if re.search(r"第\s*\d+\s*[集话期]", t):
+        return True
+    if any(bad in t for bad in WEIXIN_FORBIDDEN_TAG_SUBSTRINGS):
+        return True
+    return False
+
+
+def sanitize_weixin_copy(
+    title: str,
+    description: str,
+    tags: Any,
+    *,
+    fallback_title: str = "",
+    max_title: int | None = None,
+    max_desc: int | None = None,
+    max_tags: int | None = None,
+) -> tuple[str, str, list[str], list[str]]:
+    """清洗微信视频号标题/简介/话题：去除内部构建词与短剧高敏触发词，返回 (title, desc, tags, removed_tags)。"""
+    meta = PLATFORMS["weixin_channels"]
+    t_lim = max_title if max_title is not None else int(meta["max_title"])
+    d_lim = max_desc if max_desc is not None else int(meta["max_desc"])
+    tag_lim = max_tags if max_tags is not None else int(meta["max_tags"])
+
+    def _clean_text(val: str) -> str:
+        s = _INTERNAL_BUILD_NOISE_RE.sub("", str(val or ""))
+        s = _WEIXIN_TEXT_DRAMA_RE.sub("", s)
+        # 清理文案正文中内联写死的高敏 #标签
+        s = re.sub(r"#[^\s#]+", lambda m: "" if _is_weixin_forbidden_tag(m.group(0)[1:]) else m.group(0), s)
+        s = re.sub(r"[ \t]{2,}", " ", s)
+        s = re.sub(r"\n{3,}", "\n\n", s)
+        return s.strip(" ：:，,。·|-")
+
+    clean_title = _clean_text(title)
+    if not clean_title and fallback_title:
+        clean_title = _clean_text(fallback_title)
+    clean_title = clean_title[:t_lim].strip()
+
+    clean_desc = _clean_text(description)[:d_lim].strip()
+
+    raw_tags = _clean_tags(tags, max_tags=20)
+    kept: list[str] = []
+    removed: list[str] = []
+    for t in raw_tags:
+        if _is_weixin_forbidden_tag(t):
+            removed.append(t)
+            continue
+        # 单独的 #AI 无具体垂类指向，统一规范为更垂直的 #AI影像（仍须配合后台官方“视频标注 -> 内容由AI生成”）
+        norm = "AI影像" if t.upper() == "AI" else t
+        if norm not in kept and len(kept) < tag_lim:
+            kept.append(norm)
+    if not kept:
+        kept = list(WEIXIN_SAFE_FALLBACK_TAGS[:tag_lim])
+    return clean_title, clean_desc, kept[:tag_lim], removed
+
+
 def _clean_tags(raw: Any, max_tags: int) -> list[str]:
     if isinstance(raw, str):
         items = re.split(r"[,，#\s]+", raw)
@@ -252,51 +355,66 @@ def _fallback_platform_copy(
     shots: list[dict[str, Any]],
     platforms: list[str],
 ) -> dict[str, dict[str, Any]]:
-    """无 LLM 密钥或网关超时时的差异化高质量兜底文案（避免各平台标题文案完全一致）。"""
-    proj_name = (proj.get("name") or "原创微电影").strip()
-    ep_title = (ep.get("title") or "").strip()
-    story = (ep.get("story_text") or "").strip()
-    lines = [
-        vid.strip_speaker_prefix(str(s.get("dialogue") or ""))
-        for s in shots
-        if (s.get("dialogue") or "").strip()
-    ]
-    hook_line = next((ln for ln in lines if len(ln) >= 8), story[:45] or proj_name)
+    """无 LLM 密钥或网关超时时的差异化高质量兜底文案（避免各平台标题文案完全一致，视频号严控去短剧化）。"""
+    proj_name = _strip_internal_build_noise(proj.get("name") or "") or "温暖故事"
+    ep_title = _strip_internal_build_noise(ep.get("title") or "")
+    story = _strip_internal_build_noise(ep.get("story_text") or "")
+    lines = []
+    for s in shots:
+        dl = _strip_internal_build_noise(vid.strip_speaker_prefix(str(s.get("dialogue") or "")))
+        if dl:
+            lines.append(dl)
+    hook_line = next((ln for ln in lines if len(ln) >= 8), story[:45] if story else "")
     hook_short = hook_line[:24].rstrip("，。！？,.;")
-    summary = story[:140] if story else " ".join(lines[:3])[:140]
+    summary = story[:140] if story else (" ".join(lines[:3])[:140] if lines else "")
 
-    # 视频号自动清理易触发短剧组件误判的分集字眼
-    clean_proj = re.sub(r"第\s*\d+\s*集", "", f"{proj_name} {ep_title}").strip() or proj_name
+    wx_raw_title = (
+        f"{proj_name}：{hook_short[:12]}"
+        if hook_short and hook_short not in proj_name
+        else proj_name
+    )
+    wx_raw_desc = (
+        f"{summary}\n看到最后那一刻，你有什么感触？欢迎在评论区聊聊。"
+        if summary
+        else f"《{proj_name}》完整故事，看到最后那一刻，记得给身边重要的人打个电话。欢迎在评论区聊聊你的感受。"
+    )
+    wx_title, wx_desc, wx_tags, _ = sanitize_weixin_copy(
+        wx_raw_title,
+        wx_raw_desc,
+        list(WEIXIN_SAFE_FALLBACK_TAGS),
+        fallback_title=proj_name,
+    )
+    dy_hook = hook_short or proj_name
     templates: dict[str, dict[str, Any]] = {
         "weixin_channels": {
-            "title": f"{clean_proj[:20]}：{hook_short[:12]}"[:30],
-            "description": f"{summary}\n一口气看完完整故事结局，欢迎在评论区聊聊你的看法。",
-            "tags": ["原创微电影", "人性故事", "反转剧情", "家庭情感", "好剧推荐"],
+            "title": wx_title,
+            "description": wx_desc,
+            "tags": wx_tags,
         },
         "douyin": {
-            "title": f"「{hook_short[:18]}」结局太解气！"[:30],
-            "description": f"{summary}\n看到最后一步反转，你猜到了吗？",
+            "title": f"「{dy_hook[:18]}」结局太戳心！"[:30],
+            "description": f"{summary or proj_name}\n看到最后一步反转，你猜到了吗？",
             "tags": ["高能反转", "原创剧情", "影视微电影", "现实题材"],
         },
         "xiaohongshu": {
-            "title": f"{hook_short[:16]}｜后劲好大"[:20],
-            "description": f"{summary}\n如果是你遇到这种情况，会怎么选？评论区聊聊。",
-            "tags": ["原创短片", "剧情反转", "人间清醒", "微电影推荐", "情感共鸣", "职场与家庭"],
+            "title": f"{dy_hook[:16]}｜后劲好大"[:20],
+            "description": f"{summary or proj_name}\n如果是你遇到这种情况，会怎么选？评论区聊聊。",
+            "tags": ["原创短片", "情感共鸣", "人间清醒", "真实故事", "家庭与成长", "好片分享"],
         },
         "kuaishou": {
-            "title": f"{hook_short[:20]}，最后全员沉默！"[:30],
-            "description": f"{summary}\n完整版一次性播完，真实又解气。",
-            "tags": ["反转故事", "原创微电影", "真实剧情", "推荐"],
+            "title": f"{dy_hook[:20]}，最后全员破防！"[:30],
+            "description": f"{summary or proj_name}\n完整版一次性播完，真实又扎心。",
+            "tags": ["反转故事", "原创短片", "真实情感", "推荐"],
         },
         "bilibili": {
-            "title": f"【原创微电影】{proj_name}｜{hook_short}"[:80],
-            "description": f"作品：{proj_name} {ep_title}\n剧情简介：{summary}\n本片由 AI 影视流水线制作，一次完整呈现全篇结局。",
-            "tags": ["微电影", "AI短片", "原创剧情", "反转", "悬疑情感"],
+            "title": f"【AI原创短片】{proj_name}{('｜' + hook_short) if hook_short else ''}"[:80],
+            "description": f"作品：{proj_name}{(' ' + ep_title) if ep_title else ''}\n内容简介：{summary or proj_name}\n本片由 AI 影视流水线原创制作，一次完整呈现全篇结局。",
+            "tags": ["短片", "AI影像", "原创故事", "情感", "现实题材"],
         },
         "youtube": {
-            "title": f"{proj_name} - {hook_short} #Shorts"[:100],
-            "description": f"{summary}\n#Shorts #ShortFilm #Drama",
-            "tags": ["Shorts", "ShortFilm", "Drama", "AIStory"],
+            "title": f"{proj_name}{(' - ' + hook_short) if hook_short else ''} #Shorts"[:100],
+            "description": f"{summary or proj_name}\n#Shorts #ShortFilm #AIStory",
+            "tags": ["Shorts", "ShortFilm", "Story", "AIStory"],
         },
     }
     result: dict[str, dict[str, Any]] = {}
@@ -393,6 +511,16 @@ def generate_platform_copy(
         title = str(raw.get("title") or fallback[pid]["title"]).strip()[: meta["max_title"]]
         desc = str(raw.get("description") or fallback[pid]["description"]).strip()[: meta["max_desc"]]
         tags = _clean_tags(raw.get("tags"), meta["max_tags"]) or fallback[pid]["tags"]
+        if pid == "weixin_channels":
+            title, desc, tags, _ = sanitize_weixin_copy(
+                title,
+                desc,
+                tags,
+                fallback_title=fallback[pid]["title"],
+                max_title=meta["max_title"],
+                max_desc=meta["max_desc"],
+                max_tags=meta["max_tags"],
+            )
         out[pid] = {
             "title": title,
             "description": desc,

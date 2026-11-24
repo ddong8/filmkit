@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 from filmkit import video as vid
 from filmkit.publish.agent import create_publisher_app
 from filmkit.publish.packager import (
+    _fallback_platform_copy,
     dedup_remux_video,
     extract_cover_candidates,
     generate_platform_copy,
@@ -96,7 +97,40 @@ def test_packager_dedup_covers_and_copy():
         assert len(copies) == 4
         assert len(copies["xiaohongshu"]["title"]) <= 20
         assert "第1集" not in copies["weixin_channels"]["title"]
+        assert "微电影" not in copies["weixin_channels"]["title"]
+        assert len(copies["weixin_channels"]["tags"]) <= 3
+        for forbidden in ("短剧", "好剧", "反转剧情", "微电影", "工厂"):
+            assert forbidden not in " ".join(copies["weixin_channels"]["tags"]), copies["weixin_channels"]["tags"]
         assert copies["weixin_channels"]["title"] != copies["douyin"]["title"]
+
+        # 1) 规则兜底文案验证：登记完整母版（含 nosr 内部字样）时不得把内部文件名/nosr 泄露进任何平台文案
+        fb_copies = _fallback_platform_copy(
+            {"name": "周日下午三点的未读语音"},
+            {"title": "3分20秒完整微电影版（无分集 · 视频号纯净版）", "story_text": ""},
+            [{"dialogue": "3分20秒完整微电影母版（nosr）"}],
+            ["weixin_channels", "douyin"],
+        )
+        wx_fb = fb_copies["weixin_channels"]
+        assert "nosr" not in wx_fb["title"].lower() and "nosr" not in wx_fb["description"].lower(), wx_fb
+        assert "母版" not in wx_fb["title"] and "母版" not in wx_fb["description"], wx_fb
+        assert "周日下午三点的未读语音" in wx_fb["title"], wx_fb
+        assert len(wx_fb["tags"]) <= 3
+
+        # 2) generate_platform_copy 全链路验证（无论走 LLM 还是规则兜底均须满足去短剧化与去 nosr 硬约束）
+        clean_copies = generate_platform_copy(
+            {"name": "周日下午三点的未读语音"},
+            {"title": "3分20秒完整微电影版（无分集 · 视频号纯净版）", "story_text": ""},
+            [{"dialogue": "3分20秒完整微电影母版（nosr）"}],
+            ["weixin_channels", "douyin"],
+            {"llm_provider": "openai_compat", "llm_base_url": "", "llm_api_key": ""},
+        )
+        wx_c = clean_copies["weixin_channels"]
+        assert len(wx_c["title"]) >= 4, wx_c
+        assert "nosr" not in wx_c["title"].lower() and "nosr" not in wx_c["description"].lower(), wx_c
+        assert "母版" not in wx_c["title"] and "母版" not in wx_c["description"], wx_c
+        assert len(wx_c["tags"]) <= 3, wx_c
+        for forbidden in ("短剧", "好剧", "反转剧情", "微电影", "工厂"):
+            assert forbidden not in wx_c["title"] and forbidden not in " ".join(wx_c["tags"]), wx_c
     print("[PASS] packager covers + lossless per-platform SHA-256 dedup + differentiated copy verified")
 
 
