@@ -42,6 +42,8 @@ def release_colab(
     control_url: str,
     control_token: str,
     *,
+    cli_session: str = "",
+    cli_endpoint: str = "",
     log: Callable[[str], None] = lambda m: print(m, flush=True),
     attempts: int = 3,
     verify_sec: float = 90.0,
@@ -49,10 +51,16 @@ def release_colab(
 ) -> bool:
     """释放 Colab 运行时并核实。返回 True 表示确认已停止计费。
 
-    如果这台机器是用官方 Colab 命令行申请的（filmkit.colab_session 记下了会话名），先用 `colab stop`
-    释放并在会话列表里核实，这比控制通道更可靠；核实不了再走控制通道。"""
+    如果这台机器是用官方 Colab 命令行申请的（显式传入 cli_session/cli_endpoint 或本机记录了会话名），
+    先用 `colab stop` 释放并在会话列表里核实，这比控制通道更可靠；核实不了再走控制通道。"""
     from filmkit.colab_session import release_recorded_cli_session
+    from filmkit.serve.colab_cli import ColabCli
 
+    if cli_session or cli_endpoint:
+        cli = ColabCli(log=log)
+        if cli.installed and cli.authorized():
+            if cli.stop(cli_session, endpoint=cli_endpoint, verify_sec=verify_sec, poll_sec=poll_sec):
+                return True
     cli_ok = release_recorded_cli_session(log=log)
     if cli_ok:
         return True

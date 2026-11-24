@@ -10,6 +10,8 @@ RUN npm run build
 FROM python:3.12-slim AS runtime
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app \
+    PYTHON_KEYRING_BACKEND=filmkit.serve.colab_keyring.FileKeyring \
     FILMKIT_ROOT=/data/filmkit
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -33,9 +35,10 @@ RUN pip install --no-cache-dir \
         python-multipart
 
 # 官方 Colab 命令行工具：演播台「启动算力」直接申请 GPU，不需要浏览器。
-# 一次性 OAuth 授权的令牌放在数据卷里（/data/filmkit/.filmkit_serve/colab-cli），镜像里只放软链接，不含任何凭证。
+# 一次性 OAuth 授权的令牌通过 FileKeyring 持久化在数据卷（/data/filmkit/.filmkit_serve/colab-cli/keyring.json），
+# 镜像里仅建软链接与占位目录，不含任何凭证；运行时启动前也会自动补建软链接指向的目标目录。
 RUN pip install --no-cache-dir google-colab-cli \
-    && mkdir -p /root/.config \
+    && mkdir -p /root/.config /data/filmkit/.filmkit_serve/colab-cli \
     && ln -s /data/filmkit/.filmkit_serve/colab-cli /root/.config/colab-cli
 
 RUN mkdir -p /data/filmkit/assets /data/filmkit/configs /data/filmkit/films /data/filmkit/.filmkit_serve

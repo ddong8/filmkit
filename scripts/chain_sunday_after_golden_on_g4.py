@@ -45,7 +45,7 @@ def log(msg: str):
 def shutdown_colab():
     # 停 Colab 计费统一走 filmkit.serve.colab_release：发停机后核实机器真的释放，没停掉会大声报错
     from filmkit.serve.colab_release import release_colab
-    return release_colab(CONTROL_URL, CONTROL_TOKEN, log=log)
+    return release_colab(CONTROL_URL, CONTROL_TOKEN, cli_session=SESSION.get("cli_session", ""), cli_endpoint=SESSION.get("cli_endpoint", ""), log=log)
 
 def upload_unique(host: str, src: Path, unique_name: str) -> str:
     stage = Path("/tmp/chain_unique_uploads")

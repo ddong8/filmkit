@@ -1246,6 +1246,11 @@ class ColabComputeManager:
         self._logs: list[dict[str, Any]] = []
         self._missed_health = 0
 
+        try:
+            from filmkit.serve.colab_keyring import ensure_colab_config_dir
+            ensure_colab_config_dir()
+        except Exception:
+            pass
         self._restore_persisted()
 
     # ---------- 持久化 & 日志 ----------
@@ -1654,7 +1659,7 @@ class ColabComputeManager:
                     return
                 if provider == "colab_cli":
                     raise RuntimeError(
-                        "Colab 命令行工具未安装或未授权：在 Mac 上双击 ~/.filmkit/colab_login.command 完成一次授权"
+                        "Colab 命令行工具未授权：Mac 请双击 ~/.filmkit/colab_login.command 授权，或容器内执行 colab sessions 完成一次 OAuth 授权"
                         if cli.installed else "没有安装 Colab 命令行工具：uv tool install google-colab-cli"
                     )
                 self._append_log("Colab 命令行工具不可用（未安装或未授权），改用浏览器 colab-mcp 方式")
@@ -1710,7 +1715,7 @@ class ColabComputeManager:
         """官方命令行工具：直接要 GPU 机器、不经浏览器，全程无人值守。"""
         st_cfg = self.studio.get_settings() if self.studio else {}
         name = (st_cfg.get("compute_colab_session") or "filmkit").strip() or "filmkit"
-        gpu_order = (st_cfg.get("compute_colab_gpus") or "A100,L4").strip()
+        gpu_order = (st_cfg.get("compute_colab_gpus") or "G4,A100,H100").strip()
         high_mem = bool(st_cfg.get("compute_colab_high_mem", True))
         with self._lock:
             self._state["provider"] = "colab_cli"

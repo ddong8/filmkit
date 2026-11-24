@@ -38,6 +38,10 @@ def save():
     json.dump(st, open(state_path, "w"))
 def opt(name):
     return args[args.index(name) + 1] if name in args else ""
+cfg_path = ""
+if len(args) >= 2 and args[0] == "--config":
+    cfg_path = args[1]
+    args = args[2:]
 cmd = args[0] if args else ""
 if not st.get("authorized", True):
     print("To authorize colab-cli, visit this URL in any browser:"); print("Enter the authorization code:"); save(); sys.exit(1)
@@ -66,6 +70,14 @@ if cmd == "drivemount":
     save(); print("mounted"); sys.exit(0)
 if cmd == "stop":
     name = opt("-s")
+    if cfg_path and os.path.isfile(cfg_path):
+        entry = json.load(open(cfg_path, encoding="utf-8")).get(name) or {}
+        ep = entry.get("endpoint", "")
+        if ep and not mode.get("stop_noop"):
+            st["sessions"] = [s for s in st["sessions"] if ep not in s]
+        save(); print("stopped endpoint " + ep); sys.exit(0)
+    if name in mode.get("not_found", []):
+        save(); print(f"[colab] Session '{name}' not found."); sys.exit(0)
     if not mode.get("stop_noop"):
         st["sessions"] = [s for s in st["sessions"] if s != name]
     save(); print("stopped"); sys.exit(0)
@@ -168,7 +180,7 @@ def test_unverified_release_is_reported():
         import filmkit.serve.colab_cli as cc
 
         orig_stop = cc.ColabCli.stop
-        cc.ColabCli.stop = lambda self, name, verify_sec=60, poll_sec=5: orig_stop(self, name, verify_sec=1, poll_sec=0.2)
+        cc.ColabCli.stop = lambda self, name, endpoint="", verify_sec=60, poll_sec=5: orig_stop(self, name, endpoint=endpoint, verify_sec=1, poll_sec=0.2)
         cm = ColabComputeManager(td, studio)
         try:
             cm.start()
@@ -254,7 +266,7 @@ def test_render_gpu_session_and_release():
 
         import filmkit.serve.colab_cli as cc
         orig_stop = cc.ColabCli.stop
-        cc.ColabCli.stop = lambda self, name, verify_sec=60, poll_sec=5: orig_stop(self, name, verify_sec=2, poll_sec=0.2)
+        cc.ColabCli.stop = lambda self, name, endpoint="", verify_sec=60, poll_sec=5: orig_stop(self, name, endpoint=endpoint, verify_sec=2, poll_sec=0.2)
         try:
             from filmkit.serve.colab_release import release_colab
             assert release_colab("", "", log=lambda m: None) is True
@@ -265,6 +277,60 @@ def test_render_gpu_session_and_release():
     print("[PASS] render GpuSession: VRAM-based GPU fallback and verified release via colab stop")
 
 
+def test_keyring_symlink_defaults_and_cross_host_release():
+    from filmkit.colab_session import BIG_GPU_ORDER
+    from filmkit.serve.colab_cli import GPU_FALLBACK_DEFAULT, ColabCli
+    from filmkit.serve.colab_keyring import FileKeyring, ensure_colab_config_dir
+    from filmkit.serve.colab_release import release_colab
+    from filmkit.serve.studio_store import DEFAULT_SETTINGS
+
+    # 1) 默认 GPU 顺序统一为 G4,A100,H100
+    assert GPU_FALLBACK_DEFAULT == "G4,A100,H100"
+    assert BIG_GPU_ORDER == "G4,A100,H100"
+    assert DEFAULT_SETTINGS["compute_colab_gpus"] == "G4,A100,H100"
+
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        # 2) 悬空软链接自动补建目标目录（不再触发 FileExistsError）
+        target = td / "pvc" / "colab-cli"
+        link = td / "home_config" / "colab-cli"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        assert link.is_symlink() and not target.exists()
+        resolved = ensure_colab_config_dir(link)
+        assert resolved == target and target.is_dir()
+
+        # 3) FileKeyring 读写删 + 0600 权限
+        old_dir = os.environ.get("FILMKIT_COLAB_CLI_DIR")
+        os.environ["FILMKIT_COLAB_CLI_DIR"] = str(link)
+        try:
+            kr = FileKeyring()
+            kr.set_password("google-colab-cli", "oauth_token", '{"token":"abc"}')
+            assert kr.get_password("google-colab-cli", "oauth_token") == '{"token":"abc"}'
+            kf = target / "keyring.json"
+            assert (kf.stat().st_mode & 0o777) == 0o600
+            kr.delete_password("google-colab-cli", "oauth_token")
+            assert kr.get_password("google-colab-cli", "oauth_token") is None
+        finally:
+            if old_dir is None:
+                os.environ.pop("FILMKIT_COLAB_CLI_DIR", None)
+            else:
+                os.environ["FILMKIT_COLAB_CLI_DIR"] = old_dir
+
+        # 4) 跨主机停机：本地 not found 不误判成功；给了云端 endpoint 则通过 --config 精准释放并核实
+        _, state = _setup(td, {"not_found": ["filmkit-render"]})
+        st = json.loads(state.read_text())
+        st["sessions"] = ["? | m-s-crosshost99 | G4"]
+        state.write_text(json.dumps(st))
+        cli = ColabCli(log=lambda m: None)
+        assert cli.stop("filmkit-render", verify_sec=1, poll_sec=0.2) is False
+        assert json.loads(state.read_text())["sessions"] == ["? | m-s-crosshost99 | G4"]
+        ok = release_colab("", "", cli_session="filmkit-render", cli_endpoint="m-s-crosshost99", log=lambda m: None, verify_sec=2, poll_sec=0.2)
+        assert ok is True
+        assert json.loads(state.read_text())["sessions"] == []
+    print("[PASS] dangling symlink heal + FileKeyring 0600 + G4,A100,H100 default + cross-host endpoint stop verified")
+
+
 if __name__ == "__main__":
     test_full_lifecycle_with_gpu_fallback()
     test_unverified_release_is_reported()
@@ -272,4 +338,5 @@ if __name__ == "__main__":
     test_restart_mid_boot_releases_orphan()
     test_unauthorized_falls_back_or_explains()
     test_render_gpu_session_and_release()
+    test_keyring_symlink_defaults_and_cross_host_release()
     print("ALL_COLAB_CLI_PROVIDER_TESTS_PASSED")

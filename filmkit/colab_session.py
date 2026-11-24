@@ -25,7 +25,7 @@ from filmkit.serve import compute
 from filmkit.serve.colab_cli import ColabCli
 
 SESSION_MARKER = Path(os.environ.get("FILMKIT_COLAB_SESSION_FILE") or (Path.home() / ".filmkit" / "colab_cli_session"))
-BIG_GPU_ORDER = "A100,H100,G4"
+BIG_GPU_ORDER = "G4,A100,H100"
 
 
 def _record(name: str) -> None:
@@ -158,6 +158,14 @@ class GpuSession:
             self.cli.stop(self.session, verify_sec=60)
         SESSION_MARKER.unlink(missing_ok=True)
         raise RuntimeError(f"没有申请到 >= {min_vram_gb:.0f}GB 显存的 GPU（顺序 {self.gpu_order}）：" + "；".join(errors))
+
+    @property
+    def cli_session_name(self) -> str:
+        return self.session if self.mode == "cli" else ""
+
+    @property
+    def cli_endpoint(self) -> str:
+        return self.cli.get_session_endpoint(self.session) if self.mode == "cli" else ""
 
     def close(self) -> None:
         """只断开本地连接；机器继续跑守护进程，停机走 shutdown_colab / release_colab。"""

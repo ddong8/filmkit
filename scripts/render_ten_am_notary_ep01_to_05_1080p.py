@@ -868,6 +868,8 @@ def boot_colab_and_launch_daemon(with_upscale: bool = True):
         ready = run_cell(2, _build_dual_launch_code(token, enable_dual), "FILMKIT_READY:", 240.0)
         ready["control_token"] = token
         ready["with_upscale"] = with_upscale
+        ready["cli_session"] = sess.cli_session_name
+        ready["cli_endpoint"] = sess.cli_endpoint
         SESSION_FILE.write_text(json.dumps(ready, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[colab] READY: urls={ready['comfy_urls']} gpu={ready['gpu']} dual={enable_dual}", flush=True)
     finally:
@@ -902,7 +904,7 @@ def log(msg: str):
 def shutdown_colab():
     # 停 Colab 计费统一走 filmkit.serve.colab_release：发停机后核实机器真的释放，没停掉会大声报错
     from filmkit.serve.colab_release import release_colab
-    return release_colab(CONTROL_URL, CONTROL_TOKEN, log=log)
+    return release_colab(CONTROL_URL, CONTROL_TOKEN, cli_session=SESSION.get("cli_session", ""), cli_endpoint=SESSION.get("cli_endpoint", ""), log=log)
 
 def upload_unique(host: str, src: Path, unique_name: str) -> str:
     stage = Path("/tmp/notary_unique_uploads"); stage.mkdir(parents=True, exist_ok=True)

@@ -155,7 +155,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_provider": "auto",
     "compute_colab_mcp_bin": "",
     "compute_colab_cli_bin": "",
-    "compute_colab_gpus": "A100,L4",         # 按顺序申请，前一个没容量/额度就换下一个
+    "compute_colab_gpus": "G4,A100,H100",    # 按顺序申请（96GB/80GB 大显存优先，避免双路超分误落 22.5GB L4）
     "compute_colab_high_mem": True,
     "compute_colab_session": "filmkit",
     "compute_models": "h3,h3_ref2va,seedvr2_fp16",  # 默认预装 H3 + ref2va 声纹锁 + SeedVR2 7B FP16

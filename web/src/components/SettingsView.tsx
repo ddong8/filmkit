@@ -355,9 +355,9 @@ export function SettingsView({ onUnauthorized }: Props) {
           <div>
             <label className="mb-1 block text-xs text-slate-400">申请 GPU 的优先顺序（没容量或额度就换下一个）</label>
             <input
-              value={form.compute_colab_gpus ?? "A100,L4"}
+              value={form.compute_colab_gpus ?? "G4,A100,H100"}
               onChange={(e) => setForm({ ...form, compute_colab_gpus: e.target.value })}
-              placeholder="A100,L4"
+              placeholder="G4,A100,H100"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             />
           </div>

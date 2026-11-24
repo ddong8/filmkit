@@ -6,16 +6,21 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Callable
 
-GPU_FALLBACK_DEFAULT = "A100,L4"
+from filmkit.serve.colab_keyring import ensure_colab_config_dir
+
+GPU_FALLBACK_DEFAULT = "G4,A100,H100"
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 
 def resolve_colab_cli(configured: str = "") -> str:
@@ -52,6 +57,13 @@ class ColabCli:
     def _run(self, args: list[str], *, timeout: float, input_text: str | None = None) -> tuple[int, str]:
         if not self.bin:
             raise ColabCliError("本机没有装 Colab 命令行工具：uv tool install google-colab-cli")
+        ensure_colab_config_dir()
+        env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"}
+        if sys.platform == "linux":
+            env.setdefault("PYTHON_KEYRING_BACKEND", "filmkit.serve.colab_keyring.FileKeyring")
+            cur_pp = env.get("PYTHONPATH", "")
+            if _REPO_ROOT not in cur_pp.split(os.pathsep):
+                env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{cur_pp}" if cur_pp else _REPO_ROOT
         try:
             p = subprocess.run(
                 self._base() + args,
@@ -59,7 +71,7 @@ class ColabCli:
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                env={**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"},
+                env=env,
             )
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else ""
@@ -85,6 +97,21 @@ class ColabCli:
     def session_exists(self, name: str) -> bool:
         out = self.sessions_text()
         return bool(re.search(rf"(^|[\s│|]){re.escape(name)}([\s│|]|$)", out, re.M))
+
+    def get_session_endpoint(self, name: str) -> str:
+        """从本机 colab-cli 的 sessions.json 读取会话对应的云端 endpoint ID（如 m-s-xxxx），便于跨机核实停机。"""
+        cfg_file = Path(self.config_path).expanduser() if self.config_path else (ensure_colab_config_dir() / "sessions.json")
+        if not cfg_file.is_file():
+            return ""
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            return ""
+        if isinstance(data, dict):
+            entry = data.get(name)
+            if isinstance(entry, dict):
+                return str(entry.get("endpoint") or "").strip()
+        return ""
 
     def new(self, name: str, gpu_order: str = GPU_FALLBACK_DEFAULT, *, high_mem: bool = True,
             cancelled: Callable[[], bool] | None = None) -> str:
@@ -134,18 +161,69 @@ class ColabCli:
             return False
         return True
 
-    def stop(self, name: str, *, verify_sec: float = 60, poll_sec: float = 5) -> bool:
-        """释放运行时并核实它已从会话列表消失；核实不了返回 False（可能仍在计费）。"""
+    def stop_endpoint(self, endpoint: str, *, verify_sec: float = 60, poll_sec: float = 5) -> bool:
+        """按云端 endpoint ID 直接释放会话并核实消失（适用于 Mac 申请、k3s 容器停机的跨主机场景）。"""
+        ep = (endpoint or "").strip()
+        if not ep:
+            return False
+        tmp_cfg = ""
         try:
-            rc, out = self._run(["stop", "-s", name], timeout=120)
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
+                json.dump({"_release": {"name": "_release", "token": "", "url": "", "endpoint": ep}}, f)
+                tmp_cfg = f.name
+            ep_cli = ColabCli(self.bin, log=self.log, config_path=tmp_cfg)
+            rc, out = ep_cli._run(["stop", "-s", "_release"], timeout=120)
             if rc != 0:
-                self.log(f"colab stop 返回 {rc}：{out.strip()[-200:]}")
+                self.log(f"colab stop (endpoint={ep}) 返回 {rc}：{out.strip()[-200:]}")
         except ColabCliError as e:
-            self.log(f"colab stop 出错：{e}")
+            self.log(f"colab stop (endpoint={ep}) 出错：{e}")
+        finally:
+            if tmp_cfg:
+                for p in (tmp_cfg, tmp_cfg + ".lock"):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
         deadline = time.time() + verify_sec
         while True:
             try:
-                if not self.session_exists(name):
+                if not self.session_exists(ep):
+                    self.log(f"已核实 Colab 云端实例 {ep} 已释放，不再计费")
+                    return True
+            except ColabCliError as e:
+                self.log(f"核实释放时查询会话失败：{e}")
+            if time.time() >= deadline:
+                return False
+            time.sleep(poll_sec)
+
+    def stop(self, name: str, *, endpoint: str = "", verify_sec: float = 60, poll_sec: float = 5) -> bool:
+        """释放运行时并核实它已从会话列表消失；核实不了返回 False（可能仍在计费）。"""
+        ep = (endpoint or "").strip() or (self.get_session_endpoint(name) if name else "")
+        not_found_locally = False
+        if name:
+            try:
+                rc, out = self._run(["stop", "-s", name], timeout=120)
+                if "not found" in out.lower():
+                    not_found_locally = True
+                elif rc != 0:
+                    self.log(f"colab stop 返回 {rc}：{out.strip()[-200:]}")
+            except ColabCliError as e:
+                self.log(f"colab stop 出错：{e}")
+        else:
+            not_found_locally = True
+
+        # 本机 sessions.json 没记录该会话名时，绝不把「列表里没匹配到名字」误判为已停机：
+        # 有云端 endpoint 就直接按 endpoint 停机核实，没有则返回 False 交由控制通道兜底。
+        if not_found_locally:
+            if ep:
+                return self.stop_endpoint(ep, verify_sec=verify_sec, poll_sec=poll_sec)
+            return False
+
+        deadline = time.time() + verify_sec
+        while True:
+            try:
+                gone = not self.session_exists(name) and (not ep or not self.session_exists(ep))
+                if gone:
                     self.log(f"已核实 Colab 会话 {name} 已释放，不再计费")
                     return True
             except ColabCliError as e:
