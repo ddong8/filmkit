@@ -140,13 +140,13 @@
 - 要求: `[Natural Live-Action De-AI Directing Rules]` @ `filmkit/serve/engines.py`; `"natural"` @ `filmkit/serve/studio_store.py`; `def trim_clip_dead_air` @ `filmkit/video.py`
 - 说明: 全链路去 AI 塑料感标准：1) 真人预设去磨皮/瓷白美颜词，使用 ARRI Alexa / Sony FX6 实拍镜头与自然皮肤微肌理（毛孔、细纹、实景生活道具与前景景深）；2) H3 实拍默认关闭逐镜独立 AI 配乐（改为纯现场人声与环境声）并加入有机手持呼吸运镜，统一配乐留至成片母带；3) 母带阶段真人短剧默认启用无暗角自然 35mm 细颗粒收口（`film_finish="natural"`）、全片连续片场环境底噪缝合（`natural_audio_glue=True`）及原生对白去首尾发呆留白剪辑（`trim_dead_air=True`）。
 
-### R-WEIXIN-VIRAL-SKIT-CN 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景严格中国本土化
-- 来源: 用户 2026-11-25「我觉得视频号的策略需要调整一下，不做短剧了，做那种1到2分钟的爆梗，太长了都看不完，还有人物建模要中国化」
-- 代码: `filmkit/serve/engines.py#CHINESE_LOCALIZATION_PROMPT`, `filmkit/serve/engines.py#PROJECT_PRESETS`, `filmkit/serve/engines.py#run_ai_breakdown`, `filmkit/serve/studio_api.py#generate_character_ref`, `filmkit/serve/studio_store.py#create_project`, `filmkit/publish/packager.py#PLATFORMS`
-- 测试: `scripts/test_v10_natural_realism.py#test_chinese_viral_skit_and_localization`
-- 禁止: `studio neutral luxury` @ `filmkit/serve/studio_api.py`
-- 要求: `"chinese_viral_skit"` @ `filmkit/serve/engines.py`; `[Authentic Mainland Chinese Character & Environment Localization]` @ `filmkit/serve/engines.py`; `native Han Chinese facial bone structure` @ `filmkit/serve/studio_api.py`; `preset: str = "chinese_viral_skit"` @ `filmkit/serve/studio_store.py`
-- 说明: 1) 新建项目默认预设由短剧切为 `chinese_viral_skit`（1-2 分钟、60-110 秒、约 12-16 镜高完播爆梗结构：0-10s 冲突钩子 -> 10-70s 密集笑点铺垫 -> 70-110s 意料之外情理之中大反转，严禁结尾说教）；2) 角色定妆图生成与拆镜全链路强制注入中国本土骨相与日常环境约束（单眼皮/内双、自然鼻梁眉骨、偏暖黄调真实肤质、中国日常小区/茶水间/菜场/小馆环境与本土道具，严禁混血脸、韩系网红尖下巴与欧式豪宅）；3) 视频号分发默认文案与标签切为生活日常/搞笑反转类，彻底远离短剧风控词。
+### R-WEIXIN-VIRAL-SKIT-CN 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景严格中国本土化，并去短剧视觉/容器指纹
+- 来源: 用户 2026-11-25「我觉得视频号的策略需要调整一下，不做短剧了，做那种1到2分钟的爆梗，太长了都看不完，还有人物建模要中国化」及同日认可去短剧机审指纹改造（30fps 轻综艺包装、全篇完闭环、容器净身与非套话完整文案）
+- 代码: `filmkit/serve/engines.py#CHINESE_LOCALIZATION_PROMPT`, `filmkit/serve/engines.py#PROJECT_PRESETS`, `filmkit/serve/engines.py#run_ai_breakdown`, `filmkit/serve/studio_api.py#generate_character_ref`, `filmkit/serve/studio_store.py#create_project`, `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/video.py#write_ass`, `filmkit/publish/packager.py#PLATFORMS`, `filmkit/publish/packager.py#dedup_remux_video`
+- 测试: `scripts/test_v10_natural_realism.py#test_chinese_viral_skit_and_localization`, `scripts/test_v6_publish_center.py#test_packager_dedup_covers_and_copy`
+- 禁止: `studio neutral luxury` @ `filmkit/serve/studio_api.py`; `comment=filmkit:` @ `filmkit/publish/packager.py`
+- 要求: `"chinese_viral_skit"` @ `filmkit/serve/engines.py`; `[Authentic Mainland Chinese Character & Environment Localization]` @ `filmkit/serve/engines.py`; `native Han Chinese facial bone structure` @ `filmkit/serve/studio_api.py`; `preset: str = "chinese_viral_skit"` @ `filmkit/serve/studio_store.py`; `"skit_variety"` @ `filmkit/video.py`; `"-map_metadata", "-1"` @ `filmkit/publish/packager.py`
+- 说明: 1) 新建项目默认预设由短剧切为 `chinese_viral_skit`（1-2 分钟、60-110 秒、约 12-16 镜高完播爆梗结构：0-10s 冲突钩子 -> 10-70s 密集笑点铺垫 -> 70-110s 意料之外情理之中大反转，严禁结尾说教）；2) 角色定妆图生成与拆镜全链路强制注入中国本土骨相与日常环境约束（单眼皮/内双、自然鼻梁眉骨、偏暖黄调真实肤质、中国日常小区/茶水间/菜场/小馆环境与本土道具，严禁混血脸、韩系网红尖下巴与欧式豪宅）；3) `chinese_viral_skit` 默认启用 `viral_skit` 轻综艺去短剧包装（30fps 手机感帧率、`skit_variety` 亮色花字、顶部生活段子贴条与片尾「全篇完」完整闭环定格）；4) 视频号分发容器 `-map_metadata -1` 彻底净身（严禁写入 `filmkit:` / `ep01` 工程元数据），短标题按分句边界智能截断且正文明确标注完整生活日常结局。
 
 ## 4. 状态归属
 
@@ -219,7 +219,7 @@
 | `R-STORY-BEFORE-UPSCALE` | 先完成剧情，确认无误后再超分 | 8/8 | 1/1 | 3/3 | ✅ |
 | `R-STORY-DRIVEN-LIGHTING` | 画面光影按具体剧情与题材决定，不全局写死明亮画风 | 2/2 | — | 3/3 | ✅ |
 | `R-NATURAL-DEAI-REALISM` | 制作视频时画面与音画表演保持真实实拍质感，尽量让观众看不出是 AI 生成的 | 7/7 | 2/2 | 6/6 | ✅ |
-| `R-WEIXIN-VIRAL-SKIT-CN` | 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景严格中国本土化 | 6/6 | 1/1 | 5/5 | ✅ |
+| `R-WEIXIN-VIRAL-SKIT-CN` | 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景严格中国本土化，并去短剧视觉/容器指纹 | 9/9 | 2/2 | 8/8 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 8/8 | 1/1 | — | ✅ |

@@ -264,7 +264,7 @@ PROJECT_PRESETS: dict[str, dict[str, str]] = {
             "story-driven natural lighting with organic shadow falloff, candid lively relatable micro-expressions and comedic timing, "
             "subtle organic 35mm film grain, true live-action handheld photography"
         ),
-        "subtitle_preset": "cinema_sub",
+        "subtitle_preset": "skit_variety",
     },
     "live_action_drama": {
         "label": "真人写实微故事（国产 S+ 实拍级）",

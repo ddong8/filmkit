@@ -418,9 +418,13 @@ class StudioStore:
         eid = uuid.uuid4().hex[:10]
         ep_slug = make_slug(slug or title, f"ep_{eid[:4]}")
         st = self.get_settings()
-        preset = subtitle_preset or st.get("default_subtitle_preset") or "manga_gold"
-        profile = (export_profile or st.get("default_export_profile") or "clean_film").strip() or "clean_film"
-        if profile not in ("clean_film", "standard"):
+        proj = self.get_project(project_id)
+        proj_preset = (proj or {}).get("preset") or ""
+        default_profile = "viral_skit" if proj_preset == "chinese_viral_skit" else (st.get("default_export_profile") or "clean_film")
+        default_sub = "skit_variety" if proj_preset == "chinese_viral_skit" else (st.get("default_subtitle_preset") or "manga_gold")
+        preset = subtitle_preset or default_sub
+        profile = (export_profile or default_profile).strip() or "clean_film"
+        if profile not in ("viral_skit", "clean_film", "standard"):
             profile = "clean_film"
         with self._lock:
             self._conn.execute(
@@ -449,7 +453,7 @@ class StudioStore:
             updates["story_confirmed"] = 1 if flag else 0
             if "story_confirmed_at" not in updates:
                 updates["story_confirmed_at"] = time.time() if flag else 0.0
-        if "export_profile" in updates and updates["export_profile"] not in ("clean_film", "standard"):
+        if "export_profile" in updates and updates["export_profile"] not in ("viral_skit", "clean_film", "standard"):
             updates["export_profile"] = "standard"
         updates["updated_at"] = time.time()
         sql = ", ".join(f"{k}=?" for k in updates)
@@ -1040,8 +1044,8 @@ class StudioStore:
             effective_tts = (st.get("tts_fallback_engine") or "edge_tts").strip() or "edge_tts"
 
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
-        if sub_preset not in ("cinema_sub", "manga_gold", "cyber_neon", "classic_srt"):
-            sub_preset = "cinema_sub"
+        if sub_preset not in ("skit_variety", "cinema_sub", "manga_gold", "cyber_neon", "classic_srt"):
+            sub_preset = "skit_variety" if proj_preset == "chinese_viral_skit" else "cinema_sub"
         # 暗黑悬疑漫剧用带暗角电影收口；真人写实短剧默认启用无暗角自然胶片收口（破除 AI 磨皮光滑感、不压暗）+ 连贯片场底噪 + 原生对白去发呆剪辑
         film_finish: Any = "cinematic" if proj_preset == "suspense_anime" else "natural"
         natural_audio_glue = proj_preset != "suspense_anime"
@@ -1057,9 +1061,10 @@ class StudioStore:
             and (engine != "external" or has_video_clips)
         )
         export_profile = (ep.get("export_profile") or "standard").strip().lower()
-        if export_profile not in ("clean_film", "standard"):
+        if export_profile not in ("viral_skit", "clean_film", "standard"):
             export_profile = "standard"
         is_clean_film = export_profile == "clean_film"
+        is_viral_skit = export_profile == "viral_skit"
 
         cfg: dict[str, Any] = {
             "title": f"{proj['slug']}_{ep['slug']}",
@@ -1071,7 +1076,7 @@ class StudioStore:
             "upscale": allow_upscale,
             "story_confirmed": story_confirmed,
             "export_profile": export_profile,
-            "strip_speaker_prefix": is_clean_film,
+            "strip_speaker_prefix": is_clean_film or is_viral_skit,
             "auto_voice_anchor": bool(st.get("auto_voice_anchor", True)),
             "h3_safe_sage_attention": bool(st.get("compute_h3_safe_sage_attention", False)),
             "keep_native_audio": True,
@@ -1092,7 +1097,13 @@ class StudioStore:
             "voices": voices,
             "shots": compiled_shots,
         }
-        if is_clean_film:
+        if is_viral_skit:
+            cfg["output_fps"] = 30
+            cfg["video_fade_out"] = 0.0
+            raw_badge = (ep.get("title_banner") or proj.get("name") or ep.get("title") or "").strip()
+            cfg["top_badge"] = re.split(r"[，,。！？:：|\n]", raw_badge)[0][:12].strip()
+            cfg["outro_badge"] = (ep.get("end_card") or "完整反转 · 全篇完").strip()
+        elif is_clean_film:
             cfg["video_fade_out"] = 0.6
         if engine == "h3":
             cfg["diffusion"] = h3_fl2va_alias
@@ -1103,9 +1114,9 @@ class StudioStore:
         worker_hosts = [h.strip() for h in str(st.get("comfy_worker_hosts") or "").split(",") if h.strip()]
         if len(worker_hosts) >= 2:
             cfg["comfy_hosts"] = worker_hosts
-        if not is_clean_film and ep.get("title_banner"):
+        if not is_clean_film and not is_viral_skit and ep.get("title_banner"):
             cfg["title_banner"] = ep["title_banner"].strip()
-        if not is_clean_film and ep.get("end_card"):
+        if not is_clean_film and not is_viral_skit and ep.get("end_card"):
             cfg["end_card"] = ep["end_card"].strip()
         if voice_rates:
             cfg["voice_rates"] = voice_rates

@@ -41,10 +41,11 @@ PLATFORMS: dict[str, dict[str, Any]] = {
         "supports_draft": True,
         "supports_schedule": True,
         "style_hint": (
-            "1-2分钟中国日常爆梗/生活搞笑反转口吻（彻底去短剧化），前10字直抛笑点或反差悬念，"
-            "正文短平快并用一句引发评论区吐槽或共鸣的互动梗收尾（绝不说教）；"
+            "1-2分钟中国日常爆梗/生活搞笑反转口吻（彻底去短剧化），短标题 10-16 字且为一整句完整吸睛笑点，"
+            "正文必须清晰交代这是一条单集完整生活搞笑段子（含开头冲突与反转结局，避免被视频号机审误判为不完整短剧切片），"
+            "严禁套用「看到最后你有什么感触」「欢迎在评论区聊聊」等泛化营销话术；"
             "严禁出现「短剧/微短剧/好剧/剧情/反转剧情/微电影/第X集/追更/合集/大结局/工厂」等易触发视频号短剧组件限流的词；"
-            "话题标签最多 3 个，仅限搞笑日常/生活爆梗/AI影像等非短剧类垂直词"
+            "话题标签最多 3 个，仅限生活日常/搞笑反转/AI影像等非短剧类垂直词"
         ),
     },
     "douyin": {
@@ -211,16 +212,16 @@ def dedup_remux_video(
         if src_video.resolve() != dst_video.resolve():
             shutil.copy2(src_video, dst_video)
     else:
-        nonce = hashlib.sha256(f"{platform_id}:{episode_slug}:{int(time.time())}".encode("utf-8")).hexdigest()[:12]
-        ts_offset = (sum(ord(ch) for ch in platform_id) % 47) + 3
-        iso_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ts_offset * 60))
+        # 彻底清空上游工程元数据（绝不写入 filmkit / ep01 / 平台标识），仅用各平台差异化中性拍摄时间戳保证跨平台 SHA-256 严格唯一
+        plat_seed = int(hashlib.sha256(f"{platform_id}:{episode_slug}".encode("utf-8")).hexdigest()[:6], 16)
+        sec_offset = 180 + (plat_seed % 7200)
+        iso_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - sec_offset))
         vid.run([
             ffmpeg, "-y", "-v", "error",
             "-i", str(src_video),
             "-map", "0:v:0", "-map", "0:a?",
+            "-map_metadata", "-1",
             "-c", "copy",
-            "-metadata", f"title={episode_slug}_{platform_id}",
-            "-metadata", f"comment=filmkit:{platform_id}:{nonce}",
             "-metadata", f"creation_time={iso_time}",
             "-movflags", "+faststart",
             str(dst_video),
@@ -369,15 +370,11 @@ def _fallback_platform_copy(
     hook_short = hook_line[:24].rstrip("，。！？,.;")
     summary = story[:140] if story else (" ".join(lines[:3])[:140] if lines else "")
 
-    wx_raw_title = (
-        f"{proj_name}：{hook_short[:12]}"
-        if hook_short and hook_short not in proj_name
-        else proj_name
-    )
+    wx_raw_title = proj_name[:22].rstrip("，。！？,.;：:")
     wx_raw_desc = (
-        f"{summary}\n看到最后那一刻，你有什么感触？欢迎在评论区聊聊。"
+        f"一分钟完整生活搞笑日常：{summary}\n全篇完整结局一次看完，身边是不是也有同款亲戚？"
         if summary
-        else f"《{proj_name}》完整故事，看到最后那一刻，记得给身边重要的人打个电话。欢迎在评论区聊聊你的感受。"
+        else f"一分钟完整生活日常《{proj_name}》，全篇完整结局一次看完。"
     )
     wx_title, wx_desc, wx_tags, _ = sanitize_weixin_copy(
         wx_raw_title,

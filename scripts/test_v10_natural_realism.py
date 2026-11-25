@@ -488,7 +488,69 @@ def test_chinese_viral_skit_and_localization():
     assert packager.WEIXIN_SAFE_FALLBACK_TAGS == ("生活日常", "搞笑反转", "AI影像")
     for tag in packager.WEIXIN_SAFE_FALLBACK_TAGS:
         assert not packager._is_weixin_forbidden_tag(tag)
-    print("[PASS] R-WEIXIN-VIRAL-SKIT-CN (1-2min viral skit + mainland Chinese localization) verified")
+
+    # 6) 爆梗段子轻综艺去短剧指纹模式（viral_skit + skit_variety + 30fps + 顶部贴条 + 片尾全篇完闭环 + 净身元数据）
+    ffmpeg = vid.find_ffmpeg(None)
+    ffprobe = vid.find_ffprobe(ffmpeg)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        store = StudioStore(root / "studio.db")
+        try:
+            p_skit = store.create_project("家宴催婚反杀，亲妈直接拍钱", preset="chinese_viral_skit")
+            e_skit = store.create_episode(p_skit["id"], "家宴催婚反杀", engine="h3")
+            assert e_skit["export_profile"] == "viral_skit", e_skit
+            assert e_skit["subtitle_preset"] == "skit_variety", e_skit
+            store.replace_episode_shots(e_skit["id"], [{"duration": 4.0, "dialogue": "陈宇：我做了份招标。", "prompt": "shot 1"}])
+            cfg_skit, _ = store.compile_episode_config(root, e_skit["id"])
+            assert cfg_skit["export_profile"] == "viral_skit"
+            assert cfg_skit["subtitle_preset"] == "skit_variety"
+            assert cfg_skit["output_fps"] == 30
+            assert cfg_skit["top_badge"] == "家宴催婚反杀"
+            assert "全篇完" in cfg_skit["outro_badge"]
+        finally:
+            store.close()
+
+        # 端到端压制验证 30fps + TopSkitBadge + OutroStamp + 净身元数据
+        work = root / "skit_e2e"
+        work.mkdir(parents=True, exist_ok=True)
+        seg1 = work / "s1.mp4"
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=288x512:rate=24:duration=4.0",
+            "-f", "lavfi", "-i", "sine=frequency=320:sample_rate=48000:duration=4.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", "4.0", str(seg1),
+        ])
+        out = assemble(
+            {
+                "title": "skit_e2e",
+                "width": 288,
+                "height": 512,
+                "fps": 24,
+                "output_fps": 30,
+                "export_profile": "viral_skit",
+                "subtitle_preset": "skit_variety",
+                "top_badge": "家宴催婚反杀实录",
+                "outro_badge": "终极赢家：亲妈 · 全篇完",
+                "transition": "cut",
+                "audio_mode": "native",
+                "film_finish": "natural",
+                "natural_audio_glue": True,
+                "shots": [{"dialogue": "陈宇：我专门做了份招标。"}],
+            },
+            work, ffmpeg, ffprobe,
+            segments=["s1.mp4"], durations=[4.0],
+            subtitles=[(0.12, 3.6, "陈宇：我专门做了份招标。")],
+        )
+        assert out.is_file() and out.stat().st_size > 20_000
+        ok, errs, _ = verify(out, ffmpeg, ffprobe)
+        assert ok, f"viral_skit assemble verify failed: {errs}"
+        import subprocess
+        probe = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(out)], text=True))
+        vstream = next(st for st in probe["streams"] if st.get("codec_type") == "video")
+        assert vstream.get("r_frame_rate") == "30/1", f"Expected 30fps output, got {vstream.get('r_frame_rate')}"
+        ass_txt = (work / "skit_e2e.ass").read_text(encoding="utf-8")
+        assert "TopSkitBadge" in ass_txt and "OutroStamp" in ass_txt and "全篇完" in ass_txt
+    print("[PASS] R-WEIXIN-VIRAL-SKIT-CN (1-2min viral skit + mainland Chinese localization + anti-drama 30fps packaging) verified")
 
 
 if __name__ == "__main__":

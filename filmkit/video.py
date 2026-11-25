@@ -224,6 +224,16 @@ SUBTITLE_PRESETS = {
         "bold": 0,
         "anim": r"{\fad(160,160)}",
     },
+    "skit_variety": {
+        "primary": "&H00FFFFFF",
+        "accent": "&H0038D4FF",      # 轻综艺暖金高光 (ASS BGR)
+        "outline": "&H0016100C",
+        "shadow": "&H88000000",
+        "outline_w": 5,
+        "shadow_w": 2,
+        "bold": -1,
+        "anim": r"{\fad(60,80)\fscx94\fscy94\t(0,90,\fscx100\fscy100)}",
+    },
     "cyber_neon": {
         "primary": "&H00FFFFFF",
         "accent": "&H00FFF04A",      # 赛博青色高光
@@ -392,14 +402,17 @@ def _split_subtitle_chunks(text, start, end, pause_points=None):
 def write_ass(path, entries, *, width=1080, height=1920, preset="manga_gold",
               font=None, title_banner=None, split_sentences=True,
               highlight_keywords=None, subtitle_pauses=None, overlays=None,
-              strip_speaker=False):
-    """生成商业漫剧/纯净电影风格的动态 ASS 字幕(安全区避让、音频气口对齐逐句弹入、可选去说话人前缀、关键词强调与片头标题卡)。"""
+              strip_speaker=False, top_badge=None, top_badge_dur=6.0,
+              outro_badge=None):
+    """生成商业漫剧/纯净电影/轻综艺段子风格的动态 ASS 字幕(安全区避让、音频气口对齐逐句弹入、可选去说话人前缀、顶部段子贴条与片尾完整闭环花字)。"""
     p = SUBTITLE_PRESETS.get(preset, SUBTITLE_PRESETS["manga_gold"])
     font_name = font or default_font()
     vertical = height > width
     font_size = int(round((width * 0.058) if vertical else (height * 0.052)))
     title_size = int(round(font_size * 1.38))
     badge_size = int(round(font_size * 0.78))
+    top_pill_size = int(round(font_size * 0.92))
+    outro_size = int(round(font_size * 1.05))
     # 竖屏抬高到画面下 21% 黄金视觉区，避开抖音/小红书底部标题栏与进度条
     margin_v = int(round((height * 0.21) if vertical else (height * 0.08)))
     margin_lr = int(round(width * 0.07))
@@ -417,11 +430,30 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Default,{font_name},{font_size},{p['primary']},&H000000FF,{p['outline']},{p['shadow']},{p['bold']},0,0,0,100,100,1,0,1,{p['outline_w']},{p['shadow_w']},2,{margin_lr},{margin_lr},{margin_v},1
 Style: TitleCard,{font_name},{title_size},{p['accent']},&H000000FF,{p['outline']},{p['shadow']},-1,0,0,0,100,100,4,0,1,{p['outline_w'] + 1},3,8,{margin_lr},{margin_lr},{int(round(height * 0.13))},1
 Style: RuleStamp,{font_name},{badge_size},&H00E8EEFF,&H000000FF,&H0012082A,&HC8080412,-1,0,0,0,100,100,2,0,3,14,0,8,{margin_lr},{margin_lr},{int(round(height * 0.15))},1
+Style: TopSkitBadge,{font_name},{top_pill_size},&H0038D4FF,&H000000FF,&H00181210,&HB416100C,-1,0,0,0,100,100,2,0,3,12,0,8,{margin_lr},{margin_lr},{int(round(height * 0.075))},1
+Style: OutroStamp,{font_name},{outro_size},&H0038D4FF,&H000000FF,&H00140E0A,&HCC140E0A,-1,0,0,0,100,100,3,0,3,14,0,5,{margin_lr},{margin_lr},0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     ev_lines = []
+    if top_badge and str(top_badge).strip():
+        tb_lines = _wrap_title_banner_line(str(top_badge).strip(), 11 if vertical else 18)
+        tb_txt = r"\N".join(_escape_ass(x) for x in tb_lines)
+        tb_end = max(2.5, float(top_badge_dur or 6.0))
+        ev_lines.append(
+            f"Dialogue: 2,{ass_timestamp(0.15)},{ass_timestamp(tb_end)},TopSkitBadge,,0,0,0,,"
+            f"{{\\fad(180,260)\\fscx95\\fscy95\\t(0,140,\\fscx100\\fscy100)}}{tb_txt}"
+        )
+    if outro_badge and isinstance(outro_badge, (list, tuple)) and len(outro_badge) == 3:
+        ob_st, ob_en, ob_raw = float(outro_badge[0]), float(outro_badge[1]), str(outro_badge[2] or "").strip()
+        if ob_raw and ob_en > ob_st + 0.3:
+            ob_lines = _wrap_title_banner_line(ob_raw, 11 if vertical else 18)
+            ob_txt = r"\N".join(_escape_ass(x) for x in ob_lines)
+            ev_lines.append(
+                f"Dialogue: 2,{ass_timestamp(max(0.0, ob_st))},{ass_timestamp(ob_en)},OutroStamp,,0,0,0,,"
+                f"{{\\fad(140,180)\\fscx110\\fscy110\\t(0,140,\\fscx100\\fscy100)}}{ob_txt}"
+            )
     if title_banner:
         max_title_chars = 10 if vertical else 16
         if "|" in title_banner:
@@ -885,8 +917,8 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
              bgm=None, dialogue_audio=None, sfx_audio=None, bgm_volume=0.35, native_volume=0.6,
              fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
              transition_filter=None, duck_bgm=True, loudnorm=True, target_lufs=-15.0,
-             film_finish=True, video_fade_out=0.0):
-    """最后一道:全片电影质感收口 + 烧字幕 + 可选自然淡出 + 48kHz真立体声混音(对白闪避BGM + 独立SFX + LUFS响度母带) + h264/faststart。"""
+             film_finish=True, video_fade_out=0.0, output_fps=None, strip_metadata=True):
+    """最后一道:全片质感收口 + 烧字幕 + 可选自然淡出/30fps手机感帧率 + 48kHz真立体声混音 + 净身元数据 + h264/faststart。"""
     args = [ffmpeg, "-y", "-i", video_name]
     audio_inputs = []
     if bgm:
@@ -903,13 +935,14 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
         audio_inputs.append(("sfx", len(audio_inputs) + 1))
 
     chains, video_label = [], "0:v"
-    # 电影统一收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出放在字幕之后
+    # 电影统一收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出与可选帧率规整放在字幕之后
     finish_filter = resolve_film_finish_filter(film_finish)
     vfade_filter = None
     vfade_dur = float(video_fade_out or 0.0)
     if vfade_dur > 0.05 and total and float(total) > vfade_dur + 0.1:
         vfade_filter = f"fade=t=out:st={float(total) - vfade_dur:.3f}:d={vfade_dur:.3f}"
-    vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter, vfade_filter) if x)
+    fps_filter = f"fps={int(output_fps)}" if (output_fps and int(output_fps) > 0) else None
+    vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter, vfade_filter, fps_filter) if x)
     if vchain:
         chains.append(f"[0:v]{vchain}[v]")
         video_label = "[v]"
@@ -977,6 +1010,8 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     # PyAV 自带的 libx264 和 WinGet 装的 ffmpeg 两个独立构建都复现:1890x1080 多线程
     # 必崩、单线程 5/5 通过,1344x768 多线程则正常 —— 是线程竞态,与具体构建无关。
     # 代价是慢(2520x1440 约 10 分钟/40 秒片)。机器没这毛病就在配置里调大 encode_threads。
+    if strip_metadata:
+        args += ["-map_metadata", "-1"]
     args += ["-c:v", "libx264", "-crf", str(crf), "-preset", preset,
              "-threads", str(threads), "-pix_fmt", "yuv420p",
              "-movflags", "+faststart", out_name]

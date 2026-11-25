@@ -747,17 +747,32 @@ def _select_weixin_ai_declaration(
         except Exception:
             continue
 
-    on_log(f"已自动勾选微信视频号官方「视频标注 -> {picked_label}」（未勾选声明原创，符合 AI 内容规范）")
+    on_log(
+        f"已自动勾选微信视频号官方「视频标注 -> {picked_label}」"
+        "（未勾选声明原创，在草稿箱发表前也请勿手动勾选声明原创，避免 AI 视频触发原创复核扣分）"
+    )
     return True
 
 
 def _sanitize_weixin_short_title(title: str) -> str:
-    """微信视频号短标题要求 6~16 字且仅支持中英文、数字及少量符号（《》“”:+?%°）；不合法标点替换为空格。"""
+    """微信视频号短标题要求 6~16 字且仅支持中英文、数字及少量符号（《》“”:+?%°）；超长时优先在分句边界完整截断，避免拦腰截成半句话。"""
     raw = str(title or "").strip()
     if not raw:
         return ""
-    cleaned = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9《》“”:+?%°\s]", " ", raw)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    # 优先按中文分句标点拆段，保留 6~16 字的完整前置短句
+    segs = [re.sub(r"[^\u4e00-\u9fffA-Za-z0-9《》“”:+?%°\s]", " ", s).strip() for s in re.split(r"[，,。！？；：:|｜\n]+", raw)]
+    segs = [re.sub(r"\s+", " ", s).strip() for s in segs if s.strip()]
+    best = ""
+    for seg in segs:
+        cand = f"{best} {seg}".strip() if best else seg
+        if len(cand) <= 16:
+            best = cand
+        elif not best:
+            best = seg[:16].strip()
+            break
+        else:
+            break
+    cleaned = best or re.sub(r"\s+", " ", re.sub(r"[^\u4e00-\u9fffA-Za-z0-9《》“”:+?%°\s]", " ", raw)).strip()
     if len(cleaned) > 16:
         cleaned = cleaned[:16].strip()
     if len(cleaned) < 6:

@@ -14,10 +14,11 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
 
     export_profile = str(cfg.get("export_profile") or "standard").strip().lower()
     is_clean_film = export_profile == "clean_film"
-    strip_speaker = bool(cfg.get("strip_speaker_prefix", is_clean_film))
+    is_viral_skit = export_profile == "viral_skit"
+    strip_speaker = bool(cfg.get("strip_speaker_prefix", is_clean_film or is_viral_skit))
 
-    # 商业漫剧片尾悬念追更卡（纯净电影版自动禁用黑底尾卡，改用自然画面淡出）
-    end_card_text = "" if is_clean_film else (cfg.get("end_card") or "").strip()
+    # 商业漫剧片尾悬念追更卡（纯净电影版与爆梗段子版均禁用黑底追更尾卡，防止被误判为分集短剧）
+    end_card_text = "" if (is_clean_film or is_viral_skit) else (cfg.get("end_card") or "").strip()
     end_card_dur = float(cfg.get("end_card_duration") or 2.4)
     end_card_start = None
     if end_card_text:
@@ -55,8 +56,15 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
 
     subtitle_filter = None
     sub_preset = (cfg.get("subtitle_preset") or "").strip()
-    title_banner = None if is_clean_film else ((cfg.get("title_banner") or "").strip() or None)
-    if subtitles or title_banner or overlays:
+    title_banner = None if (is_clean_film or is_viral_skit) else ((cfg.get("title_banner") or "").strip() or None)
+    top_badge = (cfg.get("top_badge") or "").strip() if is_viral_skit else ""
+    outro_badge_text = (cfg.get("outro_badge") or "").strip() if is_viral_skit else ""
+    outro_badge = (
+        (max(0.0, total - 2.3), max(0.4, total - 0.1), outro_badge_text)
+        if (outro_badge_text and total >= 3.0)
+        else None
+    )
+    if subtitles or title_banner or overlays or top_badge or outro_badge:
         if subtitles:
             srt_name = f"{cfg['title']}.srt"   # 留着,想单独发字幕文件时能直接用
             vid.write_srt(workdir / srt_name, subtitles, strip_speaker=strip_speaker)
@@ -72,14 +80,22 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 split_sentences=bool(cfg.get("subtitle_split", True)),
                 highlight_keywords=[] if is_clean_film else cfg.get("highlight_keywords"),
                 subtitle_pauses=subtitle_pauses,
-                overlays=[] if is_clean_film else overlays,
+                overlays=[] if (is_clean_film or is_viral_skit) else overlays,
                 strip_speaker=strip_speaker,
+                top_badge=top_badge or None,
+                top_badge_dur=float(cfg.get("top_badge_dur") or 6.0),
+                outro_badge=outro_badge,
             )
             subtitle_filter = vid.build_ass_filter(ass_name, cfg.get("fontsdir"))
-            profile_tag = "纯净电影版·去说话人前缀" if is_clean_film else "音频气口对齐+抖音安全区"
+            profile_tag = (
+                "爆梗轻综艺版·顶部贴条+完整闭环" if is_viral_skit
+                else ("纯净电影版·去说话人前缀" if is_clean_film else "音频气口对齐+抖音安全区")
+            )
             log(f"  字幕模板: ASS 动态花字 ({sub_preset}, {profile_tag})"
+                + (f" + 顶部贴条「{top_badge}」" if top_badge else "")
+                + (f" + 收尾闭环「{outro_badge_text}」" if outro_badge_text else "")
                 + (f" + 片头卡「{title_banner}」" if title_banner else "")
-                + (f" + 规则徽章 {len(overlays)} 处" if (overlays and not is_clean_film) else ""))
+                + (f" + 规则徽章 {len(overlays)} 处" if (overlays and not is_clean_film and not is_viral_skit) else ""))
         elif subtitles:
             subtitle_filter = vid.build_subtitle_filter(f"{cfg['title']}.srt", style, cfg.get("fontsdir"))
 
@@ -171,7 +187,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        loudnorm=bool(cfg.get("loudnorm", True)),
                        target_lufs=float(cfg.get("target_lufs", -15.0)),
                        film_finish=cfg.get("film_finish", True),
-                       video_fade_out=video_fade_out)
+                       video_fade_out=video_fade_out,
+                       output_fps=cfg.get("output_fps"))
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out

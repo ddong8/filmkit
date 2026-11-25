@@ -79,13 +79,28 @@ def test_packager_dedup_covers_and_copy():
 
         hashes = {}
         for pid in ("weixin_channels", "douyin", "xiaohongshu"):
+            out_mp4 = work / f"{pid}.mp4"
             info = dedup_remux_video(
-                src, work / f"{pid}.mp4", pid, "notary_full",
+                src, out_mp4, pid, "notary_ep01",
                 ffmpeg=ffmpeg, ffprobe=ffprobe, enable_dedup=True,
             )
             assert info["size_bytes"] > 10_000 and info["duration"] >= 3.5
             hashes[pid] = info["sha256"]
+            # 容器元数据净身校验：绝不得残留 filmkit / ep01 / 平台标识
+            import subprocess
+            meta_json = json.loads(subprocess.check_output(
+                [ffprobe, "-v", "error", "-show_format", "-of", "json", str(out_mp4)], text=True
+            ))
+            tags_str = json.dumps((meta_json.get("format") or {}).get("tags") or {}, ensure_ascii=False).lower()
+            assert "filmkit" not in tags_str and "ep01" not in tags_str and pid not in tags_str, tags_str
         assert len(set(hashes.values())) == 3, f"Per-platform dedup hashes must be unique: {hashes}"
+
+        # 视频号短标题智能分句边界截断校验（不得拦腰截成半句话）
+        from filmkit.publish.adapters import _sanitize_weixin_short_title
+        st_full = _sanitize_weixin_short_title("家宴被二姑催婚，我掏出相亲供应商招标书现场打分")
+        assert st_full == "家宴被二姑催婚", f"Unexpected truncated short title: {st_full!r}"
+        st_ok = _sanitize_weixin_short_title("二姑催婚我掏招标书，亲妈拍200块")
+        assert 6 <= len(st_ok) <= 16 and "亲妈" not in st_ok, st_ok
 
         copies = generate_platform_copy(
             {"name": "上午十点的公证处"},
@@ -128,6 +143,8 @@ def test_packager_dedup_covers_and_copy():
         assert len(wx_c["title"]) >= 4, wx_c
         assert "nosr" not in wx_c["title"].lower() and "nosr" not in wx_c["description"].lower(), wx_c
         assert "母版" not in wx_c["title"] and "母版" not in wx_c["description"], wx_c
+        assert "欢迎在评论区聊聊" not in wx_c["description"], wx_c
+        assert "完整" in wx_c["description"], wx_c
         assert len(wx_c["tags"]) <= 3, wx_c
         for forbidden in ("短剧", "好剧", "反转剧情", "微电影", "工厂"):
             assert forbidden not in wx_c["title"] and forbidden not in " ".join(wx_c["tags"]), wx_c
