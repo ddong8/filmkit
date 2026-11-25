@@ -47,6 +47,21 @@ MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
         ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
         ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
     ],
+    # 高精旗舰档（A100 80G / H100 80G / G4 96G 推荐）：
+    # pruned_bf16（40.23GB）是纯无量化 16-bit BF16（Comfy-Org 仅把 AdaLN 调制改为等价查表，画质等同 66GB 全量 BF16），
+    # 搭配 8-bit 旋转量化 Qwen3-VL 32B（27.14GB）与 FP16 Video VAE + FP32 Audio VAE，原生 768P 画质与中文语义理解最佳
+    "h3_bf16": [
+        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+    ],
+    "h3_ref2va_bf16": [
+        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+    ],
     "flashvsr": [
         ("1038lab/FlashVSR", "FlashVSR1_1.safetensors", "FlashVSR/FlashVSR1_1.safetensors"),
         ("1038lab/FlashVSR", "Wan2.1_VAE.safetensors", "FlashVSR/Wan2.1_VAE.safetensors"),
@@ -676,7 +691,9 @@ def _build_setup_code(
     items_json = json.dumps(items, ensure_ascii=False)
     need_wan_nodes = any(k in ("infinitetalk", "wan22_i2v") for k in model_keys)
     need_flashvsr_nodes = any(k == "flashvsr" for k in model_keys)
-    need_h3_safe_sage = bool(enable_h3_safe_sage) and any(k in ("h3", "h3_ref2va") for k in model_keys)
+    need_h3_safe_sage = bool(enable_h3_safe_sage) and any(
+        k in ("h3", "h3_ref2va", "h3_bf16", "h3_ref2va_bf16") for k in model_keys
+    )
     gdrive_dir_json = json.dumps((gdrive_cache_dir or "/content/drive/MyDrive/filmkit_models").strip())
     patch_helper_json = json.dumps(_WAV2VEC2_PATCH_HELPER)
     indextts_server_b64 = json.dumps(
@@ -1422,10 +1439,10 @@ class ColabComputeManager:
             provider = (st_cfg.get("compute_provider") or "auto").strip()
             if provider == "manual":
                 raise RuntimeError("当前算力模式为「手动固定 ComfyUI」，请先在算力配置中切回自动或 Colab CLI 模式")
-            raw_models = (models or st_cfg.get("compute_models") or "h3,h3_ref2va,seedvr2_fp16").strip()
+            raw_models = (models or st_cfg.get("compute_models") or "h3_bf16,h3_ref2va_bf16,seedvr2_fp16").strip()
             model_keys = [m.strip().lower() for m in raw_models.split(",") if m.strip().lower() in MODEL_BUNDLES]
             if not model_keys:
-                model_keys = ["h3", "h3_ref2va", "seedvr2_fp16"]
+                model_keys = ["h3_bf16", "h3_ref2va_bf16", "seedvr2_fp16"]
 
             self._boot_gpus_override = (gpus or "").strip()
             self._cancel_boot.clear()

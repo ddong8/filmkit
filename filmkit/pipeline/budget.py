@@ -54,9 +54,11 @@ def _est_generate(cfg, engine):
         # 实测过的档直接用实测值;没测过的用插值,但不低于基线也不高于保守上限
         peak = LTX_PEAK_GB.get(key, min(LTX_PEAK_DEFAULT, max(LTX_PEAK_BASE_GB, interp)))
         return secs, peak, "ltx25 蒸馏"
-    steps = cfg.get("steps", 30)
+    steps = cfg.get("steps", 24)
     secs = work * H3_SECONDS_PER_MEGAPIXEL_FRAME * (steps / 30.0)
-    return secs, H3_PEAK_GB, f"h3 {steps} 步"
+    diff = str(cfg.get("diffusion") or "").lower()
+    peak = 55.0 if "bf16" in diff else H3_PEAK_GB
+    return secs, peak, f"h3 {'bf16 ' if 'bf16' in diff else ''}{steps} 步"
 
 
 def estimate(cfg, do_upscale, do_lips, n_tts_lines, total_vram=None):

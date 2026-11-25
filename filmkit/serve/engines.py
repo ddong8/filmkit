@@ -796,6 +796,31 @@ def upscale_clip_via_seedvr2(
     return out_path, f"seedvr2:{models.get('upscale', up_model)}"
 
 
+def resolve_h3_dims(aspect: str, resolution: str = "768p") -> tuple[int, int]:
+    """按画幅与 MiniMax-H3 原生分辨率档位返回 64 整除的安全尺寸。
+    - 768p（官方默认短边 768 旗舰画质，1.03MP）: vertical 768x1344 / square 768x768 / landscape 1344x768
+    - 576p（轻量剧情速出档，0.59MP）: vertical 576x1024 / square 768x768 / landscape 1024x576
+    """
+    res_key = (resolution or "768p").strip().lower()
+    if res_key in ("576", "576p", "fast", "draft"):
+        table = {"vertical": (576, 1024), "square": (768, 768), "landscape": (1024, 576)}
+    else:
+        table = {"vertical": (768, 1344), "square": (768, 768), "landscape": (1344, 768)}
+    return table.get((aspect or "vertical").strip().lower(), table["vertical"])
+
+
+def resolve_h3_precision_specs(settings: dict[str, Any] | None = None) -> tuple[str, str, str]:
+    """根据设置返回 (fl2va_alias, ref2va_alias, encoder_alias)。
+    - bf16（默认高精旗舰）: pruned_bf16 (40.2GB 无量化) + ref2va_bf16 + Qwen3-VL INT8 (27.1GB)
+    - int8（24G/速出轻量）: pruned_int8 (21.0GB) + ref2va_int8 + Qwen3-VL NVFP4 (15.7GB)
+    """
+    st = settings or {}
+    prec = (st.get("h3_precision") or "bf16").strip().lower()
+    if prec in ("int8", "pruned_int8", "fast", "low_vram"):
+        return "pruned_int8", "ref2va_int8", "nvfp4"
+    return "pruned_bf16", "ref2va_bf16", "int8"
+
+
 def _animate_via_comfy_h3(
     image_path: Path,
     prompt: str,
@@ -827,16 +852,22 @@ def _animate_via_comfy_h3(
     release_remote_tts_vram(settings)
     do_upscale = bool(settings.get("upscale_enabled", False)) if upscale is None else bool(upscale)
     up_model = (settings.get("upscale_model") or "7b_fp16").strip()
+    fl2va_alias, ref2va_alias, enc_alias = resolve_h3_precision_specs(settings)
 
     client = ComfyClient(host, timeout=60)
     use_voice_lock = False
     ref2va_unet = None
     if voice_ref_path and Path(voice_ref_path).is_file():
-        ref2va_unet = graphs.resolve_ref2va_model(client)
+        ref2va_unet = graphs.resolve_ref2va_model(client, wanted=ref2va_alias)
         if ref2va_unet and client.has_node("MiniMaxH3ReferenceToVideo") and client.has_node("MiniMaxH3AddGuide"):
             use_voice_lock = True
 
-    resolve_cfg: dict[str, Any] = {"engine": "h3", "upscale_model": up_model}
+    resolve_cfg: dict[str, Any] = {
+        "engine": "h3",
+        "diffusion": fl2va_alias,
+        "encoder": enc_alias,
+        "upscale_model": up_model,
+    }
     if use_voice_lock:
         resolve_cfg["use_ref2va"] = True
         resolve_cfg["diffusion"] = ref2va_unet
@@ -854,7 +885,7 @@ def _animate_via_comfy_h3(
                 ri_res = client.upload(Path(rp))
                 uploaded_ref_imgs.append(ri_res["name"] if isinstance(ri_res, dict) else str(ri_res))
 
-    dims = {"vertical": (576, 1024), "square": (768, 768), "landscape": (1344, 768)}.get(aspect, (576, 1024))
+    dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
     fps = 24
     snapped_len = estimate_h3_frame_length(duration, dialogue=dialogue, fps=fps)
     h3_prompt = build_h3_multimodal_prompt(
@@ -871,7 +902,7 @@ def _animate_via_comfy_h3(
         has_bgm=has_bgm,
         has_voice_ref=use_voice_lock,
     )
-    h3_steps = max(12, min(30, int(settings.get("h3_steps") or 20)))
+    h3_steps = max(12, min(30, int(settings.get("h3_steps") or 24)))
     cfg = {
         "width": dims[0],
         "height": dims[1],

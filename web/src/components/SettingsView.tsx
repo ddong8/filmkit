@@ -298,13 +298,15 @@ export function SettingsView({ onUnauthorized }: Props) {
           <div>
             <label className="mb-1 block text-xs text-slate-400">云算力默认模型包</label>
             <select
-              value={form.compute_models || "h3,h3_ref2va,seedvr2_fp16"}
+              value={form.compute_models || "h3_bf16,h3_ref2va_bf16,seedvr2_fp16"}
               onChange={(e) => setForm({ ...form, compute_models: e.target.value })}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
-              <option value="h3,h3_ref2va,seedvr2_fp16">MiniMax-H3 原生音画 + ref2va 声纹锁 + SeedVR2 7B FP16（推荐）</option>
-              <option value="h3,seedvr2_fp16">MiniMax-H3 原生音画 + SeedVR2 7B FP16 1080P</option>
-              <option value="h3,seedvr2">MiniMax-H3 原生音画 + SeedVR2 7B INT8（24G L4 均衡版）</option>
+              <option value="h3_bf16,h3_ref2va_bf16,seedvr2_fp16">MiniMax-H3 BF16 高精 + ref2va BF16 声纹锁 + Qwen3-VL INT8 + SeedVR2 FP16（80G/96G 旗舰推荐）</option>
+              <option value="h3_bf16,h3_ref2va_bf16">仅 MiniMax-H3 BF16 高精 + ref2va BF16（先出 768P 剧情版）</option>
+              <option value="h3,h3_ref2va,seedvr2_fp16">MiniMax-H3 INT8 速出 + ref2va 声纹锁 + SeedVR2 7B FP16（省时/双路）</option>
+              <option value="h3,seedvr2_fp16">MiniMax-H3 INT8 + SeedVR2 7B FP16 1080P</option>
+              <option value="h3,seedvr2">MiniMax-H3 INT8 + SeedVR2 7B INT8（24G L4 均衡版）</option>
               <option value="infinitetalk,seedvr2_fp16">InfiniteTalk 对口型 + Wan 2.1 I2V + SeedVR2 7B FP16</option>
               <option value="infinitetalk">仅 InfiniteTalk 单/多人对口型 + Wan 2.1 I2V</option>
               <option value="seedvr2_fp16">仅 SeedVR2 7B FP16 最高画质超分</option>
@@ -434,15 +436,41 @@ export function SettingsView({ onUnauthorized }: Props) {
           </label>
           <div>
             <label className="mb-1 block text-xs text-slate-400">
-              MiniMax-H3 剧情版采样步数（默认 20 步官方提速档，12~30）
+              MiniMax-H3 权重精度档位
+            </label>
+            <select
+              value={form.h3_precision || "bf16"}
+              onChange={(e) => setForm({ ...form, h3_precision: e.target.value })}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="bf16">BF16 高精无量化（40G + Qwen3-VL INT8，80G/96G 旗舰画质）</option>
+              <option value="int8">INT8 轻量提速（21G + NVFP4，24G 卡或双路速出）</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              MiniMax-H3 原生生成画质
+            </label>
+            <select
+              value={form.h3_resolution || "768p"}
+              onChange={(e) => setForm({ ...form, h3_resolution: e.target.value })}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="768p">768P 官方原生高清（768x1344 竖屏 / 1344x768 横屏，推荐）</option>
+              <option value="576p">576P 剧情速出（576x1024 竖屏，约快 1.8x）</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              MiniMax-H3 采样步数（BF16 + 768P 推荐 24 步，12~30）
             </label>
             <input
               type="number"
               min={12}
               max={30}
-              value={form.h3_steps ?? 20}
+              value={form.h3_steps ?? 24}
               onChange={(e) =>
-                setForm({ ...form, h3_steps: Math.max(12, Math.min(30, Number(e.target.value) || 20)) })
+                setForm({ ...form, h3_steps: Math.max(12, Math.min(30, Number(e.target.value) || 24)) })
               }
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             />

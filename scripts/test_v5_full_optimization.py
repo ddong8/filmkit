@@ -57,7 +57,7 @@ def _req_err(base: str, method: str, path: str, body=None) -> tuple[int, dict]:
 def test_story_before_upscale_gate():
     assert make_film.DEFAULTS["upscale"] is False, "CLI DEFAULTS must default to upscale=False"
     assert DEFAULT_SETTINGS["upscale_enabled"] is False, "Studio DEFAULT_SETTINGS must default to upscale_enabled=False"
-    assert DEFAULT_SETTINGS["compute_models"] == "h3,h3_ref2va,seedvr2_fp16"
+    assert DEFAULT_SETTINGS["compute_models"] == "h3_bf16,h3_ref2va_bf16,seedvr2_fp16"
 
     ffmpeg = vid.find_ffmpeg(None)
     with tempfile.TemporaryDirectory() as td:

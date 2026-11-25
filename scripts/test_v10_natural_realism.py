@@ -211,8 +211,199 @@ def test_studio_store_natural_realism_defaults_and_voice_anchor_scripts():
     print("[PASS] Studio natural-realism compile mapping & render script voice-anchor AST check verified")
 
 
+def test_h3_bf16_high_precision_and_768p_native():
+    import json
+    import threading
+    import time
+    import urllib.request
+    from filmkit import graphs
+    from filmkit.serve import compute
+    from filmkit.serve.server import FilmServer
+
+    # 1) 验证 Colab 高精模型包与 SafeSageAttention 装机脚本
+    resolved = compute.resolve_bundle_items(["h3_bf16", "h3_ref2va_bf16", "seedvr2_fp16"])
+    rels = [r[2] for r in resolved]
+    assert "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors" in rels
+    assert "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors" in rels
+    assert "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" in rels
+    assert "vae/minimax_h3_video_vae_fp16.safetensors" in rels
+    assert "vae/minimax_h3_audio_vae_fp32.safetensors" in rels
+
+    setup_code = compute._build_setup_code(
+        ["h3_bf16", "h3_ref2va_bf16", "seedvr2_fp16"],
+        use_gdrive_cache=True,
+        with_indextts=False,
+        enable_h3_safe_sage=True,
+    )
+    ast.parse(setup_code)
+    assert "minimax_h3_fl2va_pruned_bf16.safetensors" in setup_code
+    assert "ComfyUI-MiniMaxH3-SafeSageAttention" in setup_code
+
+    # 2) 验证 BF16 优先解析与 24G 卡 INT8/NVFP4 自动回退
+    class _FakeClient:
+        def __init__(self, unets, clips):
+            self._unets = unets
+            self._clips = clips
+
+        def combo_options(self, node, field):
+            if node == "UNETLoader":
+                return list(self._unets)
+            if node == "CLIPLoader":
+                return list(self._clips)
+            if node == "VAELoader":
+                return ["minimax_h3_video_vae_fp16.safetensors", "minimax_h3_audio_vae_fp32.safetensors"]
+            return []
+
+        def has_node(self, name):
+            return name in ("MiniMaxH3ReferenceToVideo", "MiniMaxH3AddGuide")
+
+    both_client = _FakeClient(
+        unets=[
+            "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            "minimax_h3_fl2va_pruned_bf16.safetensors",
+            "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            "minimax_h3_ref2va_pruned_bf16.safetensors",
+        ],
+        clips=[
+            "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        ],
+    )
+    m_bf16, _ = graphs.resolve_all(both_client, {"engine": "h3", "diffusion": "pruned_bf16", "encoder": "int8"}, with_upscale=False)
+    assert m_bf16["diffusion"] == "minimax_h3_fl2va_pruned_bf16.safetensors"
+    assert m_bf16["encoder"] == "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    assert graphs.resolve_ref2va_model(both_client, wanted="ref2va_bf16") == "minimax_h3_ref2va_pruned_bf16.safetensors"
+    assert graphs.resolve_ref2va_model(both_client, wanted="ref2va_int8") == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+
+    int8_only = _FakeClient(
+        unets=["minimax_h3_fl2va_pruned_int8_convrot.safetensors", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"],
+        clips=["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"],
+    )
+    m_fb, _ = graphs.resolve_all(int8_only, {"engine": "h3", "diffusion": "pruned_bf16", "encoder": "int8"}, with_upscale=False)
+    assert m_fb["diffusion"] == "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+    assert m_fb["encoder"] == "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+    assert graphs.resolve_ref2va_model(int8_only, wanted="ref2va_bf16") == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+
+    # 3) 验证 768P / 576P 分辨率与 Studio 编译映射 + animate_shot_i2v 提交图参数
+    assert engines.resolve_h3_dims("vertical", "768p") == (768, 1344)
+    assert engines.resolve_h3_dims("landscape", "768p") == (1344, 768)
+    assert engines.resolve_h3_dims("square", "768p") == (768, 768)
+    assert engines.resolve_h3_dims("vertical", "576p") == (576, 1024)
+
+    captured: dict = {}
+
+    class _MockSubmitClient(_FakeClient):
+        def __init__(self, host, timeout=60):
+            super().__init__(
+                unets=[
+                    "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                    "minimax_h3_fl2va_pruned_bf16.safetensors",
+                ],
+                clips=[
+                    "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                    "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                ],
+            )
+
+        def upload(self, path):
+            return {"name": Path(path).name}
+
+        def submit(self, graph):
+            captured["graph"] = graph
+            return "pid_bf16"
+
+        def wait(self, pid, timeout=1800):
+            return {"outputs": {}}
+
+        def outputs(self, entry, kinds=()):
+            return [{"filename": "out.mp4"}]
+
+        def download(self, out, dst):
+            Path(dst).write_bytes(b"fake-mp4")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        kf = root / "kf.jpg"
+        kf.write_bytes(b"jpg")
+        with patch("filmkit.comfy.ComfyClient", _MockSubmitClient):
+            engines.animate_shot_i2v(
+                kf, "candid dialogue shot", "vertical", 4.5,
+                {"comfy_host": "http://w1:8188"}, root / "out.mp4",
+                dialogue="林晚：把房本拿出来。", upscale=False,
+            )
+        g = captured["graph"]
+        assert g["1"]["inputs"]["unet_name"] == "minimax_h3_fl2va_pruned_bf16.safetensors"
+        assert g["2"]["inputs"]["clip_name"] == "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+        assert g["5"]["inputs"]["width"] == 768 and g["5"]["inputs"]["height"] == 1344
+        assert g["8"]["inputs"]["steps"] == 24
+
+        # 4) 验证单张 96GB G4 / 80GB A100 跑 BF16 时自动单路防 OOM，切回 INT8 自动双路
+        srv = FilmServer(root, port=0, auth_password="")
+        srv.start()
+        threading.Thread(target=srv.run_forever, daemon=True).start()
+        time.sleep(0.35)
+        base = f"http://127.0.0.1:{srv.port}"
+        try:
+            def _req(method, path, body=None):
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                hdrs = {"Content-Type": "application/json"} if body is not None else {}
+                r = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+                with urllib.request.urlopen(r, timeout=20) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            # 模拟一台 96GB G4 双 Worker 就绪
+            srv.compute._state.update({
+                "status": "ready",
+                "vram_total_gb": 96.0,
+                "comfy_url": "http://w1:8188",
+                "comfy_worker_urls": ["http://w1:8188", "http://w2:8189"],
+            })
+            proj = _req("POST", "/api/studio/projects", {"name": "BF16防OOM测试"})["project"]
+            ep1 = _req("POST", f"/api/studio/projects/{proj['id']}/episodes", {"title": "第1集", "engine": "h3"})["episode"]
+            ep2 = _req("POST", f"/api/studio/projects/{proj['id']}/episodes", {"title": "第2集", "engine": "h3"})["episode"]
+            for ep in (ep1, ep2):
+                sh = _req("POST", f"/api/studio/episodes/{ep['id']}/shots", {"prompt": "s1", "dialogue": "林晚：好。"})["shot"]
+                rel = f"assets/kf_{ep['slug']}.jpg"
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_bytes(b"jpg")
+                srv.studio.add_shot_candidate(sh["id"], path=rel, kind="image", source="test")
+
+            cfg_bf16, _ = srv.studio.compile_episode_config(root, ep1["id"])
+            assert cfg_bf16["width"] == 768 and cfg_bf16["height"] == 1344
+            assert cfg_bf16["diffusion"] == "pruned_bf16" and cfg_bf16["encoder"] == "int8"
+
+            def _fake_anim(src_img, prompt, aspect, dur, st_cfg, out_abs, **kw):
+                Path(out_abs).parent.mkdir(parents=True, exist_ok=True)
+                Path(out_abs).write_bytes(b"mp4")
+                return Path(out_abs), "comfy_h3:bf16"
+
+            with patch.object(engines, "animate_shot_i2v", side_effect=_fake_anim):
+                go_bf16 = _req("POST", f"/api/studio/projects/{proj['id']}/batch-animate-episodes", {"force": True, "chain_frames": False})
+                assert go_bf16["batch"]["workers"] == 1, f"96GB single GPU BF16 must guard to 1 worker: {go_bf16}"
+                for _ in range(40):
+                    if not _req("GET", f"/api/studio/projects/{proj['id']}/batch-animate-status")["batch"]["running"]:
+                        break
+                    time.sleep(0.05)
+
+                # 切到 int8 + 576p 后：编译出 576x1024 且 96GB G4 允许 2 路并发
+                _req("PUT", "/api/studio/settings", {"h3_precision": "int8", "h3_resolution": "576p"})
+                cfg_int8, _ = srv.studio.compile_episode_config(root, ep1["id"])
+                assert cfg_int8["width"] == 576 and cfg_int8["height"] == 1024
+                assert cfg_int8["diffusion"] == "pruned_int8" and cfg_int8["encoder"] == "nvfp4"
+                go_int8 = _req("POST", f"/api/studio/projects/{proj['id']}/batch-animate-episodes", {"force": True, "chain_frames": False})
+                assert go_int8["batch"]["workers"] == 2, f"96GB INT8 should allow 2 workers: {go_int8}"
+                for _ in range(40):
+                    if not _req("GET", f"/api/studio/projects/{proj['id']}/batch-animate-status")["batch"]["running"]:
+                        break
+                    time.sleep(0.05)
+        finally:
+            srv.stop()
+    print("[PASS] H3 BF16 high-precision weights, 768P native dims, 24G fallback & single-GPU OOM guard verified")
+
+
 if __name__ == "__main__":
     test_natural_live_action_presets_and_h3_prompt()
     test_natural_optical_finish_room_tone_and_dead_air_trim_e2e()
     test_studio_store_natural_realism_defaults_and_voice_anchor_scripts()
+    test_h3_bf16_high_precision_and_768p_native()
     print("ALL V10 NATURAL REALISM TESTS PASSED!")

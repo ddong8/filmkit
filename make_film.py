@@ -25,10 +25,10 @@ from filmkit.comfy import ComfyClient, ComfyError  # noqa: E402
 
 DEFAULTS = {
     "engine": "h3",                                # h3 | ltx25
-    "width": 1344, "height": 768, "length": 124, "fps": 24, "steps": 20,
+    "width": 1344, "height": 768, "length": 124, "fps": 24, "steps": 24,
     "h3_safe_sage_attention": True,                # 提速档 B：节点存在时自动启用 SafeSageAttention，不存在自动回退
     "sampler": "res_multistep", "scheduler": "simple",
-    "diffusion": "pruned_int8", "encoder": "nvfp4",
+    "diffusion": "pruned_bf16", "encoder": "int8",  # 高精 BF16 + Qwen3-VL INT8 优先，24G 卡自动回退 pruned_int8 + nvfp4
     # 默认先出原分辨率剧情版，确认剧情无误后再通过 --upscale 或配置 upscale: true 补跑 1080P 超分 (R-STORY-BEFORE-UPSCALE)
     "upscale": False, "upscale_model": "7b_fp16", "upscale_res": 1080,
     "auto_voice_anchor": True,
@@ -88,9 +88,9 @@ def load_config(path):
 # 字幕位置按画幅调:竖屏平台底部有一大片 UI(进度条/作者/话题),字幕压上去会被挡,
 # 所以 MarginV 抬到 220;竖屏画面窄,字号也要放大才看得清。
 ASPECTS = {
-    # 生成 576x1024 是精确 9:16 且 64 整除,只 0.59 MP(比横屏正片还小一半),
-    # 超分到短边 1080 就是 1080x1920 —— 抖音/快手/视频号/小红书的标准规格
-    "vertical":  {"width": 576,  "height": 1024, "font_size": 40, "margin_v": 220},
+    # 生成 768x1344 是 MiniMax-H3 官方短边 768P 原生规格且 64 整除(1.03 MP, 与横屏 1344x768 等像素),
+    # 人物肤质、眼神与微表情远优于 576x1024; 超分到短边 1080 就是 1080x1920
+    "vertical":  {"width": 768,  "height": 1344, "font_size": 44, "margin_v": 280},
     "square":    {"width": 768,  "height": 768,  "font_size": 34, "margin_v": 90},
     "landscape": {"width": 1344, "height": 768,  "font_size": 24, "margin_v": 45},
 }
@@ -399,17 +399,18 @@ def main():
             _vp = resolve_shot_asset(str(_vpath), args.config)
             if _vp.is_file():
                 runtime_voice_refs[str(_spk).strip()] = _vp
+    want_ref2va = "ref2va_int8" if "int8" in str(cfg.get("diffusion") or "").lower() else "ref2va_bf16"
     has_ref2va_backend = bool(
         client is not None
         and cfg.get("engine", "h3") == "h3"
-        and graphs.resolve_ref2va_model(client)
+        and graphs.resolve_ref2va_model(client, wanted=want_ref2va)
         and client.has_node("MiniMaxH3ReferenceToVideo")
         and client.has_node("MiniMaxH3AddGuide")
     )
     ref2va_models = None
     if has_ref2va_backend:
         try:
-            ref2va_unet = graphs.resolve_ref2va_model(client)
+            ref2va_unet = graphs.resolve_ref2va_model(client, wanted=want_ref2va)
             if ref2va_unet:
                 ref2va_models = dict(models, diffusion=ref2va_unet)
         except Exception:

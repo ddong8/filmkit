@@ -39,13 +39,13 @@ ENGINE_NODES = {"h3": H3_NODES, "ltx25": LTX25_NODES}
 
 # 友好名 -> 文件名里的特征串
 ALIASES = {
-    "diffusion": {"pruned_int8": "fl2va_pruned_int8", "int8": "fl2va_int8",
-                  "pruned_bf16": "fl2va_pruned_bf16",
-                  "ref2va": "ref2va_pruned_int8", "ref2va_int8": "ref2va_pruned_int8",
-                  "ref2va_bf16": "ref2va_pruned_bf16"},
-    "ref2va_diffusion": {"ref2va": "ref2va_pruned_int8", "ref2va_int8": "ref2va_pruned_int8",
-                         "ref2va_bf16": "ref2va_pruned_bf16"},
-    "encoder": {"int8": "minimax_h3_int8", "nvfp4": "minimax_h3_nvfp4", "bf16": "minimax_h3_bf16"},
+    "diffusion": {"pruned_bf16": "fl2va_pruned_bf16", "bf16": "fl2va_bf16",
+                  "pruned_int8": "fl2va_pruned_int8", "int8": "fl2va_int8",
+                  "ref2va": "ref2va_pruned_bf16", "ref2va_bf16": "ref2va_pruned_bf16",
+                  "ref2va_full_bf16": "ref2va_bf16", "ref2va_int8": "ref2va_pruned_int8"},
+    "ref2va_diffusion": {"ref2va": "ref2va_pruned_bf16", "ref2va_bf16": "ref2va_pruned_bf16",
+                         "ref2va_full_bf16": "ref2va_bf16", "ref2va_int8": "ref2va_pruned_int8"},
+    "encoder": {"int8": "minimax_h3_int8", "bf16": "minimax_h3_bf16", "nvfp4": "minimax_h3_nvfp4"},
     "upscale": {"7b_int8": "seedvr2_7b_int8", "3b_int8": "seedvr2_3b_int8",
                 "7b_sharp": "seedvr2_7b_sharp_int8", "7b_fp8": "seedvr2_7b_fp8",
                 "3b_fp8": "seedvr2_3b_fp8", "7b_fp16": "seedvr2_7b_fp16",
@@ -55,11 +55,11 @@ ALIASES = {
     "ltx_encoder": {"gemma4_12b": "gemma4-12b-with-proj"},
 }
 
-# 找不到指定的就在同族里退一个,按这个顺序挑
+# 找不到指定的就在同族里退一个,按这个顺序挑（高精 BF16 / INT8 文本编码优先，24G 机自动平滑回退 INT8/NVFP4）
 FAMILIES = {
-    "diffusion": (r"minimax_h3.*fl2va", ["pruned_int8", "int8", "fp8", ""]),
-    "ref2va_diffusion": (r"minimax_h3.*ref2va", ["pruned_int8", "int8", "pruned_bf16", "fp8", ""]),
-    "encoder": (r"minimax_h3", ["nvfp4", "int8", ""]),
+    "diffusion": (r"minimax_h3.*fl2va", ["pruned_bf16", "fl2va_bf16", "pruned_int8", "int8", "fp8", ""]),
+    "ref2va_diffusion": (r"minimax_h3.*ref2va", ["pruned_bf16", "ref2va_bf16", "pruned_int8", "int8", "fp8", ""]),
+    "encoder": (r"minimax_h3", ["int8", "bf16", "nvfp4", ""]),
     "video_vae": (r"minimax_h3_video_vae", [""]),
     "audio_vae": (r"minimax_h3_audio_vae", [""]),
     "upscale": (r"seedvr2", ["7b_fp16", "7b_int8", "7b_fp8", "3b_fp16", "3b_int8", "3b_fp8", ""]),

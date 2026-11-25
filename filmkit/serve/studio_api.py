@@ -201,6 +201,8 @@ class SettingsPatchReq(BaseModel):
     compute_models: str | None = None
     compute_dual_worker: bool | None = None
     compute_h3_safe_sage_attention: bool | None = None
+    h3_precision: str | None = None
+    h3_resolution: str | None = None
     h3_steps: int | None = None
     compute_with_indextts: bool | None = None
     compute_gdrive_cache: bool | None = None
@@ -507,11 +509,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "compute_colab_gpus": st_cfg.get("compute_colab_gpus") or "G4,A100,H100",
                 "compute_colab_high_mem": bool(st_cfg.get("compute_colab_high_mem", True)),
                 "compute_colab_session": st_cfg.get("compute_colab_session") or "filmkit",
-                "compute_models": st_cfg.get("compute_models") or "h3,h3_ref2va,seedvr2_fp16",
+                "compute_models": st_cfg.get("compute_models") or "h3_bf16,h3_ref2va_bf16,seedvr2_fp16",
                 "compute_auto_shutdown_min": int(st_cfg.get("compute_auto_shutdown_min") or 0),
                 "compute_dual_worker": bool(st_cfg.get("compute_dual_worker", True)),
                 "compute_gdrive_cache": bool(st_cfg.get("compute_gdrive_cache", True)),
                 "compute_hourly_cu_rate": float(st_cfg.get("compute_hourly_cu_rate") or 12.0),
+                "h3_precision": (st_cfg.get("h3_precision") or "bf16").strip().lower(),
+                "h3_resolution": (st_cfg.get("h3_resolution") or "768p").strip().lower(),
+                "h3_steps": max(12, min(30, int(st_cfg.get("h3_steps") or 24))),
             },
         }
 
@@ -1005,6 +1010,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             cu0 = (c_state.get("comfy_url") or "").strip().rstrip("/")
             if cu0 and cu0 not in hosts:
                 hosts.append(cu0)
+            if hosts:
+                return hosts
         for raw_u in str(st_cfg.get("comfy_worker_hosts") or "").split(","):
             cu = raw_u.strip().rstrip("/")
             if cu and cu not in hosts:
@@ -1012,6 +1019,21 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         primary = (st_cfg.get("comfy_host") or "").strip().rstrip("/")
         if primary and primary not in hosts:
             hosts.append(primary)
+        return hosts
+
+    def _resolve_h3_worker_hosts(st_cfg: dict[str, Any]) -> list[str]:
+        """H3 BF16 高精权重（40.2GB + 768P 激活 ≈ 55GB/路）在单张 <130GB GPU 上强制单路运行防 OOM；
+        SeedVR2 超分阶段仍走 _resolve_worker_hosts 保持 2x 双路并发。
+        """
+        hosts = _resolve_worker_hosts(st_cfg)
+        if len(hosts) <= 1:
+            return hosts
+        prec = (st_cfg.get("h3_precision") or "bf16").strip().lower()
+        is_bf16 = prec not in ("int8", "pruned_int8", "fast", "low_vram")
+        c_state = srv.compute.get_status() if hasattr(srv, "compute") else {}
+        vram_gb = float(c_state.get("vram_total_gb") or 0.0)
+        if is_bf16 and c_state.get("status") == "ready" and 0.0 < vram_gb < 130.0:
+            return hosts[:1]
         return hosts
 
     def _maybe_capture_voice_anchor(
@@ -1548,7 +1570,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             and bool(ep.get("story_confirmed"))
             and bool(st_cfg.get("upscale_enabled", False))
         )
-        comfy_workers = _resolve_worker_hosts(st_cfg) if not is_cloud_api else []
+        comfy_workers = _resolve_h3_worker_hosts(st_cfg) if not is_cloud_api else []
         use_dual_comfy_h3 = (not is_cloud_api) and (not use_chain) and len(comfy_workers) >= 2
         workers = (
             len(comfy_workers)
@@ -1793,7 +1815,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         chain_frames = bool(body and body.chain_frames)
         st_cfg = studio.get_settings()
         is_cloud_api = (st_cfg.get("video_i2v_engine") or "comfy_h3") == "openai_compat"
-        worker_hosts = _resolve_worker_hosts(st_cfg) if not is_cloud_api else [""]
+        worker_hosts = _resolve_h3_worker_hosts(st_cfg) if not is_cloud_api else [""]
         if not worker_hosts:
             raise HTTPException(status_code=400, detail="尚未配置或启动 ComfyUI 云算力")
         active_hosts = worker_hosts[:max(1, len(target_eps))]

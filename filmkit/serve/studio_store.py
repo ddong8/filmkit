@@ -158,10 +158,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_colab_gpus": "G4,A100,H100",    # 按顺序申请（96GB/80GB 大显存优先，避免双路超分误落 22.5GB L4）
     "compute_colab_high_mem": True,
     "compute_colab_session": "filmkit",
-    "compute_models": "h3,h3_ref2va,seedvr2_fp16",  # 默认预装 H3 + ref2va 声纹锁 + SeedVR2 7B FP16
-    "compute_dual_worker": True,             # >=75GB 大显存 GPU（如 G4 96GB / A100 80GB）自动启双路 Worker（跨集双路 H3 + 2x 并行超分）
+    "compute_models": "h3_bf16,h3_ref2va_bf16,seedvr2_fp16",  # 默认预装 H3 BF16 高精 + ref2va BF16 声纹锁 + Qwen3-VL INT8 + SeedVR2 7B FP16
+    "compute_dual_worker": True,             # >=75GB 大显存 GPU 自动启双路 Worker（SeedVR2 2x 并行超分；INT8 下支持双路 H3，BF16 自动单路防 OOM）
     "compute_h3_safe_sage_attention": True,  # 提速档 B：自动安装并启用 H3 SafeSageAttention 加速补丁（节点不存在时自动回退）
-    "h3_steps": 20,                          # MiniMax-H3 剧情版默认采样步数（官方 20 步基准，可按需调至 24-30）
+    "h3_precision": "bf16",                  # bf16（高精无量化 40GB + Qwen3-VL INT8，80G/96G 推荐）| int8（21GB 轻量速出，24G 适用）
+    "h3_resolution": "768p",                 # 768p（768x1344 官方原生高清画质，推荐）| 576p（576x1024 剧情速出）
+    "h3_steps": 24,                          # MiniMax-H3 默认采样步数（高精 BF16 + 768P 推荐 24 步，12~30 可调）
     "compute_with_indextts": False,          # H3 原生音画模式默认不装 IndexTTS-2（省 2 分钟冷启）；切 InfiniteTalk/IndexTTS 时可勾选
     "compute_gdrive_cache": True,            # 默认开启 Colab Google Drive 模型缓存，下次免重下
     "compute_gdrive_dir": "/content/drive/MyDrive/filmkit_models",
@@ -880,13 +882,19 @@ class StudioStore:
         st = self.get_settings()
         aspect = ep.get("aspect") or proj.get("aspect") or "vertical"
         engine = ep.get("engine") or proj.get("default_engine") or "external"
-        dims = {
-            "external": {"vertical": (1080, 1920), "square": (1080, 1080), "landscape": (1920, 1080)},
-            "h3":       {"vertical": (576, 1024),  "square": (768, 768),   "landscape": (1344, 768)},
-            "ltx25":    {"vertical": (576, 1024),  "square": (768, 768),   "landscape": (1344, 768)},
-        }.get(engine, {"vertical": (1080, 1920), "square": (1080, 1080), "landscape": (1920, 1080)}).get(
-            aspect, (1080, 1920)
-        )
+        from filmkit.serve import engines as eng
+
+        h3_resolution = (st.get("h3_resolution") or "768p").strip().lower()
+        h3_fl2va_alias, _h3_ref2va_alias, h3_enc_alias = eng.resolve_h3_precision_specs(st)
+        if engine == "h3":
+            dims = eng.resolve_h3_dims(aspect, h3_resolution)
+        else:
+            dims = {
+                "external": {"vertical": (1080, 1920), "square": (1080, 1080), "landscape": (1920, 1080)},
+                "ltx25":    {"vertical": (576, 1024),  "square": (768, 768),   "landscape": (1344, 768)},
+            }.get(engine, {"vertical": (1080, 1920), "square": (1080, 1080), "landscape": (1920, 1080)}).get(
+                aspect, (1080, 1920)
+            )
 
         tts_engine = (st.get("tts_engine") or "edge_tts").strip()
         voices: dict[str, str] = {}
@@ -911,8 +919,6 @@ class StudioStore:
             if c.get("reference_path"):
                 entry["reference"] = f"../{c['reference_path'].lstrip('/')}"
             char_map[c["name"]] = entry
-
-        from filmkit.serve import engines as eng
 
         chars_by_name = {c["name"]: c for c in chars}
         proj_preset = (proj.get("preset") or "live_action_drama").strip()
@@ -1061,7 +1067,7 @@ class StudioStore:
             "width": dims[0],
             "height": dims[1],
             "fps": 24,
-            "steps": 24 if engine == "h3" else 30,
+            "steps": max(12, min(30, int(st.get("h3_steps") or 24))) if engine == "h3" else 30,
             "upscale": allow_upscale,
             "story_confirmed": story_confirmed,
             "export_profile": export_profile,
@@ -1088,6 +1094,10 @@ class StudioStore:
         }
         if is_clean_film:
             cfg["video_fade_out"] = 0.6
+        if engine == "h3":
+            cfg["diffusion"] = h3_fl2va_alias
+            cfg["encoder"] = h3_enc_alias
+            cfg["h3_resolution"] = h3_resolution
         if cfg.get("upscale"):
             cfg["upscale_model"] = (st.get("upscale_model") or "7b_fp16").strip()
         worker_hosts = [h.strip() for h in str(st.get("comfy_worker_hosts") or "").split(",") if h.strip()]

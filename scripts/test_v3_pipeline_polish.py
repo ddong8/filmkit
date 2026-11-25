@@ -125,7 +125,10 @@ def test_h3_multimodal_prompt_and_length():
 
 
 def test_studio_store_compile_modes():
-    assert DEFAULT_SETTINGS["compute_models"] == "h3,h3_ref2va,seedvr2_fp16"
+    assert DEFAULT_SETTINGS["compute_models"] == "h3_bf16,h3_ref2va_bf16,seedvr2_fp16"
+    assert DEFAULT_SETTINGS["h3_precision"] == "bf16"
+    assert DEFAULT_SETTINGS["h3_resolution"] == "768p"
+    assert DEFAULT_SETTINGS["h3_steps"] == 24
     assert DEFAULT_SETTINGS["compute_with_indextts"] is False
     assert DEFAULT_SETTINGS["upscale_enabled"] is False
     assert DEFAULT_SETTINGS["upscale_model"] == "7b_fp16"
