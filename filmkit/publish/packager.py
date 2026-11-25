@@ -41,9 +41,10 @@ PLATFORMS: dict[str, dict[str, Any]] = {
         "supports_draft": True,
         "supports_schedule": True,
         "style_hint": (
-            "真实生活情感或社会观察口吻（去短剧化），正文以一句能引发评论共鸣的真诚提问收尾；"
+            "1-2分钟中国日常爆梗/生活搞笑反转口吻（彻底去短剧化），前10字直抛笑点或反差悬念，"
+            "正文短平快并用一句引发评论区吐槽或共鸣的互动梗收尾（绝不说教）；"
             "严禁出现「短剧/微短剧/好剧/剧情/反转剧情/微电影/第X集/追更/合集/大结局/工厂」等易触发视频号短剧组件限流的词；"
-            "话题标签最多 3 个，仅限生活/亲情/温暖/AI影像类垂直词"
+            "话题标签最多 3 个，仅限搞笑日常/生活爆梗/AI影像等非短剧类垂直词"
         ),
     },
     "douyin": {
@@ -251,7 +252,7 @@ WEIXIN_FORBIDDEN_TAG_SUBSTRINGS: tuple[str, ...] = (
     "切片",
     "推剧",
 )
-WEIXIN_SAFE_FALLBACK_TAGS: tuple[str, ...] = ("亲情故事", "温暖人间", "AI影像")
+WEIXIN_SAFE_FALLBACK_TAGS: tuple[str, ...] = ("生活日常", "搞笑反转", "AI影像")
 
 _INTERNAL_BUILD_NOISE_RE = re.compile(
     r"(?:[（(][^）)]*(?:nosr|1080p|576p|720p|无分集|视频号纯净版|纯净版|母版|完整版)[^）)]*[）)])"

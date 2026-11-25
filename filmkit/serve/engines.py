@@ -241,20 +241,68 @@ def _call_openai_compat_storyboard(prompt: str, settings: dict[str, Any]) -> tup
     return model, _extract_json_block(msg)
 
 
+# 通用中国本土化人物与生活场景强约束（彻底纠偏 AI 默认混血脸/韩系网红脸/欧式精装样板房）
+CHINESE_LOCALIZATION_PROMPT = (
+    "authentic everyday native mainland Han Chinese faces with natural ordinary non-influencer appearance, "
+    "soft natural East Asian brow ridge and moderate nose bridge, natural monolid or inner-double eyelids, "
+    "warm natural Chinese yellow-undertone skin with subtle pores and realistic age details, "
+    "everyday mainland Chinese hairstyles and grounded domestic clothing, "
+    "authentic lived-in mainland Chinese everyday environments with real local Chinese details and signage, "
+    "zero Eurasian or mixed-race deep-set eyes, zero Korean plastic-surgery V-chin idol look, "
+    "zero Westernized marble mansion or sterile European interior"
+)
+
 PROJECT_PRESETS: dict[str, dict[str, str]] = {
+    "chinese_viral_skit": {
+        "label": "中国化爆梗短视频（1-2分钟高完播推荐）",
+        "style": (
+            "grounded contemporary mainland Chinese slice-of-life comedy and twist short video shot on Sony FX6 and ARRI Alexa Mini "
+            "with 35mm and 50mm documentary-cinema primes, "
+            f"{CHINESE_LOCALIZATION_PROMPT}, "
+            "realistic human skin micro-texture, subtle pores, zero airbrushing or beauty-filter smoothing, "
+            "tactile everyday woven fabrics and real cluttered local props (ceramic mugs, insulated flasks, phones, neighborhood groceries, Chinese office desks), "
+            "story-driven natural lighting with organic shadow falloff, candid lively relatable micro-expressions and comedic timing, "
+            "subtle organic 35mm film grain, true live-action handheld photography"
+        ),
+        "subtitle_preset": "cinema_sub",
+    },
     "live_action_drama": {
-        "label": "真人写实短剧（国产 S+ 实拍级）",
-        "style": "high-budget contemporary mainland Chinese S+ streaming television drama shot on ARRI Alexa Mini and Sony FX6 with 35mm, 50mm, and 85mm cinema prime lenses, authentic natural Chinese East Asian faces with realistic human skin micro-texture, subtle pores, fine natural expression lines, and organic skin tone variation, zero airbrushing or beauty-filter smoothing, natural unstyled hair texture and tactile real woven fabrics, lived-in realistic everyday interiors with practical props and foreground depth, story-driven natural lighting with organic shadow falloff, restrained candid micro-expressions, subtle organic 35mm film grain, true live-action cinematography, no Western-stereotype Asian features",
+        "label": "真人写实微故事（国产 S+ 实拍级）",
+        "style": (
+            "high-budget contemporary mainland Chinese S+ streaming television drama shot on ARRI Alexa Mini and Sony FX6 "
+            "with 35mm, 50mm, and 85mm cinema prime lenses, "
+            f"{CHINESE_LOCALIZATION_PROMPT}, "
+            "realistic human skin micro-texture, subtle pores, fine natural expression lines, and organic skin tone variation, "
+            "zero airbrushing or beauty-filter smoothing, natural unstyled hair texture and tactile real woven fabrics, "
+            "lived-in realistic everyday Chinese interiors with practical props and foreground depth, "
+            "story-driven natural lighting with organic shadow falloff, restrained candid micro-expressions, "
+            "subtle organic 35mm film grain, true live-action cinematography, no Western-stereotype Asian features"
+        ),
         "subtitle_preset": "cinema_sub",
     },
     "urban_romance": {
-        "label": "都市情感短剧（电影感实拍）",
-        "style": "contemporary Shanghai urban Chinese romance television drama (Tencent/iQIYI S+ live-action cinematography), shot on Sony FX6 cinema camera with 35mm and 50mm cinema primes, authentic contemporary Chinese actors with realistic human skin micro-texture, subtle pores, understated natural makeup, and organic facial planes, zero plastic gloss or beauty-filter skin smoothing, authentic lived-in metropolitan apartments and offices with real everyday props and foreground depth, story-driven natural daylight or warm practical interior lighting, restrained candid human micro-expressions, subtle 35mm film grain, true live-action footage",
+        "label": "都市生活情感（中国实拍质感）",
+        "style": (
+            "contemporary mainland Chinese urban life television cinematography (Tencent/iQIYI S+ live-action look), "
+            "shot on Sony FX6 cinema camera with 35mm and 50mm cinema primes, "
+            f"{CHINESE_LOCALIZATION_PROMPT}, "
+            "realistic human skin micro-texture, subtle pores, understated natural makeup, and organic facial planes, "
+            "zero plastic gloss or beauty-filter skin smoothing, authentic lived-in mainland Chinese apartments, tea shops, and offices "
+            "with real everyday props and foreground depth, story-driven natural daylight or warm practical interior lighting, "
+            "restrained candid human micro-expressions, subtle 35mm film grain, true live-action footage"
+        ),
         "subtitle_preset": "manga_gold",
     },
     "costume_drama": {
-        "label": "古装仙侠短剧（东方实拍质感）",
-        "style": "high-budget Chinese historical costume xianxia/wuxia television drama shot on ARRI Alexa LF cinema camera with anamorphic prime lenses, authentic live-action East Asian actors with realistic human skin micro-texture and subtle pores, zero airbrushed CGI look, tactile real silk, linen, and hand-stitched embroidery textures, authentic weathered wood and stone architectural details, story-driven natural daylight, mist, or warm candlelight with organic shadow falloff, restrained human micro-expressions, subtle 35mm film grain, true live-action cinematography",
+        "label": "古装国风实拍（东方写实美学）",
+        "style": (
+            "high-budget Chinese historical costume television drama shot on ARRI Alexa LF cinema camera with anamorphic prime lenses, "
+            "authentic live-action native Han Chinese actors with natural East Asian bone structure, soft brow ridge, "
+            "realistic human skin micro-texture and subtle pores, zero mixed-race features or airbrushed CGI look, "
+            "tactile real silk, linen, and hand-stitched embroidery textures, authentic weathered Chinese grey-brick courtyard and wooden architectural details, "
+            "story-driven natural daylight, mist, or warm candlelight with organic shadow falloff, restrained human micro-expressions, "
+            "subtle 35mm film grain, true live-action cinematography"
+        ),
         "subtitle_preset": "manga_gold",
     },
     "suspense_anime": {
@@ -303,21 +351,37 @@ def run_ai_breakdown(
     """调用 Gemini 或 OpenAI 兼容网关（oneapi / Claude / DeepSeek / Qwen）把故事拆成结构化短剧/漫剧分镜 JSON。"""
     char_dict = {c["name"]: {"look": c.get("look", ""), "voice": c.get("voice", "")} for c in characters}
     prompt = gs._build_prompt(story_text, num_shots, char_dict, engine, aspect)
+    preset_key = (preset or "chinese_viral_skit").strip() or "chinese_viral_skit"
+    skit_addon = (
+        "[1-2 Minute Viral Punchline Skit Pacing (Weixin Channels High-Completion Rule)]\n"
+        "- STRICT TOTAL RUNTIME: Keep the ENTIRE video tightly within 60–110 seconds (1 to 2 minutes max, ~10–18 snappy shots). Never drag scenes or pad exposition.\n"
+        "- 3-Beat Viral Twist Structure:\n"
+        "  1) 0–10s Hook: Open IMMEDIATELY in the middle of an absurd/relatable Chinese everyday conflict or sharp one-liner — zero slow greetings.\n"
+        "  2) 10–70s Escalation: Build logical comedic misunderstanding with a quick beat/laugh every 20–25s so viewers think they predicted the ending.\n"
+        "  3) 70–110s Punchline Twist & Crisp Outro: Drop an unexpected-yet-logical reversal punchline (大爆梗反转) and cut cleanly on a funny deadpan reaction or comment-bait zinger — NEVER preach or lecture.\n"
+        "- Fast snappy cut rhythm: keep dialogue shots 3.0–5.5 seconds (8–18 sharp colloquial Chinese chars) and reaction/prop beats 2.0–3.5 seconds.\n"
+        if preset_key == "chinese_viral_skit"
+        else ""
+    )
     drama_addon = (
-        "\n\n[Short-Drama Multi-Camera Directing Rules]\n"
-        f"Project genre preset: {preset or 'live_action_drama'}.\n"
+        "\n\n[Short-Video Multi-Camera Directing Rules]\n"
+        f"Project genre preset: {preset_key}.\n"
         "For EVERY shot in the JSON `shots` array, ALSO include these directorial fields:\n"
-        "- `shot_scale`: one of `wide`, `medium`, `closeup`, `extreme_closeup`, `ots` (alternate wide establishing -> OTS shot/reverse-shot -> close-up reactions for real drama pacing)\n"
+        "- `shot_scale`: one of `wide`, `medium`, `closeup`, `extreme_closeup`, `ots` (alternate wide establishing -> OTS shot/reverse-shot -> close-up reactions for real pacing)\n"
         "- `camera_angle`: one of `eye_level`, `low_angle`, `high_angle`, `dutch`\n"
         "- `lip_sync`: boolean (`true` when a character speaks on-camera in `closeup`/`medium`/`ots`, `false` for voiceover/establishing shots)\n"
         "- `link_prev`: boolean (`true` when this shot continues directly in the exact same location & action from the previous shot)\n"
-        "- `acting`: concise Chinese/English vocal acting direction for MiniMax-H3 / TTS (e.g. `冷漠沉稳，霸气讽刺` or `calm and subtly ironic`)\n"
-        "- `duration`: vary shot pacing organically like real TV drama editing — `3.5`–`6.5` seconds for punchy conversational dialogue shots (10–22 Chinese chars, ~4.8 chars/sec + 1.2s natural breath) and `2.5`–`4.0` seconds for silent reaction/insert/establishing beats (never robotic equal durations or long 30-char stage recitations)\n"
+        "- `acting`: concise Chinese/English vocal acting direction for MiniMax-H3 / TTS (e.g. `一本正经憋笑，接地气口语` or `deadpan earnest yet ironic`)\n"
+        "- `duration`: vary shot pacing organically — `3.0`–`5.5` seconds for punchy conversational dialogue shots (8–20 Chinese chars, ~5.0 chars/sec + 1.0s natural breath) and `2.0`–`3.5` seconds for silent reaction/insert/establishing beats (never robotic equal durations or long 30-char stage recitations)\n"
         "- `voice_space`: one of `indoor_room`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry`\n"
         "- `transition`: one of `cut`, `flash`, `fade`\n"
         "- `sfx`: optional sound cue (`page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
-        "For live-action Chinese dramas, describe characters as real human actors photographed on location with ARRI Alexa / Sony FX6 cinema lenses (authentic natural human skin texture with subtle pores and creases, natural everyday hair and woven fabric texture, lived-in interiors with real practical props, restrained candid micro-expressions — NEVER airbrushed doll-like beauty-filter skin, sterile empty showrooms, or exaggerated cartoon shock).\n"
-        "[Story-Driven Lighting & Visual Atmosphere]\n"
+        "For live-action Chinese videos, describe characters as real ordinary mainland Chinese people photographed on location with ARRI Alexa / Sony FX6 cinema lenses (authentic natural human skin texture with subtle pores and creases, natural everyday hair and woven fabric texture, lived-in Chinese interiors with real practical props, candid relatable micro-expressions — NEVER airbrushed doll-like beauty-filter skin, sterile empty showrooms, or exaggerated cartoon shock).\n"
+        "[Authentic Mainland Chinese Character & Environment Localization]\n"
+        "- Every character `look` and shot `prompt` MUST specify genuine everyday native Han Chinese facial features (ordinary relatable non-influencer appearance, soft natural brow ridge and moderate nose bridge, natural monolid or inner-double eyelids, warm natural Chinese skin tone, age-appropriate everyday Chinese hairstyles & clothing) — strictly forbid mixed-race/Eurasian deep-set eyes, Korean plastic-surgery V-chin idol looks, or Western fashion-model styling.\n"
+        "- Ground EVERY location in authentic mainland Chinese daily life (Chinese apartment living room with tiled floors/tea table, neighborhood grocery/vegetable market, local diner/tea house, Chinese company pantry/cubicle, community park/square, everyday Chinese props like stainless insulated flasks, ceramic tea cups, Chinese smartphone screens, Chinese street signs) — NEVER generic Western marble mansions or European moldings.\n"
+        + skit_addon
+        + "[Story-Driven Lighting & Visual Atmosphere]\n"
         "- Choose time of day, lighting key, and color atmosphere strictly according to the specific plot, genre, and scene mood (e.g., bright sunlit daylight for warm/modern daytime conflicts; atmospheric low-key, warm practical lamps, rain, neon, or candlelight for suspense, mystery, or emotional night scenes) — never force a single global bright or dark look.\n"
         "- Whether a scene is high-key or low-key, keep characters' faces clearly legible with well-shaped cinematic key/rim lighting and avoid muddy, flat underexposure.\n"
         "[Cinema Blocking & Eye-Line Rules (CRITICAL — NO Mugshot Lineups)]\n"
@@ -543,6 +607,7 @@ _H3_SOUNDSCAPE_HINTS = {
 
 # 真人实拍默认禁止逐镜生成独立 AI 配乐（避免剪辑切镜时每 5-6 秒音乐突变露馅）；统一配乐留到整片母带阶段叠加
 _H3_PRESET_MUSIC = {
+    "chinese_viral_skit": "None. Zero background music; capture pure live-set conversational Mandarin dialogue, natural comedic breath pauses, everyday room foley, and authentic indoor ambience only.",
     "live_action_drama": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle clothing movement, and authentic indoor room tone only.",
     "urban_romance": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle clothing movement, and authentic indoor room tone only.",
     "costume_drama": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle fabric rustle, and authentic spatial ambience only.",
@@ -674,7 +739,9 @@ def build_h3_multimodal_prompt(
     sound_base = _H3_SOUNDSCAPE_HINTS.get((voice_space or "indoor_room").strip(), _H3_SOUNDSCAPE_HINTS["indoor_room"])
     if (sfx or "").strip():
         sound_base = f"{sound_base} Distinct realistic foley cues: {sfx.strip()}."
-    music_line = "N/A" if has_bgm else _H3_PRESET_MUSIC.get((preset or "live_action_drama").strip(), _H3_PRESET_MUSIC["live_action_drama"])
+    music_line = "N/A" if has_bgm else _H3_PRESET_MUSIC.get(
+        (preset or "chinese_viral_skit").strip(), _H3_PRESET_MUSIC["chinese_viral_skit"]
+    )
 
     body = (
         f"integrated_multimodal_description: {' '.join(p for p in desc_parts if p)}\n"

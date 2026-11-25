@@ -142,7 +142,7 @@ def test_studio_store_compile_modes():
         root = Path(td)
         store = StudioStore(root / "studio.db")
         try:
-            proj = store.create_project("离婚收购", style=engines.PROJECT_PRESETS["live_action_drama"]["style"])
+            proj = store.create_project("离婚收购", style=engines.PROJECT_PRESETS["live_action_drama"]["style"], preset="live_action_drama")
             assert proj["preset"] == "live_action_drama"
             store.create_character(proj["id"], "顾承泽", role="CEO", voice="Orus")
             store.create_character(proj["id"], "苏晴", role="女配", voice="Achernar")

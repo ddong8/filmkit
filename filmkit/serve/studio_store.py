@@ -290,7 +290,7 @@ class StudioStore:
             return dict(row) if row else None
 
     def create_project(self, name: str, slug: str = "", style: str = "", aspect: str = "vertical",
-                       default_engine: str = "external", preset: str = "live_action_drama") -> dict[str, Any]:
+                       default_engine: str = "external", preset: str = "chinese_viral_skit") -> dict[str, Any]:
         now = time.time()
         pid = uuid.uuid4().hex[:10]
         base_slug = make_slug(slug or name, "proj")
@@ -921,7 +921,7 @@ class StudioStore:
             char_map[c["name"]] = entry
 
         chars_by_name = {c["name"]: c for c in chars}
-        proj_preset = (proj.get("preset") or "live_action_drama").strip()
+        proj_preset = (proj.get("preset") or "chinese_viral_skit").strip()
         bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
         has_bgm = bool(bgm_rel and (root / bgm_rel.lstrip("/")).resolve().is_file())
 

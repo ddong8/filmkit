@@ -401,9 +401,100 @@ def test_h3_bf16_high_precision_and_768p_native():
     print("[PASS] H3 BF16 high-precision weights, 768P native dims, 24G fallback & single-GPU OOM guard verified")
 
 
+def test_chinese_viral_skit_and_localization():
+    import json
+    import threading
+    import time
+    import urllib.request
+    from filmkit.publish import packager
+    from filmkit.serve.server import FilmServer
+
+    # 1) 默认预设切换为 chinese_viral_skit，且全部写实预设均含中国本土骨相与防混血/网红约束
+    keys = list(engines.PROJECT_PRESETS.keys())
+    assert keys[0] == "chinese_viral_skit", f"First preset must be chinese_viral_skit, got {keys}"
+    for key in ("chinese_viral_skit", "live_action_drama", "urban_romance"):
+        low = engines.PROJECT_PRESETS[key]["style"].lower()
+        assert "native mainland han chinese" in low, f"{key} missing native mainland Han Chinese cue"
+        assert "monolid or inner-double eyelids" in low, f"{key} missing authentic eyelid bone cue"
+        assert "zero eurasian or mixed-race" in low, f"{key} missing anti-mixed-race guard"
+        assert "zero korean plastic-surgery" in low, f"{key} missing anti-plastic-idol guard"
+
+    # 2) AI 拆镜在 chinese_viral_skit 模式下注入 1-2 分钟爆梗三段式节奏与中国本土化规则
+    captured_bd: dict[str, str] = {}
+
+    def _fake_bd(prompt: str, settings: dict):
+        captured_bd["prompt"] = prompt
+        return "mock-model", {"style": "", "voices": {}, "shots": [{"prompt": "test", "duration": 4.0}]}
+
+    with patch.object(engines, "_call_openai_compat_storyboard", side_effect=_fake_bd):
+        engines.run_ai_breakdown(
+            "公司茶水间老板画大饼反被员工整顿", 14, [], "h3", "vertical",
+            {"llm_provider": "openai_compat", "llm_base_url": "http://mock", "llm_api_key": "k"},
+            preset="chinese_viral_skit",
+        )
+    bd_p = captured_bd["prompt"]
+    assert "[Authentic Mainland Chinese Character & Environment Localization]" in bd_p
+    assert "[1-2 Minute Viral Punchline Skit Pacing (Weixin Channels High-Completion Rule)]" in bd_p
+    assert "60–110 seconds" in bd_p
+
+    # 3) H3 实拍爆梗 Prompt 默认无逐镜 AI 配乐
+    h3_skit = engines.build_h3_multimodal_prompt(
+        "Chinese company pantry candid OTS",
+        dialogue="老王：老板，你这饼画得太圆，我都噎着了。",
+        preset="chinese_viral_skit",
+        has_bgm=False,
+    )
+    assert "non_diegetic_music: None. Zero background music" in h3_skit
+
+    # 4) 默认建项目走 chinese_viral_skit；角色定妆图生图走中国本土化真实人物 Prompt（无 studio neutral luxury）
+    captured_img: dict[str, str] = {}
+
+    def _fake_img(prompt, aspect, ref_paths, st, out_path: Path):
+        captured_img["prompt"] = prompt
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"PNG")
+        return out_path, "mock_img:cn"
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        srv = FilmServer(root, port=0, auth_password="")
+        srv.start()
+        threading.Thread(target=srv.run_forever, daemon=True).start()
+        time.sleep(0.35)
+        base = f"http://127.0.0.1:{srv.port}"
+        try:
+            def _req(method, path, body=None):
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                hdrs = {"Content-Type": "application/json"} if body is not None else {}
+                r = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+                with urllib.request.urlopen(r, timeout=20) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            created = _req("POST", "/api/studio/projects", {"name": "茶水间爆梗"})
+            assert created["project"]["preset"] == "chinese_viral_skit"
+            pid = created["project"]["id"]
+            cid = _req("POST", f"/api/studio/projects/{pid}/characters", {"name": "王建军", "look": "42岁普通中国中年大叔，微胖，穿深蓝夹克"})["character"]["id"]
+            with patch.object(engines, "generate_image_asset", side_effect=_fake_img):
+                _req("POST", f"/api/studio/characters/{cid}/generate-ref", {})
+            cp = captured_img["prompt"].lower()
+            assert "native han chinese facial bone structure" in cp, cp
+            assert "zero eurasian mixed-race" in cp, cp
+            assert "studio neutral luxury" not in cp, cp
+        finally:
+            srv.stop()
+
+    # 5) 视频号分发默认兜底标签不含短剧高敏词，符合 1-2 分钟爆梗生活化口径
+    assert "爆梗" in packager.PLATFORMS["weixin_channels"]["style_hint"]
+    assert packager.WEIXIN_SAFE_FALLBACK_TAGS == ("生活日常", "搞笑反转", "AI影像")
+    for tag in packager.WEIXIN_SAFE_FALLBACK_TAGS:
+        assert not packager._is_weixin_forbidden_tag(tag)
+    print("[PASS] R-WEIXIN-VIRAL-SKIT-CN (1-2min viral skit + mainland Chinese localization) verified")
+
+
 if __name__ == "__main__":
     test_natural_live_action_presets_and_h3_prompt()
     test_natural_optical_finish_room_tone_and_dead_air_trim_e2e()
     test_studio_store_natural_realism_defaults_and_voice_anchor_scripts()
     test_h3_bf16_high_precision_and_768p_native()
+    test_chinese_viral_skit_and_localization()
     print("ALL V10 NATURAL REALISM TESTS PASSED!")

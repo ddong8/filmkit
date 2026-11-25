@@ -24,7 +24,7 @@ class ProjectCreateReq(BaseModel):
     style: str = ""
     aspect: str = "vertical"
     default_engine: str = "external"
-    preset: str = "live_action_drama"
+    preset: str = "chinese_viral_skit"
 
 
 class ProjectPatchReq(BaseModel):
@@ -578,7 +578,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     def create_project(body: ProjectCreateReq):
         if not body.name.strip():
             raise HTTPException(status_code=400, detail="项目名称不能为空")
-        preset_key = (body.preset or "live_action_drama").strip()
+        preset_key = (body.preset or "chinese_viral_skit").strip()
         preset_meta = engines.PROJECT_PRESETS.get(preset_key) or {}
         resolved_style = body.style.strip() or preset_meta.get("style", "")
         proj = studio.create_project(
@@ -675,12 +675,17 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=404, detail="角色不存在")
         proj = studio.get_project(c["project_id"])
         st = studio.get_settings()
-        is_live = (proj.get("preset") or "live_action_drama") in ("live_action_drama", "urban_romance", "costume_drama")
+        is_live = (proj.get("preset") or "chinese_viral_skit") in (
+            "chinese_viral_skit", "live_action_drama", "urban_romance", "costume_drama"
+        )
         if is_live:
             prompt = (
-                f"{proj['style']}, official Chinese S+ television drama character casting portrait, "
-                f"waist-up three-quarter front view, clean softly lit studio neutral luxury background, "
-                f"sharp focus on refined facial features, {c['look'] or c['name']}"
+                f"{proj['style']}, candid natural mainland Chinese character casting photo, "
+                f"ordinary relatable native Han Chinese facial bone structure (natural monolid or inner-double eyelids, "
+                f"soft brow ridge, moderate nose bridge, warm natural skin tone with subtle real pores, everyday Chinese hairstyle and domestic attire, "
+                f"zero Eurasian mixed-race features, zero Korean plastic-surgery V-chin idol face, zero beauty-filter smoothing), "
+                f"waist-up three-quarter natural view, soft daylight in an everyday neutral mainland Chinese room, "
+                f"{c['look'] or c['name']}"
             ).strip(", ")
         else:
             prompt = (
@@ -1119,7 +1124,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 other_cast=shot.get("cast") or [],
                 sfx=shot.get("sfx") or "",
                 voice_space=shot.get("voice_space") or "",
-                preset=proj.get("preset") or "live_action_drama",
+                preset=proj.get("preset") or "chinese_viral_skit",
                 motion=shot.get("motion") or "",
                 has_bgm=has_bgm,
                 upscale=allow_upscale,
@@ -1614,7 +1619,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 other_cast=fresh.get("cast") or [],
                 sfx=fresh.get("sfx") or "",
                 voice_space=fresh.get("voice_space") or "",
-                preset=proj.get("preset") or "live_action_drama",
+                preset=proj.get("preset") or "chinese_viral_skit",
                 motion=fresh.get("motion") or "",
                 has_bgm=has_bgm,
                 upscale=False,
@@ -1916,7 +1921,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             other_cast=fresh.get("cast") or [],
                             sfx=fresh.get("sfx") or "",
                             voice_space=fresh.get("voice_space") or "",
-                            preset=proj.get("preset") or "live_action_drama",
+                            preset=proj.get("preset") or "chinese_viral_skit",
                             motion=fresh.get("motion") or "",
                             has_bgm=has_bgm,
                             upscale=False,
