@@ -201,6 +201,13 @@ class SettingsPatchReq(BaseModel):
     compute_models: str | None = None
     compute_dual_worker: bool | None = None
     compute_h3_safe_sage_attention: bool | None = None
+    compute_h3_teacache: bool | None = None
+    compute_h3_teacache_thresh: float | None = None
+    compute_colab_auto_attach: bool | None = None
+    vlm_qc_enabled: bool | None = None
+    vlm_qc_model: str | None = None
+    vlm_qc_min_score: float | None = None
+    vlm_qc_max_retries: int | None = None
     h3_precision: str | None = None
     h3_resolution: str | None = None
     h3_steps: int | None = None

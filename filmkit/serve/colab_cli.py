@@ -120,6 +120,108 @@ class ColabCli:
                 return str(entry.get("endpoint") or "").strip()
         return ""
 
+    def _tool_python(self) -> str:
+        """从 colab CLI 脚本的 shebang 提取 google-colab-cli 虚拟环境 Python 路径。"""
+        if not self.bin:
+            return ""
+        try:
+            first_line = Path(self.bin).read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+            if first_line.startswith("#!"):
+                parts = first_line[2:].strip().split()
+                if parts:
+                    cand = parts[1] if parts[0].endswith("/env") and len(parts) > 1 else parts[0]
+                    if Path(cand).is_file():
+                        return cand
+        except Exception:
+            pass
+        return ""
+
+    def attach_existing_assignment(
+        self, name: str, *, preferred_gpus: str = GPU_FALLBACK_DEFAULT
+    ) -> dict[str, str] | None:
+        """扫描 Google Colab 云端已活跃的 GPU 实例（例如浏览器里手动开的 G4）并一键挂接到本地会话名。
+
+        场景：当 Colab CLI `/tun/m/assign` 出现 503 时，用户在 Chrome Colab 点好 GPU 后，
+        系统无需重开或手工写脚本，自动把云端活跃 GPU 实例绑定到 `name` 供 `colab exec` 与 `colab stop` 全权接管。
+        """
+        tool_py = self._tool_python()
+        if not tool_py:
+            return None
+        ensure_colab_config_dir()
+        env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb"}
+        if sys.platform == "linux":
+            env.setdefault("PYTHON_KEYRING_BACKEND", "filmkit.serve.colab_keyring.FileKeyring")
+            cur_pp = env.get("PYTHONPATH", "")
+            if _REPO_ROOT not in cur_pp.split(os.pathsep):
+                env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{cur_pp}" if cur_pp else _REPO_ROOT
+        colab_proxy = (os.environ.get("FILMKIT_COLAB_PROXY") or "").strip()
+        if colab_proxy:
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                env.setdefault(k, colab_proxy)
+            env.setdefault("NO_PROXY", "127.0.0.1,localhost,.svc,.cluster.local,10.0.0.0/8,192.168.0.0/16")
+
+        prefs = [g.strip().upper() for g in (preferred_gpus or "").split(",") if g.strip()]
+        helper = (
+            "import json, sys\n"
+            "from colab_cli.common import State, _apply_proxy_info\n"
+            "from colab_cli.state import SessionState\n"
+            "name, cfg_path, prefs_json = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "prefs = json.loads(prefs_json)\n"
+            "st = State()\n"
+            "if cfg_path:\n"
+            "    st.config_path = cfg_path\n"
+            "assigns = st.client.list_assignments()\n"
+            "def _hw(a):\n"
+            "    v = getattr(a, 'accelerator', '')\n"
+            "    s = getattr(v, 'value', str(v))\n"
+            "    return str(s).split('.')[-1].upper()\n"
+            "def _var(a):\n"
+            "    v = getattr(a, 'variant', '')\n"
+            "    s = getattr(v, 'value', str(v))\n"
+            "    return str(s).split('.')[-1].upper()\n"
+            "gpu_assigns = [a for a in assigns if _var(a) == 'GPU' or _hw(a) not in ('', 'NONE', 'CPU')]\n"
+            "if not gpu_assigns:\n"
+            "    print('ATTACH_NONE')\n"
+            "    raise SystemExit(0)\n"
+            "def _rank(a):\n"
+            "    hw = _hw(a)\n"
+            "    return prefs.index(hw) if hw in prefs else len(prefs) + 1\n"
+            "gpu_assigns.sort(key=_rank)\n"
+            "a = gpu_assigns[0]\n"
+            "s = SessionState(name=name, endpoint=a.endpoint, url='', token='')\n"
+            "_apply_proxy_info(s, a.runtime_proxy_info)\n"
+            "st.store.add(s)\n"
+            "out = {\n"
+            "    'name': name,\n"
+            "    'endpoint': str(a.endpoint),\n"
+            "    'hardware': _hw(a),\n"
+            "    'shape': str(getattr(getattr(a, 'machine_shape', ''), 'value', getattr(a, 'machine_shape', ''))),\n"
+            "}\n"
+            "print('ATTACH_OK:' + json.dumps(out, ensure_ascii=False))\n"
+        )
+        try:
+            p = subprocess.run(
+                [tool_py, "-c", helper, name, self.config_path or "", json.dumps(prefs)],
+                capture_output=True, text=True, timeout=35, env=env,
+            )
+        except Exception as exc:
+            self.log(f"扫描云端活跃 Colab 实例跳过：{exc}")
+            return None
+        if p.returncode != 0:
+            return None
+        for line in reversed((p.stdout or "").splitlines()):
+            if line.startswith("ATTACH_OK:"):
+                try:
+                    info = json.loads(line[len("ATTACH_OK:"):])
+                    self.log(
+                        f"已自动接管云端活跃 Colab 实例：{info.get('hardware') or 'GPU'} "
+                        f"({info.get('endpoint')}) -> 会话 {name}"
+                    )
+                    return info
+                except Exception:
+                    return None
+        return None
+
     def new(self, name: str, gpu_order: str = GPU_FALLBACK_DEFAULT, *, high_mem: bool = True,
             cancelled: Callable[[], bool] | None = None) -> str:
         """按顺序要 GPU（默认 A100，没容量/额度就换 L4），返回拿到的型号。"""

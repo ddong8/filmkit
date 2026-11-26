@@ -133,6 +133,13 @@ export interface StudioSettings {
   compute_models?: string;
   compute_dual_worker?: boolean;
   compute_h3_safe_sage_attention?: boolean;
+  compute_h3_teacache?: boolean;
+  compute_h3_teacache_thresh?: number;
+  compute_colab_auto_attach?: boolean;
+  vlm_qc_enabled?: boolean;
+  vlm_qc_model?: string;
+  vlm_qc_min_score?: number;
+  vlm_qc_max_retries?: number;
   h3_precision?: "bf16" | "int8" | string;
   h3_resolution?: "768p" | "576p" | string;
   h3_steps?: number;

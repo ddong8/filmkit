@@ -11,6 +11,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import time
 import urllib.error
 import urllib.request
@@ -304,6 +305,27 @@ PROJECT_PRESETS: dict[str, dict[str, str]] = {
             "subtle 35mm film grain, true live-action cinematography"
         ),
         "subtitle_preset": "manga_gold",
+    },
+    "guofeng_xuanhuan_epic": {
+        "label": "国风玄幻漫剧（华丽 2.5D/3D 燃向）",
+        "style": (
+            "ultra-detailed 2.5D/3D Chinese xuanhuan dark-fantasy donghua illustration and Unreal Engine 5 cinematic CGI style, "
+            "handsome sharp-featured East Asian martial youth aesthetics, silky flowing ink-black hair and fluttering crimson silk ribbons, "
+            "intricate obsidian-black and antique-gold brocade battle robes with embroidered auspicious deer and cloud motifs, sculpted gilded shoulder armor and ruby accents, "
+            "sweeping moonlit midnight clouds, glowing traditional Chinese watchtower roofs, drifting crimson plum blossom petals and fiery golden embers, "
+            "dramatic cool silver moonlight rim-lighting paired with warm lantern glow, hyper-detailed fabric weave and metallic specular highlights, epic vertical anime film framing"
+        ),
+        "subtitle_preset": "manga_gold",
+    },
+    "guofeng_3d_dark": {
+        "label": "暗黑国风 3D（清冷权谋美型）",
+        "style": (
+            "semi-realistic 3D Chinese historical dark-aesthetic CGI film style (high-end donghua / Unreal Engine 5 cinematic rendering), "
+            "ethereal cold-jade East Asian aristocratic beauty with sharp dark phoenix eyes, tousled glossy ink-black long hair, "
+            "obsidian silk robes with subtle silver-thread cloud embroidery, classical Chinese rosewood furniture and misty ink-wash mountain screen backdrop, "
+            "cool atmospheric window daylight with soft volumetric dust motes and refined moody shadows, silky hair physics and ultra-crisp fabric embroidery"
+        ),
+        "subtitle_preset": "cinema_sub",
     },
     "suspense_anime": {
         "label": "悬疑暗黑国漫（爆款漫剧）",
@@ -611,6 +633,8 @@ _H3_PRESET_MUSIC = {
     "live_action_drama": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle clothing movement, and authentic indoor room tone only.",
     "urban_romance": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle clothing movement, and authentic indoor room tone only.",
     "costume_drama": "None. Zero background music; capture pure live-set dialogue, natural breathing, subtle fabric rustle, and authentic spatial ambience only.",
+    "guofeng_xuanhuan_epic": "Epic Chinese xuanhuan guofeng orchestral underscore with deep taiko war drums, crisp guzheng plucks, and sweeping atmospheric strings low beneath clear Mandarin dialogue.",
+    "guofeng_3d_dark": "Subtle cold atmospheric guqin notes and hushed low strings with generous quiet breathing space beneath clear Mandarin dialogue.",
     "suspense_anime": "Subtle dark atmospheric suspense drone and low cello tension underscore, low beneath the dialogue.",
 }
 
@@ -908,10 +932,14 @@ def _animate_via_comfy_h3(
     upscale: bool | None = None,
     voice_ref_path: Path | None = None,
     ref_image_paths: list[Path] | None = None,
+    last_frame_path: Path | None = None,
+    scene_ref_path: Path | None = None,
+    vlm_qc: bool | None = None,
     comfy_host: str | None = None,
 ) -> tuple[Path, str]:
     from filmkit.comfy import ComfyClient
     from filmkit import graphs
+    from filmkit.pipeline import vlm_qc as vlm_qc_mod
 
     host = (comfy_host or settings.get("comfy_host") or "").strip()
     if not host:
@@ -922,12 +950,21 @@ def _animate_via_comfy_h3(
     fl2va_alias, ref2va_alias, enc_alias = resolve_h3_precision_specs(settings)
 
     client = ComfyClient(host, timeout=60)
-    use_voice_lock = False
+    extra_ref_paths: list[Path] = []
+    if scene_ref_path and Path(scene_ref_path).is_file():
+        extra_ref_paths.append(Path(scene_ref_path))
+    for rp in (ref_image_paths or []):
+        p = Path(rp)
+        if p.is_file() and p not in extra_ref_paths:
+            extra_ref_paths.append(p)
+
+    use_ref2va = False
     ref2va_unet = None
-    if voice_ref_path and Path(voice_ref_path).is_file():
+    has_voice_ref = bool(voice_ref_path and Path(voice_ref_path).is_file())
+    if has_voice_ref or extra_ref_paths:
         ref2va_unet = graphs.resolve_ref2va_model(client, wanted=ref2va_alias)
         if ref2va_unet and client.has_node("MiniMaxH3ReferenceToVideo") and client.has_node("MiniMaxH3AddGuide"):
-            use_voice_lock = True
+            use_ref2va = True
 
     resolve_cfg: dict[str, Any] = {
         "engine": "h3",
@@ -935,22 +972,26 @@ def _animate_via_comfy_h3(
         "encoder": enc_alias,
         "upscale_model": up_model,
     }
-    if use_voice_lock:
+    if use_ref2va:
         resolve_cfg["use_ref2va"] = True
         resolve_cfg["diffusion"] = ref2va_unet
     models, _ = graphs.resolve_all(client, resolve_cfg, with_upscale=do_upscale)
 
     up_res = client.upload(image_path)
     uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
+    uploaded_last: str | None = None
+    if last_frame_path and Path(last_frame_path).is_file():
+        ul_res = client.upload(Path(last_frame_path))
+        uploaded_last = ul_res["name"] if isinstance(ul_res, dict) else str(ul_res)
     uploaded_audios: list[str] = []
     uploaded_ref_imgs: list[str] = []
-    if use_voice_lock and voice_ref_path:
-        au_res = client.upload(Path(voice_ref_path))
-        uploaded_audios.append(au_res["name"] if isinstance(au_res, dict) else str(au_res))
-        for rp in (ref_image_paths or []):
-            if Path(rp).is_file():
-                ri_res = client.upload(Path(rp))
-                uploaded_ref_imgs.append(ri_res["name"] if isinstance(ri_res, dict) else str(ri_res))
+    if use_ref2va:
+        if has_voice_ref and voice_ref_path:
+            au_res = client.upload(Path(voice_ref_path))
+            uploaded_audios.append(au_res["name"] if isinstance(au_res, dict) else str(au_res))
+        for rp in extra_ref_paths[:9]:
+            ri_res = client.upload(rp)
+            uploaded_ref_imgs.append(ri_res["name"] if isinstance(ri_res, dict) else str(ri_res))
 
     dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
     fps = 24
@@ -967,8 +1008,10 @@ def _animate_via_comfy_h3(
         preset=preset,
         has_first_frame=True,
         has_bgm=has_bgm,
-        has_voice_ref=use_voice_lock,
+        has_voice_ref=bool(uploaded_audios),
     )
+    if scene_ref_path and uploaded_ref_imgs and "<Picture 1>" not in h3_prompt:
+        h3_prompt = h3_prompt.rstrip() + " Preserve the exact environment architecture, lighting, and color palette of <Picture 1> throughout."
     h3_steps = max(12, min(30, int(settings.get("h3_steps") or 24)))
     cfg = {
         "width": dims[0],
@@ -981,50 +1024,105 @@ def _animate_via_comfy_h3(
             settings.get("compute_h3_safe_sage_attention", True)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
         ),
+        "h3_teacache": bool(
+            settings.get("compute_h3_teacache", False)
+            and client.has_node("TeaCache")
+        ),
+        "h3_teacache_thresh": float(settings.get("compute_h3_teacache_thresh") or 0.10),
     }
-    seed = int(time.time() * 1000) % (2**31 - 1)
+    base_seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"
 
-    def _build_h3_graph(cur_cfg: dict[str, Any]) -> dict[str, Any]:
-        if use_voice_lock:
-            return graphs.h3_reference_graph(
-                cur_cfg, models, h3_prompt, seed, snapped_len,
-                uploaded_ref_imgs, prefix,
-                ref_audio_names=uploaded_audios, first_frame=uploaded,
+    def _run_once(cur_cfg: dict[str, Any], cur_prompt: str, cur_seed: int, dst_file: Path) -> None:
+        def _build(c_cfg: dict[str, Any]) -> dict[str, Any]:
+            if use_ref2va:
+                return graphs.h3_reference_graph(
+                    c_cfg, models, cur_prompt, cur_seed, snapped_len,
+                    uploaded_ref_imgs, prefix,
+                    ref_audio_names=uploaded_audios, first_frame=uploaded, last_frame=uploaded_last,
+                )
+            return graphs.h3_graph(
+                c_cfg, models, cur_prompt, cur_seed, snapped_len, prefix,
+                first_frame=uploaded, last_frame=uploaded_last,
             )
-        return graphs.h3_graph(cur_cfg, models, h3_prompt, seed, snapped_len, prefix, first_frame=uploaded)
 
-    try:
-        pid = client.submit(_build_h3_graph(cfg))
-        entry = client.wait(pid, timeout=1800)
-    except Exception as exc:
-        if cfg.get("h3_safe_sage_attention") and any(
-            k in str(exc) for k in ("SafeSageAttention", "per_channel_fp8", "KJNodes")
-        ):
-            cfg["h3_safe_sage_attention"] = False
-            pid = client.submit(_build_h3_graph(cfg))
+        try:
+            pid = client.submit(_build(cur_cfg))
             entry = client.wait(pid, timeout=1800)
-        else:
-            raise
-    outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
-    if not outs:
-        raise RuntimeError("ComfyUI H3 图生视频已完成但未产出视频文件。")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    base_tag = "comfy_h3_ref2va" if use_voice_lock else "comfy_h3"
+        except Exception as exc:
+            msg = str(exc)
+            retried = False
+            if cur_cfg.get("h3_teacache") and ("TeaCache" in msg or "teacache" in msg.lower()):
+                cur_cfg["h3_teacache"] = False
+                retried = True
+            if cur_cfg.get("h3_safe_sage_attention") and any(
+                k in msg for k in ("SafeSageAttention", "per_channel_fp8", "KJNodes")
+            ):
+                cur_cfg["h3_safe_sage_attention"] = False
+                retried = True
+            if not retried:
+                raise
+            pid = client.submit(_build(cur_cfg))
+            entry = client.wait(pid, timeout=1800)
+        outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
+        if not outs:
+            raise RuntimeError("ComfyUI H3 图生视频已完成但未产出视频文件。")
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        client.download(outs[0], dst_file)
+
+    do_vlm_qc = bool(settings.get("vlm_qc_enabled", True)) if vlm_qc is None else bool(vlm_qc)
+    max_qc_retries = max(0, min(2, int(settings.get("vlm_qc_max_retries", 1)))) if do_vlm_qc else 0
+
+    raw_best = out_path.with_suffix(".h3_raw.mp4") if do_upscale else out_path
+    cur_prompt = h3_prompt
+    best_score = -1.0
+    best_tmp: Path | None = None
+    qc_suffix = ""
+    try:
+        for attempt in range(max_qc_retries + 1):
+            cur_seed = base_seed + attempt * 7919
+            cand_file = raw_best if attempt == 0 else out_path.with_suffix(f".qc_r{attempt}.mp4")
+            _run_once(cfg, cur_prompt, cur_seed, cand_file)
+            if not do_vlm_qc:
+                best_tmp = cand_file
+                break
+            qc = vlm_qc_mod.evaluate_shot_clip(
+                cand_file,
+                first_frame_path=image_path,
+                prompt_context=prompt,
+                settings=settings,
+            )
+            score = float(qc.get("overall_score") or 0.0)
+            if score >= best_score:
+                best_score = score
+                if best_tmp and best_tmp != cand_file and best_tmp != raw_best:
+                    best_tmp.unlink(missing_ok=True)
+                best_tmp = cand_file
+            if qc.get("passed") or qc.get("skipped") or attempt >= max_qc_retries:
+                if not qc.get("skipped"):
+                    qc_suffix = f"+qc{best_score:.1f}" + (f"r{attempt}" if attempt > 0 else "")
+                break
+            cur_prompt = vlm_qc_mod.build_reroll_prompt(h3_prompt, str(qc.get("fix_hint") or ""))
+        if best_tmp and best_tmp != raw_best and best_tmp.is_file():
+            shutil.move(str(best_tmp), str(raw_best))
+    finally:
+        for attempt in range(1, max_qc_retries + 1):
+            leftover = out_path.with_suffix(f".qc_r{attempt}.mp4")
+            if leftover != raw_best:
+                leftover.unlink(missing_ok=True)
+
+    base_tag = "comfy_h3_ref2va" if use_ref2va else "comfy_h3"
     if do_upscale:
-        raw_tmp = out_path.with_suffix(".h3_raw.mp4")
-        client.download(outs[0], raw_tmp)
         try:
             client.free()
         except Exception:
             pass
         try:
-            _, sr_tag = upscale_clip_via_seedvr2(raw_tmp, settings, out_path, client=client, models=models)
-            return out_path, f"{base_tag}+{sr_tag}"
+            _, sr_tag = upscale_clip_via_seedvr2(raw_best, settings, out_path, client=client, models=models)
+            return out_path, f"{base_tag}{qc_suffix}+{sr_tag}"
         finally:
-            raw_tmp.unlink(missing_ok=True)
-    client.download(outs[0], out_path)
-    return out_path, f"{base_tag}:{models.get('diffusion', 'h3')}"
+            raw_best.unlink(missing_ok=True)
+    return out_path, f"{base_tag}{qc_suffix}:{models.get('diffusion', 'h3')}"
 
 
 def _animate_via_openai_compat(
@@ -1119,9 +1217,12 @@ def animate_shot_i2v(
     upscale: bool | None = None,
     voice_ref_path: Path | None = None,
     ref_image_paths: list[Path] | None = None,
+    last_frame_path: Path | None = None,
+    scene_ref_path: Path | None = None,
+    vlm_qc: bool | None = None,
     comfy_host: str | None = None,
 ) -> tuple[Path, str]:
-    """将单镜静态首帧转为动态视频候选 (ComfyUI MiniMax-H3 原生音画 / ref2va 声纹锁 + SeedVR2 / FlashVSR 1080P，或商业网关)。"""
+    """将单镜静态首帧转为动态视频候选 (ComfyUI MiniMax-H3 原生音画 / ref2va 声纹锁 + 热卡 VLM 质检重抽 + SeedVR2 / FlashVSR 1080P，或商业网关)。"""
     if not image_path.is_file():
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
     engine = (settings.get("video_i2v_engine") or "comfy_h3").strip()
@@ -1141,6 +1242,9 @@ def animate_shot_i2v(
         upscale=upscale,
         voice_ref_path=voice_ref_path,
         ref_image_paths=ref_image_paths,
+        last_frame_path=last_frame_path,
+        scene_ref_path=scene_ref_path,
+        vlm_qc=vlm_qc,
         comfy_host=comfy_host,
     )
 

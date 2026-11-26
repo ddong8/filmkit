@@ -132,7 +132,11 @@ class GpuSession:
 
     def _cli_acquire(self, env_code: str, min_vram_gb: float) -> dict[str, Any]:
         try:
-            if self.cli.session_exists(self.session):
+            attached_or_exists = self.cli.session_exists(self.session)
+            if not attached_or_exists and hasattr(self.cli, "attach_existing_assignment"):
+                attached = self.cli.attach_existing_assignment(self.session, preferred_gpus=self.gpu_order)
+                attached_or_exists = bool(attached)
+            if attached_or_exists:
                 env = self.run_cell(0, env_code, "FILMKIT_ENV:", 180.0)
                 if env.get("has_gpu") and float(env.get("vram_total_gb") or 0) >= min_vram_gb:
                     self.log(f"[colab] 复用已开着的会话 {self.session}: {env.get('gpu')}")

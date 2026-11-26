@@ -491,8 +491,104 @@ export function SettingsView({ onUnauthorized }: Props) {
               onChange={(e) => setForm({ ...form, compute_h3_safe_sage_attention: e.target.checked })}
               className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            提速档 B：默认启用 H3 SafeSageAttention 推理加速补丁（未装节点时自动安全回退）
+            提速档 B：默认启用 H3 SafeSageAttention FP8 CUDA 加速补丁（单路 &gt;=60GB 大显存自动附带 --highvram，未装节点时自动回退）
           </label>
+          <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
+            <label className="flex items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={Boolean(form.compute_h3_teacache)}
+                onChange={(e) => setForm({ ...form, compute_h3_teacache: e.target.checked })}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              提速档 C（可选）：启用 ComfyUI-TeaCache 跳步缓存
+            </label>
+            <div className="flex items-center gap-1.5 text-xs text-slate-400">
+              <span>阈值</span>
+              <input
+                type="number"
+                step="0.01"
+                min={0.05}
+                max={0.2}
+                value={form.compute_h3_teacache_thresh ?? 0.1}
+                disabled={!form.compute_h3_teacache}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    compute_h3_teacache_thresh: Math.max(0.05, Math.min(0.2, Number(e.target.value) || 0.1)),
+                  })
+                }
+                className="w-20 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 disabled:opacity-50"
+              />
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={form.compute_colab_auto_attach ?? true}
+              onChange={(e) => setForm({ ...form, compute_colab_auto_attach: e.target.checked })}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            Colab 自动接管云端活跃 GPU 实例（CLI 遇 503 时自动扫描并挂接浏览器已开的 G4/A100，免手动绑定）
+          </label>
+          <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-200">
+              <input
+                type="checkbox"
+                checked={form.vlm_qc_enabled ?? true}
+                onChange={(e) => setForm({ ...form, vlm_qc_enabled: e.target.checked })}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              热卡在线 VLM 视觉质检与自动重抽（每镜出片后 2 秒内抽帧打分，画风突变/人物出画时趁热卡当场重抽）
+            </label>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">质检模型</label>
+                <input
+                  value={form.vlm_qc_model || "gemini-2.5-flash"}
+                  disabled={!(form.vlm_qc_enabled ?? true)}
+                  onChange={(e) => setForm({ ...form, vlm_qc_model: e.target.value })}
+                  placeholder="gemini-2.5-flash"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">最低及格分 (0~10)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={4}
+                  max={9.5}
+                  disabled={!(form.vlm_qc_enabled ?? true)}
+                  value={form.vlm_qc_min_score ?? 7.0}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      vlm_qc_min_score: Math.max(4, Math.min(9.5, Number(e.target.value) || 7.0)),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">单镜重抽上限 (0~2)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={2}
+                  disabled={!(form.vlm_qc_enabled ?? true)}
+                  value={form.vlm_qc_max_retries ?? 1}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      vlm_qc_max_retries: Math.max(0, Math.min(2, Number(e.target.value) || 0)),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+            </div>
+          </div>
           <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
             <input
               type="checkbox"

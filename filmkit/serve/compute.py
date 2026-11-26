@@ -686,6 +686,7 @@ def _build_setup_code(
     gdrive_cache_dir: str = "/content/drive/MyDrive/filmkit_models",
     with_indextts: bool = True,
     enable_h3_safe_sage: bool = False,
+    enable_teacache: bool = False,
 ) -> str:
     items = resolve_bundle_items(model_keys)
     items_json = json.dumps(items, ensure_ascii=False)
@@ -693,6 +694,9 @@ def _build_setup_code(
     need_flashvsr_nodes = any(k == "flashvsr" for k in model_keys)
     need_h3_safe_sage = bool(enable_h3_safe_sage) and any(
         k in ("h3", "h3_ref2va", "h3_bf16", "h3_ref2va_bf16") for k in model_keys
+    )
+    need_teacache = bool(enable_teacache) and any(
+        k in ("h3", "h3_ref2va", "h3_bf16", "h3_ref2va_bf16", "wan22_i2v") for k in model_keys
     )
     gdrive_dir_json = json.dumps((gdrive_cache_dir or "/content/drive/MyDrive/filmkit_models").strip())
     patch_helper_json = json.dumps(_WAV2VEC2_PATCH_HELPER)
@@ -826,6 +830,16 @@ if {bool(need_h3_safe_sage)!r}:
             print("H3_SAFE_SAGE_SKIP: sageattention>=2.2 fp8 cuda unavailable, using native PyTorch SDPA", flush=True)
     except Exception as _se:
         print("H3_SAFE_SAGE_SKIP:", _se, flush=True)
+
+if {bool(need_teacache)!r}:
+    cn = comfy_dir / "custom_nodes"
+    try:
+        tc_dir = cn / "ComfyUI-TeaCache"
+        if not tc_dir.exists():
+            sh(f"git clone --depth 1 https://github.com/welltop-cn/ComfyUI-TeaCache.git {{tc_dir}}")
+        patches_applied.append("comfyui_teacache")
+    except Exception as _te_tc:
+        print("TEACACHE_SETUP_SKIP:", _te_tc, flush=True)
 
 # 4. 固化补丁 2: 校验 clip_vision_h.safetensors 为标准 Comfy-Org HF 格式（非 Kijai open-clip 格式）
 def _is_valid_model_file(path: Path, local_rel: str) -> bool:
@@ -996,6 +1010,7 @@ def _build_launch_code(
     *,
     with_indextts: bool = True,
     dual_worker: bool = False,
+    highvram: bool | None = None,
 ) -> str:
     return f"""import http.server, json, os, re, shutil, socketserver, subprocess, threading, time, urllib.request
 from pathlib import Path
@@ -1004,6 +1019,7 @@ CONTROL_TOKEN = {json.dumps(control_token)}
 STARTED_AT = time.time()
 SHUTDOWN_STATE = {{"requested_at": 0.0, "error": ""}}
 ENABLE_DUAL_WORKER = {bool(dual_worker)!r}
+HIGHVRAM_OPT = {highvram!r}
 
 # 1. 清理旧进程
 subprocess.run("pkill -f '/content/ComfyUI/main.py' || true", shell=True)
@@ -1011,10 +1027,28 @@ subprocess.run("pkill -f '/content/index-tts/api_server.py' || true", shell=True
 subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
 time.sleep(1)
 
+# 1.5. 探测显存总量：单路 >=60GB 大显存卡（G4 96GB / A100 80GB / H100 80GB）自动开启 --highvram
+# 避免 32B Qwen3-VL 编码器与 BF16 UNet 在显存和系统内存间反复倒腾
+_pre_vram_gb = 0.0
+if shutil.which("nvidia-smi"):
+    _nv = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True,
+    )
+    if _nv.returncode == 0 and _nv.stdout.strip():
+        try:
+            _pre_vram_gb = round(float(_nv.stdout.strip().splitlines()[0].strip()) / 1024.0, 1)
+        except Exception:
+            _pre_vram_gb = 0.0
+_use_highvram = bool(HIGHVRAM_OPT) if HIGHVRAM_OPT is not None else ((not ENABLE_DUAL_WORKER) and _pre_vram_gb >= 60.0)
+
 # 2. 启动主 ComfyUI (8188)
+comfy_cmd = ["python3", "/content/ComfyUI/main.py", "--listen", "127.0.0.1", "--port", "8188"]
+if _use_highvram:
+    comfy_cmd.append("--highvram")
 comfy_log = open("/tmp/comfyui.log", "w")
 comfy_proc = subprocess.Popen(
-    ["python3", "/content/ComfyUI/main.py", "--listen", "127.0.0.1", "--port", "8188"],
+    comfy_cmd,
     cwd="/content/ComfyUI",
     stdout=comfy_log,
     stderr=subprocess.STDOUT,
@@ -1173,18 +1207,41 @@ threading.Thread(target=ctrl_srv.serve_forever, daemon=True).start()
 
 def _start_tunnel(port, log_file):
     lp = Path(log_file)
-    fh = open(lp, "w")
-    subprocess.Popen(
-        ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{{port}}", "--no-autoupdate"],
-        stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
-    )
-    for _ in range(30):
-        txt = lp.read_text(errors="ignore")
-        m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", txt)
-        if m:
-            return m.group(0)
-        time.sleep(1)
-    raise RuntimeError(f"cloudflared tunnel for port {{port}} failed")
+    if not shutil.which("cloudflared"):
+        subprocess.run(
+            "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared",
+            shell=True, check=True,
+        )
+    last_log = ""
+    for attempt, proto in enumerate(("http2", "auto", "http2", "http2"), 1):
+        cmd = ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{{port}}", "--no-autoupdate"]
+        if proto != "auto":
+            cmd.extend(["--protocol", proto])
+        fh = open(lp, "w")
+        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+        for _ in range(45):
+            txt = lp.read_text(errors="ignore")
+            m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", txt)
+            if m:
+                time.sleep(1.5)
+                if proc.poll() is None:
+                    return m.group(0)
+            if proc.poll() is not None:
+                break
+            time.sleep(1)
+        last_log = lp.read_text(errors="ignore")[-500:]
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        fh.close()
+        print(f"CLOUDFLARED_RETRY port={{port}} attempt={{attempt}} proto={{proto}}: {{last_log[-220:]}}", flush=True)
+        time.sleep(2 * attempt)
+    raise RuntimeError(f"cloudflared tunnel for port {{port}} failed: {{last_log}}")
 
 comfy_url = _start_tunnel(8188, "/tmp/cloudflared_comfy.log")
 comfy_url_2 = _start_tunnel(8189, "/tmp/cloudflared_comfy2.log") if comfy2_ready else ""
@@ -1789,14 +1846,31 @@ class ColabComputeManager:
         with self._lock:
             self._state["provider"] = "colab_cli"
             self._state["cli_session"] = name
+        auto_attach = bool(st_cfg.get("compute_colab_auto_attach", True))
+        reused_existing = False
         try:
             if cli.session_exists(name):
-                self._append_log(f"发现同名 Colab 会话 {name} 还开着，先释放再重新申请", "warn")
-                cli.stop(name, verify_sec=60)
+                if auto_attach:
+                    self._append_log(f"检测到已有 Colab 会话 {name}，直接复用以节省冷启与重下时间")
+                    reused_existing = True
+                else:
+                    self._append_log(f"发现同名 Colab 会话 {name} 还开着，先释放再重新申请", "warn")
+                    cli.stop(name, verify_sec=60)
+            elif auto_attach and hasattr(cli, "attach_existing_assignment"):
+                attached = cli.attach_existing_assignment(name, preferred_gpus=gpu_order)
+                if attached:
+                    self._append_log(
+                        f"自动接管云端活跃 GPU 实例: {attached.get('hardware') or 'GPU'} "
+                        f"({attached.get('endpoint')}) -> 会话 {name}"
+                    )
+                    reused_existing = True
         except Exception:
             pass
-        self._set_stage("connecting", f"正在通过 Colab 命令行申请 GPU（优先顺序 {gpu_order}）…")
-        got = cli.new(name, gpu_order, high_mem=high_mem, cancelled=self._cancel_boot.is_set)
+        if not reused_existing:
+            self._set_stage("connecting", f"正在通过 Colab 命令行申请 GPU（优先顺序 {gpu_order}）…")
+            got = cli.new(name, gpu_order, high_mem=high_mem, cancelled=self._cancel_boot.is_set)
+        else:
+            got = "REUSED"
         self._save_persisted()  # 机器一到手就记下来：服务中途重启也能把它释放掉
         if self._cancel_boot.is_set():
             # 申请过程中用户点了关闭：stop() 当时机器还没到手，这里补一次释放，免得刚分到的机器空转计费
@@ -1826,11 +1900,13 @@ class ColabComputeManager:
         )
         dual_worker = bool(st_cfg.get("compute_dual_worker", True))
         enable_h3_safe_sage = bool(st_cfg.get("compute_h3_safe_sage_attention", True))
+        enable_teacache = bool(st_cfg.get("compute_h3_teacache", False))
         self._set_stage("booting", f"正在云端安装 ComfyUI 并拉取模型 ({', '.join(model_keys)})…")
         setup_out = cli.exec_code(
             name,
             _build_setup_code(model_keys, use_gdrive_cache=use_gdrive, gdrive_cache_dir=gdrive_dir,
-                              with_indextts=with_indextts, enable_h3_safe_sage=enable_h3_safe_sage),
+                              with_indextts=with_indextts, enable_h3_safe_sage=enable_h3_safe_sage,
+                              enable_teacache=enable_teacache),
             idle_timeout=0, overall_timeout=2400,
         )
         setup_info = _parse_marker_json(setup_out, "FILMKIT_SETUP:")
@@ -1927,6 +2003,7 @@ class ColabComputeManager:
         )
         dual_worker = bool(st_cfg.get("compute_dual_worker", True))
         enable_h3_safe_sage = bool(st_cfg.get("compute_h3_safe_sage_attention", True))
+        enable_teacache = bool(st_cfg.get("compute_h3_teacache", False))
         tts_tag = " + IndexTTS-2 配音引擎" if with_indextts else ""
         self._set_stage(
             "booting",
@@ -1941,6 +2018,7 @@ class ColabComputeManager:
                 gdrive_cache_dir=gdrive_dir,
                 with_indextts=with_indextts,
                 enable_h3_safe_sage=enable_h3_safe_sage,
+                enable_teacache=enable_teacache,
             ),
         )
         setup_info = self._run_and_parse(mcp, setup_cid, "FILMKIT_SETUP:", timeout=1200.0)

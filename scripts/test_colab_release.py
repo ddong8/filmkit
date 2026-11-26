@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import socketserver
 import sys
+import tempfile
 import threading
 from pathlib import Path
+
+os.environ["FILMKIT_COLAB_SESSION_FILE"] = str(Path(tempfile.gettempdir()) / f"filmkit_test_no_session_{os.getpid()}")
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:

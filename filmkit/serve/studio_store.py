@@ -160,7 +160,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_colab_session": "filmkit",
     "compute_models": "h3_bf16,h3_ref2va_bf16,seedvr2_fp16",  # 默认预装 H3 BF16 高精 + ref2va BF16 声纹锁 + Qwen3-VL INT8 + SeedVR2 7B FP16
     "compute_dual_worker": True,             # >=75GB 大显存 GPU 自动启双路 Worker（SeedVR2 2x 并行超分；INT8 下支持双路 H3，BF16 自动单路防 OOM）
-    "compute_h3_safe_sage_attention": True,  # 提速档 B：自动安装并启用 H3 SafeSageAttention 加速补丁（节点不存在时自动回退）
+    "compute_h3_safe_sage_attention": True,  # 提速档 B：自动安装并启用 H3 SafeSageAttention FP8 CUDA 加速补丁（节点不存在时自动回退）
+    "compute_h3_teacache": False,            # 提速档 C（可选）：ComfyUI-TeaCache 无训练跳步缓存，保守阈值 0.10 可再提速 ~25%
+    "compute_h3_teacache_thresh": 0.10,      # TeaCache 相对 L1 阈值（0.06~0.16，越低越保真）
+    "compute_colab_auto_attach": True,       # Colab CLI 遇 503 时自动扫描并接管云端已活跃 GPU 实例（如浏览器手动开的 G4）
+    "vlm_qc_enabled": True,                  # 热卡在线 VLM 视觉质检：每镜生成完 2 秒内自动抽帧打分，画风漂移/人物出画时趁热卡当场重抽
+    "vlm_qc_model": "gemini-2.5-flash",      # 在线视觉质检模型（无 Key 时自动安全跳过，绝不阻塞渲染）
+    "vlm_qc_min_score": 7.0,                 # 在线质检最低及格分（0~10）
+    "vlm_qc_max_retries": 1,                 # 单镜热卡自动重抽上限（0~2）
     "h3_precision": "bf16",                  # bf16（高精无量化 40GB + Qwen3-VL INT8，80G/96G 推荐）| int8（21GB 轻量速出，24G 适用）
     "h3_resolution": "768p",                 # 768p（768x1344 官方原生高清画质，推荐）| 576p（576x1024 剧情速出）
     "h3_steps": 24,                          # MiniMax-H3 默认采样步数（高精 BF16 + 768P 推荐 24 步，12~30 可调）
@@ -1078,7 +1085,13 @@ class StudioStore:
             "export_profile": export_profile,
             "strip_speaker_prefix": is_clean_film or is_viral_skit,
             "auto_voice_anchor": bool(st.get("auto_voice_anchor", True)),
-            "h3_safe_sage_attention": bool(st.get("compute_h3_safe_sage_attention", False)),
+            "h3_safe_sage_attention": bool(st.get("compute_h3_safe_sage_attention", True)),
+            "h3_teacache": bool(st.get("compute_h3_teacache", False)),
+            "h3_teacache_thresh": float(st.get("compute_h3_teacache_thresh") or 0.10),
+            "vlm_qc_enabled": bool(st.get("vlm_qc_enabled", True)),
+            "vlm_qc_model": str(st.get("vlm_qc_model") or "gemini-2.5-flash").strip(),
+            "vlm_qc_min_score": float(st.get("vlm_qc_min_score") or 7.0),
+            "vlm_qc_max_retries": max(0, min(2, int(st.get("vlm_qc_max_retries", 1)))),
             "keep_native_audio": True,
             "transition": ep.get("transition") or ("cut" if engine == "h3" else "fade"),
             "transition_duration": float(ep.get("transition_duration") or 0.35),

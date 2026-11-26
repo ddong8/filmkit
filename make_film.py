@@ -539,12 +539,21 @@ def main():
                         n_cand = max(1, int(cfg.get("candidates", 1)))
                         pick = max(1, min(n_cand, int(shot.get("pick", 1))))
                         shot_first_frame = prev_first
+                        shot_first_local = None
                         if shot.get("first_frame"):
                             ff_path = resolve_shot_asset(shot["first_frame"], args.config)
                             if ff_path.is_file():
+                                shot_first_local = ff_path
                                 if ff_path not in uploaded:
                                     uploaded[ff_path] = client.upload(ff_path)["name"]
                                 shot_first_frame = uploaded[ff_path]
+                        shot_last_frame = None
+                        if shot.get("last_frame"):
+                            lf_path = resolve_shot_asset(shot["last_frame"], args.config)
+                            if lf_path.is_file():
+                                if lf_path not in uploaded:
+                                    uploaded[lf_path] = client.upload(lf_path)["name"]
+                                shot_last_frame = uploaded[lf_path]
                         shot_voice_refs = None
                         shot_run = shot
                         use_models = models
@@ -570,7 +579,9 @@ def main():
                             generate_shot(client, cfg, use_models, index, shot_run, lengths[index - 1], gen,
                                           ref_names=per_shot_refs[index - 1],
                                           first_frame=shot_first_frame, ffmpeg=ffmpeg,
-                                          ref_audio_names=shot_voice_refs)
+                                          ref_audio_names=shot_voice_refs,
+                                          last_frame=shot_last_frame,
+                                          first_frame_local=shot_first_local)
                         else:
                             # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
                             # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
@@ -584,7 +595,9 @@ def main():
                                               lengths[index - 1], cand,
                                               ref_names=per_shot_refs[index - 1],
                                               first_frame=shot_first_frame, ffmpeg=ffmpeg,
-                                              ref_audio_names=shot_voice_refs)
+                                              ref_audio_names=shot_voice_refs,
+                                              last_frame=shot_last_frame,
+                                              first_frame_local=shot_first_local)
                             chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
                             if ready(chosen):
                                 shutil.copyfile(chosen, gen)

@@ -1,0 +1,317 @@
+"""热卡在线 VLM 视觉质检与自动重抽辅助模块。
+
+每渲染完 1 镜后，在 GPU 仍处于热态时（耗时 ~2s、零 GPU 消耗）抽取 [首帧参考 | 0.2s | 中段 | 尾段]
+拼图发给多模态 VLM（默认 Gemini 2.5 Flash，也兼容 OpenAI-compat 视觉模型）自动打分：
+  - identity_score: 人物脸型、发型、服饰是否与首帧一致
+  - style_score:    背景场景、色温、美术材质是否中途突变（防止空镜/手部镜背景画风跑偏）
+  - framing_score:  主体是否稳妥留在画面内（防止近景镜人物走神移出画面露出空背景）
+  - artifact_score: 是否出现双武器、多手畸形、严重崩坏闪烁
+
+设计原则：
+  1) 严格 fail-open：无 Key / 网络波动 / 限流时自动降级跳过并返回 passed=True，绝不拖垮昂贵的 GPU 渲染；
+  2) 可配置：开关、模型、最低及格分、最大重抽次数均由设置或配置驱动；
+  3) 返回可注入的英文 fix_hint，重抽时自动加强固定机位/背景锁定提示词并扰动 seed。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+from filmkit import video as vid
+
+DEFAULT_VLM_QC_MODEL = "gemini-2.5-flash"
+DEFAULT_VLM_QC_MIN_SCORE = 7.0
+DEFAULT_VLM_QC_MAX_RETRIES = 1
+
+_QC_SYSTEM_PROMPT = (
+    "You are a strict film-dailies visual QC director inspecting an AI-generated video clip strip.\n"
+    "The image shows panels left-to-right:\n"
+    "- If 4 panels: [Panel 1: Target Keyframe Reference] | [Panel 2: Clip Start ~0.2s] | [Panel 3: Clip Mid 50%] | [Panel 4: Clip End].\n"
+    "- If 3 panels: [Panel 1: Clip Start ~0.2s] | [Panel 2: Clip Mid 50%] | [Panel 3: Clip End].\n\n"
+    "Evaluate strictly for visual continuity defects:\n"
+    "1. identity_score (0-10): Face, hairstyle, outfit, and props stay consistent across all panels (if a character appears).\n"
+    "2. style_score (0-10): Background environment, color palette, lighting, and art style remain consistent without sudden warm/cool or style shifts.\n"
+    "3. framing_score (0-10): Primary subject stays properly framed; penalize heavily (<5) if the character walks out of frame or camera cuts away to an empty room/chair unexpectedly.\n"
+    "4. artifact_score (0-10): Free of double weapons/bows, mangled extra hands/fingers, severe melting, or black/corrupted frames.\n\n"
+    "Return ONLY valid compact JSON (no markdown fences):\n"
+    '{"identity_score": 9.0, "style_score": 8.5, "framing_score": 9.0, "artifact_score": 9.0, '
+    '"issues": ["short issue if any"], '
+    '"fix_hint": "concise English camera/continuity lock instruction if any score < 7, else empty string"}'
+)
+
+
+def resolve_vlm_credentials(settings: dict[str, Any] | None = None) -> tuple[str, str, str, str]:
+    """返回 (provider, api_key, base_url, model)。provider 为 'gemini' | 'openai_compat' | ''。"""
+    st = settings or {}
+    provider = str(st.get("vlm_qc_provider") or st.get("llm_provider") or "gemini").strip().lower()
+    model = str(st.get("vlm_qc_model") or DEFAULT_VLM_QC_MODEL).strip() or DEFAULT_VLM_QC_MODEL
+
+    if provider == "openai_compat":
+        base_url = str(st.get("vlm_qc_base_url") or st.get("llm_base_url") or "").strip().rstrip("/")
+        api_key = str(st.get("vlm_qc_api_key") or st.get("llm_api_key") or "").strip()
+        if base_url and api_key:
+            return "openai_compat", api_key, base_url, model
+
+    # Gemini Key 解析顺序：显式设置 -> 环境变量 -> 本机/PVC 密钥文件
+    gem_key = (
+        str(st.get("vlm_qc_api_key") or "").strip()
+        or str(st.get("gemini_api_key") or "").strip()
+        or (str(st.get("llm_api_key") or "").strip() if provider == "gemini" else "")
+        or os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GOOGLE_API_KEY", "").strip()
+    )
+    if not gem_key:
+        for cand in (
+            Path.home() / ".secrets" / "gemini_api_key",
+            Path("/data/filmkit/.secrets/gemini_api_key"),
+        ):
+            try:
+                if cand.is_file():
+                    val = cand.read_text(encoding="utf-8").strip()
+                    if val:
+                        gem_key = val
+                        break
+            except OSError:
+                pass
+    if gem_key:
+        return "gemini", gem_key, "", model
+    return "", "", "", model
+
+
+def build_qc_strip(
+    clip_path: Path,
+    out_jpg: Path,
+    *,
+    first_frame_path: Path | None = None,
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
+) -> Path:
+    """抽取视频首/中/尾 3 帧（若有首帧图则拼在最左侧共 4 格）生成紧凑横向 JPEG 质检条。"""
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = ffprobe or vid.find_ffprobe(ff)
+    clip_path = Path(clip_path)
+    out_jpg = Path(out_jpg)
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+
+    dur = 0.0
+    try:
+        dur = float(vid.probe_duration(clip_path, ff, fp) or 0.0)
+    except Exception:
+        dur = 0.0
+    if dur <= 0.6:
+        times = [0.05, 0.2, 0.4]
+    else:
+        times = [
+            min(0.2, dur * 0.08),
+            round(dur * 0.5, 3),
+            round(max(0.25, dur - 0.22), 3),
+        ]
+
+    with tempfile.TemporaryDirectory(prefix="filmkit_vlmqc_") as td:
+        td_p = Path(td)
+        panels: list[Path] = []
+        if first_frame_path and Path(first_frame_path).is_file():
+            panels.append(Path(first_frame_path))
+        for idx, t in enumerate(times):
+            frame_p = td_p / f"f{idx}.jpg"
+            subprocess.run(
+                [ff, "-y", "-v", "error", "-ss", f"{t:.3f}", "-i", str(clip_path), "-vframes", "1", "-q:v", "4", str(frame_p)],
+                check=True,
+                timeout=30,
+            )
+            if frame_p.is_file() and frame_p.stat().st_size > 512:
+                panels.append(frame_p)
+        if not panels:
+            raise RuntimeError(f"未能从 {clip_path} 抽取质检帧")
+        cmd = [ff, "-y", "-v", "error"]
+        for p in panels:
+            cmd += ["-i", str(p)]
+        n = len(panels)
+        scale_parts = [f"[{i}:v]scale=320:-2:force_original_aspect_ratio=decrease,pad=320:ceil(ih/2)*2:(ow-iw)/2:0[v{i}]" for i in range(n)]
+        # 统一各格高度（以第 0 格为基准），避免首帧图和视频尺寸略有差异导致 hstack 报错
+        scale_parts = [f"[{i}:v]scale=320:568:force_original_aspect_ratio=decrease,pad=320:568:(ow-iw)/2:(oh-ih)/2:black[v{i}]" for i in range(n)]
+        fc = ";".join(scale_parts) + ";" + "".join(f"[v{i}]" for i in range(n)) + f"hstack=inputs={n}[out]"
+        cmd += ["-filter_complex", fc, "-map", "[out]", "-q:v", "4", str(out_jpg)]
+        subprocess.run(cmd, check=True, timeout=30)
+    return out_jpg
+
+
+def _parse_qc_json(raw_text: str) -> dict[str, Any]:
+    txt = (raw_text or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```[a-zA-Z]*\n?", "", txt)
+        txt = re.sub(r"\n?```$", "", txt).strip()
+    m = re.search(r"\{.*\}", txt, re.S)
+    if not m:
+        raise ValueError(f"VLM response missing JSON object: {txt[:240]}")
+    data = json.loads(m.group(0))
+    if not isinstance(data, dict):
+        raise ValueError("VLM response JSON is not an object")
+    return data
+
+
+def _call_gemini_vision(api_key: str, model: str, strip_jpg: Path, prompt_context: str, timeout: float = 35.0) -> str:
+    b64 = base64.b64encode(strip_jpg.read_bytes()).decode("ascii")
+    user_text = _QC_SYSTEM_PROMPT
+    if prompt_context:
+        user_text += f"\n\nIntended shot description:\n{prompt_context[:600]}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{
+            "parts": [
+                {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
+                {"text": user_text},
+            ]
+        }],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        resp = json.loads(r.read().decode("utf-8"))
+    parts = (((resp.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+    texts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
+    return "\n".join(texts).strip()
+
+
+def _call_openai_compat_vision(
+    base_url: str, api_key: str, model: str, strip_jpg: Path, prompt_context: str, timeout: float = 35.0
+) -> str:
+    b64 = base64.b64encode(strip_jpg.read_bytes()).decode("ascii")
+    user_text = _QC_SYSTEM_PROMPT
+    if prompt_context:
+        user_text += f"\n\nIntended shot description:\n{prompt_context[:600]}"
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+            ],
+        }],
+    }
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        resp = json.loads(r.read().decode("utf-8"))
+    return str((((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+
+
+def _score_dict_to_result(data: dict[str, Any], min_score: float) -> dict[str, Any]:
+    def _num(k: str) -> float:
+        try:
+            return max(0.0, min(10.0, float(data.get(k, 8.0))))
+        except (TypeError, ValueError):
+            return 8.0
+
+    id_s = _num("identity_score")
+    st_s = _num("style_score")
+    fr_s = _num("framing_score")
+    ar_s = _num("artifact_score")
+    sub_min = min(id_s, st_s, fr_s, ar_s)
+    overall = round((id_s + st_s + fr_s + ar_s) / 4.0, 2)
+    # 任一单项严重崩坏（低于 min_score - 1.5）也直接判不合格，避免平均分掩盖单点穿帮
+    passed = (overall >= float(min_score)) and (sub_min >= max(0.0, float(min_score) - 1.5))
+    raw_issues = data.get("issues")
+    issues = [str(x).strip() for x in raw_issues if str(x).strip()] if isinstance(raw_issues, list) else []
+    fix_hint = str(data.get("fix_hint") or "").strip()
+    return {
+        "passed": passed,
+        "skipped": False,
+        "overall_score": overall,
+        "min_subscore": sub_min,
+        "scores": {
+            "identity": id_s,
+            "style": st_s,
+            "framing": fr_s,
+            "artifact": ar_s,
+        },
+        "issues": issues,
+        "fix_hint": fix_hint,
+    }
+
+
+def evaluate_shot_clip(
+    clip_path: Path,
+    *,
+    first_frame_path: Path | None = None,
+    prompt_context: str = "",
+    settings: dict[str, Any] | None = None,
+    min_score: float | None = None,
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
+    vision_caller: Callable[[Path, str], str] | None = None,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """对刚生成的单镜 mp4 做热卡在线 VLM 视觉一致性打分。异常时安全降级为 skipped+passed。"""
+    st = settings or {}
+    threshold = float(min_score if min_score is not None else st.get("vlm_qc_min_score", DEFAULT_VLM_QC_MIN_SCORE))
+    provider, api_key, base_url, model = resolve_vlm_credentials(st)
+    if vision_caller is None and not provider:
+        if log:
+            log("  [vlm-qc] 未检测到 Gemini / VLM API Key，跳过在线视觉质检")
+        return {"passed": True, "skipped": True, "overall_score": 10.0, "issues": [], "fix_hint": "", "reason": "no_api_key"}
+
+    with tempfile.TemporaryDirectory(prefix="filmkit_qcstrip_") as td:
+        strip_jpg = Path(td) / "qc_strip.jpg"
+        try:
+            build_qc_strip(
+                Path(clip_path), strip_jpg,
+                first_frame_path=first_frame_path, ffmpeg=ffmpeg, ffprobe=ffprobe,
+            )
+            if vision_caller is not None:
+                raw = vision_caller(strip_jpg, prompt_context)
+            elif provider == "openai_compat":
+                raw = _call_openai_compat_vision(base_url, api_key, model, strip_jpg, prompt_context)
+            else:
+                raw = _call_gemini_vision(api_key, model, strip_jpg, prompt_context)
+            parsed = _parse_qc_json(raw)
+            res = _score_dict_to_result(parsed, threshold)
+            res["model"] = model
+            return res
+        except Exception as exc:
+            if log:
+                log(f"  [vlm-qc] 在线质检异常已安全跳过: {str(exc)[:180]}")
+            return {
+                "passed": True,
+                "skipped": True,
+                "overall_score": 10.0,
+                "issues": [],
+                "fix_hint": "",
+                "reason": f"error: {str(exc)[:160]}",
+            }
+
+
+def build_reroll_prompt(original_prompt: str, fix_hint: str = "") -> str:
+    """为热卡自动重抽拼装防漂移锁定约束，不破坏原有 H3 多模态标签结构。"""
+    lock_parts = [
+        "Strictly lock camera framing, background set design, color palette, and character identity to the first frame throughout the entire clip.",
+        "Never cut away to an empty background and never let the main subject drift out of frame.",
+    ]
+    hint = (fix_hint or "").strip()
+    if hint:
+        lock_parts.append(f"QC correction: {hint}.")
+    suffix = " " + " ".join(lock_parts)
+    base = (original_prompt or "").rstrip()
+    if "Strictly lock camera framing" in base:
+        return base
+    return base + suffix

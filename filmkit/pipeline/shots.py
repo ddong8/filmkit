@@ -170,25 +170,44 @@ def prepare_external_shot(cfg, config_path, index, shot, length, dest, ffmpeg, *
 
 
 def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None,
-                  first_frame=None, ffmpeg=None, ref_audio_names=None):
+                  first_frame=None, ffmpeg=None, ref_audio_names=None,
+                  last_frame=None, first_frame_local=None, vlm_qc_caller=None):
+    import shutil
+    from . import vlm_qc as vlm_qc_mod
+
     raw_prompt = shot["prompt"]
     if "integrated_multimodal_description:" in raw_prompt or raw_prompt.startswith("For the target video"):
-        text = raw_prompt
+        base_text = raw_prompt
     else:
-        text = (cfg.get("style", "") or "") + raw_prompt
+        base_text = (cfg.get("style", "") or "") + raw_prompt
     engine = cfg.get("engine", "h3")
-    eff_cfg = cfg
-    if engine == "h3" and cfg.get("h3_safe_sage_attention"):
+    eff_cfg = dict(cfg)
+    if engine == "h3" and eff_cfg.get("h3_safe_sage_attention"):
         has_sage_node = bool(hasattr(client, "has_node") and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch"))
         if not has_sage_node:
-            eff_cfg = dict(cfg, h3_safe_sage_attention=False)
+            eff_cfg["h3_safe_sage_attention"] = False
+    if engine == "h3" and eff_cfg.get("h3_teacache"):
+        has_tc_node = bool(hasattr(client, "has_node") and client.has_node("TeaCache"))
+        if not has_tc_node:
+            eff_cfg["h3_teacache"] = False
     use_ref2va = engine == "h3" and (bool(ref_audio_names) or (bool(ref_names) and not first_frame))
+
+    def _build_for(cur_text: str, cur_seed: int):
+        if use_ref2va:
+            return graphs.h3_reference_graph(
+                eff_cfg, models, cur_text, cur_seed, length,
+                ref_names or [], f"filmkit/{cfg['title']}_shot{index:02d}",
+                ref_audio_names=ref_audio_names, first_frame=first_frame, last_frame=last_frame,
+            )
+        build = graphs.ltx25_graph if engine == "ltx25" else graphs.h3_graph
+        if engine == "ltx25":
+            return build(eff_cfg, models, cur_text, cur_seed, length,
+                         f"filmkit/{cfg['title']}_shot{index:02d}")
+        return build(eff_cfg, models, cur_text, cur_seed, length,
+                     f"filmkit/{cfg['title']}_shot{index:02d}",
+                     first_frame=first_frame, last_frame=last_frame)
+
     if use_ref2va:
-        graph = graphs.h3_reference_graph(
-            eff_cfg, models, text, shot.get("seed", 1000 + index), length,
-            ref_names or [], f"filmkit/{cfg['title']}_shot{index:02d}",
-            ref_audio_names=ref_audio_names, first_frame=first_frame,
-        )
         parts = []
         if ref_names:
             parts.append(f"{len(ref_names)} 张参考图")
@@ -196,22 +215,67 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
             parts.append(f"{len(ref_audio_names)} 段声纹参考")
         if first_frame:
             parts.append("首帧锚定")
+        if last_frame:
+            parts.append("尾帧锚定")
         log(f"shot{index:02d}: ref2va 多模态生成中({engine}, {', '.join(parts)}, "
             f"{cfg['width']}x{cfg['height']}, {length} 帧)…")
     else:
-        build = graphs.ltx25_graph if engine == "ltx25" else graphs.h3_graph
-        if engine == "ltx25":
-            graph = build(eff_cfg, models, text, shot.get("seed", 1000 + index), length,
-                          f"filmkit/{cfg['title']}_shot{index:02d}")
-        else:
-            # LTX-2.5 没有 first_frame 输入,首尾帧/静帧首帧锚定只支持 h3
-            graph = build(eff_cfg, models, text, shot.get("seed", 1000 + index), length,
-                          f"filmkit/{cfg['title']}_shot{index:02d}", first_frame=first_frame)
         width = graphs.snap_dim(cfg["width"], engine)
         height = graphs.snap_dim(cfg["height"], engine)
-        ff_note = ", 首帧锚定" if first_frame else ""
+        anchor_notes = []
+        if first_frame:
+            anchor_notes.append("首帧锚定")
+        if last_frame:
+            anchor_notes.append("尾帧锚定")
+        ff_note = (", " + "+".join(anchor_notes)) if anchor_notes else ""
         log(f"shot{index:02d}: 生成中({engine}{ff_note}, {width}x{height}, {length} 帧)…")
-    run_graph(client, graph, dest, cfg["timeout_generate"], f"shot{index:02d} 生成", ffmpeg=ffmpeg)
+
+    do_vlm_qc = bool(eff_cfg.get("vlm_qc_enabled", False))
+    max_qc_retries = max(0, min(2, int(eff_cfg.get("vlm_qc_max_retries", 1)))) if do_vlm_qc else 0
+    base_seed = int(shot.get("seed", 1000 + index))
+    dest_path = Path(dest)
+    cur_text = base_text
+    best_score = -1.0
+    best_file: Path | None = None
+    try:
+        for attempt in range(max_qc_retries + 1):
+            cur_seed = base_seed + attempt * 7919
+            cand_dest = dest_path if attempt == 0 else dest_path.with_name(f"{dest_path.stem}_qcr{attempt}{dest_path.suffix}")
+            graph = _build_for(cur_text, cur_seed)
+            run_graph(client, graph, cand_dest, cfg["timeout_generate"],
+                      f"shot{index:02d} 生成" + (f" (QC重抽{attempt})" if attempt else ""), ffmpeg=ffmpeg)
+            if not do_vlm_qc:
+                best_file = cand_dest
+                break
+            qc = vlm_qc_mod.evaluate_shot_clip(
+                cand_dest,
+                first_frame_path=Path(first_frame_local) if first_frame_local else None,
+                prompt_context=raw_prompt,
+                settings=eff_cfg,
+                ffmpeg=ffmpeg,
+                vision_caller=vlm_qc_caller,
+                log=log,
+            )
+            score = float(qc.get("overall_score") or 0.0)
+            if score >= best_score:
+                best_score = score
+                if best_file and best_file != cand_dest and best_file != dest_path:
+                    best_file.unlink(missing_ok=True)
+                best_file = cand_dest
+            if qc.get("skipped") or qc.get("passed") or attempt >= max_qc_retries:
+                if not qc.get("skipped"):
+                    log(f"  [vlm-qc] shot{index:02d} 打分 {score:.1f}/10 ({'PASS' if qc.get('passed') else 'KEEP_BEST'})"
+                        + (f" issues={qc.get('issues')}" if qc.get("issues") else ""))
+                break
+            log(f"  [vlm-qc] shot{index:02d} 打分 {score:.1f} 未达标 (issues={qc.get('issues')})，趁热卡自动重抽 ({attempt + 1}/{max_qc_retries})…")
+            cur_text = vlm_qc_mod.build_reroll_prompt(base_text, str(qc.get("fix_hint") or ""))
+        if best_file and best_file != dest_path and best_file.is_file():
+            shutil.move(str(best_file), str(dest_path))
+    finally:
+        for attempt in range(1, max_qc_retries + 1):
+            leftover = dest_path.with_name(f"{dest_path.stem}_qcr{attempt}{dest_path.suffix}")
+            if leftover != dest_path:
+                leftover.unlink(missing_ok=True)
 
 
 def _upscale_once(client, cfg, models, index, source, dest, ffmpeg, seg=None, label_tag=""):

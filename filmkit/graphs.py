@@ -204,12 +204,11 @@ def _save_video(video, prefix, crf=None):
     return {"class_type": "SaveVideo", "inputs": inputs}
 
 
-def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_frame=None):
+def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_frame=None, *, last_frame=None):
     """文生视频(带原生立体声):H3 扩散 + 视频/音频双 VAE 解码 -> SaveVideo。
 
-    first_frame:上一镜尾帧(已上传 ComfyUI input 的文件名)。给了就接 LoadImage
-    进 MiniMaxH3ImageToVideo 的 first_frame,把上一镜的结束画面锚定为本镜开头,
-    镜与镜之间画面连续(link_frames)。
+    first_frame:上一镜尾帧或本镜首帧(已上传 ComfyUI input 的文件名)，接入 MiniMaxH3ImageToVideo.first_frame。
+    last_frame: 可选尾帧锚点，接入 MiniMaxH3ImageToVideo.last_frame，实现首尾双帧强锁防镜头后段漂移。
     """
     model_out = ["1", 0]
     graph = {
@@ -229,12 +228,28 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
     if first_frame:
         graph["50"] = {"class_type": "LoadImage", "inputs": {"image": first_frame}}
         graph["5"]["inputs"]["first_frame"] = ["50", 0]
+    if last_frame:
+        graph["51"] = {"class_type": "LoadImage", "inputs": {"image": last_frame}}
+        graph["5"]["inputs"]["last_frame"] = ["51", 0]
     if cfg.get("h3_safe_sage_attention"):
         graph["15b"] = {
             "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
             "inputs": {"model": model_out},
         }
         model_out = ["15b", 0]
+    if cfg.get("h3_teacache"):
+        graph["15c"] = {
+            "class_type": "TeaCache",
+            "inputs": {
+                "model": model_out,
+                "model_type": str(cfg.get("h3_teacache_model_type") or "minimax_h3"),
+                "rel_l1_thresh": float(cfg.get("h3_teacache_thresh", 0.10)),
+                "start_percent": float(cfg.get("h3_teacache_start", 0.15)),
+                "end_percent": float(cfg.get("h3_teacache_end", 0.90)),
+                "cache_device": "cuda",
+            },
+        }
+        model_out = ["15c", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["15"] = {"class_type": "MiniMaxH3SigmaShift",
                        "inputs": {"model": model_out,
@@ -269,13 +284,15 @@ def h3_reference_graph(
     *,
     ref_audio_names=None,
     first_frame=None,
+    last_frame=None,
 ):
-    """ref2va 全模态参考图/声纹锁版: 支持参考图(<Picture i>) + 参考声纹(<Audio j>) + 首帧锚定(MiniMaxH3AddGuide)。
+    """ref2va 全模态参考图/声纹锁版: 支持参考图(<Picture i>) + 参考声纹(<Audio j>) + 首/尾帧锚定(MiniMaxH3AddGuide)。
 
     对应 ComfyUI 官方 nodes_minimax_h3.py 与 templates/video_minimax_h3_multiframe_reference.json：
-    - ref_images.ref_image_N: 角色定妆图/参考帧（最多 9 张，提示词用 <Picture 1..N> 引用）
+    - ref_images.ref_image_N: 角色定妆图/常驻空景参考图（最多 9 张，提示词用 <Picture 1..N> 引用）
     - ref_audios.ref_audio_N: 角色纯净声纹参考（最多 3 段，提示词用 <Audio 1..N> 引用，锁死跨镜音色）
-    - first_frame: 若提供，通过 MiniMaxH3AddGuide(frame_idx=0) 与 ref2va 联合注入，兼顾首帧构图锁死与声纹锁死。
+    - first_frame: 通过 MiniMaxH3AddGuide(frame_idx=0) 锁死起手构图
+    - last_frame:  通过 MiniMaxH3AddGuide(frame_idx=-1) 锁死结尾构图，杜绝后半段人物出画或画风漂移
     """
     graph = {
         "1": {"class_type": "UNETLoader",
@@ -311,7 +328,7 @@ def h3_reference_graph(
         graph["41"] = {
             "class_type": "MiniMaxH3AddGuide",
             "inputs": {
-                "positive": ["5", 0],
+                "positive": cond_out,
                 "vae": ["3", 0],
                 "latent": ["5", 1],
                 "image": ["40", 0],
@@ -319,6 +336,19 @@ def h3_reference_graph(
             },
         }
         cond_out = ["41", 0]
+    if last_frame:
+        graph["42"] = {"class_type": "LoadImage", "inputs": {"image": last_frame}}
+        graph["43"] = {
+            "class_type": "MiniMaxH3AddGuide",
+            "inputs": {
+                "positive": cond_out,
+                "vae": ["3", 0],
+                "latent": ["5", 1],
+                "image": ["42", 0],
+                "frame_idx": -1,
+            },
+        }
+        cond_out = ["43", 0]
 
     model_out = ["1", 0]
     if cfg.get("h3_safe_sage_attention"):
@@ -327,6 +357,19 @@ def h3_reference_graph(
             "inputs": {"model": model_out},
         }
         model_out = ["16b", 0]
+    if cfg.get("h3_teacache"):
+        graph["16c"] = {
+            "class_type": "TeaCache",
+            "inputs": {
+                "model": model_out,
+                "model_type": str(cfg.get("h3_teacache_model_type") or "minimax_h3"),
+                "rel_l1_thresh": float(cfg.get("h3_teacache_thresh", 0.10)),
+                "start_percent": float(cfg.get("h3_teacache_start", 0.15)),
+                "end_percent": float(cfg.get("h3_teacache_end", 0.90)),
+                "cache_device": "cuda",
+            },
+        }
+        model_out = ["16c", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
                        "inputs": {"model": model_out,

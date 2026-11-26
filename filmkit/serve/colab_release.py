@@ -53,13 +53,20 @@ def release_colab(
 
     如果这台机器是用官方 Colab 命令行申请的（显式传入 cli_session/cli_endpoint 或本机记录了会话名），
     先用 `colab stop` 释放并在会话列表里核实，这比控制通道更可靠；核实不了再走控制通道。"""
-    from filmkit.colab_session import release_recorded_cli_session
+    from filmkit.colab_session import SESSION_MARKER, release_recorded_cli_session
     from filmkit.serve.colab_cli import ColabCli
 
     if cli_session or cli_endpoint:
         cli = ColabCli(log=log)
         if cli.installed and cli.authorized():
             if cli.stop(cli_session, endpoint=cli_endpoint, verify_sec=verify_sec, poll_sec=poll_sec):
+                try:
+                    if SESSION_MARKER.is_file():
+                        recorded = SESSION_MARKER.read_text(encoding="utf-8").strip()
+                        if not cli_session or recorded == cli_session:
+                            SESSION_MARKER.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return True
     cli_ok = release_recorded_cli_session(log=log)
     if cli_ok:
