@@ -109,42 +109,66 @@ export function AnalyticsView({ onUnauthorized }: Props) {
             暂无引擎调用记录；运行一次 AI 拆镜、配音试听或提交成片渲染后会立即统计。
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[520px] text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400">
-                  <th className="py-2 pr-3 font-medium">操作类型</th>
-                  <th className="py-2 pr-3 font-medium">引擎</th>
-                  <th className="py-2 pr-3 font-medium">模型 / 规格</th>
-                  <th className="py-2 pr-3 font-medium">成功 / 总次</th>
-                  <th className="py-2 pr-3 font-medium">平均耗时</th>
-                  <th className="py-2 text-right font-medium">预估费用</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70 text-slate-200">
-                {data.by_engine.map((row, idx) => (
-                  <tr key={`${row.action}-${row.engine}-${row.model}-${idx}`}>
-                    <td className="py-2 pr-3">{ACTION_LABELS[row.action] || row.action}</td>
-                    <td className="py-2 pr-3 font-mono text-[11px] text-blue-300">{row.engine || "-"}</td>
-                    <td className="max-w-44 truncate py-2 pr-3 font-mono text-[11px] text-slate-300">
-                      {row.model || "-"}
-                    </td>
-                    <td className="py-2 pr-3">
-                      <span className="text-emerald-400">{row.ok_calls}</span> / {row.calls}
-                    </td>
-                    <td className="py-2 pr-3 text-slate-400">{Math.round(row.avg_ms || 0)} ms</td>
-                    <td className="py-2 text-right font-mono">${Number(row.total_cost_usd || 0).toFixed(4)}</td>
+          <>
+            <div className="space-y-2 sm:hidden">
+              {data.by_engine.map((row, idx) => (
+                <div
+                  key={`m-${row.action}-${row.engine}-${row.model}-${idx}`}
+                  className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-slate-100">{ACTION_LABELS[row.action] || row.action}</span>
+                    <span className="font-mono text-slate-200">${Number(row.total_cost_usd || 0).toFixed(4)}</span>
+                  </div>
+                  <div className="mt-1 break-all font-mono text-[11px] text-blue-300">
+                    {[row.engine, row.model].filter(Boolean).join(" · ") || "-"}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span>
+                      成功 <span className="text-emerald-400">{row.ok_calls}</span> / {row.calls}
+                    </span>
+                    <span>平均 {Math.round(row.avg_ms || 0)} ms</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="hidden overflow-x-auto sm:block">
+              <table className="w-full min-w-[520px] text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-2 pr-3 font-medium">操作类型</th>
+                    <th className="py-2 pr-3 font-medium">引擎</th>
+                    <th className="py-2 pr-3 font-medium">模型 / 规格</th>
+                    <th className="py-2 pr-3 font-medium">成功 / 总次</th>
+                    <th className="py-2 pr-3 font-medium">平均耗时</th>
+                    <th className="py-2 text-right font-medium">预估费用</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 text-slate-200">
+                  {data.by_engine.map((row, idx) => (
+                    <tr key={`${row.action}-${row.engine}-${row.model}-${idx}`}>
+                      <td className="py-2 pr-3">{ACTION_LABELS[row.action] || row.action}</td>
+                      <td className="py-2 pr-3 font-mono text-[11px] text-blue-300">{row.engine || "-"}</td>
+                      <td className="max-w-44 truncate py-2 pr-3 font-mono text-[11px] text-slate-300">
+                        {row.model || "-"}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <span className="text-emerald-400">{row.ok_calls}</span> / {row.calls}
+                      </td>
+                      <td className="py-2 pr-3 text-slate-400">{Math.round(row.avg_ms || 0)} ms</td>
+                      <td className="py-2 text-right font-mono">${Number(row.total_cost_usd || 0).toFixed(4)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
 
       {/* 近期操作审计流水 */}
       <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-slate-100">近期审计流水（最新 50 条）</h3>
           <span className="text-[11px] text-slate-400">
             总调用 {data.totals.calls} 次 · 成功 {data.totals.ok_calls} 次
@@ -153,50 +177,85 @@ export function AnalyticsView({ onUnauthorized }: Props) {
         {data.recent.length === 0 ? (
           <p className="py-4 text-center text-xs text-slate-500">暂无审计记录</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[580px] text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400">
-                  <th className="py-2 pr-3 font-medium">时间</th>
-                  <th className="py-2 pr-3 font-medium">操作</th>
-                  <th className="py-2 pr-3 font-medium">引擎 / 模型</th>
-                  <th className="py-2 pr-3 font-medium">状态</th>
-                  <th className="py-2 pr-3 font-medium">耗时</th>
-                  <th className="py-2 font-medium">详情</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70 text-slate-200">
-                {data.recent.map((item) => (
-                  <tr key={item.id}>
-                    <td className="whitespace-nowrap py-2 pr-3 font-mono text-[11px] text-slate-400">
-                      {fmtTime(item.created_at)}
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3">
+          <>
+            <div className="space-y-2 sm:hidden">
+              {data.recent.map((item) => (
+                <div
+                  key={`m-${item.id}`}
+                  className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-slate-100">
                       {ACTION_LABELS[item.action] || item.action}
-                    </td>
-                    <td className="max-w-44 truncate py-2 pr-3 font-mono text-[11px] text-slate-300">
-                      {[item.engine, item.model].filter(Boolean).join(" · ") || "-"}
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3">
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] ${
-                          item.status === "ok"
-                            ? "bg-emerald-950 text-emerald-400"
-                            : "bg-red-950 text-red-300"
-                        }`}
-                      >
-                        {item.status === "ok" ? "成功" : "失败"}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3 text-slate-400">{item.duration_ms} ms</td>
-                    <td className="max-w-60 truncate py-2 text-slate-400" title={item.detail}>
-                      {item.detail || "-"}
-                    </td>
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] ${
+                        item.status === "ok"
+                          ? "bg-emerald-950 text-emerald-400"
+                          : "bg-red-950 text-red-300"
+                      }`}
+                    >
+                      {item.status === "ok" ? "成功" : "失败"}
+                    </span>
+                  </div>
+                  <div className="mt-1 break-all font-mono text-[11px] text-slate-300">
+                    {[item.engine, item.model].filter(Boolean).join(" · ") || "-"}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span className="font-mono">{fmtTime(item.created_at)}</span>
+                    <span>{item.duration_ms} ms</span>
+                  </div>
+                  {item.detail && (
+                    <div className="mt-1 break-all text-[11px] text-slate-400">{item.detail}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="hidden overflow-x-auto sm:block">
+              <table className="w-full min-w-[580px] text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-2 pr-3 font-medium">时间</th>
+                    <th className="py-2 pr-3 font-medium">操作</th>
+                    <th className="py-2 pr-3 font-medium">引擎 / 模型</th>
+                    <th className="py-2 pr-3 font-medium">状态</th>
+                    <th className="py-2 pr-3 font-medium">耗时</th>
+                    <th className="py-2 font-medium">详情</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 text-slate-200">
+                  {data.recent.map((item) => (
+                    <tr key={item.id}>
+                      <td className="whitespace-nowrap py-2 pr-3 font-mono text-[11px] text-slate-400">
+                        {fmtTime(item.created_at)}
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-3">
+                        {ACTION_LABELS[item.action] || item.action}
+                      </td>
+                      <td className="max-w-44 truncate py-2 pr-3 font-mono text-[11px] text-slate-300">
+                        {[item.engine, item.model].filter(Boolean).join(" · ") || "-"}
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-3">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] ${
+                            item.status === "ok"
+                              ? "bg-emerald-950 text-emerald-400"
+                              : "bg-red-950 text-red-300"
+                          }`}
+                        >
+                          {item.status === "ok" ? "成功" : "失败"}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-3 text-slate-400">{item.duration_ms} ms</td>
+                      <td className="max-w-60 truncate py-2 text-slate-400" title={item.detail}>
+                        {item.detail || "-"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
     </div>

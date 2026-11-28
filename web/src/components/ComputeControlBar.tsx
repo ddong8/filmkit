@@ -175,7 +175,7 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
           onClick={() => setOpen(false)}
         >
           <div
-            className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-slate-700 bg-slate-900 shadow-2xl sm:rounded-2xl"
+            className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-slate-700 bg-slate-900 shadow-2xl sm:rounded-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             {/* 面板标题栏 */}
@@ -328,9 +328,9 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
                 <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950 p-3">
                   {state.vram_total_gb > 0 && (
                     <div>
-                      <div className="mb-1 flex items-center justify-between text-xs">
-                        <span className="text-slate-300">{state.gpu}</span>
-                        <span className="text-slate-400">
+                      <div className="mb-1 flex flex-wrap items-center justify-between gap-1 text-xs">
+                        <span className="min-w-0 truncate text-slate-300">{state.gpu}</span>
+                        <span className="shrink-0 text-slate-400">
                           已用 {vramUsed.toFixed(1)}G / {state.vram_total_gb}G（利用率 {state.gpu_util}%）
                         </span>
                       </div>

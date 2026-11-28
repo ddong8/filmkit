@@ -2,9 +2,11 @@
 
 @layer base {
   html,
-  body {
+  body,
+  #root {
+    width: 100%;
     max-width: 100%;
-    overflow-x: hidden;
+    overflow-x: clip;
     -webkit-text-size-adjust: 100%;
   }
 
@@ -14,6 +16,13 @@
   select,
   textarea {
     touch-action: manipulation;
+  }
+
+  input,
+  select,
+  textarea {
+    max-width: 100%;
+    min-width: 0;
   }
 
   @media (max-width: 768px) {

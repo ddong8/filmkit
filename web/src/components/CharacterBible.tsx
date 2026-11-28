@@ -181,26 +181,77 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
         {characters.map((c) => (
           <div
             key={c.id}
-            className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900 p-4"
+            className="flex min-w-0 flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900 p-3.5 sm:p-4"
           >
-            <div className="flex gap-3">
-              <div className="relative h-28 w-22 shrink-0 overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
-                {c.reference_path ? (
-                  <img
-                    src={`/api/assets?path=${encodeURIComponent(c.reference_path)}`}
-                    alt={c.name}
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <div className="flex h-full w-full flex-col items-center justify-center text-slate-600">
-                    <UserCircle2 className="h-8 w-8" />
-                    <span className="mt-1 text-[10px]">无定妆照</span>
+            <div className="flex flex-col gap-3 sm:flex-row">
+              <div className="flex items-start gap-3 sm:block">
+                <div className="relative h-24 w-20 shrink-0 overflow-hidden rounded-lg border border-slate-800 bg-slate-950 sm:h-28 sm:w-22">
+                  {c.reference_path ? (
+                    <img
+                      src={`/api/assets?path=${encodeURIComponent(c.reference_path)}`}
+                      alt={c.name}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full flex-col items-center justify-center text-slate-600">
+                      <UserCircle2 className="h-8 w-8" />
+                      <span className="mt-1 text-[10px]">无定妆照</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex min-w-0 flex-1 flex-col gap-2 sm:hidden">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="truncate text-sm font-bold text-slate-100">
+                      {c.name}
+                      {c.role && (
+                        <span className="ml-2 rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-normal text-slate-300">
+                          {c.role}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await studioApi.deleteCharacter(c.id);
+                        await onChanged();
+                      }}
+                      className="shrink-0 rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-red-400"
+                      title="删除角色"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
                   </div>
-                )}
+                  <div className="flex flex-wrap gap-1.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 hover:border-blue-500">
+                      <Upload className="h-3.5 w-3.5 shrink-0" />
+                      定妆照
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = "";
+                          handleUploadRef(c.id, f);
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={busyId === c.id}
+                      onClick={() => handleGenRef(c.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-blue-800 bg-blue-950/50 px-2 py-1 text-xs text-blue-300 hover:bg-blue-900/60 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      {busyId === c.id ? "生成中…" : "AI 定妆"}
+                    </button>
+                  </div>
+                </div>
               </div>
 
               <div className="min-w-0 flex-1 space-y-2">
-                <div className="flex items-center justify-between gap-2">
+                <div className="hidden items-center justify-between gap-2 sm:flex">
                   <div className="truncate text-sm font-bold text-slate-100">
                     {c.name}
                     {c.role && (
@@ -222,7 +273,7 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
                   </button>
                 </div>
 
-                <div className="flex gap-1.5">
+                <div className="flex min-w-0 gap-1.5">
                   <select
                     value={c.voice}
                     onChange={(e) => handleUpdate(c.id, { voice: e.target.value })}
@@ -240,13 +291,13 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
                     onClick={() => handleTestVoice(c)}
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500"
                   >
-                    <Volume2 className="h-3.5 w-3.5" />
+                    <Volume2 className="h-3.5 w-3.5 shrink-0" />
                     试听
                   </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-1.5">
-                  <label className="flex items-center gap-1 text-[11px] text-slate-400">
+                <div className="grid grid-cols-2 gap-1.5 [&>*]:min-w-0">
+                  <label className="flex min-w-0 items-center gap-1 text-[11px] text-slate-400">
                     <span className="shrink-0">语速</span>
                     <select
                       value={c.rate || "+0%"}
@@ -260,7 +311,7 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
                       ))}
                     </select>
                   </label>
-                  <label className="flex items-center gap-1 text-[11px] text-slate-400">
+                  <label className="flex min-w-0 items-center gap-1 text-[11px] text-slate-400">
                     <span className="shrink-0">音调</span>
                     <select
                       value={c.pitch || "+0Hz"}
@@ -277,7 +328,7 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
-                  <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500">
+                  <label className="hidden cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500 sm:inline-flex">
                     <Upload className="h-3.5 w-3.5" />
                     定妆照
                     <input
@@ -295,7 +346,7 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
                     type="button"
                     disabled={busyId === c.id}
                     onClick={() => handleGenRef(c.id)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-blue-800 bg-blue-950/50 px-2.5 py-1.5 text-xs text-blue-300 hover:bg-blue-900/60 disabled:opacity-50"
+                    className="hidden items-center gap-1 rounded-lg border border-blue-800 bg-blue-950/50 px-2.5 py-1.5 text-xs text-blue-300 hover:bg-blue-900/60 disabled:opacity-50 sm:inline-flex"
                   >
                     <Sparkles className="h-3.5 w-3.5" />
                     {busyId === c.id ? "生成中…" : "AI 定妆"}
@@ -308,7 +359,7 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
                     }`}
                     title="上传 3~30 秒干净人声 WAV/MP3 用于 CosyVoice 克隆"
                   >
-                    <Mic className="h-3.5 w-3.5" />
+                    <Mic className="h-3.5 w-3.5 shrink-0" />
                     {busyId === `vref-${c.id}` ? "上传中…" : c.voice_ref_path ? "已配克隆声" : "克隆人声"}
                     <input
                       type="file"

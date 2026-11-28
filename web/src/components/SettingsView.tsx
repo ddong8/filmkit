@@ -79,9 +79,9 @@ export function SettingsView({ onUnauthorized }: Props) {
   const needsHttpTts = ["indextts", "cosyvoice3", "fish_speech", "openai_tts"].includes(ttsMode);
 
   return (
-    <div className="max-w-3xl space-y-4">
+    <div className="w-full max-w-3xl min-w-0 space-y-4">
       {/* 1. 剧本与拆镜 LLM */}
-      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+      <div className="min-w-0 space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-3.5 sm:p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-100">1. 剧本与分镜拆解引擎（LLM）</h2>
           <span
@@ -136,7 +136,7 @@ export function SettingsView({ onUnauthorized }: Props) {
             />
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <label className="mb-1 block text-xs text-slate-400">网关 Base URL</label>
               <input
@@ -221,7 +221,7 @@ export function SettingsView({ onUnauthorized }: Props) {
         )}
 
         {form.image_engine === "openai_compat" && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <label className="mb-1 block text-xs text-slate-400">生图网关 Base URL</label>
               <input
@@ -281,7 +281,7 @@ export function SettingsView({ onUnauthorized }: Props) {
         </div>
         {comfyProbe && <p className="text-xs text-slate-300">{comfyProbe}</p>}
 
-        <div className="grid grid-cols-1 gap-3 border-t border-slate-800 pt-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 border-t border-slate-800 pt-3 [&>*]:min-w-0 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-xs text-slate-400">SeedVR2 视频超分画质档位</label>
             <select
@@ -316,13 +316,13 @@ export function SettingsView({ onUnauthorized }: Props) {
           </div>
           <div>
             <label className="mb-1 block text-xs text-slate-400">Colab Google Drive 模型缓存目录</label>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
               <label className="inline-flex shrink-0 items-center gap-1.5 text-xs text-slate-300">
                 <input
                   type="checkbox"
                   checked={form.compute_gdrive_cache ?? true}
                   onChange={(e) => setForm({ ...form, compute_gdrive_cache: e.target.checked })}
-                  className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-500"
+                  className="h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-500"
                 />
                 启用缓存
               </label>
@@ -332,7 +332,7 @@ export function SettingsView({ onUnauthorized }: Props) {
                 onChange={(e) => setForm({ ...form, compute_gdrive_dir: e.target.value })}
                 disabled={!(form.compute_gdrive_cache ?? true)}
                 placeholder="/content/drive/MyDrive/filmkit_models"
-                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
+                className="w-full min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
               />
             </div>
           </div>
@@ -416,23 +416,23 @@ export function SettingsView({ onUnauthorized }: Props) {
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
             />
           </div>
-          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
               checked={Boolean(form.upscale_enabled)}
               onChange={(e) => setForm({ ...form, upscale_enabled: e.target.checked })}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            允许在剧情确认后启用 SeedVR2 7B FP16 1080P 超分（未确认剧情的剧集默认仅出 576P 剧情版，防返工浪费算力）
+            <span className="min-w-0">允许在剧情确认后启用 SeedVR2 7B FP16 1080P 超分（未确认剧情的剧集默认仅出 768P 剧情版，防返工浪费算力）</span>
           </label>
-          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
               checked={form.auto_voice_anchor ?? true}
               onChange={(e) => setForm({ ...form, auto_voice_anchor: e.target.checked })}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            H3 自动角色声纹锚定（首个说话镜头自动截取 3~4.5s 原声写入角色库，后续同角色自动切换 ref2va 锁死声线）
+            <span className="min-w-0">H3 自动角色声纹锚定（首个说话镜头自动截取 3~4.5s 原声写入角色库，后续同角色自动切换 ref2va 锁死声线）</span>
           </label>
           <div>
             <label className="mb-1 block text-xs text-slate-400">
@@ -475,23 +475,23 @@ export function SettingsView({ onUnauthorized }: Props) {
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             />
           </div>
-          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
               checked={form.compute_dual_worker ?? true}
               onChange={(e) => setForm({ ...form, compute_dual_worker: e.target.checked })}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            提速档 A：大显存 GPU（&gt;=75GB，如 Colab G4 96GB / A100 80GB）自动启动双路 ComfyUI Worker（8188 + 8189），支持跨集双路并发 H3 与 2x 并行超分
+            <span className="min-w-0">提速档 A：大显存 GPU（&gt;=75GB，如 Colab G4 96GB / A100 80GB）自动启动双路 ComfyUI Worker（8188 + 8189），支持跨集双路并发 H3 与 2x 并行超分</span>
           </label>
-          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
               checked={form.compute_h3_safe_sage_attention ?? true}
               onChange={(e) => setForm({ ...form, compute_h3_safe_sage_attention: e.target.checked })}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            提速档 B：默认启用 H3 SafeSageAttention FP8 CUDA 加速补丁（单路 &gt;=60GB 大显存自动附带 --highvram，未装节点时自动回退）
+            <span className="min-w-0">提速档 B：默认启用 H3 SafeSageAttention FP8 CUDA 加速补丁（单路 &gt;=60GB 大显存自动附带 --highvram，未装节点时自动回退）</span>
           </label>
           <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
             <label className="flex items-center gap-2 text-xs text-slate-300">
@@ -499,12 +499,12 @@ export function SettingsView({ onUnauthorized }: Props) {
                 type="checkbox"
                 checked={Boolean(form.compute_h3_teacache)}
                 onChange={(e) => setForm({ ...form, compute_h3_teacache: e.target.checked })}
-                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+                className="h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
               />
-              提速档 C（可选）：启用 ComfyUI-TeaCache 跳步缓存
+              <span>提速档 C（可选）：启用 ComfyUI-TeaCache 跳步缓存</span>
             </label>
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
-              <span>阈值</span>
+              <span className="shrink-0">阈值</span>
               <input
                 type="number"
                 step="0.01"
@@ -522,26 +522,26 @@ export function SettingsView({ onUnauthorized }: Props) {
               />
             </div>
           </div>
-          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
               checked={form.compute_colab_auto_attach ?? true}
               onChange={(e) => setForm({ ...form, compute_colab_auto_attach: e.target.checked })}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            Colab 自动接管云端活跃 GPU 实例（CLI 遇 503 时自动扫描并挂接浏览器已开的 G4/A100，免手动绑定）
+            <span className="min-w-0">Colab 自动接管云端活跃 GPU 实例（CLI 遇 503 时自动扫描并挂接浏览器已开的 G4/A100，免手动绑定）</span>
           </label>
-          <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
-            <label className="flex items-center gap-2 text-xs font-medium text-slate-200">
+          <div className="min-w-0 space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+            <label className="flex items-start gap-2 text-xs font-medium leading-relaxed text-slate-200">
               <input
                 type="checkbox"
                 checked={form.vlm_qc_enabled ?? true}
                 onChange={(e) => setForm({ ...form, vlm_qc_enabled: e.target.checked })}
-                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
               />
-              热卡在线 VLM 视觉质检与自动重抽（每镜出片后 2 秒内抽帧打分，画风突变/人物出画时趁热卡当场重抽）
+              <span className="min-w-0">热卡在线 VLM 视觉质检与自动重抽（每镜出片后 2 秒内抽帧打分，画风突变/人物出画时趁热卡当场重抽）</span>
             </label>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 [&>*]:min-w-0 sm:grid-cols-3">
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">质检模型</label>
                 <input
@@ -589,23 +589,23 @@ export function SettingsView({ onUnauthorized }: Props) {
               </div>
             </div>
           </div>
-          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
               checked={Boolean(form.compute_with_indextts)}
               onChange={(e) => setForm({ ...form, compute_with_indextts: e.target.checked })}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            Colab 启动时同机部署 IndexTTS-2 配音服务（MiniMax-H3 原生音画模式无需开启，可节省 ~2 分钟冷启时间）
+            <span className="min-w-0">Colab 启动时同机部署 IndexTTS-2 配音服务（MiniMax-H3 原生音画模式无需开启，可节省 ~2 分钟冷启时间）</span>
           </label>
-          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
               checked={Boolean(form.compute_auto_start)}
               onChange={(e) => setForm({ ...form, compute_auto_start: e.target.checked })}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            提交需要 ComfyUI（H3 / 超分 / 口型）的渲染任务且算力离线时，自动拉起 Colab 云算力
+            <span className="min-w-0">提交需要 ComfyUI（H3 / 超分 / 口型）的渲染任务且算力离线时，自动拉起 Colab 云算力</span>
           </label>
         </div>
 
@@ -631,7 +631,7 @@ export function SettingsView({ onUnauthorized }: Props) {
             </select>
           </div>
           {form.video_i2v_engine === "openai_compat" && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
               <div className="sm:col-span-2">
                 <label className="mb-1 block text-xs text-slate-400">视频 API 网关 Base URL</label>
                 <input
@@ -670,7 +670,7 @@ export function SettingsView({ onUnauthorized }: Props) {
       {/* 4. 配音 TTS 与字幕模板 */}
       <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
         <h2 className="text-sm font-semibold text-slate-100">4. 中文配音 TTS 引擎与默认字幕花字模板</h2>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-xs text-slate-400">配音引擎</label>
             <select
@@ -750,7 +750,7 @@ export function SettingsView({ onUnauthorized }: Props) {
         )}
 
         {needsHttpTts && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <label className="mb-1 block text-xs text-slate-400">
                 TTS 服务 Base URL（未填写时试听自动回退 Edge-TTS）
@@ -790,7 +790,7 @@ export function SettingsView({ onUnauthorized }: Props) {
       {/* 5. 多平台自动分发代理（Mac 本机代理） */}
       <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
         <h2 className="text-sm font-semibold text-slate-100">5. 多平台自动分发代理（本机 Mac 浏览器 / biliup 桥接）</h2>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
           <div className="sm:col-span-2">
             <label className="mb-1 block text-xs text-slate-400">
               本机分发代理地址（本机用 http://127.0.0.1:8776；线上演播台填 publish-agent --tunnel 隧道地址）
@@ -827,14 +827,14 @@ export function SettingsView({ onUnauthorized }: Props) {
               <option value="publish">自动提交/定时发布</option>
             </select>
           </div>
-          <label className="flex items-center gap-2 text-xs text-slate-300 sm:col-span-2">
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
               checked={form.publish_dedup_remux ?? true}
               onChange={(e) => setForm({ ...form, publish_dedup_remux: e.target.checked })}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            为每个目标平台自动执行 FFmpeg 无损重封（独立容器指纹与 SHA-256，防止全网同文件判搬运限流）
+            <span className="min-w-0">为每个目标平台自动执行 FFmpeg 无损重封（独立容器指纹与 SHA-256，防止全网同文件判搬运限流）</span>
           </label>
         </div>
       </div>

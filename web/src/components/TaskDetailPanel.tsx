@@ -49,7 +49,7 @@ export function TaskDetailPanel({ task, logs, onAction }: Props) {
 
       <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-400">
         <span>id {task.id}</span>
-        <span>{task.host}</span>
+        <span className="break-all">{task.host}</span>
         <span>开始 {fmtTime(task.started_at)}</span>
         <span>用时 {fmtDur(task.started_at, task.finished_at)}</span>
       </div>
@@ -119,7 +119,7 @@ export function TaskDetailPanel({ task, logs, onAction }: Props) {
             controls
             playsInline
             src={`/api/film?id=${encodeURIComponent(task.id)}#t=0.1`}
-            className="max-h-[65vh] w-full rounded-lg bg-black lg:max-h-96"
+            className="max-h-[65dvh] w-full rounded-lg bg-black lg:max-h-96"
           />
         </div>
       )}

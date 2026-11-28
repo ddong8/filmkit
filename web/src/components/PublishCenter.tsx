@@ -239,12 +239,12 @@ export function PublishCenter({
   return (
     <div className="space-y-4">
       {/* 1. 顶部剧集选择与本机分发代理状态 */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
+      <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 p-3.5 sm:p-4">
         <div className="flex flex-wrap items-center gap-2.5">
           <select
             value={activeEpisodeId || ""}
             onChange={(e) => onSelectEpisode(e.target.value)}
-            className="min-w-[160px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium text-slate-100 sm:max-w-64"
+            className="w-full min-w-0 max-w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium text-slate-100 sm:w-auto sm:min-w-[160px] sm:max-w-64 sm:flex-1"
           >
             {episodes.map((ep) => (
               <option key={ep.id} value={ep.id}>
@@ -254,22 +254,24 @@ export function PublishCenter({
           </select>
 
           <span
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+            className={`inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium break-words ${
               agent?.online
                 ? "border-emerald-700 bg-emerald-950/60 text-emerald-300"
                 : "border-amber-700/80 bg-amber-950/40 text-amber-200"
             }`}
           >
-            <span className={`h-2 w-2 rounded-full ${agent?.online ? "bg-emerald-400" : "bg-amber-400"}`} />
-            {agent?.online
-              ? `本机 Mac 分发代理在线 (${agent.chrome ? "Chrome" : "Chromium"}${agent.biliup ? " + biliup" : ""})`
-              : "本机 Mac 分发代理未连接（仍可生成并下载全平台发布包）"}
+            <span className={`h-2 w-2 shrink-0 rounded-full ${agent?.online ? "bg-emerald-400" : "bg-amber-400"}`} />
+            <span className="min-w-0 break-words">
+              {agent?.online
+                ? `本机 Mac 分发代理在线 (${agent.chrome ? "Chrome" : "Chromium"}${agent.biliup ? " + biliup" : ""})`
+                : "本机 Mac 分发代理未连接（仍可生成并下载全平台发布包）"}
+            </span>
           </span>
 
           <button
             type="button"
             onClick={loadAll}
-            className="ml-auto inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 hover:border-blue-500"
+            className="ml-auto inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 hover:border-blue-500"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             刷新状态
@@ -277,9 +279,9 @@ export function PublishCenter({
         </div>
 
         {!agent?.online && (
-          <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-300">
+          <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs leading-relaxed text-slate-300 break-words">
             在你的 Mac 终端运行启动本机分发代理（登录 Cookie 仅留本机，不上云端）：
-            <code className="ml-1.5 rounded bg-slate-900 px-1.5 py-0.5 text-blue-300">
+            <code className="ml-1.5 break-all rounded bg-slate-900 px-1.5 py-0.5 text-blue-300">
               python make_film.py publish-agent --tunnel
             </code>
             ，再把输出的加密隧道地址与 Token 填入「引擎设置 → 多平台分发代理」。
@@ -288,12 +290,12 @@ export function PublishCenter({
 
         {/* 目标平台勾选与一键扫码登录 */}
         <div className="mt-3 border-t border-slate-800 pt-3">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="mb-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
             <span className="text-xs font-medium text-slate-300">选择目标分发平台（支持一键本机扫码登录）</span>
             <select
               value={defaultMode}
               onChange={(e) => setDefaultMode(e.target.value as "draft" | "publish")}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200"
+              className="w-full min-w-0 max-w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 sm:w-auto sm:max-w-xs"
             >
               <option value="draft">默认模式：自动上传填表存草稿（推荐最稳）</option>
               <option value="publish">默认模式：自动提交/定时发布</option>
@@ -355,9 +357,9 @@ export function PublishCenter({
             type="button"
             disabled={busy === "prepare" || !activeEpisodeId || !overview?.video}
             onClick={() => handlePrepare(false)}
-            className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45"
+            className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45 sm:w-auto"
           >
-            <Sparkles className="h-4 w-4" />
+            <Sparkles className="h-4 w-4 shrink-0" />
             {busy === "prepare" ? "生成中…" : "一键生成各平台差异化发布包"}
           </button>
 
@@ -365,28 +367,28 @@ export function PublishCenter({
             type="button"
             disabled={busy === "batch" || !agent?.online || preparedCount === 0}
             onClick={handleDispatchBatch}
-            className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-950/60 px-4 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-40"
+            className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-950/60 px-4 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-40 sm:w-auto"
           >
-            <Send className="h-4 w-4" />
+            <Send className="h-4 w-4 shrink-0" />
             {busy === "batch" ? "推送中…" : `批量推送待发任务 (${preparedCount})`}
           </button>
 
           {overview?.has_zip && overview.zip_url && (
             <a
               href={overview.zip_url}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500"
+              className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 sm:w-auto"
             >
-              <Download className="h-4 w-4 text-blue-400" />
+              <Download className="h-4 w-4 shrink-0 text-blue-400" />
               下载全平台发布包 (.zip)
             </a>
           )}
 
           {overview?.video ? (
-            <span className="ml-auto text-xs text-slate-400">
+            <span className="w-full break-all text-xs text-slate-400 sm:ml-auto sm:w-auto">
               当前成片：{overview.video.name} ({(overview.video.size_bytes / 1024 / 1024).toFixed(1)} MB)
             </span>
           ) : (
-            <span className="ml-auto text-xs text-amber-300">
+            <span className="w-full text-xs text-amber-300 sm:ml-auto sm:w-auto">
               本集尚未渲染出成片 MP4，请先在「故事板工作室」点击一键合成成片
             </span>
           )}
@@ -467,7 +469,7 @@ export function PublishCenter({
 
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
                   {/* 左侧封面选择 */}
-                  <div className="space-y-2 lg:col-span-4">
+                  <div className="min-w-0 space-y-2 lg:col-span-4">
                     <div className="aspect-video overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
                       {job.cover_path ? (
                         <img
@@ -482,7 +484,7 @@ export function PublishCenter({
                       )}
                     </div>
                     {(overview?.covers || []).length > 0 && (
-                      <div className="flex gap-1.5 overflow-x-auto pb-1">
+                      <div className="flex flex-wrap gap-1.5 pb-1">
                         {overview?.covers.map((c) => {
                           const picked = job.cover_path === c.path;
                           return (
@@ -506,9 +508,9 @@ export function PublishCenter({
                   </div>
 
                   {/* 右侧差异化文案编辑与操作 */}
-                  <div className="space-y-2.5 lg:col-span-8">
+                  <div className="min-w-0 space-y-2.5 lg:col-span-8">
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                      <div className="sm:col-span-2">
+                      <div className="min-w-0 sm:col-span-2">
                         <label className="mb-1 block text-[11px] text-slate-400">
                           标题（上限 {meta?.max_title ?? 30} 字）
                         </label>

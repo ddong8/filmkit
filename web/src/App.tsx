@@ -216,7 +216,7 @@ export function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-slate-950 pb-[env(safe-area-inset-bottom)] text-slate-100">
+    <div className="min-h-[100dvh] w-full overflow-x-clip bg-slate-950 pb-[env(safe-area-inset-bottom)] text-slate-100">
       {authChecked && authRequired && !authenticated && (
         <LoginModal
           onLogin={async (pw) => {
@@ -228,18 +228,18 @@ export function App() {
 
       {/* 顶部栏 */}
       <header className="border-b border-slate-800 bg-slate-900/95 px-3 py-2.5 md:sticky md:top-0 md:z-20 md:px-5 md:backdrop-blur">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-white">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
               <Clapperboard className="h-4 w-4" />
             </div>
-            <div>
-              <h1 className="text-sm font-bold leading-tight text-slate-100">filmkit Studio</h1>
+            <div className="min-w-0">
+              <h1 className="truncate text-sm font-bold leading-tight text-slate-100">filmkit Studio</h1>
               <p className="hidden text-[11px] text-slate-400 sm:block">AI 漫剧创作与多引擎生产平台</p>
             </div>
           </div>
 
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:w-auto sm:justify-end">
             <ComputeControlBar
               authenticated={authenticated}
               onUnauthorized={handleUnauthorized}
@@ -248,7 +248,7 @@ export function App() {
             <select
               value={activeProjId || ""}
               onChange={(e) => handleSelectProject(e.target.value)}
-              className="max-w-36 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 sm:max-w-52"
+              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 sm:max-w-52 sm:flex-initial"
             >
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>

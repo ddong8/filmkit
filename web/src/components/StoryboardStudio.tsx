@@ -402,38 +402,40 @@ export function StoryboardStudio({
   return (
     <div className="space-y-4">
       {/* 顶部剧集控制条 */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-3.5 md:p-4">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <select
-            value={activeEpisodeId || ""}
-            onChange={(e) => onSelectEpisode(e.target.value)}
-            className="min-w-[150px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium text-slate-100 sm:max-w-52"
-          >
-            {episodes.map((ep) => (
-              <option key={ep.id} value={ep.id}>
-                {ep.title} ({ep.ready_count ?? 0}/{ep.shot_count ?? 0} 镜)
-              </option>
-            ))}
-          </select>
+      <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 p-3.5 md:p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:flex-1">
+            <select
+              value={activeEpisodeId || ""}
+              onChange={(e) => onSelectEpisode(e.target.value)}
+              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium text-slate-100 sm:max-w-52"
+            >
+              {episodes.map((ep) => (
+                <option key={ep.id} value={ep.id}>
+                  {ep.title} ({ep.ready_count ?? 0}/{ep.shot_count ?? 0} 镜)
+                </option>
+              ))}
+            </select>
 
-          <button
-            type="button"
-            onClick={() => setCreatingEp((v) => !v)}
-            className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 hover:border-blue-500"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            新建剧集
-          </button>
+            <button
+              type="button"
+              onClick={() => setCreatingEp((v) => !v)}
+              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 hover:border-blue-500"
+            >
+              <Plus className="h-3.5 w-3.5 shrink-0" />
+              新建剧集
+            </button>
+          </div>
 
           {episode && (
-            <>
+            <div className="grid w-full grid-cols-2 gap-2 [&>*]:min-w-0 sm:flex sm:w-auto sm:items-center">
               <select
                 value={episode.aspect}
                 onChange={async (e) => {
                   await studioApi.patchEpisode(episode.id, { aspect: e.target.value });
                   await onRefreshAll();
                 }}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-200"
+                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-200 sm:w-auto"
               >
                 <option value="vertical">9:16 竖屏</option>
                 <option value="landscape">16:9 横屏</option>
@@ -446,27 +448,27 @@ export function StoryboardStudio({
                   await studioApi.patchEpisode(episode.id, { engine: e.target.value });
                   await onRefreshAll();
                 }}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-200"
+                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-200 sm:w-auto"
               >
                 <option value="external">混合直出 (Flow + AI 图)</option>
                 <option value="h3">ComfyUI MiniMax-H3</option>
                 <option value="ltx25">ComfyUI LTX-2.5</option>
               </select>
-            </>
+            </div>
           )}
 
-          <div className="ml-auto flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+          <div className="grid w-full grid-cols-2 gap-2 sm:ml-auto sm:flex sm:w-auto sm:flex-wrap sm:items-center sm:justify-end">
             {episode && (
               <button
                 type="button"
                 onClick={handleConfirmStory}
-                className={`inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                className={`inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-medium transition sm:px-3 ${
                   episode.story_confirmed
                     ? "border-emerald-700 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/50"
                     : "border-amber-700/70 bg-amber-950/30 text-amber-200 hover:border-amber-500"
                 }`}
               >
-                <Check className="h-3.5 w-3.5" />
+                <Check className="h-3.5 w-3.5 shrink-0" />
                 {episode.story_confirmed ? "已确认剧情" : "确认剧情"}
               </button>
             )}
@@ -474,9 +476,9 @@ export function StoryboardStudio({
               type="button"
               disabled={Boolean(serverBatch?.running) || !episode || readyCount === 0}
               onClick={handleBatchAnimate}
-              className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45"
+              className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45 sm:px-3"
             >
-              <Film className="h-3.5 w-3.5 text-blue-400" />
+              <Film className="h-3.5 w-3.5 shrink-0 text-blue-400" />
               {serverBatch?.running && serverBatch.mode === "animate"
                 ? `动效 ${serverBatch.done}/${serverBatch.total}`
                 : "批量转动态"}
@@ -485,29 +487,29 @@ export function StoryboardStudio({
               type="button"
               disabled={Boolean(serverBatch?.running) || !episode?.story_confirmed || clipCount === 0}
               onClick={handleBatchUpscale}
-              className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-emerald-700/80 bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-40"
+              className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/40 px-2.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-40 sm:px-3"
             >
-              <Sparkles className="h-3.5 w-3.5" />
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
               {serverBatch?.running && serverBatch.mode === "upscale"
                 ? `超分 ${serverBatch.done}/${serverBatch.total}${serverBatch.workers && serverBatch.workers > 1 ? ` (${serverBatch.workers}路)` : ""}`
-                : "一键 1080P 超分"}
+                : "1080P 超分"}
             </button>
             <button
               type="button"
               disabled={busyShotId === "sync-audio" || !episode || shots.length === 0}
               onClick={handleSyncAudioDurations}
-              className="inline-flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45 sm:flex-initial"
+              className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45 sm:px-3"
             >
-              <Volume2 className="h-3.5 w-3.5 text-blue-400" />
+              <Volume2 className="h-3.5 w-3.5 shrink-0 text-blue-400" />
               {busyShotId === "sync-audio" ? "对齐配音中…" : "以声定画"}
             </button>
             <button
               type="button"
               disabled={renderBusy || !episode || shots.length === 0}
               onClick={handleRender}
-              className="inline-flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow hover:bg-blue-500 disabled:opacity-45 sm:flex-initial"
+              className="col-span-2 inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow hover:bg-blue-500 disabled:opacity-45 sm:col-span-1"
             >
-              <Play className="h-4 w-4" />
+              <Play className="h-4 w-4 shrink-0" />
               {renderBusy ? "提交中…" : `一键合成成片 (${readyCount}/${shots.length})`}
             </button>
           </div>
@@ -759,25 +761,23 @@ export function StoryboardStudio({
             <span>分镜时间轴概览（点击跳转）</span>
             <span>共 {shots.length} 镜 · {totalDur.toFixed(1)}s</span>
           </div>
-          <div className="flex gap-1 overflow-x-auto pb-1">
+          <div className="grid grid-cols-4 gap-1.5 sm:flex sm:flex-wrap">
             {shots.map((s, idx) => {
               const ready = s.shot_type === "comfy" || Boolean(s.active_candidate);
-              const flexGrow = Math.max(1, Math.round(Number(s.duration) || 3));
               return (
                 <button
                   key={s.id}
                   type="button"
-                  style={{ flex: `${flexGrow} 1 56px` }}
                   onClick={() =>
                     document.getElementById(`shot-card-${s.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })
                   }
-                  className={`min-h-9 rounded-md border px-2 py-1 text-left text-[11px] transition ${
+                  className={`min-h-9 min-w-0 rounded-md border px-2 py-1 text-left text-[11px] transition sm:min-w-16 ${
                     ready
                       ? "border-emerald-700/60 bg-emerald-950/50 text-emerald-200 hover:border-emerald-400"
                       : "border-slate-700 bg-slate-950 text-slate-400 hover:border-blue-500"
                   }`}
                 >
-                  <div className="font-semibold">#{String(idx + 1).padStart(2, "0")}</div>
+                  <div className="truncate font-semibold">#{String(idx + 1).padStart(2, "0")}</div>
                   <div className="text-[10px] opacity-80">{s.duration}s</div>
                 </button>
               );
@@ -886,7 +886,7 @@ export function StoryboardStudio({
 
               {/* 主内容双栏: 左侧画面舞台 + 候选条 / 右侧对白配音 + Prompt */}
               <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
-                <div className="space-y-2.5 md:col-span-5">
+                <div className="min-w-0 space-y-2.5 md:col-span-5">
                   <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
                     {previewUrl ? (
                       active?.kind === "clip" ? (
@@ -918,7 +918,7 @@ export function StoryboardStudio({
 
                   {/* 多候选抽卡条 */}
                   {shot.candidates.length > 0 && (
-                    <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                    <div className="flex flex-wrap items-center gap-1.5 pb-1">
                       <span className="shrink-0 text-[11px] text-slate-500">候选({shot.candidates.length}):</span>
                       {shot.candidates.map((cand, cIdx) => {
                         const isPicked = active?.id === cand.id;
@@ -950,14 +950,14 @@ export function StoryboardStudio({
                   )}
 
                   {/* 画面操作按钮 */}
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap">
                     <button
                       type="button"
                       disabled={busyShotId === shot.id}
                       onClick={() => handleGenerateShot(shot.id)}
-                      className="inline-flex min-h-9 flex-1 items-center justify-center gap-1 rounded-lg bg-blue-600/20 px-2.5 py-1.5 text-xs font-medium text-blue-300 hover:bg-blue-600/30 disabled:opacity-50"
+                      className="inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-blue-600/20 px-2.5 py-1.5 text-xs font-medium text-blue-300 hover:bg-blue-600/30 disabled:opacity-50 sm:flex-1"
                     >
-                      <Sparkles className="h-3.5 w-3.5" />
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
                       {busyShotId === shot.id ? "处理中…" : "AI 出图"}
                     </button>
 
@@ -968,14 +968,14 @@ export function StoryboardStudio({
                         !shot.candidates.some((c) => c.kind === "image")
                       }
                       onClick={() => handleAnimateShot(shot.id)}
-                      className="inline-flex min-h-9 flex-1 items-center justify-center gap-1 rounded-lg border border-blue-700/70 bg-blue-950/40 px-2.5 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-900/50 disabled:opacity-40"
+                      className="inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-blue-700/70 bg-blue-950/40 px-2.5 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-900/50 disabled:opacity-40 sm:flex-1"
                     >
-                      <Film className="h-3.5 w-3.5" />
+                      <Film className="h-3.5 w-3.5 shrink-0" />
                       {busyShotId === `i2v-${shot.id}` ? "生成视频…" : "转动态"}
                     </button>
 
-                    <label className="inline-flex min-h-9 flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500">
-                      <Upload className="h-3.5 w-3.5" />
+                    <label className="inline-flex min-h-9 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500 sm:flex-1">
+                      <Upload className="h-3.5 w-3.5 shrink-0" />
                       上传素材
                       <input
                         type="file"
@@ -992,17 +992,17 @@ export function StoryboardStudio({
                     <button
                       type="button"
                       onClick={() => handleCopyPrompt(shot.id, shot.prompt)}
-                      className="inline-flex min-h-9 items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:border-blue-500"
+                      className="inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:border-blue-500"
                       title="复制带全局画风的完整英文 Prompt 去 Google Flow"
                     >
-                      {copiedId === shot.id ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedId === shot.id ? <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" /> : <Copy className="h-3.5 w-3.5 shrink-0" />}
                       复制
                     </button>
                   </div>
                 </div>
 
                 {/* 右侧台词配音与画面描述 */}
-                <div className="space-y-3 md:col-span-7">
+                <div className="min-w-0 space-y-3 md:col-span-7">
                   <div>
                     <div className="mb-1 flex items-center justify-between gap-2">
                       <label className="text-xs text-slate-400">角色对白（格式「角色名: 台词」，自动匹配角色库音色与字幕）</label>
