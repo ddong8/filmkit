@@ -199,6 +199,12 @@ export interface StudioSettings {
   h3_precision?: "bf16" | "int8" | string;
   h3_resolution?: "768p" | "576p" | string;
   h3_steps?: number;
+  h3_ref_image_size?: "max" | "match" | string;
+  face_lock_enabled?: boolean;
+  face_lock_model?: string;
+  face_lock_enhancer?: string;
+  face_lock_enhancer_blend?: number;
+  face_lock_facefusion_dir?: string;
   compute_with_indextts?: boolean;
   compute_gdrive_cache?: boolean;
   compute_gdrive_dir?: string;

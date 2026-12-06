@@ -190,7 +190,9 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         has_tc_node = bool(hasattr(client, "has_node") and client.has_node("TeaCache"))
         if not has_tc_node:
             eff_cfg["h3_teacache"] = False
-    use_ref2va = engine == "h3" and (bool(ref_audio_names) or (bool(ref_names) and not first_frame))
+    use_ref2va = engine == "h3" and (bool(ref_audio_names) or bool(ref_names))
+    if use_ref2va and ref_names:
+        eff_cfg.setdefault("ref_image_size", "max")
 
     def _build_for(cur_text: str, cur_seed: int):
         if use_ref2va:

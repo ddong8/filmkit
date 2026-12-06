@@ -190,6 +190,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "h3_precision": "bf16",                  # bf16（高精无量化 40GB + Qwen3-VL INT8，80G/96G 推荐）| int8（21GB 轻量速出，24G 适用）
     "h3_resolution": "768p",                 # 768p（768x1344 官方原生高清画质，推荐）| 576p（576x1024 剧情速出）
     "h3_steps": 24,                          # MiniMax-H3 默认采样步数（高精 BF16 + 768P 推荐 24 步，12~30 可调）
+    "h3_ref_image_size": "max",              # ref2va 角色参考图分辨率：max（2048px 短边保真锁脸，推荐）| match
+    "face_lock_enabled": False,              # 真人生物特征逐帧锁脸（FaceFusion HyperSwap 256 + GPEN-BFR-512，真人微电影推荐开启）
+    "face_lock_model": "hyperswap_1b_256",   # 真人锁脸模型（hyperswap_1b_256 保留皱纹与多角度）
+    "face_lock_enhancer": "gpen_bfr_512",    # 真人皮肤纹理还原器（gpen_bfr_512 保留毛孔皱纹不磨皮，none 关闭）
+    "face_lock_enhancer_blend": 65,          # 纹理融合权重（0~100，60~75 兼顾清晰度与自然真实）
+    "face_lock_facefusion_dir": "",          # FaceFusion 安装目录（留空自动查找 ~/.filmkit/facefusion）
     "compute_with_indextts": False,          # H3 原生音画模式默认不装 IndexTTS-2（省 2 分钟冷启）；切 InfiniteTalk/IndexTTS 时可勾选
     "compute_gdrive_cache": True,            # 默认开启 Colab Google Drive 模型缓存，下次免重下
     "compute_gdrive_dir": "/content/drive/MyDrive/filmkit_models",
@@ -1283,6 +1289,7 @@ class StudioStore:
             cfg["diffusion"] = h3_fl2va_alias
             cfg["encoder"] = h3_enc_alias
             cfg["h3_resolution"] = h3_resolution
+            cfg["ref_image_size"] = str(st.get("h3_ref_image_size") or "max").strip() or "max"
         if cfg.get("upscale"):
             cfg["upscale_model"] = (st.get("upscale_model") or "7b_fp16").strip()
         worker_hosts = [h.strip() for h in str(st.get("comfy_worker_hosts") or "").split(",") if h.strip()]

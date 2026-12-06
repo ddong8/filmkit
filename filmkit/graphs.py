@@ -317,7 +317,7 @@ def h3_reference_graph(
     cond_inputs = {
         "clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0],
         "prompt": prompt_text, "width": cfg["width"], "height": cfg["height"], "length": length,
-        "ref_image_size": cfg.get("ref_image_size", "match"),
+        "ref_image_size": cfg.get("ref_image_size", "max"),
     }
     cond_inputs.update(ref_inputs)
     graph["5"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond_inputs}

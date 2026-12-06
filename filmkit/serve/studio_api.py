@@ -226,6 +226,12 @@ class SettingsPatchReq(BaseModel):
     h3_precision: str | None = None
     h3_resolution: str | None = None
     h3_steps: int | None = None
+    h3_ref_image_size: str | None = None
+    face_lock_enabled: bool | None = None
+    face_lock_model: str | None = None
+    face_lock_enhancer: str | None = None
+    face_lock_enhancer_blend: int | None = None
+    face_lock_facefusion_dir: str | None = None
     compute_with_indextts: bool | None = None
     compute_gdrive_cache: bool | None = None
     compute_gdrive_dir: str | None = None
@@ -1019,6 +1025,30 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 last_frame_abs = cand_lf
         return scene_ref_abs, last_frame_abs
 
+    def _resolve_shot_cast_refs(
+        shot: dict[str, Any], chars: dict[str, dict[str, Any]], spk_name: str = ""
+    ) -> tuple[list[Path], list[str]]:
+        """解析分镜出镜角色的原始参考照路径与角色名列表，用于 MiniMax-H3 ref2va (<Picture 1..K>) 与真人锁脸后处理。"""
+        ordered_names: list[str] = []
+        for nm in [*(shot.get("cast") or []), spk_name]:
+            s = (nm or "").strip()
+            if s and s not in ordered_names:
+                ordered_names.append(s)
+        paths: list[Path] = []
+        labels: list[str] = []
+        seen: set[Path] = set()
+        for nm in ordered_names:
+            ch = chars.get(nm)
+            rel_img = (ch.get("ref_image_path") or "").strip() if ch else ""
+            if not rel_img:
+                continue
+            cand = (srv.root / rel_img.lstrip("/")).resolve()
+            if cand.is_file() and cand not in seen:
+                seen.add(cand)
+                paths.append(cand)
+                labels.append(nm)
+        return paths, labels
+
     @router.post("/shots/{sid}/last-frame")
     async def upload_shot_last_frame(sid: str, request: Request):
         """上传镜头尾帧锚定图（首尾双帧锁定，防止后半段人物出画或画风漂移）。"""
@@ -1272,6 +1302,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             if (spk_char and spk_char.get("voice_ref_path")) else None
         )
         scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(shot, proj)
+        cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(shot, chars, spk_name)
         # R-STORY-BEFORE-UPSCALE：未确认剧情的单镜图生视频强制先出原分辨率，不提前烧超分算力
         allow_upscale = bool(ep.get("story_confirmed")) and bool(st.get("upscale_enabled", False))
         t0 = time.time()
@@ -1289,6 +1320,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 has_bgm=has_bgm,
                 upscale=allow_upscale,
                 voice_ref_path=voice_ref_abs,
+                ref_image_paths=cast_ref_paths,
+                ref_image_labels=cast_ref_labels,
                 scene_ref_path=scene_ref_abs,
                 last_frame_path=last_frame_abs,
             )
@@ -1798,6 +1831,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 if (spk_char and spk_char.get("voice_ref_path")) else None
             )
             scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(fresh, proj)
+            cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(fresh, chars, spk_name)
             full_prompt = engines.compose_shot_prompt(
                 proj.get("style", ""), fresh.get("prompt", ""),
                 fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
@@ -1818,6 +1852,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 has_bgm=has_bgm,
                 upscale=False,
                 voice_ref_path=voice_ref_abs,
+                ref_image_paths=cast_ref_paths,
+                ref_image_labels=cast_ref_labels,
                 scene_ref_path=scene_ref_abs,
                 last_frame_path=last_frame_abs,
                 comfy_host=host_override,
@@ -2110,6 +2146,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             if (spk_char and spk_char.get("voice_ref_path")) else None
                         )
                         scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(fresh, proj)
+                        cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(fresh, chars, spk_name)
                         full_prompt = engines.compose_shot_prompt(
                             proj.get("style", ""), fresh.get("prompt", ""),
                             fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
@@ -2129,6 +2166,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             has_bgm=has_bgm,
                             upscale=False,
                             voice_ref_path=voice_ref_abs,
+                            ref_image_paths=cast_ref_paths,
+                            ref_image_labels=cast_ref_labels,
                             scene_ref_path=scene_ref_abs,
                             last_frame_path=last_frame_abs,
                             comfy_host=host_url or None,

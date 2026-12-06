@@ -589,6 +589,61 @@ export function SettingsView({ onUnauthorized }: Props) {
               </div>
             </div>
           </div>
+          <div className="min-w-0 space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+            <label className="flex items-start gap-2 text-xs font-medium leading-relaxed text-slate-200">
+              <input
+                type="checkbox"
+                checked={Boolean(form.face_lock_enabled)}
+                onChange={(e) => setForm({ ...form, face_lock_enabled: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">真人生物特征逐帧锁脸后处理（FaceFusion HyperSwap 256 + GPEN-BFR-512，真实照片微电影防变脸，无本地环境时自动跳过）</span>
+            </label>
+            <div className="grid grid-cols-1 gap-2 [&>*]:min-w-0 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">H3 参考照精度 (ref2va)</label>
+                <select
+                  value={form.h3_ref_image_size || "max"}
+                  onChange={(e) => setForm({ ...form, h3_ref_image_size: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="max">max · 2048px 最高保真锁脸</option>
+                  <option value="match">match · 匹配画幅（较快）</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">锁脸模型</label>
+                <select
+                  value={form.face_lock_model || "hyperswap_1b_256"}
+                  disabled={!form.face_lock_enabled}
+                  onChange={(e) => setForm({ ...form, face_lock_model: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                >
+                  <option value="hyperswap_1b_256">hyperswap_1b_256（皱纹/多角度最佳）</option>
+                  <option value="hyperswap_1a_256">hyperswap_1a_256（稳健防畸变）</option>
+                  <option value="inswapper_128_fp16">inswapper_128_fp16（轻量快速）</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">纹理还原强度 (0~100)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={5}
+                  disabled={!form.face_lock_enabled}
+                  value={form.face_lock_enhancer_blend ?? 65}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      face_lock_enhancer_blend: Math.max(0, Math.min(100, Number(e.target.value) || 65)),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+            </div>
+          </div>
           <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"

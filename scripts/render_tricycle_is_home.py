@@ -579,6 +579,20 @@ def main():
         return nm
 
     use_sage = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
+    CHAR_ASSETS_DIR = Path(f"/data/filmkit/assets/{SERIES_SLUG}/characters")
+    CHAR_FILES = {{"爷爷": CHAR_ASSETS_DIR / "char_grandpa.jpg", "奶奶": CHAR_ASSETS_DIR / "char_grandma.jpg"}}
+    uploaded_chars = {{}}
+    def _get_char_refs(cast_list):
+        names, labels = [], []
+        for nm in (cast_list or []):
+            p = CHAR_FILES.get(nm)
+            if p and p.is_file():
+                if nm not in uploaded_chars:
+                    uploaded_chars[nm] = upload_unique(client, p, f"tih_char_{{p.stem}}.jpg")
+                names.append(uploaded_chars[nm])
+                labels.append(nm)
+        return names, labels
+
     total = len(MANIFEST["shots"])
     done_n = 0
     for s in MANIFEST["shots"]:
@@ -593,6 +607,7 @@ def main():
         kf_path = EP_DIR / "keyframes" / f"shot_{{idx:02d}}.jpg"
         kf_name = upload_unique(client, kf_path, f"tih_kf_{{idx:02d}}.jpg")
         au_name = _get_anchor_name(s["speaker"])
+        char_ref_names, char_ref_labels = _get_char_refs(s.get("cast"))
         base_prompt = s["prompt"]
         cfg_h3 = {{
             "width": 768,
@@ -601,6 +616,7 @@ def main():
             "steps": 24,
             "sampler": "res_multistep",
             "scheduler": "simple",
+            "ref_image_size": "max",
             "h3_safe_sage_attention": use_sage,
         }}
 
@@ -609,16 +625,28 @@ def main():
             for retry in range(3):
                 try:
                     sd = cur_seed + retry * 1000
-                    if au_name and models_ref:
+                    if models_ref and (au_name or char_ref_names):
                         p_use = cur_prompt
-                        if "<Audio 1>" not in p_use:
+                        if char_ref_names:
+                            p_use = p_use.replace(
+                                "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n",
+                                "",
+                            )
+                            id_clauses = [
+                                f"<Picture {{i}}> is the exact real-life facial identity, bone structure, age, hair, and clothing of {{lbl}}; strictly preserve the exact face of <Picture {{i}}> across every frame without morphing."
+                                for i, lbl in enumerate(char_ref_labels, 1)
+                            ]
+                            if au_name and "<Audio 1>" not in p_use:
+                                id_clauses.append("The voice timbre of <Audio 1> is strictly matched for (S1).")
+                            p_use = " ".join(id_clauses) + "\n\n" + p_use
+                        elif au_name and "<Audio 1>" not in p_use:
                             p_use = p_use.replace(
                                 "<Picture 1> (from [Shot 1]) is fully referenced.",
                                 "<Picture 1> (from [Shot 1]) is fully referenced. The voice timbre of <Audio 1> is strictly matched for (S1).",
                             )
                         g = graphs.h3_reference_graph(
-                            cfg_h3, models_ref, p_use, sd, s["length"], [],
-                            f"tih_s{{idx:02d}}_ref", ref_audio_names=[au_name], first_frame=kf_name,
+                            cfg_h3, models_ref, p_use, sd, s["length"], char_ref_names,
+                            f"tih_s{{idx:02d}}_ref", ref_audio_names=([au_name] if au_name else None), first_frame=kf_name,
                         )
                         mtag = "comfy_h3_ref2va"
                     else:

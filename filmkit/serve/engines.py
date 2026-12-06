@@ -932,6 +932,7 @@ def _animate_via_comfy_h3(
     upscale: bool | None = None,
     voice_ref_path: Path | None = None,
     ref_image_paths: list[Path] | None = None,
+    ref_image_labels: list[str] | None = None,
     last_frame_path: Path | None = None,
     scene_ref_path: Path | None = None,
     vlm_qc: bool | None = None,
@@ -939,7 +940,7 @@ def _animate_via_comfy_h3(
 ) -> tuple[Path, str]:
     from filmkit.comfy import ComfyClient
     from filmkit import graphs
-    from filmkit.pipeline import vlm_qc as vlm_qc_mod
+    from filmkit.pipeline import face_lock as face_lock_mod, vlm_qc as vlm_qc_mod
 
     host = (comfy_host or settings.get("comfy_host") or "").strip()
     if not host:
@@ -950,13 +951,26 @@ def _animate_via_comfy_h3(
     fl2va_alias, ref2va_alias, enc_alias = resolve_h3_precision_specs(settings)
 
     client = ComfyClient(host, timeout=60)
-    extra_ref_paths: list[Path] = []
-    if scene_ref_path and Path(scene_ref_path).is_file():
-        extra_ref_paths.append(Path(scene_ref_path))
-    for rp in (ref_image_paths or []):
+    # 角色原照优先排在前面（<Picture 1..K>）确保最高身份权重，场景空景板排在其后
+    char_ref_items: list[tuple[Path, str]] = []
+    seen_ref_paths: set[Path] = set()
+    labels_in = list(ref_image_labels or [])
+    for idx_r, rp in enumerate(ref_image_paths or []):
         p = Path(rp)
-        if p.is_file() and p not in extra_ref_paths:
-            extra_ref_paths.append(p)
+        if p.is_file() and p not in seen_ref_paths:
+            seen_ref_paths.add(p)
+            lbl = (labels_in[idx_r] if idx_r < len(labels_in) else "").strip() or p.stem
+            char_ref_items.append((p, lbl))
+    extra_ref_paths: list[Path] = [p for p, _ in char_ref_items]
+    scene_ref_idx: int | None = None
+    if scene_ref_path and Path(scene_ref_path).is_file():
+        sp = Path(scene_ref_path)
+        if sp not in seen_ref_paths:
+            seen_ref_paths.add(sp)
+            extra_ref_paths.append(sp)
+            scene_ref_idx = len(extra_ref_paths)
+        else:
+            scene_ref_idx = extra_ref_paths.index(sp) + 1
 
     use_ref2va = False
     ref2va_unet = None
@@ -996,6 +1010,7 @@ def _animate_via_comfy_h3(
     dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
     fps = 24
     snapped_len = estimate_h3_frame_length(duration, dialogue=dialogue, fps=fps)
+    has_char_refs = bool(use_ref2va and char_ref_items and uploaded_ref_imgs)
     h3_prompt = build_h3_multimodal_prompt(
         prompt,
         motion=motion,
@@ -1006,12 +1021,22 @@ def _animate_via_comfy_h3(
         sfx=sfx,
         voice_space=voice_space,
         preset=preset,
-        has_first_frame=True,
+        has_first_frame=not has_char_refs,
         has_bgm=has_bgm,
         has_voice_ref=bool(uploaded_audios),
     )
-    if scene_ref_path and uploaded_ref_imgs and "<Picture 1>" not in h3_prompt:
-        h3_prompt = h3_prompt.rstrip() + " Preserve the exact environment architecture, lighting, and color palette of <Picture 1> throughout."
+    if use_ref2va and uploaded_ref_imgs:
+        ref_clauses: list[str] = []
+        for idx_c, (_, lbl) in enumerate(char_ref_items[: len(uploaded_ref_imgs)], 1):
+            ref_clauses.append(
+                f"<Picture {idx_c}> is the exact real-life facial identity, bone structure, age, hair, and clothing of {lbl}; strictly preserve the exact face of <Picture {idx_c}> across every frame without morphing or identity drift."
+            )
+        if scene_ref_idx and scene_ref_idx <= len(uploaded_ref_imgs):
+            ref_clauses.append(
+                f"Preserve the exact environment architecture, lighting, and color palette of <Picture {scene_ref_idx}> throughout."
+            )
+        if ref_clauses:
+            h3_prompt = " ".join(ref_clauses) + "\n\n" + h3_prompt
     h3_steps = max(12, min(30, int(settings.get("h3_steps") or 24)))
     cfg = {
         "width": dims[0],
@@ -1020,6 +1045,7 @@ def _animate_via_comfy_h3(
         "steps": h3_steps,
         "sampler": "res_multistep",
         "scheduler": "simple",
+        "ref_image_size": str(settings.get("h3_ref_image_size") or "max").strip() or "max",
         "h3_safe_sage_attention": bool(
             settings.get("compute_h3_safe_sage_attention", True)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
@@ -1111,6 +1137,22 @@ def _animate_via_comfy_h3(
             if leftover != raw_best:
                 leftover.unlink(missing_ok=True)
 
+    fl_suffix = ""
+    if settings.get("face_lock_enabled", False) and char_ref_items and raw_best.is_file():
+        fl_targets = [
+            {"source": p, "label": lbl, "mode": "one" if len(char_ref_items) == 1 else "reference", "position": i}
+            for i, (p, lbl) in enumerate(char_ref_items)
+        ]
+        fl_tmp = raw_best.with_suffix(".facelock.mp4")
+        _, fl_meta = face_lock_mod.lock_video_faces(
+            raw_best, fl_tmp, targets=fl_targets, settings=settings, fail_open=True,
+        )
+        if fl_meta.get("applied") and fl_tmp.is_file():
+            shutil.move(str(fl_tmp), str(raw_best))
+            fl_suffix = "+fl"
+        else:
+            fl_tmp.unlink(missing_ok=True)
+
     base_tag = "comfy_h3_ref2va" if use_ref2va else "comfy_h3"
     if do_upscale:
         try:
@@ -1119,10 +1161,10 @@ def _animate_via_comfy_h3(
             pass
         try:
             _, sr_tag = upscale_clip_via_seedvr2(raw_best, settings, out_path, client=client, models=models)
-            return out_path, f"{base_tag}{qc_suffix}+{sr_tag}"
+            return out_path, f"{base_tag}{qc_suffix}{fl_suffix}+{sr_tag}"
         finally:
             raw_best.unlink(missing_ok=True)
-    return out_path, f"{base_tag}{qc_suffix}:{models.get('diffusion', 'h3')}"
+    return out_path, f"{base_tag}{qc_suffix}{fl_suffix}:{models.get('diffusion', 'h3')}"
 
 
 def _animate_via_openai_compat(
@@ -1217,12 +1259,13 @@ def animate_shot_i2v(
     upscale: bool | None = None,
     voice_ref_path: Path | None = None,
     ref_image_paths: list[Path] | None = None,
+    ref_image_labels: list[str] | None = None,
     last_frame_path: Path | None = None,
     scene_ref_path: Path | None = None,
     vlm_qc: bool | None = None,
     comfy_host: str | None = None,
 ) -> tuple[Path, str]:
-    """将单镜静态首帧转为动态视频候选 (ComfyUI MiniMax-H3 原生音画 / ref2va 声纹锁 + 热卡 VLM 质检重抽 + SeedVR2 / FlashVSR 1080P，或商业网关)。"""
+    """将单镜静态首帧转为动态视频候选 (ComfyUI MiniMax-H3 原生音画 / ref2va 声纹与原照锁脸 + 热卡 VLM 质检重抽 + 可选 HyperSwap 锁脸 + SeedVR2 / FlashVSR 1080P，或商业网关)。"""
     if not image_path.is_file():
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
     engine = (settings.get("video_i2v_engine") or "comfy_h3").strip()
@@ -1242,6 +1285,7 @@ def animate_shot_i2v(
         upscale=upscale,
         voice_ref_path=voice_ref_path,
         ref_image_paths=ref_image_paths,
+        ref_image_labels=ref_image_labels,
         last_frame_path=last_frame_path,
         scene_ref_path=scene_ref_path,
         vlm_qc=vlm_qc,
