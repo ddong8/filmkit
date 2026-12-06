@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { Mic, Plus, Sparkles, Trash2, Upload, UserCircle2, Volume2 } from "lucide-react";
+import { Image as ImageIcon, Mic, Plus, Sparkles, Trash2, Upload, UserCircle2, Users, Volume2 } from "lucide-react";
 import { UnauthorizedError } from "../api/client";
-import { studioApi, type Character, type VoiceOption } from "../api/studio";
+import { studioApi, type Character, type SceneAsset, type VoiceOption } from "../api/studio";
 
 const RATE_OPTIONS = ["-25%", "-15%", "-10%", "+0%", "+10%", "+15%", "+25%"];
 const PITCH_OPTIONS = ["-15Hz", "-10Hz", "-5Hz", "+0Hz", "+5Hz", "+10Hz", "+15Hz"];
@@ -9,16 +9,20 @@ const PITCH_OPTIONS = ["-15Hz", "-10Hz", "-5Hz", "+0Hz", "+5Hz", "+10Hz", "+15Hz
 interface Props {
   projectId: string;
   characters: Character[];
+  scenes: SceneAsset[];
   voices: VoiceOption[];
   onChanged: () => Promise<void>;
   onUnauthorized: () => void;
 }
 
-export function CharacterBible({ projectId, characters, voices, onChanged, onUnauthorized }: Props) {
+export function CharacterBible({ projectId, characters, scenes, voices, onChanged, onUnauthorized }: Props) {
+  const [subTab, setSubTab] = useState<"characters" | "scenes">("characters");
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
   const [voice, setVoice] = useState(voices[0]?.id || "zh-CN-YunjianNeural");
   const [look, setLook] = useState("");
+  const [sceneName, setSceneName] = useState("");
+  const [sceneDesc, setSceneDesc] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
@@ -116,9 +120,233 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
     }
   }
 
+  async function handleCreateScene() {
+    if (!sceneName.trim()) return;
+    setBusyId("create-scene");
+    setNotice(null);
+    try {
+      await studioApi.createScene(projectId, { name: sceneName.trim(), description: sceneDesc.trim() });
+      setSceneName("");
+      setSceneDesc("");
+      await onChanged();
+      setNotice({ text: "常驻场景卡已添加", ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "创建场景失败", ok: false });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleUpdateScene(scid: string, patch: Partial<Pick<SceneAsset, "name" | "description">>) {
+    try {
+      await studioApi.patchScene(scid, patch);
+      await onChanged();
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "保存场景失败", ok: false });
+    }
+  }
+
+  async function handleUploadSceneRef(scid: string, file?: File) {
+    if (!file) return;
+    setBusyId(`sc-${scid}`);
+    setNotice(null);
+    try {
+      await studioApi.uploadSceneRef(scid, file);
+      await onChanged();
+      setNotice({ text: "场景空景图已上传", ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "上传失败", ok: false });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleGenSceneRef(scid: string) {
+    setBusyId(`sc-${scid}`);
+    setNotice(null);
+    try {
+      await studioApi.generateSceneRef(scid);
+      await onChanged();
+      setNotice({ text: "AI 无人空景参考板已生成（未混入角色定妆图）", ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "空景生成失败", ok: false });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   return (
     <div className="space-y-4">
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
+      {/* 二级切换条：角色定妆库 / 场景空景库 */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 p-2">
+        <button
+          type="button"
+          onClick={() => {
+            setSubTab("characters");
+            setNotice(null);
+          }}
+          className={`inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition sm:flex-initial ${
+            subTab === "characters"
+              ? "bg-blue-600 text-white"
+              : "text-slate-300 hover:bg-slate-800"
+          }`}
+        >
+          <Users className="h-3.5 w-3.5 shrink-0" />
+          角色定妆库 ({characters.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSubTab("scenes");
+            setNotice(null);
+          }}
+          className={`inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition sm:flex-initial ${
+            subTab === "scenes"
+              ? "bg-blue-600 text-white"
+              : "text-slate-300 hover:bg-slate-800"
+          }`}
+        >
+          <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+          场景空景库 ({scenes.length})
+        </button>
+      </div>
+
+      {subTab === "scenes" ? (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
+            <div className="mb-1 text-sm font-semibold text-slate-100">新建常驻场景空景卡（Scene Bible）</div>
+            <p className="mb-3 text-xs leading-relaxed text-slate-400">
+              在故事板分镜里绑定场景后，空景参考板会自动传入 AI 首帧出图与 H3 图生视频（&lt;Picture 1&gt;），锁死跨镜室内布局、材质与色温。AI 空景生成严格不带入任何角色定妆图，避免人物穿帮或鬼影。
+            </p>
+            <div className="space-y-2.5">
+              <input
+                value={sceneName}
+                onChange={(e) => setSceneName(e.target.value)}
+                placeholder="场景名称（如：老街面馆内景 / 雨夜书房 / 公司茶水间）"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+              />
+              <textarea
+                rows={2}
+                value={sceneDesc}
+                onChange={(e) => setSceneDesc(e.target.value)}
+                placeholder="英文纯空景环境描述（架构、陈设、光线与色调，严禁写人物，例如：authentic Chinese neighborhood noodle shop interior, warm steam, tiled wall, wooden tables, practical fluorescent and warm pendant lights, empty room）"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyId === "create-scene" || !sceneName.trim()}
+                  onClick={handleCreateScene}
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                >
+                  <Plus className="h-4 w-4 shrink-0" />
+                  添加场景
+                </button>
+                {notice && (
+                  <span className={`text-xs ${notice.ok ? "text-emerald-400" : "text-red-400"}`}>
+                    {notice.text}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {scenes.map((sc) => (
+              <div
+                key={sc.id}
+                className="flex min-w-0 flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900 p-3.5 sm:p-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <input
+                    defaultValue={sc.name}
+                    onBlur={(e) => {
+                      const v = e.target.value.trim();
+                      if (v && v !== sc.name) handleUpdateScene(sc.id, { name: v });
+                    }}
+                    className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1 py-0.5 text-sm font-bold text-slate-100 outline-none focus:border-slate-700 focus:bg-slate-950"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await studioApi.deleteScene(sc.id);
+                      await onChanged();
+                    }}
+                    className="shrink-0 rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-red-400"
+                    title="删除场景"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
+                  {sc.reference_path ? (
+                    <img
+                      src={`/api/assets?path=${encodeURIComponent(sc.reference_path)}`}
+                      alt={sc.name}
+                      className="h-full w-full object-contain"
+                    />
+                  ) : (
+                    <div className="flex flex-col items-center gap-1 text-slate-600">
+                      <ImageIcon className="h-7 w-7" />
+                      <span className="text-[11px]">尚未配置无人空景参考板</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <label className="inline-flex min-h-9 flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500">
+                    <Upload className="h-3.5 w-3.5 shrink-0" />
+                    上传空景图
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = "";
+                        handleUploadSceneRef(sc.id, f);
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={busyId === `sc-${sc.id}`}
+                    onClick={() => handleGenSceneRef(sc.id)}
+                    className="inline-flex min-h-9 flex-1 items-center justify-center gap-1 rounded-lg border border-blue-800 bg-blue-950/50 px-2.5 py-1.5 text-xs text-blue-300 hover:bg-blue-900/60 disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    {busyId === `sc-${sc.id}` ? "生成中…" : "AI 生成纯空景"}
+                  </button>
+                </div>
+
+                <textarea
+                  rows={2}
+                  defaultValue={sc.description}
+                  onBlur={(e) => {
+                    if (e.target.value !== sc.description) {
+                      handleUpdateScene(sc.id, { description: e.target.value });
+                    }
+                  }}
+                  placeholder="英文空景环境描述（失焦自动保存，严禁写人物）…"
+                  className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500"
+                />
+              </div>
+            ))}
+            {scenes.length === 0 && (
+              <p className="col-span-full py-6 text-center text-xs text-slate-400">
+                还没有常驻场景；点击上方「添加场景」录入常驻环境，即可在故事板每镜一键锁定同一场景空景板。
+              </p>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
         <h2 className="mb-3 text-sm font-semibold text-slate-100">新建角色定妆卡</h2>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <input
@@ -393,6 +621,8 @@ export function CharacterBible({ projectId, characters, voices, onChanged, onUna
           </p>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }

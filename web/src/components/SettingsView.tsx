@@ -708,6 +708,7 @@ export function SettingsView({ onUnauthorized }: Props) {
               onChange={(e) => setForm({ ...form, default_subtitle_preset: e.target.value })}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
+              <option value="skit_variety">爆梗轻综艺亮色花字（ASS，30fps 视频号去短剧指纹推荐）</option>
               <option value="cinema_sub">电影柔和白字（ASS 质感，国产 S+ 真人短剧推荐）</option>
               <option value="manga_gold">国漫金边花字（ASS 动态弹入）</option>
               <option value="cyber_neon">都市霓虹花字（ASS 赛博风）</option>
@@ -726,6 +727,7 @@ export function SettingsView({ onUnauthorized }: Props) {
               }
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
+              <option value="viral_skit">爆梗轻综艺版（30fps 手机感 + 顶部生活段子条 + 全篇完闭环，视频号爆梗首选）</option>
               <option value="clean_film">纯净电影版（去说话人前缀、无居中片头花字、无黑底尾卡自然淡出，适合视频号个人号）</option>
               <option value="standard">标准短剧包装版（保留角色高亮前缀、片头标题卡与片尾追更卡）</option>
             </select>

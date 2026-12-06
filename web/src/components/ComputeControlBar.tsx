@@ -36,9 +36,11 @@ function shortGpuName(raw: string): string {
 }
 
 const MODEL_PRESETS = [
-  { id: "h3,h3_ref2va,seedvr2_fp16", label: "MiniMax-H3 原生音画 + ref2va 声纹锁 + SeedVR2 7B FP16（推荐）" },
-  { id: "h3,seedvr2_fp16", label: "MiniMax-H3 原生音画 + SeedVR2 7B FP16 1080P" },
-  { id: "h3,seedvr2", label: "MiniMax-H3 原生音画 + SeedVR2 7B INT8（24G L4 均衡版）" },
+  { id: "h3_bf16,h3_ref2va_bf16,seedvr2_fp16", label: "MiniMax-H3 BF16 高精 + ref2va BF16 + SeedVR2 FP16（80G/96G 旗舰推荐）" },
+  { id: "h3_bf16,h3_ref2va_bf16", label: "仅 MiniMax-H3 BF16 高精 + ref2va BF16（先出 768P 剧情版）" },
+  { id: "h3,h3_ref2va,seedvr2_fp16", label: "MiniMax-H3 INT8 速出 + ref2va 声纹锁 + SeedVR2 7B FP16（省时/双路）" },
+  { id: "h3,seedvr2_fp16", label: "MiniMax-H3 INT8 + SeedVR2 7B FP16 1080P" },
+  { id: "h3,seedvr2", label: "MiniMax-H3 INT8 + SeedVR2 7B INT8（24G L4 均衡版）" },
   { id: "infinitetalk,seedvr2_fp16", label: "InfiniteTalk 对口型 + Wan 2.1 I2V + SeedVR2 7B FP16" },
   { id: "seedvr2_fp16", label: "仅 SeedVR2 7B FP16 最高画质超分（~17G，约 1 分钟）" },
   { id: "seedvr2_sharp_fp16", label: "仅 SeedVR2 7B Sharp FP16 锐利最高画质（~17G）" },
@@ -50,7 +52,7 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
   const [state, setState] = useState<ComputeState | null>(null);
   const [account, setAccount] = useState<ColabAccountOverview | null>(null);
   const [open, setOpen] = useState(false);
-  const [models, setModels] = useState("h3,h3_ref2va,seedvr2_fp16");
+  const [models, setModels] = useState("h3_bf16,h3_ref2va_bf16,seedvr2_fp16");
   const [busyAction, setBusyAction] = useState<string>("");
   const [errMsg, setErrMsg] = useState<string>("");
   const [copied, setCopied] = useState(false);

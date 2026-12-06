@@ -1,5 +1,12 @@
 import { UnauthorizedError, type TaskItem } from "./client";
 
+export interface PresetInfo {
+  label: string;
+  style: string;
+  subtitle_preset?: string;
+  breakdown_rules?: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -8,8 +15,20 @@ export interface Project {
   aspect: string;
   default_engine: string;
   bgm_path: string;
+  preset?: string;
   episode_count?: number;
   character_count?: number;
+  scene_count?: number;
+}
+
+export interface SceneAsset {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  reference_path: string;
+  created_at?: number;
+  updated_at?: number;
 }
 
 export interface Character {
@@ -44,7 +63,7 @@ export interface Episode {
   last_task_id: string;
   story_confirmed?: boolean;
   story_confirmed_at?: number;
-  export_profile?: "clean_film" | "standard";
+  export_profile?: "viral_skit" | "clean_film" | "standard";
   shot_count?: number;
   ready_count?: number;
   total_duration?: number;
@@ -71,6 +90,12 @@ export interface Shot {
   acting?: string;
   voice_space?: string;
   overlay_text?: string;
+  shot_scale?: string;
+  camera_angle?: string;
+  lip_sync?: boolean;
+  link_prev?: boolean;
+  scene_id?: string;
+  last_frame_path?: string;
   cast: string[];
   dialogue: string;
   subtitle: string;
@@ -85,8 +110,39 @@ export interface EpisodeDetail {
   project: Project;
   episode: Episode;
   characters: Character[];
+  scenes?: SceneAsset[];
   shots: Shot[];
   last_task: TaskItem | null;
+  has_video?: boolean;
+}
+
+export interface EpisodeBatchStatus {
+  running: boolean;
+  mode: string;
+  total: number;
+  done: number;
+  succeeded: number;
+  failed: number;
+  workers?: number;
+  current_shot?: number;
+  interrupted?: boolean;
+  errors: string[];
+  updated_at?: number;
+}
+
+export interface ProjectBatchStatus {
+  running: boolean;
+  mode: string;
+  workers: number;
+  total_episodes: number;
+  done_episodes: number;
+  total_shots: number;
+  done_shots: number;
+  succeeded: number;
+  failed: number;
+  interrupted?: boolean;
+  errors: string[];
+  updated_at?: number;
 }
 
 export interface VoiceOption {
@@ -152,7 +208,7 @@ export interface StudioSettings {
   default_aspect: string;
   default_transition: string;
   default_subtitle_preset: string;
-  default_export_profile?: "clean_film" | "standard";
+  default_export_profile?: "viral_skit" | "clean_film" | "standard";
   publish_agent_url?: string;
   publish_agent_token?: string;
   publish_agent_token_set?: boolean;
@@ -318,6 +374,7 @@ export interface AnalyticsSummary {
     episodes: number;
     shots: number;
     characters: number;
+    scenes?: number;
   };
   totals: {
     calls: number;
@@ -413,16 +470,44 @@ export const studioApi = {
       jsonInit("POST", { comfy_url, control_url, control_token })
     ),
 
+  listPresets: () => req<{ presets: Record<string, PresetInfo> }>("/api/studio/presets"),
   listProjects: () => req<{ projects: Project[] }>("/api/studio/projects"),
-  createProject: (payload: { name: string; style?: string; aspect?: string }) =>
+  createProject: (payload: {
+    name: string;
+    style?: string;
+    aspect?: string;
+    preset?: string;
+    default_engine?: string;
+  }) =>
     req<{ project: Project; default_episode: Episode }>(
       "/api/studio/projects",
       jsonInit("POST", payload)
     ),
-  patchProject: (pid: string, patch: Partial<Project>) =>
+  patchProject: (pid: string, patch: Partial<Project> & { apply_preset_style?: boolean }) =>
     req<{ project: Project }>(`/api/studio/projects/${pid}`, jsonInit("PATCH", patch)),
   deleteProject: (pid: string) =>
     req<{ ok: boolean }>(`/api/studio/projects/${pid}`, { method: "DELETE" }),
+
+  listScenes: (pid: string) => req<{ scenes: SceneAsset[] }>(`/api/studio/projects/${pid}/scenes`),
+  createScene: (pid: string, payload: { name: string; description?: string }) =>
+    req<{ scene: SceneAsset }>(`/api/studio/projects/${pid}/scenes`, jsonInit("POST", payload)),
+  patchScene: (scid: string, patch: Partial<Pick<SceneAsset, "name" | "description">>) =>
+    req<{ scene: SceneAsset }>(`/api/studio/scenes/${scid}`, jsonInit("PATCH", patch)),
+  deleteScene: (scid: string) =>
+    req<{ ok: boolean }>(`/api/studio/scenes/${scid}`, { method: "DELETE" }),
+  uploadSceneRef: (scid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ scene: SceneAsset; url: string }>(`/api/studio/scenes/${scid}/reference`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  generateSceneRef: (scid: string) =>
+    req<{ scene: SceneAsset; source: string; url: string }>(
+      `/api/studio/scenes/${scid}/generate-ref`,
+      { method: "POST" }
+    ),
 
   listCharacters: (pid: string) =>
     req<{ characters: Character[] }>(`/api/studio/projects/${pid}/characters`),
@@ -471,30 +556,32 @@ export const studioApi = {
     req<{ ok: boolean }>(`/api/studio/episodes/${eid}`, { method: "DELETE" }),
   confirmStory: (eid: string, confirmed = true) =>
     req<{ episode: Episode }>(`/api/studio/episodes/${eid}/confirm-story`, jsonInit("POST", { confirmed })),
+  batchGenerate: (eid: string, payload?: { force?: boolean; max_workers?: number }) =>
+    req<{ batch: EpisodeBatchStatus }>(
+      `/api/studio/episodes/${eid}/batch-generate`,
+      jsonInit("POST", payload || {})
+    ),
   batchAnimate: (eid: string, payload?: { force?: boolean; chain_frames?: boolean; max_workers?: number }) =>
-    req<{ batch: Record<string, unknown> }>(
+    req<{ batch: EpisodeBatchStatus }>(
       `/api/studio/episodes/${eid}/batch-animate`,
       jsonInit("POST", payload || {})
     ),
   batchUpscale: (eid: string, payload?: { force?: boolean }) =>
-    req<{ batch: Record<string, unknown> }>(
+    req<{ batch: EpisodeBatchStatus }>(
       `/api/studio/episodes/${eid}/batch-upscale`,
       jsonInit("POST", payload || {})
     ),
   getBatchStatus: (eid: string) =>
-    req<{
-      batch: {
-        running: boolean;
-        mode: string;
-        total: number;
-        done: number;
-        succeeded: number;
-        failed: number;
-        workers?: number;
-        current_shot?: number;
-        errors: string[];
-      };
-    }>(`/api/studio/episodes/${eid}/batch-status`),
+    req<{ batch: EpisodeBatchStatus }>(`/api/studio/episodes/${eid}/batch-status`),
+  batchAnimateProject: (pid: string, payload?: { episode_ids?: string[]; force?: boolean; chain_frames?: boolean }) =>
+    req<{ batch: ProjectBatchStatus }>(
+      `/api/studio/projects/${pid}/batch-animate-episodes`,
+      jsonInit("POST", payload || {})
+    ),
+  getProjectBatchAnimateStatus: (pid: string) =>
+    req<{ batch: ProjectBatchStatus }>(`/api/studio/projects/${pid}/batch-animate-status`),
+  checkEpisodeStreamVideo: (eid: string) =>
+    req<{ ready: boolean; variant: string }>(`/api/studio/episodes/${eid}/stream-video?check=true`),
 
   aiBreakdown: (eid: string, story_text: string, shots: number) =>
     req<{ model: string; project: Project; characters: Character[]; shots: Shot[] }>(
@@ -525,6 +612,22 @@ export const studioApi = {
     req<{ shot: Shot }>(`/api/studio/shots/${sid}/pick`, jsonInit("POST", { candidate_id })),
   ttsPreviewShot: (sid: string) =>
     req<{ shot: Shot; voice: string; url: string }>(`/api/studio/shots/${sid}/tts-preview`, {
+      method: "POST",
+    }),
+  uploadShotLastFrame: (sid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ shot: Shot; url: string }>(`/api/studio/shots/${sid}/last-frame`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  usePrevLastFrame: (sid: string) =>
+    req<{ shot: Shot; url: string }>(`/api/studio/shots/${sid}/use-prev-last-frame`, {
+      method: "POST",
+    }),
+  lipsyncShot: (sid: string) =>
+    req<{ shot: Shot; source: string; url: string }>(`/api/studio/shots/${sid}/lipsync`, {
       method: "POST",
     }),
   animateShot: (sid: string) =>

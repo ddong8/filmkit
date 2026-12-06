@@ -6,8 +6,10 @@ import {
   FolderPlus,
   LayoutGrid,
   LogOut,
+  Pencil,
   Send,
   Settings,
+  Trash2,
   Users,
 } from "lucide-react";
 import { api, UnauthorizedError, type TaskItem } from "./api/client";
@@ -15,6 +17,7 @@ import {
   studioApi,
   type Episode,
   type EpisodeDetail,
+  type PresetInfo,
   type Project,
   type VoiceOption,
 } from "./api/studio";
@@ -42,9 +45,19 @@ export function App() {
   const [activeEpId, setActiveEpId] = useState<string | null>(null);
   const [epDetail, setEpDetail] = useState<EpisodeDetail | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [presets, setPresets] = useState<Record<string, PresetInfo>>({});
 
   const [creatingProj, setCreatingProj] = useState(false);
   const [newProjName, setNewProjName] = useState("");
+  const [newProjPreset, setNewProjPreset] = useState("chinese_viral_skit");
+  const [newProjAspect, setNewProjAspect] = useState("vertical");
+
+  const [editingProj, setEditingProj] = useState(false);
+  const [editProjName, setEditProjName] = useState("");
+  const [editProjPreset, setEditProjPreset] = useState("chinese_viral_skit");
+  const [applyPresetStyle, setApplyPresetStyle] = useState(false);
+  const [confirmDeleteProj, setConfirmDeleteProj] = useState(false);
+  const [projNotice, setProjNotice] = useState<string>("");
 
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -65,12 +78,16 @@ export function App() {
   const loadStudio = useCallback(
     async (preferProjId?: string | null, preferEpId?: string | null) => {
       try {
-        const [{ projects: plist }, { voices: vlist }] = await Promise.all([
+        const [{ projects: plist }, { voices: vlist }, presetRes] = await Promise.all([
           studioApi.listProjects(),
           studioApi.listVoices(),
+          studioApi.listPresets().catch(() => ({ presets: {} as Record<string, PresetInfo> })),
         ]);
         setProjects(plist);
         setVoices(vlist);
+        if (presetRes.presets && Object.keys(presetRes.presets).length > 0) {
+          setPresets(presetRes.presets);
+        }
         const pid =
           (preferProjId && plist.some((p) => p.id === preferProjId) ? preferProjId : null) ||
           (activeProjId && plist.some((p) => p.id === activeProjId) ? activeProjId : null) ||
@@ -155,13 +172,64 @@ export function App() {
 
   async function handleCreateProject() {
     if (!newProjName.trim()) return;
+    setProjNotice("");
     try {
-      const res = await studioApi.createProject({ name: newProjName.trim() });
+      const res = await studioApi.createProject({
+        name: newProjName.trim(),
+        preset: newProjPreset,
+        aspect: newProjAspect,
+      });
       setNewProjName("");
       setCreatingProj(false);
       await loadStudio(res.project.id, res.default_episode.id);
     } catch (err) {
       if (err instanceof UnauthorizedError) handleUnauthorized();
+      else setProjNotice(err instanceof Error ? err.message : "创建项目失败");
+    }
+  }
+
+  function openEditProject() {
+    const cur = projects.find((p) => p.id === activeProjId);
+    if (!cur) return;
+    setCreatingProj(false);
+    setConfirmDeleteProj(false);
+    setProjNotice("");
+    setEditProjName(cur.name);
+    setEditProjPreset(cur.preset || "chinese_viral_skit");
+    setApplyPresetStyle(false);
+    setEditingProj((v) => !v);
+  }
+
+  async function handleSaveProject() {
+    if (!activeProjId || !editProjName.trim()) return;
+    setProjNotice("");
+    try {
+      await studioApi.patchProject(activeProjId, {
+        name: editProjName.trim(),
+        preset: editProjPreset,
+        apply_preset_style: applyPresetStyle,
+      });
+      setEditingProj(false);
+      await loadStudio(activeProjId, activeEpId);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) handleUnauthorized();
+      else setProjNotice(err instanceof Error ? err.message : "保存项目失败");
+    }
+  }
+
+  async function handleDeleteProject() {
+    if (!activeProjId) return;
+    setProjNotice("");
+    try {
+      await studioApi.deleteProject(activeProjId);
+      setEditingProj(false);
+      setConfirmDeleteProj(false);
+      setActiveProjId(null);
+      setActiveEpId(null);
+      await loadStudio(null, null);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) handleUnauthorized();
+      else setProjNotice(err instanceof Error ? err.message : "删除项目失败");
     }
   }
 
@@ -204,10 +272,10 @@ export function App() {
     { key: "studio", label: "故事板工作室", shortLabel: "故事板", icon: LayoutGrid },
     {
       key: "characters",
-      label: "角色资产库",
-      shortLabel: "角色",
+      label: "角色与场景库",
+      shortLabel: "资产",
       icon: Users,
-      badge: epDetail?.characters.length || 0,
+      badge: (epDetail?.characters.length || 0) + (epDetail?.scenes?.length || 0),
     },
     { key: "theater", label: "渲染与成片", shortLabel: "成片", icon: Film, badge: runningCount || tasks.length },
     { key: "publish", label: "多平台分发", shortLabel: "分发", icon: Send },
@@ -259,13 +327,28 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => setCreatingProj((v) => !v)}
+              onClick={() => {
+                setEditingProj(false);
+                setCreatingProj((v) => !v);
+              }}
               className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 hover:border-blue-500"
-              title="新建漫剧系列项目"
+              title="新建项目"
             >
-              <FolderPlus className="h-3.5 w-3.5" />
+              <FolderPlus className="h-3.5 w-3.5 shrink-0" />
               <span className="hidden sm:inline">新项目</span>
             </button>
+
+            {activeProject && (
+              <button
+                type="button"
+                onClick={openEditProject}
+                className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300 hover:border-blue-500"
+                title="管理当前项目（改名 / 题材预设 / 删除）"
+              >
+                <Pencil className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">管理</span>
+              </button>
+            )}
 
             {authRequired && authenticated && (
               <button
@@ -284,20 +367,109 @@ export function App() {
         </div>
 
         {creatingProj && (
-          <div className="mx-auto mt-2.5 flex max-w-[1440px] gap-2 border-t border-slate-800 pt-2.5">
+          <div className="mx-auto mt-2.5 grid max-w-[1440px] grid-cols-1 gap-2 border-t border-slate-800 pt-2.5 [&>*]:min-w-0 sm:grid-cols-12">
             <input
               value={newProjName}
               onChange={(e) => setNewProjName(e.target.value)}
-              placeholder="输入新漫剧系列名称（如：古墓修仙传）"
-              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100"
+              placeholder="输入新项目名称（如：老街面馆爆梗）"
+              className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 sm:col-span-4"
             />
+            <select
+              value={newProjPreset}
+              onChange={(e) => setNewProjPreset(e.target.value)}
+              className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 sm:col-span-4"
+            >
+              {Object.keys(presets).length > 0 ? (
+                Object.entries(presets).map(([key, info]) => (
+                  <option key={key} value={key}>
+                    {info.label}
+                  </option>
+                ))
+              ) : (
+                <option value="chinese_viral_skit">1-2分钟本土生活爆梗（视频号推荐）</option>
+              )}
+            </select>
+            <select
+              value={newProjAspect}
+              onChange={(e) => setNewProjAspect(e.target.value)}
+              className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 sm:col-span-2"
+            >
+              <option value="vertical">9:16 竖屏</option>
+              <option value="landscape">16:9 横屏</option>
+              <option value="square">1:1 方屏</option>
+            </select>
             <button
               type="button"
+              disabled={!newProjName.trim()}
               onClick={handleCreateProject}
-              className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white"
+              className="min-h-9 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 sm:col-span-2"
             >
               创建项目
             </button>
+          </div>
+        )}
+
+        {editingProj && activeProject && (
+          <div className="mx-auto mt-2.5 space-y-2 border-t border-slate-800 pt-2.5 max-w-[1440px]">
+            <div className="grid grid-cols-1 gap-2 [&>*]:min-w-0 sm:grid-cols-12">
+              <input
+                value={editProjName}
+                onChange={(e) => setEditProjName(e.target.value)}
+                placeholder="项目名称"
+                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 sm:col-span-4"
+              />
+              <select
+                value={editProjPreset}
+                onChange={(e) => setEditProjPreset(e.target.value)}
+                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 sm:col-span-5"
+              >
+                {Object.entries(presets).map(([key, info]) => (
+                  <option key={key} value={key}>
+                    {info.label}
+                  </option>
+                ))}
+              </select>
+              <div className="flex flex-wrap items-center gap-2 sm:col-span-3 sm:justify-end">
+                <button
+                  type="button"
+                  onClick={handleSaveProject}
+                  className="min-h-9 flex-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 sm:flex-initial"
+                >
+                  保存修改
+                </button>
+                {projects.length > 1 && !confirmDeleteProj && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteProj(true)}
+                    className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-red-800/80 bg-red-950/40 px-3 py-1.5 text-xs text-red-300 hover:bg-red-900/50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                    删除
+                  </button>
+                )}
+                {projects.length > 1 && confirmDeleteProj && (
+                  <button
+                    type="button"
+                    onClick={handleDeleteProject}
+                    className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
+                  >
+                    确认删除项目
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={applyPresetStyle}
+                  onChange={(e) => setApplyPresetStyle(e.target.checked)}
+                  className="h-3.5 w-3.5 shrink-0 rounded accent-blue-600"
+                />
+                <span>切换预设时同步重置项目全局画风 Prompt</span>
+              </label>
+              {projNotice && <span className="text-red-400">{projNotice}</span>}
+            </div>
           </div>
         )}
       </header>
@@ -375,6 +547,7 @@ export function App() {
             <CharacterBible
               projectId={activeProject.id}
               characters={epDetail?.characters || []}
+              scenes={epDetail?.scenes || []}
               voices={voices}
               onChanged={() => loadStudio(activeProjId, activeEpId)}
               onUnauthorized={handleUnauthorized}

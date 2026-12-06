@@ -600,14 +600,53 @@ export function PublishCenter({
                           ? "重试推送"
                           : "推送到本平台"}
                       </button>
+                      {["queued", "dispatched", "downloading", "uploading", "awaiting_user"].includes(job.status) && (
+                        <button
+                          type="button"
+                          disabled={busy === `sync-${job.id}`}
+                          onClick={async () => {
+                            setBusy(`sync-${job.id}`);
+                            setNotice(null);
+                            try {
+                              const r = await studioApi.syncPublishJob(job.id);
+                              await loadAll();
+                              setNotice(
+                                r.sync_error
+                                  ? { text: `同步提示：${r.sync_error}`, ok: false }
+                                  : { text: `${meta?.name || job.platform} 状态已同步 (${r.job.status})`, ok: true }
+                              );
+                            } catch (err) {
+                              if (err instanceof UnauthorizedError) return onUnauthorized();
+                              setNotice({ text: err instanceof Error ? err.message : "同步失败", ok: false });
+                            } finally {
+                              setBusy("");
+                            }
+                          }}
+                          className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 hover:border-blue-500 disabled:opacity-40"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${busy === `sync-${job.id}` ? "animate-spin" : ""}`} />
+                          同步状态
+                        </button>
+                      )}
                       {job.status === "awaiting_user" && (
                         <button
                           type="button"
+                          disabled={busy === `confirm-${job.id}`}
                           onClick={async () => {
-                            await studioApi.confirmPublishJob(job.id);
-                            await loadAll();
+                            setBusy(`confirm-${job.id}`);
+                            setNotice(null);
+                            try {
+                              await studioApi.confirmPublishJob(job.id);
+                              await loadAll();
+                              setNotice({ text: "已通知本机代理继续执行", ok: true });
+                            } catch (err) {
+                              if (err instanceof UnauthorizedError) return onUnauthorized();
+                              setNotice({ text: err instanceof Error ? err.message : "确认失败", ok: false });
+                            } finally {
+                              setBusy("");
+                            }
                           }}
-                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
                           已在 Chrome 完成扫码/验证，继续

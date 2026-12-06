@@ -34,6 +34,17 @@ class ProjectPatchReq(BaseModel):
     default_engine: str | None = None
     bgm_path: str | None = None
     preset: str | None = None
+    apply_preset_style: bool = False
+
+
+class SceneCreateReq(BaseModel):
+    name: str
+    description: str = ""
+
+
+class ScenePatchReq(BaseModel):
+    name: str | None = None
+    description: str | None = None
 
 
 class CharacterCreateReq(BaseModel):
@@ -109,6 +120,8 @@ class ShotCreateReq(BaseModel):
     dialogue: str = ""
     subtitle: str = ""
     prompt: str = ""
+    scene_id: str = ""
+    last_frame_path: str = ""
 
 
 class ShotPatchReq(BaseModel):
@@ -125,6 +138,8 @@ class ShotPatchReq(BaseModel):
     camera_angle: str | None = None
     lip_sync: bool | None = None
     link_prev: bool | None = None
+    scene_id: str | None = None
+    last_frame_path: str | None = None
     cast: list[str] | None = None
     dialogue: str | None = None
     subtitle: str | None = None
@@ -579,6 +594,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         for p in projects:
             p["episode_count"] = len(studio.list_episodes(p["id"]))
             p["character_count"] = len(studio.list_characters(p["id"]))
+            p["scene_count"] = len(studio.list_scenes(p["id"]))
         return {"projects": projects}
 
     @router.post("/projects", status_code=201)
@@ -603,7 +619,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     @router.patch("/projects/{pid}")
     def patch_project(pid: str, body: ProjectPatchReq):
-        proj = studio.update_project(pid, **body.model_dump())
+        fields = body.model_dump()
+        apply_style = bool(fields.pop("apply_preset_style", False))
+        if apply_style and fields.get("preset") and fields.get("style") is None:
+            preset_meta = engines.PROJECT_PRESETS.get(str(fields["preset"]).strip()) or {}
+            if preset_meta.get("style"):
+                fields["style"] = preset_meta["style"]
+        proj = studio.update_project(pid, **fields)
         if not proj:
             raise HTTPException(status_code=404, detail="项目不存在")
         return {"project": proj}
@@ -717,6 +739,90 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         updated = studio.update_character(cid, reference_path=rel)
         return {"character": updated, "source": source, "url": f"/api/assets?path={rel}"}
 
+    # ---------- Scenes (常驻场景空景库 Scene Bible) ----------
+    @router.get("/projects/{pid}/scenes")
+    def list_scenes(pid: str):
+        return {"scenes": studio.list_scenes(pid)}
+
+    @router.post("/projects/{pid}/scenes", status_code=201)
+    def create_scene(pid: str, body: SceneCreateReq):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if not body.name.strip():
+            raise HTTPException(status_code=400, detail="场景名称不能为空")
+        sc = studio.create_scene(pid, body.name, body.description)
+        return {"scene": sc}
+
+    @router.patch("/scenes/{scid}")
+    def patch_scene(scid: str, body: ScenePatchReq):
+        sc = studio.update_scene(scid, **body.model_dump())
+        if not sc:
+            raise HTTPException(status_code=404, detail="场景不存在")
+        return {"scene": sc}
+
+    @router.delete("/scenes/{scid}")
+    def delete_scene(scid: str):
+        if not studio.delete_scene(scid):
+            raise HTTPException(status_code=404, detail="场景不存在")
+        return {"ok": True}
+
+    @router.post("/scenes/{scid}/reference")
+    async def upload_scene_ref(scid: str, request: Request):
+        sc = studio.get_scene(scid)
+        if not sc:
+            raise HTTPException(status_code=404, detail="场景不存在")
+        proj = studio.get_project(sc["project_id"])
+        data, fname = await _read_upload(request)
+        suf = _safe_suffix(fname, ".png")
+        if suf not in (".png", ".jpg", ".jpeg", ".webp"):
+            raise HTTPException(status_code=400, detail="场景空景图仅支持 png / jpg / jpeg / webp 格式")
+        rel = f"assets/{proj['slug']}/scenes/{make_slug(sc['name'], scid)}_{uuid.uuid4().hex[:6]}{suf}"
+        target = (srv.root / rel).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        updated = studio.update_scene(scid, reference_path=rel)
+        return {"scene": updated, "url": f"/api/assets?path={rel}"}
+
+    @router.post("/scenes/{scid}/generate-ref")
+    def generate_scene_ref(scid: str):
+        """AI 生成纯空景环境板（严禁传入任何角色定妆图，提示词强制无人、无剪影，杜绝人物污染）。"""
+        sc = studio.get_scene(scid)
+        if not sc:
+            raise HTTPException(status_code=404, detail="场景不存在")
+        proj = studio.get_project(sc["project_id"])
+        st = studio.get_settings()
+        is_live = (proj.get("preset") or "chinese_viral_skit") in (
+            "chinese_viral_skit", "live_action_drama", "urban_romance", "costume_drama"
+        )
+        loc_hint = (
+            "authentic everyday mainland Chinese real-life architecture, natural daylight or practical indoor lighting, "
+            if is_live else ""
+        )
+        prompt = (
+            f"{proj['style']}, {loc_hint}"
+            f"empty atmospheric environment establishing plate, architectural set design reference, "
+            f"strictly empty scene with ZERO people, NO human figures, NO characters, NO silhouettes, NO faces, "
+            f"{sc['description'] or sc['name']}"
+        ).strip(", ")
+        rel = f"assets/{proj['slug']}/scenes/{make_slug(sc['name'], scid)}_{uuid.uuid4().hex[:6]}.png"
+        target = (srv.root / rel).resolve()
+        t0 = time.time()
+        try:
+            # 刻意传入空参考图列表 []，绝不带入角色定妆图
+            _, source = engines.generate_image_asset(prompt, proj.get("aspect") or "vertical", [], st, target)
+        except Exception as e:
+            studio.record_usage(
+                action="scene_ref_image", engine=st.get("image_engine", ""), target_id=scid,
+                duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e),
+            )
+            raise HTTPException(status_code=400, detail=str(e))
+        studio.record_usage(
+            action="scene_ref_image", engine=source.split(":")[0], model=source, target_id=scid,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.04,
+        )
+        updated = studio.update_scene(scid, reference_path=rel)
+        return {"scene": updated, "source": source, "url": f"/api/assets?path={rel}"}
+
     # ---------- Episodes ----------
     @router.get("/projects/{pid}/episodes")
     def list_episodes(pid: str):
@@ -752,19 +858,25 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     @router.get("/episodes/{eid}")
     def get_episode_detail(eid: str):
+        from filmkit.publish.packager import resolve_episode_video
+
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         proj = studio.get_project(ep["project_id"])
         chars = studio.list_characters(ep["project_id"])
+        scenes = studio.list_scenes(ep["project_id"])
         shots = studio.list_shots(eid)
         last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+        video_file = resolve_episode_video(srv.root, proj, ep, last_task) if proj else None
         return {
             "project": proj,
             "episode": ep,
             "characters": chars,
+            "scenes": scenes,
             "shots": shots,
             "last_task": srv.public_task(last_task) if last_task else None,
+            "has_video": bool(video_file and video_file.is_file()),
         }
 
     @router.patch("/episodes/{eid}")
@@ -890,6 +1002,42 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=404, detail="剧集不存在")
         return {"shots": studio.reorder_shots(eid, body.shot_ids)}
 
+    def _resolve_shot_scene_and_last_frame(shot: dict[str, Any], proj: dict[str, Any]) -> tuple[Path | None, Path | None]:
+        scene_ref_abs: Path | None = None
+        scid = (shot.get("scene_id") or "").strip()
+        if scid:
+            sc = studio.get_scene(scid)
+            if sc and sc.get("project_id") == proj["id"] and sc.get("reference_path"):
+                cand = (srv.root / sc["reference_path"].lstrip("/")).resolve()
+                if cand.is_file():
+                    scene_ref_abs = cand
+        last_frame_abs: Path | None = None
+        lf_rel = (shot.get("last_frame_path") or "").strip()
+        if lf_rel:
+            cand_lf = (srv.root / lf_rel.lstrip("/")).resolve()
+            if cand_lf.is_file():
+                last_frame_abs = cand_lf
+        return scene_ref_abs, last_frame_abs
+
+    @router.post("/shots/{sid}/last-frame")
+    async def upload_shot_last_frame(sid: str, request: Request):
+        """上传镜头尾帧锚定图（首尾双帧锁定，防止后半段人物出画或画风漂移）。"""
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = studio.get_episode(shot["episode_id"])
+        proj = studio.get_project(ep["project_id"])
+        data, fname = await _read_upload(request)
+        suf = _safe_suffix(fname, ".png")
+        if suf not in (".png", ".jpg", ".jpeg", ".webp"):
+            raise HTTPException(status_code=400, detail="尾帧锚定图仅支持 png / jpg / jpeg / webp 格式")
+        rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_lastframe_{uuid.uuid4().hex[:6]}{suf}"
+        target = (srv.root / rel).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        updated = studio.update_shot(sid, last_frame_path=rel)
+        return {"shot": updated, "url": f"/api/assets?path={rel}"}
+
     @router.post("/shots/{sid}/upload")
     async def upload_shot_candidate(sid: str, request: Request):
         shot = studio.get_shot(sid)
@@ -915,11 +1063,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ep = studio.get_episode(shot["episode_id"])
         proj = studio.get_project(ep["project_id"])
         chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
-        ref_paths = [
-            (srv.root / chars[name]["reference_path"]).resolve()
-            for name in (shot.get("cast") or [])
-            if name in chars and chars[name].get("reference_path")
-        ]
+        scene_ref_abs, _ = _resolve_shot_scene_and_last_frame(shot, proj)
+        ref_paths: list[Path] = []
+        if scene_ref_abs:
+            ref_paths.append(scene_ref_abs)
+        for name in (shot.get("cast") or []):
+            if name in chars and chars[name].get("reference_path"):
+                rp = (srv.root / chars[name]["reference_path"]).resolve()
+                if rp.is_file() and rp not in ref_paths:
+                    ref_paths.append(rp)
         full_prompt = engines.compose_shot_prompt(
             proj.get("style", ""), shot.get("prompt", ""),
             shot.get("shot_scale", ""), shot.get("camera_angle", ""),
@@ -1119,6 +1271,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
             if (spk_char and spk_char.get("voice_ref_path")) else None
         )
+        scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(shot, proj)
         # R-STORY-BEFORE-UPSCALE：未确认剧情的单镜图生视频强制先出原分辨率，不提前烧超分算力
         allow_upscale = bool(ep.get("story_confirmed")) and bool(st.get("upscale_enabled", False))
         t0 = time.time()
@@ -1136,6 +1289,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 has_bgm=has_bgm,
                 upscale=allow_upscale,
                 voice_ref_path=voice_ref_abs,
+                scene_ref_path=scene_ref_abs,
+                last_frame_path=last_frame_abs,
             )
         except Exception as e:
             studio.record_usage(
@@ -1268,6 +1423,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     def episode_video(eid: str):
         """直出该剧集最新落地母带 MP4（支持 HTTP 206 Range 拖动，兼容 CLI 与队列任务产物）。"""
         from fastapi.responses import FileResponse
+        from filmkit.publish.packager import resolve_episode_video
 
         ep = studio.get_episode(eid)
         if not ep:
@@ -1278,7 +1434,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         slug_name = f"{proj['slug']}_{ep['slug']}"
         cand = (srv.root / "films" / slug_name / f"{slug_name}_final.mp4").resolve()
         if not cand.is_file():
-            raise HTTPException(status_code=404, detail="该剧集尚未渲染出成片")
+            last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+            resolved = resolve_episode_video(srv.root, proj, ep, last_task)
+            if not resolved:
+                raise HTTPException(status_code=404, detail="该剧集尚未渲染出成片")
+            cand = resolved
         return FileResponse(path=str(cand), media_type="video/mp4", filename=cand.name)
 
     @router.post("/films/register")
@@ -1327,7 +1487,22 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return FileResponse(path=str(ready), media_type="video/mp4", filename=ready.name)
 
     # ---------- Short-Drama Production Tools (首尾帧串联 / 单镜对口型 / 并发批量生图与批量 I2V) ----------
-    batch_jobs: dict[str, dict[str, Any]] = {}
+    def _load_persisted_batches(kind: str) -> dict[str, dict[str, Any]]:
+        prefix = f"{kind}:"
+        raw = studio.list_batch_jobs(kind)
+        out: dict[str, dict[str, Any]] = {}
+        for sk, val in raw.items():
+            key = sk[len(prefix):] if sk.startswith(prefix) else sk
+            out[key] = val
+        return out
+
+    def _persist_batch(kind: str, key: str, st_obj: dict[str, Any]) -> None:
+        try:
+            studio.save_batch_job(f"{kind}:{key}", kind, st_obj)
+        except Exception:
+            pass
+
+    batch_jobs: dict[str, dict[str, Any]] = _load_persisted_batches("episode")
     batch_lock = threading.Lock()
     resume_file = srv.root / ".filmkit_serve" / "batch_resume.json"
 
@@ -1479,10 +1654,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "updated_at": time.time(),
             }
             batch_jobs[eid] = state
+            _persist_batch("episode", eid, state)
 
         if not targets:
             with batch_lock:
                 batch_jobs[eid]["running"] = False
+                _persist_batch("episode", eid, batch_jobs[eid])
             return {"batch": batch_jobs[eid]}
 
         proj = studio.get_project(ep["project_id"])
@@ -1491,11 +1668,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         workers = max(1, min(4, int(body.max_workers or 3)))
 
         def _gen_one(s: dict[str, Any]):
-            ref_paths = [
-                (srv.root / chars[name]["reference_path"]).resolve()
-                for name in (s.get("cast") or [])
-                if name in chars and chars[name].get("reference_path")
-            ]
+            scene_ref_abs, _ = _resolve_shot_scene_and_last_frame(s, proj)
+            ref_paths: list[Path] = []
+            if scene_ref_abs:
+                ref_paths.append(scene_ref_abs)
+            for name in (s.get("cast") or []):
+                if name in chars and chars[name].get("reference_path"):
+                    rp = (srv.root / chars[name]["reference_path"]).resolve()
+                    if rp.is_file() and rp not in ref_paths:
+                        ref_paths.append(rp)
             full_prompt = engines.compose_shot_prompt(
                 proj.get("style", ""), s.get("prompt", ""),
                 s.get("shot_scale", ""), s.get("camera_angle", ""),
@@ -1521,14 +1702,17 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             fut.result()
                             with batch_lock:
                                 state["succeeded"] += 1
+                                _persist_batch("episode", eid, state)
                         except Exception as e:
                             with batch_lock:
                                 state["failed"] += 1
                                 state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+                                _persist_batch("episode", eid, state)
             finally:
                 with batch_lock:
                     state["running"] = False
                     state["updated_at"] = time.time()
+                    _persist_batch("episode", eid, state)
 
         _track_resume(state, "batch_generate_episode", body)
         threading.Thread(target=_runner, daemon=True).start()
@@ -1563,10 +1747,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "updated_at": time.time(),
             }
             batch_jobs[eid] = state
+            _persist_batch("episode", eid, state)
 
         if not targets:
             with batch_lock:
                 batch_jobs[eid]["running"] = False
+                _persist_batch("episode", eid, batch_jobs[eid])
             return {"batch": batch_jobs[eid]}
 
         proj = studio.get_project(ep["project_id"])
@@ -1611,6 +1797,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
                 if (spk_char and spk_char.get("voice_ref_path")) else None
             )
+            scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(fresh, proj)
             full_prompt = engines.compose_shot_prompt(
                 proj.get("style", ""), fresh.get("prompt", ""),
                 fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
@@ -1631,6 +1818,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 has_bgm=has_bgm,
                 upscale=False,
                 voice_ref_path=voice_ref_abs,
+                scene_ref_path=scene_ref_abs,
+                last_frame_path=last_frame_abs,
                 comfy_host=host_override,
             )
             _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars, st_cfg)
@@ -1679,6 +1868,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                         with batch_lock:
                             state["done"] += 1
                             state["updated_at"] = time.time()
+                            _persist_batch("episode", eid, state)
 
             if len(active_hosts) == 1:
                 _worker_fn(active_hosts[0], buckets[0])
@@ -1726,6 +1916,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                     state["succeeded"] += 1
                                     state["done"] += 1
                                     state["updated_at"] = time.time()
+                                    _persist_batch("episode", eid, state)
                             except Exception as e:
                                 if wi > 0 and ("OutOfMemory" in str(e) or "CUDA" in str(e)):
                                     w2_disabled.set()
@@ -1736,6 +1927,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                     state["done"] += 1
                                     state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
                                     state["updated_at"] = time.time()
+                                    _persist_batch("episode", eid, state)
 
                     with ThreadPoolExecutor(max_workers=len(active_hosts)) as pool:
                         futs = [pool.submit(_h3_worker, wi, h) for wi, h in enumerate(active_hosts)]
@@ -1759,6 +1951,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             with batch_lock:
                                 state["done"] += 1
                                 state["updated_at"] = time.time()
+                                _persist_batch("episode", eid, state)
                 else:
                     with ThreadPoolExecutor(max_workers=workers) as pool:
                         futs = {pool.submit(_anim_one, s): s for s in targets}
@@ -1790,12 +1983,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 with batch_lock:
                     state["running"] = False
                     state["updated_at"] = time.time()
+                    _persist_batch("episode", eid, state)
 
         _track_resume(state, "batch_animate_episode", body)
         threading.Thread(target=_runner, daemon=True).start()
         return {"batch": dict(state)}
 
-    project_batch_jobs: dict[str, dict[str, Any]] = {}
+    project_batch_jobs: dict[str, dict[str, Any]] = _load_persisted_batches("project")
 
     @router.get("/projects/{pid}/batch-animate-status")
     def get_project_batch_animate_status(pid: str):
@@ -1862,6 +2056,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "updated_at": time.time(),
             }
             project_batch_jobs[pid] = state
+            _persist_batch("project", pid, state)
 
         if not ep_plans:
             return {"batch": dict(state)}
@@ -1914,6 +2109,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
                             if (spk_char and spk_char.get("voice_ref_path")) else None
                         )
+                        scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(fresh, proj)
                         full_prompt = engines.compose_shot_prompt(
                             proj.get("style", ""), fresh.get("prompt", ""),
                             fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
@@ -1933,6 +2129,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             has_bgm=has_bgm,
                             upscale=False,
                             voice_ref_path=voice_ref_abs,
+                            scene_ref_path=scene_ref_abs,
+                            last_frame_path=last_frame_abs,
                             comfy_host=host_url or None,
                         )
                         with chars_lock:
@@ -1943,6 +2141,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             state["succeeded"] += 1
                             state["done_shots"] += 1
                             state["updated_at"] = time.time()
+                            _persist_batch("project", pid, state)
                     except Exception as e:
                         if wi > 0 and ("OutOfMemory" in str(e) or "CUDA" in str(e)):
                             w2_disabled.set()
@@ -1953,9 +2152,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             state["done_shots"] += 1
                             state["errors"].append(f"{ep['slug']} #{s['sort_order']}: {str(e)[:100]}")
                             state["updated_at"] = time.time()
+                            _persist_batch("project", pid, state)
                 with batch_lock:
                     state["done_episodes"] += 1
                     state["updated_at"] = time.time()
+                    _persist_batch("project", pid, state)
 
         def _proj_runner():
             try:
@@ -1967,6 +2168,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 with batch_lock:
                     state["running"] = False
                     state["updated_at"] = time.time()
+                    _persist_batch("project", pid, state)
 
         _track_resume(state, "batch_animate_project_episodes", body)
         threading.Thread(target=_proj_runner, daemon=True).start()
@@ -2029,10 +2231,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "updated_at": time.time(),
             }
             batch_jobs[eid] = state
+            _persist_batch("episode", eid, state)
 
         if not items:
             with batch_lock:
                 batch_jobs[eid]["running"] = False
+                _persist_batch("episode", eid, batch_jobs[eid])
             return {"batch": dict(batch_jobs[eid])}
 
         proj = studio.get_project(ep["project_id"])
@@ -2069,6 +2273,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             with batch_lock:
                                 state["done"] += 1
                                 state["updated_at"] = time.time()
+                                _persist_batch("episode", eid, state)
 
                 if len(active_hosts) == 1:
                     _worker_fn(active_hosts[0], buckets[0])
@@ -2081,6 +2286,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 with batch_lock:
                     state["running"] = False
                     state["updated_at"] = time.time()
+                    _persist_batch("episode", eid, state)
 
         _track_resume(state, "batch_upscale_episode", body)
         threading.Thread(target=_runner, daemon=True).start()
@@ -2667,12 +2873,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             body_d = {**(ent.get("body") or {}), "force": False}
             jobs = batch_jobs if ent.get("scope") == "episode" else project_batch_jobs
             if not ready:
+                scope_kind = "episode" if ent.get("scope") == "episode" else "project"
                 with batch_lock:
                     jobs[ent["id"]] = {
                         "running": False, "mode": "", "total": 0, "done": 0, "succeeded": 0, "failed": 0,
                         "errors": ["上次批量因演播台更新中断，云算力未就绪没有自动续跑；启动算力后再点一次批量即可接着做（已完成的会跳过）"],
                         "interrupted": True, "updated_at": time.time(),
                     }
+                    _persist_batch(scope_kind, ent["id"], jobs[ent["id"]])
                 continue
             try:
                 fn(ent["id"], model(**body_d))

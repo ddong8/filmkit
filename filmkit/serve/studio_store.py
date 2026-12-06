@@ -41,6 +41,25 @@ CREATE TABLE IF NOT EXISTS characters (
 );
 CREATE INDEX IF NOT EXISTS idx_chars_project ON characters(project_id);
 
+CREATE TABLE IF NOT EXISTS scenes (
+    id             TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    description    TEXT NOT NULL DEFAULT '',
+    reference_path TEXT NOT NULL DEFAULT '',
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scenes_project ON scenes(project_id);
+
+CREATE TABLE IF NOT EXISTS batch_jobs (
+    scope_key    TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_batch_jobs_kind ON batch_jobs(kind, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS episodes (
     id                  TEXT PRIMARY KEY,
     project_id          TEXT NOT NULL,
@@ -206,8 +225,36 @@ class StudioStore:
         with self._lock:
             self._conn.executescript(_SCHEMA)
             self._migrate()
+            self._recover_interrupted_batch_jobs_locked()
             self._conn.commit()
         self._ensure_default_project()
+
+    def _recover_interrupted_batch_jobs_locked(self) -> int:
+        """进程重启时把持久化表中残留 running=True 的批量记录回收为 interrupted=True，保留进度与错误日志。"""
+        rows = self._conn.execute("SELECT scope_key, payload_json FROM batch_jobs").fetchall()
+        recovered = 0
+        now = time.time()
+        for r in rows:
+            try:
+                data = json.loads(r["payload_json"] or "{}")
+            except Exception:
+                continue
+            if not isinstance(data, dict) or not data.get("running"):
+                continue
+            data["running"] = False
+            data["interrupted"] = True
+            data["updated_at"] = now
+            errs = list(data.get("errors") or [])
+            note = "服务重启导致批量任务中断，已完成分镜已自动保存，可再次点击续跑"
+            if not any("中断" in str(x) for x in errs):
+                errs.append(note)
+            data["errors"] = errs[-50:]
+            self._conn.execute(
+                "UPDATE batch_jobs SET payload_json=?, updated_at=? WHERE scope_key=?",
+                (json.dumps(data, ensure_ascii=False), now, r["scope_key"]),
+            )
+            recovered += 1
+        return recovered
 
     def _migrate(self):
         """对历史库做安全增量迁移，避免旧数据丢失。"""
@@ -234,6 +281,8 @@ class StudioStore:
             ("shots", "camera_angle", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "lip_sync", "INTEGER NOT NULL DEFAULT 0"),
             ("shots", "link_prev", "INTEGER NOT NULL DEFAULT 0"),
+            ("shots", "scene_id", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "last_frame_path", "TEXT NOT NULL DEFAULT ''"),
         ]
         for table, col, spec in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -334,6 +383,7 @@ class StudioStore:
                 self._conn.execute("DELETE FROM shots WHERE episode_id=?", (e["id"],))
             self._conn.execute("DELETE FROM episodes WHERE project_id=?", (pid,))
             self._conn.execute("DELETE FROM characters WHERE project_id=?", (pid,))
+            self._conn.execute("DELETE FROM scenes WHERE project_id=?", (pid,))
             cur = self._conn.execute("DELETE FROM projects WHERE id=?", (pid,))
             self._conn.commit()
             return cur.rowcount > 0
@@ -395,6 +445,98 @@ class StudioStore:
             cur = self._conn.execute("DELETE FROM characters WHERE id=?", (cid,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # ---------- Scenes (常驻场景空景库 Scene Bible) ----------
+    def list_scenes(self, project_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM scenes WHERE project_id=? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_scene(self, scid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM scenes WHERE id=?", (scid,)).fetchone()
+            return dict(row) if row else None
+
+    def create_scene(self, project_id: str, name: str, description: str = "",
+                     reference_path: str = "") -> dict[str, Any]:
+        now = time.time()
+        scid = uuid.uuid4().hex[:10]
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO scenes(id,project_id,name,description,reference_path,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (scid, project_id, name.strip(), description.strip(), reference_path.strip(), now, now),
+            )
+            self._conn.commit()
+        return self.get_scene(scid)
+
+    def update_scene(self, scid: str, **fields) -> dict[str, Any] | None:
+        allowed = {"name", "description", "reference_path"}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not updates:
+            return self.get_scene(scid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE scenes SET {sql} WHERE id=?", (*updates.values(), scid))
+            self._conn.commit()
+        return self.get_scene(scid)
+
+    def delete_scene(self, scid: str) -> bool:
+        with self._lock:
+            self._conn.execute("UPDATE shots SET scene_id='' WHERE scene_id=?", (scid,))
+            cur = self._conn.execute("DELETE FROM scenes WHERE id=?", (scid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Persistent Batch Jobs ----------
+    def save_batch_job(self, scope_key: str, kind: str, payload: dict[str, Any]) -> None:
+        now = time.time()
+        clean = dict(payload)
+        clean["updated_at"] = float(clean.get("updated_at") or now)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO batch_jobs(scope_key, kind, payload_json, updated_at) VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(scope_key) DO UPDATE SET kind=excluded.kind, payload_json=excluded.payload_json, updated_at=excluded.updated_at",
+                (scope_key, kind, json.dumps(clean, ensure_ascii=False), now),
+            )
+            self._conn.commit()
+
+    def get_batch_job(self, scope_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM batch_jobs WHERE scope_key=?", (scope_key,)
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["payload_json"] or "{}")
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def list_batch_jobs(self, kind: str | None = None) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            if kind:
+                rows = self._conn.execute(
+                    "SELECT scope_key, payload_json FROM batch_jobs WHERE kind=? ORDER BY updated_at DESC",
+                    (kind,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT scope_key, payload_json FROM batch_jobs ORDER BY updated_at DESC"
+                ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                data = json.loads(r["payload_json"] or "{}")
+                if isinstance(data, dict):
+                    out[r["scope_key"]] = data
+            except Exception:
+                pass
+        return out
 
     # ---------- Episodes ----------
     def _hydrate_episode(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -491,6 +633,8 @@ class StudioStore:
         d["candidates"] = json.loads(d.pop("candidates_json", "[]") or "[]")
         d["lip_sync"] = bool(d.get("lip_sync", 0))
         d["link_prev"] = bool(d.get("link_prev", 0))
+        d["scene_id"] = d.get("scene_id") or ""
+        d["last_frame_path"] = d.get("last_frame_path") or ""
         active = next((c for c in d["candidates"] if c["id"] == d["active_candidate_id"]), None)
         if active is None and d["candidates"]:
             active = d["candidates"][-1]
@@ -523,8 +667,8 @@ class StudioStore:
                 self._conn.execute(
                     "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
                     "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,"
-                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,scene_id,last_frame_path,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         sid, episode_id, idx,
                         s.get("shot_type", "image"),
@@ -545,6 +689,8 @@ class StudioStore:
                         s.get("camera_angle") or "",
                         1 if s.get("lip_sync") else 0,
                         1 if s.get("link_prev") else 0,
+                        s.get("scene_id") or "",
+                        s.get("last_frame_path") or "",
                         now,
                     ),
                 )
@@ -561,8 +707,8 @@ class StudioStore:
             order = int(row["m"]) + 1
             self._conn.execute(
                 "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
-                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,scene_id,last_frame_path,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     sid, episode_id, order,
                     fields.get("shot_type") or "image",
@@ -572,7 +718,10 @@ class StudioStore:
                     fields.get("dialogue") or "",
                     fields.get("subtitle") or "",
                     fields.get("prompt") or "",
-                    "", "[]", "", now,
+                    "", "[]", "",
+                    fields.get("scene_id") or "",
+                    fields.get("last_frame_path") or "",
+                    now,
                 ),
             )
             self._conn.commit()
@@ -582,7 +731,7 @@ class StudioStore:
         updates: dict[str, Any] = {}
         for k in ("shot_type", "duration", "motion", "transition", "sfx", "fx",
                   "acting", "voice_space", "overlay_text",
-                  "shot_scale", "camera_angle",
+                  "shot_scale", "camera_angle", "scene_id", "last_frame_path",
                   "dialogue", "subtitle", "prompt",
                   "active_candidate_id", "tts_preview_path", "sort_order"):
             if k in fields and fields[k] is not None:
@@ -836,6 +985,7 @@ class StudioStore:
             episodes_cnt = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
             shots_cnt = self._conn.execute("SELECT COUNT(*) FROM shots").fetchone()[0]
             chars_cnt = self._conn.execute("SELECT COUNT(*) FROM characters").fetchone()[0]
+            scenes_cnt = self._conn.execute("SELECT COUNT(*) FROM scenes").fetchone()[0]
 
             by_engine = [
                 dict(r)
@@ -865,6 +1015,7 @@ class StudioStore:
                 "episodes": episodes_cnt,
                 "shots": shots_cnt,
                 "characters": chars_cnt,
+                "scenes": scenes_cnt,
             },
             "totals": {
                 "calls": int(totals["total_calls"] or 0),
@@ -886,6 +1037,8 @@ class StudioStore:
         if not proj:
             raise ValueError("项目不存在")
         chars = self.list_characters(proj["id"])
+        scenes = self.list_scenes(proj["id"])
+        scenes_by_id = {sc["id"]: sc for sc in scenes}
         shots = self.list_shots(ep["id"])
         if not shots:
             raise ValueError("剧集还没有分镜")
@@ -1000,6 +1153,14 @@ class StudioStore:
                 item["lip_sync"] = True
             if s.get("link_prev"):
                 item["link_prev"] = True
+            last_rel = (s.get("last_frame_path") or "").strip()
+            if last_rel and (root / last_rel.lstrip("/")).resolve().is_file():
+                item["last_frame"] = f"../{last_rel.lstrip('/')}"
+            sc_obj = scenes_by_id.get((s.get("scene_id") or "").strip())
+            if sc_obj and sc_obj.get("reference_path"):
+                sc_rel = sc_obj["reference_path"].lstrip("/")
+                if (root / sc_rel).resolve().is_file():
+                    item["scene_reference"] = f"../{sc_rel}"
             if s.get("cast"):
                 item["cast"] = s["cast"]
             if s.get("dialogue"):

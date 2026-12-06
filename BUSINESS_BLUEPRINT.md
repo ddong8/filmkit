@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 4（✅ 4 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 7
+- 汇总：规则 8（✅ 8 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 8
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
-| 1. 业务对象与术语 | L20-L83 |
-| 2. 关键流程 | L85-L117 |
-| 3. 业务规则 | L119-L149 |
-| 4. 状态归属 | L151-L193 |
-| 自动核对 (Auto Check) | L196-L233 |
+| 1. 业务对象与术语 | L20-L85 |
+| 2. 关键流程 | L87-L120 |
+| 3. 业务规则 | L122-L181 |
+| 4. 状态归属 | L183-L234 |
+| 自动核对 (Auto Check) | L237-L279 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -37,16 +37,16 @@
 - 说明: 断点续跑按文件判断：最终一级产物已存在（大于 MIN_BYTES）就跳过该镜；只缺 up 时只补超分，不重新生成。
 
 ### T-UPSCALE 超分（SeedVR2）
-- 定义: 用 ComfyUI 里的 SeedVR2 时序超分把生成分辨率（竖屏 576x1024）放大到短边 `upscale_res`（默认 1080），保留原生音轨；只改画质，不改内容和时长。
-- 代码: `filmkit/graphs.py#seedvr2_graph`, `filmkit/pipeline/shots.py#upscale_shot`, `filmkit/serve/engines.py#upscale_clip_via_seedvr2`
-- 测试: `scripts/test_model_upgrades.py#SeedVR2 7b_fp16 priority & bundles verified`
+- 定义: 用 ComfyUI 里的 SeedVR2 时序超分（`upscale_model` 以 `flashvsr` 开头时改走 FlashVSR）把生成分辨率放大到短边 `upscale_res`（默认 1080），保留原生音轨；只改画质，不改内容和时长。生成分辨率：H3 竖屏默认 768x1344（CLI 竖屏画幅 `ASPECTS`、Studio 设置 `h3_resolution: 768p`），Studio 可切 576p 速出档（576x1024）；LTX-2.5 竖屏为 576x1024。
+- 代码: `filmkit/graphs.py#seedvr2_graph`, `filmkit/graphs.py#flashvsr_graph`, `filmkit/pipeline/shots.py#upscale_shot`, `filmkit/serve/engines.py#upscale_clip_via_seedvr2`, `filmkit/serve/engines.py#resolve_h3_dims`
+- 测试: `scripts/test_model_upgrades.py#SeedVR2 7b_fp16 priority & bundles verified`, `scripts/test_v4_ref2va_and_flashvsr.py#test_flashvsr_graph_and_model_resolution`, `scripts/test_v10_natural_realism.py#test_h3_bf16_high_precision_and_768p_native`
 - 说明: 有两套实现：CLI 的 `upscale_shot` 按 `upscale_segment_frames` 切段跑（防长镜内存墙）；Studio 的 `upscale_clip_via_seedvr2` 整段一次跑、不切段。两者都在源片短边已达目标时直接复用不重跑。
 
 ### T-PREVIEW-ROUGH-FINAL 预览档、粗剪与正片
 - 定义: 预览档 = `make_film.py --proxy`（832x448、步数减半、关超分和口型、产物写到 `<title>_proxy`，只用来看构图运镜）；不超分片 = `--no-upscale` 或配置 `upscale: false`（原分辨率出片，同一 workdir）；粗剪 = Studio 外部引擎用静态分镜图做 Ken Burns 运镜拼片；正片 = 超分后拼出的 `films/<title>/<title>_final.mp4`。
 - 代码: `make_film.py#main`, `filmkit/video.py#image_to_clip`, `filmkit/pipeline/assemble.py#assemble`
 - 测试: `scripts/test_v3_pipeline_polish.py#rough-cut compile modes`
-- 说明: `--proxy` 换了分辨率和 title，正片要重新生成，不能复用预览产物；`--no-upscale` 与正片同分辨率同目录，确认后去掉开关重跑只补超分。
+- 说明: `--proxy` 换了分辨率和 title，正片要重新生成，不能复用预览产物；`--no-upscale` 与正片同分辨率同目录，确认后去掉开关（或加 `--upscale`）重跑只补超分。已知不一致：`--proxy` 只把配置里的 upscale 置 False，`do_upscale` 仍会被 `--upscale` 打开，两个开关同时传会给 832x448 预览档跑超分。
 
 ### T-ENGINE 出片引擎与图生视频引擎
 - 定义: 剧集/配置的 `engine`：h3（MiniMax-H3 原生音画）、ltx25（LTX-2.5）、external（外部素材：clip 动态片段或 image 静态图）。Studio 单镜图生视频另有 `video_i2v_engine`：comfy_h3（走 ComfyUI）或 openai_compat（Kling 等商业网关）。
@@ -59,18 +59,20 @@
 - 测试: `scripts/test_v3_pipeline_polish.py#test_studio_store_compile_modes`
 
 ### T-TASK-VS-BATCH 渲染任务与批量作业
-- 定义: 渲染任务 = 队列库 tasks 表里的一条，调度器以子进程跑整条 `make_film.py`，有 queued/running/succeeded/failed/canceled 状态机；批量作业 = Studio 剧集级的 batch-generate（批量生首帧图）/ batch-animate（批量图生视频），只存在进程内存，不进队列库。
-- 代码: `filmkit/serve/store.py#TaskStore`, `filmkit/serve/scheduler.py#Scheduler`, `filmkit/serve/worker.py#Worker`, `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/studio_api.py#get_batch_status`
+- 定义: 渲染任务 = 队列库 tasks 表里的一条，调度器以子进程跑整条 `make_film.py`，有 queued/running/succeeded/failed/canceled 状态机；批量作业 = Studio 的 batch-generate（批量生首帧图）/ batch-animate（批量图生视频）/ batch-upscale（确认剧情后批量超分）与项目级跨集 batch-animate，进度实时持久化到 Studio SQLite `batch_jobs` 表（重启后保留已完成计数/错误并自动把残留 running 回收为 interrupted）；运行中的批量参数同时每 5 秒同步到 `.filmkit_serve/batch_resume.json`，用于云算力就绪时自动续跑。
+- 代码: `filmkit/serve/store.py#TaskStore`, `filmkit/serve/scheduler.py#Scheduler`, `filmkit/serve/worker.py#Worker`, `filmkit/serve/studio_store.py#save_batch_job`, `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/studio_api.py#batch_upscale_episode`, `filmkit/serve/studio_api.py#batch_animate_project_episodes`, `filmkit/serve/studio_api.py#get_batch_status`
+- 测试: `scripts/test_v9_restart_resilience.py#test_batch_auto_resumes_when_compute_ready`, `scripts/test_v12_studio_full_features.py#test_persistent_batch_jobs_survive_restart`
 
 ### T-COMPUTE 云算力会话与 ComfyUI 地址
 - 定义: 云算力会话 = Colab GPU 上拉起的 ComfyUI + 控制通道 + 隧道，由 ColabComputeManager 管生命周期（启动、心跳、闲置自动关机）；ComfyUI 地址 = 设置里的 `comfy_host`，所有生成/超分请求实际发往的地址。会话就绪时会把隧道地址回填到 `comfy_host`。
 - 代码: `filmkit/serve/compute.py#ColabComputeManager`, `filmkit/comfy.py#ComfyClient`
 - 测试: `scripts/test_compute_lifecycle.py#start compute -> auto comfy_host -> rebind queued task`
 
-### T-FIRST-FRAME 首帧、参考图与尾帧衔接
-- 定义: 首帧 = 本镜 H3 图生视频的起始画面（Studio 选中的静态图编译为 `first_frame`）；参考图 = 角色定妆图，按出场角色喂给 H3 参考生视频；尾帧衔接 = 用上一镜 gen 的最后一帧当下一镜首帧（CLI `link_frames`，Studio `link_prev`）。参考图与衔接同开时参考图优先。
-- 代码: `filmkit/characters.py#plan_shot_references`, `filmkit/pipeline/shots.py#refresh_link_frame`, `filmkit/serve/studio_api.py#use_prev_last_frame`
-- 测试: `scripts/test_short_drama_edition.py#explicit use-prev-last-frame extraction`
+### T-FIRST-FRAME 首帧、参考图、场景空景与尾帧衔接
+- 定义: 首帧 = 本镜 H3 图生视频的起始画面（Studio 选中的静态图编译为 `first_frame`）；参考图 = 角色定妆图，按出场角色喂给 H3 参考生视频；常驻场景空景板（Scene Bible）= `scenes` 表的纯无人环境参考图（严禁混入角色定妆），绑到分镜 `scene_id` 后自动作为 `<Picture 1>` 传入首帧生图与 H3 图生视频；尾帧衔接 = 用上一镜 gen 的最后一帧当下一镜首帧（CLI `link_frames`，Studio `link_prev`）；尾帧锚定 = 镜头级 `last_frame` / `last_frame_path` 图片，H3 普通图生视频接 `MiniMaxH3ImageToVideo.last_frame`，ref2va 用 `MiniMaxH3AddGuide(frame_idx=-1)`，锁住结尾构图，防止后半段人物出画或画风漂移。参考图与衔接同开时参考图优先。
+- 代码: `filmkit/characters.py#plan_shot_references`, `filmkit/pipeline/shots.py#refresh_link_frame`, `filmkit/serve/studio_api.py#use_prev_last_frame`, `filmkit/serve/studio_api.py#upload_shot_last_frame`, `filmkit/serve/studio_api.py#generate_scene_ref`, `filmkit/graphs.py#h3_graph`, `filmkit/graphs.py#h3_reference_graph`, `filmkit/pipeline/shots.py#generate_shot`, `filmkit/serve/engines.py#_animate_via_comfy_h3`
+- 测试: `scripts/test_short_drama_edition.py#explicit use-prev-last-frame extraction`, `scripts/test_v11_workflow_optimizations.py#test_h3_dual_frame_teacache_and_shots_hot_reroll`, `scripts/test_v11_workflow_optimizations.py#test_engines_animate_h3_scene_ref_last_frame_and_vlm_qc`, `scripts/test_v12_studio_full_features.py#test_scene_bible_and_propagation`
+- 说明: 1) CLI 在分镜 YAML 里写 `last_frame:` 就生效（`make_film.py#main` 上传后传给 `generate_shot`）；2) Studio 已全链路打通 Scene Bible 与尾帧锚定：`compile_episode_config` 输出 `last_frame` 与 `scene_reference`，单镜 `animate_shot`、单集 `batch_animate_episode` 及全项目 `batch_animate_project_episodes` 均自动透传 `scene_ref_path` 与 `last_frame_path`；3) `generate_shot` 里单镜给了首帧、又没有声纹参考时走普通 H3 图生视频，参考图不生效。
 
 ### T-FILMKIT-ROOT 数据落盘根目录
 - 定义: 环境变量 FILMKIT_ROOT 指定 serve 模式的数据根目录（队列库、Studio 库、assets、films、configs 都在它下面）；未设置时用仓库目录。容器镜像里设为 PVC 挂载路径，保证数据写进持久卷。
@@ -112,18 +114,20 @@
 - 说明: 这是 R-STORY-BEFORE-UPSCALE 的标准执行路径：CLI 与 Studio 均默认不超分，必须显式确认剧情后才解锁超分（大显存 G4 自动双路并发 1080P 超分）。
 1. CLI 先出不超分剧情版：`python make_film.py <cfg>`（默认 `upscale: False`；也可显式加 `--no-upscale`）— `make_film.py#main`
 2. 用户看片确认剧情，CLI 加上 `--upscale`（或配置 `upscale: true`）重跑：已有 gen/lips 跳过，仅补跑超分趟（支持多 Worker 并发）— `make_film.py#main`, `filmkit/pipeline/shots.py#upscale_shot`
-3. Studio 先跑批量转动态出 576P 原生音画剧情版（自动提取角色声纹锚点），此时无论是否开启 `upscale_enabled` 都不会超分 — `filmkit/serve/studio_api.py#batch_animate_episode`
+3. Studio 先跑批量转动态出原分辨率原生音画剧情版（`h3_resolution` 默认 768p 即竖屏 768x1344，可切 576p 速出；自动提取角色声纹锚点），未确认剧情时无论是否开启 `upscale_enabled` 都不会超分 — `filmkit/serve/studio_api.py#batch_animate_episode`
 4. 用户在演播台点击「确认剧情」（`POST /api/studio/episodes/{eid}/confirm-story`），解锁「一键 1080P 超分」（`POST /api/studio/episodes/{eid}/batch-upscale`）或超分渲染，复用已有动态片段双路并发超分、不重新生成 — `filmkit/serve/studio_store.py#confirm_episode_story`, `filmkit/serve/studio_api.py#batch_upscale_episode`, `filmkit/serve/studio_store.py#compile_episode_config`
+- 测试: `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
 - 要求: `"--no-upscale"` @ `make_film.py`; `and not args.no_upscale` @ `make_film.py`; `confirm_episode_story` @ `filmkit/serve/studio_api.py`; `batch_upscale_episode` @ `filmkit/serve/studio_api.py`
 
 ## 3. 业务规则
 
 ### R-STORY-BEFORE-UPSCALE 先完成剧情，确认无误后再超分
 - 来源: 用户 2026-11-21「视频制作先完成剧情，确认剧情无误后再做超分」
-- 代码: `make_film.py#DEFAULTS`, `make_film.py#main`, `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`, `filmkit/serve/studio_store.py#confirm_episode_story`, `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/serve/studio_api.py#animate_shot`, `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/studio_api.py#batch_upscale_episode`
+- 代码: `make_film.py#DEFAULTS`, `make_film.py#main`, `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`, `filmkit/serve/studio_store.py#confirm_episode_story`, `filmkit/serve/studio_store.py#replace_episode_shots`, `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/serve/studio_api.py#animate_shot`, `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/studio_api.py#batch_upscale_episode`, `web/src/components/StoryboardStudio.tsx`
 - 测试: `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
-- 要求: `"upscale": False` @ `make_film.py`; `"upscale_enabled": False` @ `filmkit/serve/studio_store.py`; `story_confirmed` @ `filmkit/serve/studio_api.py`
-- 说明: 已全面落实系统级硬门槛：1) CLI 默认 `upscale: False`（确认后传 `--upscale`），Studio 默认 `upscale_enabled: False`；2) `episodes` 表新增 `story_confirmed` / `story_confirmed_at` 字段，重新拆镜覆盖分镜时自动清零；3) 未确认剧情时，单镜 `animate_shot`、批量 `batch_animate_episode`、渲染编译 `compile_episode_config` 一律不跑超分，`batch-upscale` 直接返回 HTTP 400 拦截；4) 确认剧情后开放独立 `POST /api/studio/episodes/{eid}/batch-upscale` 入口（含 `engine=external` 已选 clip），直接复用已有片段走 G4 双路并行超分。
+- 要求: `"upscale": False` @ `make_film.py`; `"upscale_enabled": False` @ `filmkit/serve/studio_store.py`; `story_confirmed` @ `filmkit/serve/studio_api.py`; `if not ep.get("story_confirmed"):` @ `filmkit/serve/studio_api.py`; `UPDATE episodes SET story_confirmed=0, story_confirmed_at=0` @ `filmkit/serve/studio_store.py`
+- 说明: 已全面落实系统级硬门槛：1) CLI 默认 `upscale: False`（确认后传 `--upscale`），Studio 默认 `upscale_enabled: False`；2) `episodes` 表新增 `story_confirmed` / `story_confirmed_at` 字段，重新拆镜覆盖分镜时自动清零；3) 未确认剧情时，单镜 `animate_shot`、批量 `batch_animate_episode`、渲染编译 `compile_episode_config` 一律不跑超分，`batch-upscale` 直接返回 HTTP 400 拦截；4) 确认剧情后开放独立 `POST /api/studio/episodes/{eid}/batch-upscale` 入口（含 `engine=external` 已选 clip），直接复用已有片段走 G4 双路并行超分；5) 项目级跨集批量 `batch_animate_project_episodes` 固定 `upscale=False`；重启续跑的 batch-upscale 仍走同一个函数、照样校验确认标记。
+- 已知缺口: 1) 只有 AI 拆镜整集覆盖（`replace_episode_shots`）会清零确认标记；确认后手动 `update_shot` 改对白 / 提示词、`add_shot`、`delete_shot`、`reorder_shots` 都不清零，改完剧情仍能直接超分，只能靠用户在演播台手动撤销确认；2) `scripts/render_*.py` 一次性出片脚本不经过这道门槛，靠各自的分阶段入口遵守本规则（如 `render_day30_deed_reversal_3min.py` 先 `render_h3`，确认后再 `render_1080p` / `resume_1080p`），其中 `render_ten_am_notary_ep01_to_05_1080p.py` 的 `with_upscale` 默认是 True（`boot_colab_and_launch_daemon(with_upscale=True)` 与 `SESSION.get("with_upscale", True)`）；提交 7efb359 新增的 `render_shenyan_dark_chess.py` / `render_xieheng_moonlit_arrow.py` 解析权重时固定 `with_upscale=False`，只出 H3 剧情版、不跑超分，符合本规则。
 
 ### R-STORY-DRIVEN-LIGHTING 画面光影按具体剧情与题材决定，不全局写死明亮画风
 - 来源: 用户 2026-11-22「明亮的这个前提去掉吧，我想了下可能还是要根据具体的剧情来定，不能全局定死了」（撤回同日早先「以后短剧一律默认明亮高照度」的全局前提）
@@ -138,7 +142,14 @@
 - 测试: `scripts/test_v10_natural_realism.py#test_natural_live_action_presets_and_h3_prompt`, `scripts/test_v10_natural_realism.py#test_natural_optical_finish_room_tone_and_dead_air_trim_e2e`
 - 禁止: `porcelain-ivory skin` @ `filmkit/serve/engines.py`; `studio butterfly beauty` @ `filmkit/serve/engines.py`; `luminous smooth fair complexion` @ `filmkit/serve/engines.py`
 - 要求: `[Natural Live-Action De-AI Directing Rules]` @ `filmkit/serve/engines.py`; `"natural"` @ `filmkit/serve/studio_store.py`; `def trim_clip_dead_air` @ `filmkit/video.py`
-- 说明: 全链路去 AI 塑料感标准：1) 真人预设去磨皮/瓷白美颜词，使用 ARRI Alexa / Sony FX6 实拍镜头与自然皮肤微肌理（毛孔、细纹、实景生活道具与前景景深）；2) H3 实拍默认关闭逐镜独立 AI 配乐（改为纯现场人声与环境声）并加入有机手持呼吸运镜，统一配乐留至成片母带；3) 母带阶段真人短剧默认启用无暗角自然 35mm 细颗粒收口（`film_finish="natural"`）、全片连续片场环境底噪缝合（`natural_audio_glue=True`）及原生对白去首尾发呆留白剪辑（`trim_dead_air=True`）。
+- 说明: 全链路去 AI 塑料感标准：1) 真人预设去磨皮/瓷白美颜词，使用 ARRI Alexa / Sony FX6 实拍镜头与自然皮肤微肌理（毛孔、细纹、实景生活道具与前景景深）；2) H3 实拍默认关闭逐镜独立 AI 配乐（改为纯现场人声与环境声）并加入有机手持呼吸运镜，统一配乐留至成片母带；3) 母带阶段真人短剧默认启用无暗角自然 35mm 细颗粒收口（`film_finish="natural"`）、全片连续片场环境底噪缝合（`natural_audio_glue=True`）及原生对白去首尾发呆留白剪辑（`trim_dead_air=True`）；4) 适用范围是实拍类预设（`chinese_viral_skit` / `live_action_drama` / `urban_romance` / `costume_drama`），H3 逐镜零配乐只对这四个生效；`guofeng_xuanhuan_epic`、`guofeng_3d_dark`、`suspense_anime` 是风格化 2.5D/3D/国漫预设，按各自美术风格出片、H3 逐镜保留配乐，但同样受 R-SHOT-CONTINUITY-QC 的连续性质检约束；5) CLI `make_film.py#DEFAULTS` 的 `trim_dead_air` 默认 False，只有 Studio 编译在原生对白且非 `suspense_anime` 时默认打开；母带收口只有 `suspense_anime` 用 `cinematic`，其余预设（含国风 3D）都走 `natural`。
+
+### R-SHOT-CONTINUITY-QC 每镜生成后自动做人物与画面连续性质检，不达标趁热卡重抽，不让 AI 穿帮镜头进成片
+- 来源: 用户规则「制作视频时画面要自然，尽量让观众看不出是 AI 生成的」；2026-11-26 `shenyan_dark_chess` 逐帧质检发现 s04 画风偏移、s07 中后段人物出画露出空椅，用户随后问「我这套AI视频工作流还有优化的空间吗」，由提交 7efb359 落地
+- 代码: `filmkit/pipeline/vlm_qc.py#evaluate_shot_clip`, `filmkit/pipeline/vlm_qc.py#_score_dict_to_result`, `filmkit/pipeline/vlm_qc.py#build_reroll_prompt`, `filmkit/pipeline/shots.py#generate_shot`, `filmkit/serve/engines.py#_animate_via_comfy_h3`, `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`, `filmkit/serve/studio_store.py#compile_episode_config`, `web/src/components/SettingsView.tsx`
+- 测试: `scripts/test_v11_workflow_optimizations.py#test_vlm_qc_strip_scoring_and_fail_open`, `scripts/test_v11_workflow_optimizations.py#test_h3_dual_frame_teacache_and_shots_hot_reroll`, `scripts/test_v11_workflow_optimizations.py#test_engines_animate_h3_scene_ref_last_frame_and_vlm_qc`, `scripts/test_v11_workflow_optimizations.py#test_studio_settings_schema_and_compile_passthrough`
+- 要求: `"vlm_qc_enabled": True` @ `filmkit/serve/studio_store.py`; `sub_min >= max(0.0, float(min_score) - 1.5)` @ `filmkit/pipeline/vlm_qc.py`; `Never cut away to an empty background` @ `filmkit/pipeline/vlm_qc.py`
+- 说明: 1) 每镜生成完抽 4 格质检条 [首帧参考 | 0.2s | 中段 | 结尾]（没有首帧参考时 3 格），交给视觉模型（默认 `gemini-2.5-flash`，也可走 openai_compat）按 identity（脸/发型/服装）、style（场景/色温/画风）、framing（主体不出画、不切空镜）、artifact（双武器/多手/崩坏/黑帧）四项打 0~10 分；2) 平均分 ≥ `vlm_qc_min_score`（默认 7.0）且任一单项不低于阈值减 1.5 才算通过，防止平均分掩盖单点穿帮；3) 不通过就换 seed（每次 +7919），在提示词后追加锁机位 / 锁背景 / 不出画约束和模型给的 fix_hint 重抽，最多 `vlm_qc_max_retries` 次（0~2，默认 1），留最高分那条；4) 没有 Key、网络错误、限流一律 fail-open 跳过，不阻塞渲染；5) 默认值不一致：Studio 设置和编译出的 YAML 默认开启，CLI `make_film.py#DEFAULTS` 里没有 `vlm_qc_enabled`，手写 YAML 不写就不质检。
 
 ### R-WEIXIN-VIRAL-SKIT-CN 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景严格中国本土化，并去短剧视觉/容器指纹
 - 来源: 用户 2026-11-25「我觉得视频号的策略需要调整一下，不做短剧了，做那种1到2分钟的爆梗，太长了都看不完，还有人物建模要中国化」及同日认可去短剧机审指纹改造（30fps 轻综艺包装、全篇完闭环、容器净身与非套话完整文案）
@@ -147,6 +158,27 @@
 - 禁止: `studio neutral luxury` @ `filmkit/serve/studio_api.py`; `comment=filmkit:` @ `filmkit/publish/packager.py`
 - 要求: `"chinese_viral_skit"` @ `filmkit/serve/engines.py`; `[Authentic Mainland Chinese Character & Environment Localization]` @ `filmkit/serve/engines.py`; `native Han Chinese facial bone structure` @ `filmkit/serve/studio_api.py`; `preset: str = "chinese_viral_skit"` @ `filmkit/serve/studio_store.py`; `"skit_variety"` @ `filmkit/video.py`; `"-map_metadata", "-1"` @ `filmkit/publish/packager.py`
 - 说明: 1) 新建项目默认预设由短剧切为 `chinese_viral_skit`（1-2 分钟、60-110 秒、约 12-16 镜高完播爆梗结构：0-10s 冲突钩子 -> 10-70s 密集笑点铺垫 -> 70-110s 意料之外情理之中大反转，严禁结尾说教）；2) 角色定妆图生成与拆镜全链路强制注入中国本土骨相与日常环境约束（单眼皮/内双、自然鼻梁眉骨、偏暖黄调真实肤质、中国日常小区/茶水间/菜场/小馆环境与本土道具，严禁混血脸、韩系网红尖下巴与欧式豪宅）；3) `chinese_viral_skit` 默认启用 `viral_skit` 轻综艺去短剧包装（30fps 手机感帧率、`skit_variety` 亮色花字、顶部生活段子贴条与片尾「全篇完」完整闭环定格）；4) 视频号分发容器 `-map_metadata -1` 彻底净身（严禁写入 `filmkit:` / `ep01` 工程元数据），短标题按分句边界智能截断且正文明确标注完整生活日常结局。
+- 已知缺口: 「视频号正文标明完整结局」只在规则模板分支有保证：`_fallback_platform_copy` 固定写入「全篇完整结局一次看完」；LLM 分支（`generate_platform_copy` 能读到 Gemini Key 或配了 openai_compat 网关时）只靠 `PLATFORMS["weixin_channels"]["style_hint"]` 提示词要求「正文必须清晰交代这是一条单集完整生活搞笑段子」，返回后经 `sanitize_weixin_copy` 只做高敏词 / 内部字样清洗，不检查、不补「完整」字样。2026-12-05 本机（有 Gemini Key）实跑 `scripts/test_v6_publish_center.py` 时 LLM 返回的正文没写「完整」，`assert "完整" in wx_c["description"]` 失败退出（rc=1），同日有 Key 再跑一次 LLM 碰巧写了「完整」又通过（rc=0），结果随 LLM 输出时过时不过；同日用临时 HOME 屏蔽 Key 复跑整份测试 rc=0（走规则模板，与 CI 一致），所以 CI 一直是绿的。要补齐需要在 LLM 分支对视频号正文缺「完整」时追加一句完整结局说明，并让测试分别覆盖两条分支。
+
+### R-AI-LABEL-ON-PUBLISH 视频号发布自动勾选「内容由AI生成」，不勾「声明原创」
+- 来源: 用户反馈视频号「这部剧又被限流了」后由提交 9ac8c39（2026-11-24）落地的发布约定；它和用户规则「尽量让观众看不出是 AI 生成的」并存：那条只管画面和音画质感，不能拿来去掉平台的 AI 内容标注
+- 代码: `filmkit/publish/adapters.py#_select_weixin_ai_declaration`, `filmkit/publish/packager.py#sanitize_weixin_copy`
+- 测试: `scripts/test_v8_publish_pull_agent.py#test_weixin_login_cookie_and_short_title_fixes`
+- 要求: `"内容由AI生成",` @ `filmkit/publish/adapters.py`
+- 说明: 1) 视频号填表后自动打开发表页底部「视频标注」下拉，按优先级点选「内容由AI生成」等 AI 声明项（兼容 `<wujie-app>` Shadow DOM），已勾选就跳过；2) 找不到下拉框或选项时返回 False，并在日志里提示用户在草稿箱发表前手动勾选；3) 全程不勾「声明原创」，避免 AI 视频触发原创复核扣分；4) 文案侧 `sanitize_weixin_copy` 把单独的 `#AI` 统一成 `#AI影像`，话题最多 3 个，并拦截「短剧 / 第X集 / 追更」等高敏词。
+
+### R-FINAL-SELF-CHECK 成片必须过自检，黑屏、音轨截断的废片不交付
+- 来源: 提交 e2ee135 / 0120bb4（2026-09-01）「成片质量自检 verify gate」「内容级自检:抓「技术指标全对但片子废了」的两类情况」；是用户规则「制作视频时画面要自然，尽量让观众看不出是 AI 生成的」在成片层的最后一道兜底（R-SHOT-CONTINUITY-QC 管单镜，这里管整片）
+- 代码: `filmkit/pipeline/verify.py#verify`, `filmkit/pipeline/verify.py#run_check`, `make_film.py#main`
+- 测试: `scripts/test_v10_natural_realism.py#Natural realism assemble verify failed`, `scripts/test_v5_full_optimization.py#Clean film verify failed`
+- 要求: `sys.exit("成片自检未通过` @ `make_film.py`; `BLACK_RATIO_FAIL = 0.10` @ `filmkit/pipeline/verify.py`; `FREEZE_MIN_SECONDS = 2.0` @ `filmkit/pipeline/verify.py`
+- 说明: 1) `make_film.py#main` 拼完成片后自动调 `verify`，按解码后的实际数据检查：能否播放、音轨比视频短 1 秒以上（对白被切）、全黑画面占比超过 10%（有镜头没生成出来）判失败并以非零退出，镜头产物保留、修好后只重做拼接；2) 片尾 0.25 秒仍有人声、全黑占比在 2%~10% 之间（可能是有意的转场 / 留白）、连续 2 秒以上画面静止（某镜采样崩了）只给 warning，不拦成片；3) Studio 渲染任务就是子进程跑 `make_film.py`，同样经过这道自检；也可 `python make_film.py verify <成片>` 单独查；4) 已知缺口：现有测试只验证正常出片能通过自检，没有构造黑屏 / 截断样片去验证自检确实能拦下来；`verify.py` 模块注释仍写「三项检查」，实际已有五项。
+
+### R-STUDIO-MOBILE-ADAPT 演播台网页手机端完整适配，窄屏不横向溢出
+- 来源: 用户全局规则「所有功能都要做到手机端完美适配，滑动时内容不得跑出屏幕」；提交 a41e7e0（2026-11-29）对 filmkit 演播台落地（320px / 390px 宽度）
+- 代码: `web/src/index.css`, `web/src/App.tsx#App`, `web/src/components/StoryboardStudio.tsx`, `web/src/components/SettingsView.tsx`, `web/src/components/CharacterBible.tsx`, `web/src/components/AnalyticsView.tsx`, `web/src/components/PublishCenter.tsx`
+- 要求: `overflow-x: clip;` @ `web/src/index.css`; `min-h-[100dvh] w-full overflow-x-clip` @ `web/src/App.tsx`
+- 说明: 1) `html` / `body` / `#root` 统一 `width: 100%` + `overflow-x: clip`（`clip` 不像 `hidden` 那样生成滚动容器，顶栏 `md:sticky` 不受影响），表单控件 `max-width: 100%` + `min-width: 0` 防止撑破容器；2) 根节点用 `100dvh` 适配移动浏览器地址栏伸缩，并留 `safe-area-inset-bottom`；3) 顶栏、分镜台（含「确认剧情」「1080P 超分」按钮）、设置页（含 VLM 质检开关）、角色库、数据分析、分发中心在窄屏下改为换行 / 自适应宽度；4) 目前只有构建（`cd web && npm run build`）和人工 320px / 390px 视口检查，没有自动化的视口截图测试。
 
 ## 4. 状态归属
 
@@ -161,14 +193,21 @@
 - 副本: `filmkit/serve/studio_store.py#compile_episode_config`（编译为 first_frame / image / clip）, `web/src/components/StoryboardStudio.tsx`（页面展示）
 - 同步: `filmkit/serve/studio_api.py#pick_shot_candidate`
 - 测试: `scripts/test_studio_api.py#multi-candidate picking & shot reorder`
-- 说明: batch-animate 阶段二超分后新增的超分候选会自动变成当前选用，覆盖用户此前选的未超分片段。
+- 说明: `add_shot_candidate` 每次新增候选都把它设为当前选用，所以 batch-animate 阶段二超分和 batch-upscale 新增的 1080P 候选（source 带 `+seedvr2`）会自动顶替用户此前选的未超分片段；想换回旧片段要重新 pick。
 
 ### S-UPSCALE-SWITCH 是否超分
-- 事实源: `make_film.py#DEFAULTS`（CLI 默认）与分镜 YAML 的 upscale 字段、`make_film.py#main`（--no-upscale / --proxy 覆盖）；Studio 侧为 `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`（settings 表 upscale_enabled）
-- 副本: `filmkit/serve/studio_store.py#compile_episode_config`（写入 YAML 的 upscale）, `filmkit/serve/engines.py#_animate_via_comfy_h3`（单镜图生视频读设置）, `filmkit/serve/studio_api.py#batch_animate_episode`（决定是否跑阶段二）, `web/src/components/SettingsView.tsx`（开关表单）
+- 事实源: `make_film.py#DEFAULTS`（CLI 默认 False）与分镜 YAML 的 upscale 字段、`make_film.py#main`（`--upscale` 打开，`--no-upscale` / `--proxy` 关闭）；Studio 侧为 `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`（settings 表 upscale_enabled，默认 False）与 `filmkit/serve/studio_store.py#confirm_episode_story`（episodes.story_confirmed），两者都为真才超分
+- 副本: `filmkit/serve/studio_store.py#compile_episode_config`（写入 YAML 的 upscale）, `filmkit/serve/studio_api.py#animate_shot`（单镜图生视频算 allow_upscale）, `filmkit/serve/studio_api.py#batch_animate_episode`（决定是否跑阶段二）, `filmkit/serve/studio_api.py#batch_upscale_episode`（确认后独立超分入口）, `filmkit/serve/engines.py#_animate_via_comfy_h3`（upscale 参数为 None 时读设置）, `filmkit/serve/scheduler.py#Scheduler._est_peak`（显存估算）, `web/src/components/SettingsView.tsx`（开关表单）
 - 同步: `filmkit/serve/studio_store.py#StudioStore.update_settings`
-- 测试: `scripts/test_v3_pipeline_polish.py#test_studio_store_compile_modes`
-- 说明: 三处读取的兜底值不一致：`compile_episode_config` 兜底 True，`_animate_via_comfy_h3` 与 batch-animate 兜底 False；因为 get_settings 总会合并 DEFAULT_SETTINGS，实际都取到 True。
+- 测试: `scripts/test_v3_pipeline_polish.py#test_studio_store_compile_modes`, `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
+- 说明: 1) Studio 各处兜底值现在一致为 False：`compile_episode_config`、`animate_shot`、batch-animate 都读 `upscale_enabled` 默认 False，且都要求 `story_confirmed`；2) `_animate_via_comfy_h3` 在 `upscale=None` 时只看 `upscale_enabled`、不看确认标记，目前三个调用方都显式传了 upscale，新增调用方必须照做，否则会绕过剧情确认；3) 调度器 `_task_needs_comfy` / `_est_peak` 对没写 upscale 字段的非 external YAML 按 True 估算，和 `make_film.py#DEFAULTS` 的 False 不一致，只会高估显存、多占 ComfyUI 槽位，不会真的超分。
+
+### S-STORY-CONFIRMED 剧情已确认标记
+- 事实源: `filmkit/serve/studio_store.py#confirm_episode_story`（episodes.story_confirmed / story_confirmed_at）
+- 副本: `filmkit/serve/studio_store.py#compile_episode_config`（写入 YAML 的 story_confirmed，并决定 upscale）, `web/src/components/StoryboardStudio.tsx`（顶栏「确认剧情 / 已确认剧情」按钮与「一键 1080P 超分」可用状态）
+- 同步: `filmkit/serve/studio_api.py#confirm_episode_story`（POST confirm-story，可撤销）, `filmkit/serve/studio_api.py#patch_episode`（PATCH 也能改）, `filmkit/serve/studio_store.py#replace_episode_shots`（AI 拆镜覆盖分镜时自动清零）
+- 测试: `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
+- 说明: 手动增删改分镜、调整镜头顺序都不会清零这个标记，见 R-STORY-BEFORE-UPSCALE 的已知缺口。
 
 ### S-RENDER-TASK 渲染任务状态
 - 事实源: `filmkit/serve/store.py#TaskStore`（.filmkit_serve/queue.db 的 tasks 表）
@@ -188,45 +227,52 @@
 - 测试: `scripts/test_compute_lifecycle.py#start compute -> auto comfy_host -> rebind queued task`, `scripts/test_compute_lifecycle.py#restart state recovery & live /health heartbeat`
 
 ### S-BATCH-JOB 批量作业进度
-- 事实源: `filmkit/serve/studio_api.py#create_studio_router`（进程内存 batch_jobs 字典）
-- 副本: `filmkit/serve/studio_api.py#get_batch_status`（前端轮询读取）
-- 说明: 不落库，服务重启后进度丢失，正在跑的批量线程也随进程结束；已产出的候选已写进 shots 表，不会丢。
+- 事实源: `filmkit/serve/studio_store.py#save_batch_job`（Studio SQLite `batch_jobs` 表）与 `filmkit/serve/studio_api.py#create_studio_router`（进程内存热缓存 `batch_jobs` 与 `project_batch_jobs` 字典）
+- 副本: `filmkit/serve/studio_api.py#get_batch_status`（前端轮询读取）, `filmkit/serve/studio_api.py#_running_resume_entries`（运行中批量的函数名与请求参数，落盘到 FILMKIT_ROOT 下 .filmkit_serve/batch_resume.json）
+- 同步: `filmkit/serve/studio_store.py#_recover_interrupted_batch_jobs_locked`（启动时自动把残留 running 回收为 interrupted 并保留计数与错误）, `filmkit/serve/studio_api.py#_resume_sync_loop`（每 5 秒把运行中的批量写进 batch_resume.json）, `filmkit/serve/studio_api.py#_resume_after_restart`（重启后等云算力状态接回再续跑）
+- 测试: `scripts/test_v9_restart_resilience.py#test_batch_marked_interrupted_when_compute_offline`, `scripts/test_v9_restart_resilience.py#test_batch_auto_resumes_when_compute_ready`, `scripts/test_v12_studio_full_features.py#test_persistent_batch_jobs_survive_restart`
+- 说明: 进度计数与错误日志实时写入 SQLite `batch_jobs` 表，重启不丢失；云算力就绪时自动以 `force=False` 续跑（已完成分镜跳过），未就绪时标 `interrupted` 并提示用户启动算力后继续。已产出的候选已写进 shots 表，不会丢。
 
 <!-- memento:business-check:start (自动生成，勿手改) -->
 ## 自动核对 (Auto Check)
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 4（✅ 4 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 7
+- 汇总：规则 8（✅ 8 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 8
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `T-STORY` | 剧情、剧本与分镜 | 4/4 | 1/1 | — | ✅ |
 | `T-SHOT-CANDIDATE` | 分镜、候选素材与当前选用 | 3/3 | 2/2 | — | ✅ |
 | `T-SHOT-ARTIFACTS` | 生成片、口型片与超分片（gen / lips / up） | 4/4 | — | — | ✅ |
-| `T-UPSCALE` | 超分（SeedVR2） | 3/3 | 1/1 | — | ✅ |
+| `T-UPSCALE` | 超分（SeedVR2） | 5/5 | 3/3 | — | ✅ |
 | `T-PREVIEW-ROUGH-FINAL` | 预览档、粗剪与正片 | 3/3 | 1/1 | — | ✅ |
 | `T-ENGINE` | 出片引擎与图生视频引擎 | 4/4 | — | — | ✅ |
 | `T-NATIVE-AUDIO` | 原生音画与外置配音 | 2/2 | 1/1 | — | ✅ |
-| `T-TASK-VS-BATCH` | 渲染任务与批量作业 | 5/5 | — | — | ✅ |
+| `T-TASK-VS-BATCH` | 渲染任务与批量作业 | 8/8 | 2/2 | — | ✅ |
 | `T-COMPUTE` | 云算力会话与 ComfyUI 地址 | 2/2 | 1/1 | — | ✅ |
-| `T-FIRST-FRAME` | 首帧、参考图与尾帧衔接 | 3/3 | 1/1 | — | ✅ |
+| `T-FIRST-FRAME` | 首帧、参考图、场景空景与尾帧衔接 | 9/9 | 4/4 | — | ✅ |
 | `T-FILMKIT-ROOT` | 数据落盘根目录 | 3/3 | — | — | ✅ |
 | `T-PUBLISH-CENTER` | 多平台分发中心与本机代理 | 4/4 | 1/1 | — | ✅ |
 | `F-CLI-RENDER` | 命令行一键出片 | 10/10 | 1/1 | — | ✅ |
 | `F-STUDIO-EPISODE` | Studio 剧集从剧情到成片 | 13/13 | 2/2 | — | ✅ |
-| `F-STORY-THEN-UPSCALE` | 先定剧情、确认后再超分（系统硬门槛闭环） | 7/7 | — | 4/4 | ✅ |
-| `R-STORY-BEFORE-UPSCALE` | 先完成剧情，确认无误后再超分 | 8/8 | 1/1 | 3/3 | ✅ |
+| `F-STORY-THEN-UPSCALE` | 先定剧情、确认后再超分（系统硬门槛闭环） | 7/7 | 1/1 | 4/4 | ✅ |
+| `R-STORY-BEFORE-UPSCALE` | 先完成剧情，确认无误后再超分 | 10/10 | 1/1 | 5/5 | ✅ |
 | `R-STORY-DRIVEN-LIGHTING` | 画面光影按具体剧情与题材决定，不全局写死明亮画风 | 2/2 | — | 3/3 | ✅ |
 | `R-NATURAL-DEAI-REALISM` | 制作视频时画面与音画表演保持真实实拍质感，尽量让观众看不出是 AI 生成的 | 7/7 | 2/2 | 6/6 | ✅ |
+| `R-SHOT-CONTINUITY-QC` | 每镜生成后自动做人物与画面连续性质检，不达标趁热卡重抽，不让 AI 穿帮镜头进成片 | 8/8 | 4/4 | 3/3 | ✅ |
 | `R-WEIXIN-VIRAL-SKIT-CN` | 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景严格中国本土化，并去短剧视觉/容器指纹 | 9/9 | 2/2 | 8/8 | ✅ |
+| `R-AI-LABEL-ON-PUBLISH` | 视频号发布自动勾选「内容由AI生成」，不勾「声明原创」 | 2/2 | 1/1 | 1/1 | ✅ |
+| `R-FINAL-SELF-CHECK` | 成片必须过自检，黑屏、音轨截断的废片不交付 | 3/3 | 2/2 | 3/3 | ✅ |
+| `R-STUDIO-MOBILE-ADAPT` | 演播台网页手机端完整适配，窄屏不横向溢出 | 7/7 | — | 2/2 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
-| `S-UPSCALE-SWITCH` | 是否超分 | 8/8 | 1/1 | — | ✅ |
+| `S-UPSCALE-SWITCH` | 是否超分 | 12/12 | 2/2 | — | ✅ |
+| `S-STORY-CONFIRMED` | 剧情已确认标记 | 6/6 | 1/1 | — | ✅ |
 | `S-RENDER-TASK` | 渲染任务状态 | 7/7 | 1/1 | — | ✅ |
 | `S-FINAL-FILM` | 成片文件 | 3/3 | — | — | ✅ |
 | `S-COMPUTE-HOST` | 云算力会话与 ComfyUI 地址 | 5/5 | 2/2 | — | ✅ |
-| `S-BATCH-JOB` | 批量作业进度 | 2/2 | — | — | ✅ |
+| `S-BATCH-JOB` | 批量作业进度 | 7/7 | 3/3 | — | ✅ |
 
 ### 需要处理
 
