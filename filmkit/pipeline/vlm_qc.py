@@ -163,7 +163,8 @@ def _call_gemini_vision(api_key: str, model: str, strip_jpg: Path, prompt_contex
     user_text = _QC_SYSTEM_PROMPT
     if prompt_context:
         user_text += f"\n\nIntended shot description:\n{prompt_context[:600]}"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+    url = f"{api_base}/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [{
             "parts": [
@@ -173,10 +174,14 @@ def _call_gemini_vision(api_key: str, model: str, strip_jpg: Path, prompt_contex
         }],
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key, "User-Agent": "filmkit/1.0"}
+    proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+    if proxy_secret:
+        headers["X-Proxy-Secret"] = proxy_secret
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -264,6 +269,8 @@ def evaluate_shot_clip(
 ) -> dict[str, Any]:
     """对刚生成的单镜 mp4 做热卡在线 VLM 视觉一致性打分。异常时安全降级为 skipped+passed。"""
     st = settings or {}
+    if not st.get("vlm_qc_enabled", True):
+        return {"passed": True, "skipped": True, "overall_score": 10.0, "issues": [], "fix_hint": "", "reason": "disabled"}
     threshold = float(min_score if min_score is not None else st.get("vlm_qc_min_score", DEFAULT_VLM_QC_MIN_SCORE))
     provider, api_key, base_url, model = resolve_vlm_credentials(st)
     if vision_caller is None and not provider:

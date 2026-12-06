@@ -1314,11 +1314,20 @@ class ColabComputeManager:
             "ready_at": 0.0,
             "last_active_at": 0.0,
             "last_health_at": 0.0,
+            "last_colab_keepalive_at": 0.0,
+            "colab_keepalive_count": 0,
             "error": "",
             "cli_session": "",            # 官方 Colab 命令行工具的会话名（provider=colab_cli 时）
         }
         self._logs: list[dict[str, Any]] = []
         self._missed_health = 0
+        self._last_colab_keepalive_at = 0.0
+        self._keepalive_inflight = threading.Event()
+        raw_ka = (os.environ.get("FILMKIT_COLAB_KEEPALIVE_SEC") or "").strip()
+        try:
+            self._keepalive_interval_sec = max(15.0, float(raw_ka)) if raw_ka else 360.0
+        except ValueError:
+            self._keepalive_interval_sec = 360.0
         self._account_lock = threading.Lock()
         self._account_cache: tuple[float, dict[str, Any]] | None = None
         self._boot_gpus_override: str = ""
@@ -1481,6 +1490,8 @@ class ColabComputeManager:
             "idle_sec": int(idle_sec),
             "auto_shutdown_min": auto_min,
             "auto_shutdown_in_sec": auto_shutdown_in_sec,
+            "last_colab_keepalive_at": float(s.get("last_colab_keepalive_at") or 0.0),
+            "colab_keepalive_count": int(s.get("colab_keepalive_count") or 0),
             "error": s["error"],
             "logs": logs,
         }
@@ -1636,9 +1647,12 @@ class ColabComputeManager:
                 "ready_at": now,
                 "last_active_at": now,
                 "last_health_at": now,
+                "last_colab_keepalive_at": now,
+                "colab_keepalive_count": 0,
                 "error": "",
             })
             self._missed_health = 0
+            self._last_colab_keepalive_at = now
         self._apply_comfy_host(url, worker_urls=workers)
         if clean_tts:
             self._apply_colab_tts(clean_tts)
@@ -1753,9 +1767,12 @@ class ColabComputeManager:
                 "started_at": 0.0,
                 "ready_at": 0.0,
                 "last_active_at": 0.0,
+                "last_colab_keepalive_at": 0.0,
+                "colab_keepalive_count": 0,
                 "error": "" if release_verified is not False else "没能确认 Colab 已释放，可能仍在计费",
                 "cli_session": "" if release_verified is not False else cli_session,
             })
+            self._last_colab_keepalive_at = 0.0
         self._restore_fallback_tts(old_tts_url)
         self._save_persisted()
         self.invalidate_account_cache()
@@ -2118,9 +2135,12 @@ class ColabComputeManager:
                 "ready_at": now,
                 "last_active_at": now,
                 "last_health_at": now,
+                "last_colab_keepalive_at": now,
+                "colab_keepalive_count": 0,
                 "error": "",
             })
             self._missed_health = 0
+            self._last_colab_keepalive_at = now
         self._apply_comfy_host(comfy_url, worker_urls=worker_urls)
         if tts_url:
             self._apply_colab_tts(tts_url)
@@ -2309,7 +2329,10 @@ class ColabComputeManager:
                         "started_at": 0.0,
                         "ready_at": 0.0,
                         "last_active_at": 0.0,
+                        "last_colab_keepalive_at": 0.0,
+                        "colab_keepalive_count": 0,
                     })
+                    self._last_colab_keepalive_at = 0.0
                 self._restore_fallback_tts(old_tts)
                 self._save_persisted()
                 return
@@ -2318,14 +2341,64 @@ class ColabComputeManager:
             with self._lock:
                 if now > self._state["last_active_at"]:
                     self._state["last_active_at"] = now
+            self._maybe_colab_keepalive(now)
             return
 
         st_cfg = self.studio.get_settings() if self.studio else {}
         auto_min = max(0, int(st_cfg.get("compute_auto_shutdown_min") or 0))
         if auto_min <= 0:
+            self._maybe_colab_keepalive(now)
             return
         with self._lock:
             base_ts = max(self._state["last_active_at"], self._state["ready_at"], self._state["started_at"])
         if base_ts > 0 and (now - base_ts) >= auto_min * 60:
             self._append_log(f"队列已连续空闲超过 {auto_min} 分钟，触发自动关机释放算力")
             self.stop(reason="idle_timeout")
+            return
+        self._maybe_colab_keepalive(now)
+
+    def _maybe_colab_keepalive(self, now: float):
+        """每隔 _keepalive_interval_sec（默认 6 分钟）通过 Colab CLI 续期 proxy token 并唤醒内核，避免 90 分钟闲置回收。"""
+        if self._driver is not None or self._stop_watchdog.is_set() or self._keepalive_inflight.is_set():
+            return
+        with self._lock:
+            if self._state["status"] != "ready":
+                return
+            if self._state.get("provider") != "colab_cli":
+                return
+            cli_session = (self._state.get("cli_session") or "").strip()
+            if not cli_session:
+                return
+            if (now - self._last_colab_keepalive_at) < self._keepalive_interval_sec:
+                return
+            self._last_colab_keepalive_at = now
+        self._keepalive_inflight.set()
+        threading.Thread(
+            target=self._run_colab_keepalive,
+            args=(cli_session,),
+            daemon=True,
+            name=f"compute-ka-{cli_session}",
+        ).start()
+
+    def _run_colab_keepalive(self, cli_session: str):
+        try:
+            from filmkit.serve.colab_cli import ColabCli
+
+            st_cfg = self.studio.get_settings() if self.studio else {}
+            cli = ColabCli(st_cfg.get("compute_colab_cli_bin", ""), log=lambda m: self._append_log(m, "warn"))
+            ok = cli.keepalive(cli_session, timeout=45.0)
+            if ok:
+                ts = time.time()
+                with self._lock:
+                    if self._state["status"] == "ready" and (self._state.get("cli_session") or "").strip() == cli_session:
+                        self._state["last_colab_keepalive_at"] = ts
+                        self._state["colab_keepalive_count"] = int(self._state.get("colab_keepalive_count") or 0) + 1
+                        cnt = self._state["colab_keepalive_count"]
+                    else:
+                        cnt = 0
+                if cnt == 1 or (cnt > 0 and cnt % 5 == 0):
+                    self._append_log(f"Colab 内核保活心跳正常（累计第 {cnt} 次，会话 {cli_session}）")
+        except Exception as e:
+            self._append_log(f"Colab 保活线程异常: {e}", "warn")
+        finally:
+            self._keepalive_inflight.clear()

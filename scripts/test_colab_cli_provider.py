@@ -66,6 +66,11 @@ if cmd == "exec":
         print("FILMKIT_SETUP:" + json.dumps({"models": ["a", "b"], "cache_hits": 1, "gdrive_mounted": False, "elapsed_s": 3}))
     elif "FILMKIT_READY:" in code:
         print("FILMKIT_READY:" + json.dumps({"comfy_url": os.environ["FAKE_COMFY_URL"], "control_url": "", "gpu": "NVIDIA L4"}))
+    elif "FILMKIT_KEEPALIVE:" in code:
+        if mode.get("keepalive_fail"):
+            print("RuntimeError: Connection was lost.", file=sys.stderr); save(); sys.exit(1)
+        st["keepalive_hits"] = int(st.get("keepalive_hits", 0)) + 1
+        print("FILMKIT_KEEPALIVE:1700000000")
     save(); sys.exit(0)
 if cmd == "drivemount":
     save(); print("mounted"); sys.exit(0)
@@ -410,6 +415,65 @@ def test_single_shape_gpus_omit_high_mem_and_retry_without_hm():
     print("[PASS] single-shape GPUs (G4/H100/L4) omit --high-mem; A100 retries without --high-mem on failure")
 
 
+def test_colab_keepalive_cli_session_and_watchdog():
+    from filmkit.colab_session import keepalive as session_keepalive
+    from filmkit.serve.colab_cli import ColabCli
+
+    with tempfile.TemporaryDirectory() as tdir:
+        td = Path(tdir)
+        studio, state = _setup(td, {})
+        cli = ColabCli(os.environ["FILMKIT_COLAB_CLI"], log=lambda _m: None)
+
+        # 1) ColabCli.keepalive 成功与失败均不抛异常
+        assert cli.keepalive("filmkit", timeout=10.0) is True
+        st_data = json.loads(state.read_text())
+        assert st_data.get("keepalive_hits", 0) == 1, st_data
+
+        st_data["mode"] = {"keepalive_fail": True}
+        state.write_text(json.dumps(st_data))
+        assert cli.keepalive("filmkit", timeout=10.0) is False
+
+        st_data["mode"] = {}
+        state.write_text(json.dumps(st_data))
+
+        # 2) colab_session.keepalive 后台上下文管理器定时心跳，退出即停不卡释放
+        with session_keepalive("filmkit", interval_sec=0.15, log=lambda _m: None, cli=cli, ping_timeout=10.0) as ka:
+            _wait(lambda: ka.ok_count >= 2 or None, timeout=6.0)
+            assert ka.ok_count >= 2 and ka.last_ok_at > 0
+        t_after = time.time()
+        assert ka._thread is None and (time.time() - t_after) < 1.0
+
+        # 3) ColabComputeManager 守卫线程在 ready 状态自动保活，且不影响空闲自动关机
+        comfy = _FakeComfy()
+        os.environ["FAKE_COMFY_URL"] = comfy.url
+        studio.update_settings({"compute_auto_shutdown_min": 0})
+        cm = ColabComputeManager(td, studio)
+        cm._keepalive_interval_sec = 0.2
+        try:
+            cm.start()
+            _wait(lambda: (lambda s: s if s["status"] == "ready" else None)(cm.get_status()), timeout=15.0)
+            cm._last_colab_keepalive_at = 0.0
+            cm._watchdog_tick()
+            st_ok = _wait(
+                lambda: (lambda s: s if s.get("colab_keepalive_count", 0) >= 1 else None)(cm.get_status()),
+                timeout=8.0,
+            )
+            assert st_ok["colab_keepalive_count"] >= 1 and st_ok["last_colab_keepalive_at"] > 0, st_ok
+
+            # 开启空闲自动关机后仍能正常触发 idle_timeout 释放，不被保活阻断
+            studio.update_settings({"compute_auto_shutdown_min": 1})
+            with cm._lock:
+                cm._state["last_active_at"] = time.time() - 120.0
+                cm._state["ready_at"] = time.time() - 120.0
+                cm._state["started_at"] = time.time() - 120.0
+            cm._watchdog_tick()
+            assert cm.get_status()["status"] == "offline", cm.get_status()
+        finally:
+            cm.shutdown_local()
+            comfy.close()
+    print("[PASS] colab keepalive: ColabCli + colab_session context + ComputeManager watchdog & idle_timeout safety")
+
+
 if __name__ == "__main__":
     test_full_lifecycle_with_gpu_fallback()
     test_unverified_release_is_reported()
@@ -420,4 +484,5 @@ if __name__ == "__main__":
     test_keyring_symlink_defaults_and_cross_host_release()
     test_account_overview_parsers_and_session_stop()
     test_single_shape_gpus_omit_high_mem_and_retry_without_hm()
+    test_colab_keepalive_cli_session_and_watchdog()
     print("ALL_COLAB_CLI_PROVIDER_TESTS_PASSED")

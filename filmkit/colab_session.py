@@ -15,8 +15,10 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -26,6 +28,7 @@ from filmkit.serve.colab_cli import ColabCli
 
 SESSION_MARKER = Path(os.environ.get("FILMKIT_COLAB_SESSION_FILE") or (Path.home() / ".filmkit" / "colab_cli_session"))
 BIG_GPU_ORDER = "G4,A100,H100"
+DEFAULT_KEEPALIVE_INTERVAL_SEC = 360.0
 
 
 def _record(name: str) -> None:
@@ -98,9 +101,136 @@ class GpuSession:
         return parsed
 
     # ---------- 公共接口 ----------
-    def run_cell(self, idx: int, code: str, marker: str, timeout: float) -> dict[str, Any]:
+    def _cli_exec_short(self, code: str, *, retries: int = 3, timeout: float = 90.0) -> str:
+        last_exc: Exception | None = None
+        for attempt in range(retries):
+            try:
+                return self.cli.exec_code(self.session, code, idle_timeout=timeout, overall_timeout=timeout + 30)
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < retries:
+                    time.sleep(3.0 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
+    def _cli_run_detached(self, idx: int, code: str, marker: str, timeout: float) -> dict[str, Any]:
+        """将长耗时单元格放到 Colab 后台独立进程执行，用短连接轮询日志与完成标记，彻底免疫 WebSocket 断连。"""
+        run_id = f"{idx}_{int(time.time())}"
+        b64 = base64.b64encode(code.encode("utf-8")).decode("ascii")
+        base_path = f"/tmp/filmkit_bg_{run_id}"
+        log_path = f"{base_path}.log"
+        done_path = f"{base_path}.done"
+        launch_py = (
+            "import base64, json, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"script = Path({base_path + '.py'!r})\n"
+            f"runner = Path({base_path + '_run.py'!r})\n"
+            f"log_p = Path({log_path!r})\n"
+            f"done_p = Path({done_path!r})\n"
+            f"script.write_bytes(base64.b64decode({b64!r}))\n"
+            "runner.write_text(\n"
+            "    'import json, subprocess, sys\\n'\n"
+            "    'from pathlib import Path\\n'\n"
+            "    f'with open({str(log_p)!r}, \"wb\") as f:\\n'\n"
+            "    f'    p = subprocess.run([sys.executable, \"-u\", {str(script)!r}], stdout=f, stderr=subprocess.STDOUT)\\n'\n"
+            "    f'Path({str(done_p)!r}).write_text(json.dumps({{\"rc\": p.returncode}}), encoding=\"utf-8\")\\n',\n"
+            "    encoding='utf-8',\n"
+            ")\n"
+            "p = subprocess.Popen([sys.executable, '-u', str(runner)], start_new_session=True, "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "print('FILMKIT_BG_START:' + json.dumps({'pid': p.pid}), flush=True)\n"
+        )
+        start_out = self._cli_exec_short(launch_py, retries=3, timeout=90.0)
+        start_info = compute._parse_marker_json(start_out, "FILMKIT_BG_START:")
+        if not start_info or not start_info.get("pid"):
+            raise RuntimeError(f"Detached cell {idx} failed to start.\nSTDOUT:\n{start_out[-600:]}")
+        pid = int(start_info["pid"])
+        self.log(f"[colab] 后台任务 cell#{idx} 已启动（pid={pid}，短连接轮询防断线）")
+
+        deadline = time.time() + timeout
+        offset = 0
+        collected: list[str] = []
+        consec_err = 0
+        while True:
+            if time.time() > deadline:
+                raise RuntimeError(f"Detached cell {idx} timed out after {timeout:.0f}s.\nTAIL:\n{''.join(collected)[-1000:]}")
+            poll_py = (
+                "import json, os\n"
+                "from pathlib import Path\n"
+                f"lp = Path({log_path!r})\n"
+                f"dp = Path({done_path!r})\n"
+                f"off = {offset}\n"
+                "chunk = ''\n"
+                "new_off = off\n"
+                "if lp.is_file():\n"
+                "    size = lp.stat().st_size\n"
+                "    if size > off:\n"
+                "        with open(lp, 'rb') as f:\n"
+                "            f.seek(off)\n"
+                "            raw = f.read(65536)\n"
+                "        new_off = off + len(raw)\n"
+                "        chunk = raw.decode('utf-8', errors='replace')\n"
+                "done = None\n"
+                "if dp.is_file():\n"
+                "    try:\n"
+                "        done = json.loads(dp.read_text(encoding='utf-8'))\n"
+                "    except Exception:\n"
+                "        done = None\n"
+                "alive = True\n"
+                "try:\n"
+                f"    os.kill({pid}, 0)\n"
+                "except OSError:\n"
+                "    alive = False\n"
+                "print('FILMKIT_BG_POLL:' + json.dumps({'offset': new_off, 'chunk': chunk, 'done': done, 'alive': alive}, ensure_ascii=False), flush=True)\n"
+            )
+            try:
+                poll_out = self.cli.exec_code(self.session, poll_py, idle_timeout=45.0, overall_timeout=75.0)
+                info = compute._parse_marker_json(poll_out, "FILMKIT_BG_POLL:")
+                if info is None:
+                    raise RuntimeError(f"Missing FILMKIT_BG_POLL marker: {poll_out[-300:]}")
+                consec_err = 0
+            except Exception as exc:
+                consec_err += 1
+                self.log(f"[colab] cell#{idx} 轮询网络波动（{consec_err}/12），后台任务不受影响，5s 后重试：{str(exc)[:140]}")
+                if consec_err >= 12:
+                    raise
+                time.sleep(5.0)
+                continue
+
+            offset = int(info.get("offset") or offset)
+            chunk = str(info.get("chunk") or "")
+            if chunk:
+                collected.append(chunk)
+                for line in chunk.splitlines():
+                    s = line.strip()
+                    if s and not s.startswith(marker):
+                        self.log(f"[colab:bg] {s[:200]}")
+
+            done = info.get("done")
+            if isinstance(done, dict):
+                # 若日志单次超过 64KB，先读尽余下内容再解析标记
+                if len(chunk) >= 65536:
+                    continue
+                full_out = "".join(collected)
+                rc = int(done.get("rc", 1))
+                if rc != 0:
+                    raise RuntimeError(f"Colab detached cell {idx} failed (rc={rc}):\n{full_out[-1500:]}")
+                parsed = compute._parse_marker_json(full_out, marker)
+                if parsed is None:
+                    raise RuntimeError(f"Marker {marker} missing.\nSTDOUT:\n{full_out[-1000:]}")
+                return parsed
+
+            if not info.get("alive") and not chunk:
+                # 进程已结束但 .done 未落盘，再等一轮确认
+                time.sleep(2.0)
+                continue
+            time.sleep(10.0)
+
+    def run_cell(self, idx: int, code: str, marker: str, timeout: float, *, detach: bool = False) -> dict[str, Any]:
         if self.mode == "mcp":
             return self._mcp_run(idx, code, marker, timeout)
+        if detach:
+            return self._cli_run_detached(idx, code, marker, timeout)
         idle = 0 if timeout > 600 else max(60.0, timeout)
         out = self.cli.exec_code(self.session, code, idle_timeout=idle, overall_timeout=timeout + 120)
         parsed = compute._parse_marker_json(out, marker)
@@ -171,11 +301,110 @@ class GpuSession:
     def cli_endpoint(self) -> str:
         return self.cli.get_session_endpoint(self.session) if self.mode == "cli" else ""
 
+    def start_keepalive(self, *, interval_sec: float | None = None, ping_timeout: float = 45.0) -> "ColabKeepalive":
+        """启动后台 Colab 内核保活线程（仅 CLI 模式有效），防止长时间通过隧道跑 ComfyUI 时触发 90 分钟闲置回收。"""
+        ka = keepalive(
+            self.cli_session_name,
+            interval_sec=interval_sec,
+            log=self.log,
+            cli=self.cli,
+            ping_timeout=ping_timeout,
+        )
+        ka.start()
+        return ka
+
     def close(self) -> None:
         """只断开本地连接；机器继续跑守护进程，停机走 shutdown_colab / release_colab。"""
         if self._mcp is not None:
             self._mcp.close()
             self._mcp = None
+
+
+class ColabKeepalive:
+    """后台定期向 Colab 会话内核发送保活心跳（续期 1 小时 proxy token + 重置 90 分钟闲置计时）。
+
+    支持上下文管理器，退出时立即唤醒并停止线程，确保在 release_colab 停机前彻底结束，绝不干扰释放停表。
+    """
+
+    def __init__(
+        self,
+        session: str,
+        *,
+        interval_sec: float | None = None,
+        log: Callable[[str], None] = print,
+        cli: ColabCli | None = None,
+        ping_timeout: float = 45.0,
+    ) -> None:
+        self.session = (session or "").strip()
+        if interval_sec is None:
+            raw_env = (os.environ.get("FILMKIT_COLAB_KEEPALIVE_SEC") or "").strip()
+            try:
+                interval_sec = float(raw_env) if raw_env else DEFAULT_KEEPALIVE_INTERVAL_SEC
+            except ValueError:
+                interval_sec = DEFAULT_KEEPALIVE_INTERVAL_SEC
+        self.interval_sec = max(0.05, float(interval_sec))
+        self.ping_timeout = max(5.0, float(ping_timeout))
+        self.log = log
+        self.cli = cli or ColabCli(log=log)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.ok_count = 0
+        self.fail_count = 0
+        self.consec_fail = 0
+        self.last_ok_at = 0.0
+
+    def start(self) -> "ColabKeepalive":
+        if not self.session or not self.cli.installed:
+            return self
+        if self._thread and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name=f"colab-ka-{self.session}")
+        self._thread.start()
+        self.log(f"[colab] 保活心跳已启动（会话 {self.session}，每 {self.interval_sec:.0f}s 续期 proxy token 并唤醒内核）")
+        return self
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval_sec):
+            ok = False
+            try:
+                ok = self.cli.keepalive(self.session, timeout=self.ping_timeout)
+            except Exception as exc:
+                self.log(f"[colab] 保活心跳异常（会话 {self.session}）：{str(exc)[-160:]}")
+            if self._stop.is_set():
+                break
+            if ok:
+                self.ok_count += 1
+                self.consec_fail = 0
+                self.last_ok_at = time.time()
+                self.log(f"[colab] 保活心跳正常 (#{self.ok_count}，会话 {self.session})")
+            else:
+                self.fail_count += 1
+                self.consec_fail += 1
+                self.log(f"[colab] 保活心跳失败（连续 {self.consec_fail} 次，会话 {self.session}）")
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+
+    def __enter__(self) -> "ColabKeepalive":
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+
+def keepalive(
+    session: str,
+    *,
+    interval_sec: float | None = None,
+    log: Callable[[str], None] = print,
+    cli: ColabCli | None = None,
+    ping_timeout: float = 45.0,
+) -> ColabKeepalive:
+    return ColabKeepalive(session, interval_sec=interval_sec, log=log, cli=cli, ping_timeout=ping_timeout)
 
 
 def open_gpu_session(**kw: Any) -> GpuSession:

@@ -269,6 +269,19 @@ class ColabCli:
             raise ColabCliError(f"云端执行失败（退出码 {rc}）：{out.strip()[-500:]}")
         return out
 
+    def keepalive(self, name: str, *, timeout: float = 45.0) -> bool:
+        """向 Colab 运行时发送轻量内核保活：自动续期 1 小时 proxy token 并触发一次内核执行，防止 90 分钟闲置回收。"""
+        sess = (name or "").strip()
+        if not sess or not self.installed:
+            return False
+        code = "import time\nprint('FILMKIT_KEEPALIVE:' + str(int(time.time())), flush=True)\n"
+        try:
+            out = self.exec_code(sess, code, idle_timeout=timeout, overall_timeout=timeout + 20.0)
+        except Exception as e:
+            self.log(f"Colab 保活心跳失败（会话 {sess}）：{str(e)[-180:]}")
+            return False
+        return "FILMKIT_KEEPALIVE:" in out
+
     def drivemount(self, name: str, path: str = "/content/drive") -> bool:
         try:
             rc, out = self._run(["drivemount", "-s", name, path], timeout=120)
