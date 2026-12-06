@@ -30,9 +30,7 @@ DEFAULT_FACE_LOCK_MASK_BLUR = 0.35
 
 
 def default_execution_providers() -> list[str]:
-    """按运行平台自动选择最快推理后端：Apple Silicon 用 coreml，NVIDIA 用 cuda，其余 cpu。"""
-    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
-        return ["coreml"]
+    """按运行平台自动选择最稳定高速的推理后端：NVIDIA 用 cuda，其余（含 macOS Apple Silicon）用 cpu（规避 CoreML 编译 gpen_bfr_512 失败）。"""
     if shutil.which("nvidia-smi"):
         return ["cuda"]
     return ["cpu"]
@@ -210,15 +208,21 @@ def lock_video_faces(
         providers = [p.strip() for p in providers.split(",") if p.strip()]
 
     t0 = time.time()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    video_abs = Path(video_path).resolve()
+    out_abs = Path(out_path).resolve()
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="filmkit_facelock_") as tmpdir:
         td = Path(tmpdir)
-        cur_in = video_path
+        ff_tmp = td / "ff_tmp"
+        ff_tmp.mkdir(parents=True, exist_ok=True)
+        run_env = dict(run_env)
+        run_env["TMPDIR"] = str(ff_tmp)
+        cur_in = video_abs
         applied_labels: list[str] = []
         for idx, tgt in enumerate(valid_targets):
             src_img = Path(tgt["source"]).resolve()
             label = str(tgt.get("label") or src_img.stem)
-            step_out = td / f"pass_{idx:02d}.mp4"
+            step_out = (td / f"pass_{idx:02d}.mp4").resolve()
             default_mode = "one" if len(valid_targets) == 1 else "reference"
             cmd = build_facefusion_cmd(
                 ff_dir, py_bin, src_img, cur_in, step_out,
@@ -243,29 +247,29 @@ def lock_video_faces(
             except subprocess.TimeoutExpired as exc:
                 if fail_open:
                     log(f"[face-lock] {label} 超时跳过: {exc}")
-                    return video_path, {"applied": False, "reason": "timeout"}
+                    return video_abs, {"applied": False, "reason": "timeout"}
                 raise
             if res.returncode != 0 or not step_out.is_file() or step_out.stat().st_size < 10_000:
                 err_tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-400:]
                 if fail_open:
                     log(f"[face-lock] {label} 失败跳过 (rc={res.returncode}): {err_tail}")
-                    return video_path, {"applied": False, "reason": f"rc_{res.returncode}", "error": err_tail}
+                    return video_abs, {"applied": False, "reason": f"rc_{res.returncode}", "error": err_tail}
                 raise RuntimeError(f"FaceFusion 锁脸失败 ({label}, rc={res.returncode}): {err_tail}")
             cur_in = step_out
             applied_labels.append(label)
 
         if ffmpeg:
-            _remux_original_audio(ffmpeg, cur_in, video_path, out_path)
+            _remux_original_audio(ffmpeg, cur_in, video_abs, out_abs)
         else:
-            shutil.copy2(cur_in, out_path)
+            shutil.copy2(cur_in, out_abs)
 
-    if ffmpeg and ffprobe and not vid.mp4_valid(out_path, ffmpeg, ffprobe):
+    if ffmpeg and ffprobe and not vid.mp4_valid(out_abs, ffmpeg, ffprobe):
         if fail_open:
             log("[face-lock] 锁脸输出校验异常，保留原片")
-            return video_path, {"applied": False, "reason": "invalid_mp4"}
-        raise RuntimeError(f"锁脸后视频校验失败: {out_path}")
+            return video_abs, {"applied": False, "reason": "invalid_mp4"}
+        raise RuntimeError(f"锁脸后视频校验失败: {out_abs}")
 
-    return out_path, {
+    return out_abs, {
         "applied": True,
         "model": swapper_model,
         "enhancer": enhancer_model,
