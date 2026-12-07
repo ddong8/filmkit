@@ -45,6 +45,7 @@ interface Props {
   episodes: Episode[];
   activeEpisodeId: string | null;
   detail: EpisodeDetail | null;
+  videoI2vEngine?: "comfy_h3" | "gemini_omni" | "openai_compat";
   onSelectEpisode: (eid: string) => void;
   onRefreshAll: () => Promise<void>;
   onRendered: (task: TaskItem) => void;
@@ -115,6 +116,7 @@ export function StoryboardStudio({
   episodes,
   activeEpisodeId,
   detail,
+  videoI2vEngine = "comfy_h3",
   onSelectEpisode,
   onRefreshAll,
   onRendered,
@@ -594,7 +596,13 @@ export function StoryboardStudio({
       await studioApi.batchAnimate(episode.id, { force: false, chain_frames: true });
       const st = await studioApi.getBatchStatus(episode.id);
       setServerBatch(st.batch);
-      setNotice({ text: "已启动后台批量转动态（原分辨率原生音画 + 自动声纹锁定 + 场景/尾帧锁）…", ok: true });
+      setNotice({
+        text:
+          videoI2vEngine === "gemini_omni"
+            ? "已启动后台批量转动态（Gemini Omni 多图原照锁脸并发直出，免抢卡）…"
+            : "已启动后台批量转动态（原分辨率原生音画 + 自动声纹锁定 + 场景/尾帧锁）…",
+        ok: true,
+      });
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
       setNotice({ text: err instanceof Error ? err.message : "启动批量转动态失败", ok: false });
@@ -734,13 +742,19 @@ export function StoryboardStudio({
           )}
           <button
             type="button"
-            disabled={Boolean(serverBatch?.running) || !episode || readyCount === 0}
+            disabled={
+              Boolean(serverBatch?.running) ||
+              !episode ||
+              (videoI2vEngine === "gemini_omni" ? shots.length === 0 : readyCount === 0)
+            }
             onClick={handleBatchAnimate}
             className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45 sm:px-3"
           >
             <Film className="h-3.5 w-3.5 shrink-0 text-blue-400" />
             {serverBatch?.running && serverBatch.mode === "animate"
               ? `动效 ${serverBatch.done}/${serverBatch.total}`
+              : videoI2vEngine === "gemini_omni"
+              ? "批量锁脸转动态"
               : "批量转动态"}
           </button>
           <button
@@ -1482,13 +1496,24 @@ export function StoryboardStudio({
                       type="button"
                       disabled={
                         busyShotId === `i2v-${shot.id}` ||
-                        !shot.candidates.some((c) => c.kind === "image")
+                        (!shot.candidates.some((c) => c.kind === "image") &&
+                          !(
+                            videoI2vEngine === "gemini_omni" &&
+                            (Boolean(shot.scene_id) ||
+                              (shot.cast || []).some((nm) =>
+                                characters.some((ch) => ch.name === nm && Boolean(ch.reference_path))
+                              ))
+                          ))
                       }
                       onClick={() => handleAnimateShot(shot.id)}
                       className="inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-blue-700/70 bg-blue-950/40 px-2.5 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-900/50 disabled:opacity-40 sm:flex-1"
                     >
                       <Film className="h-3.5 w-3.5 shrink-0" />
-                      {busyShotId === `i2v-${shot.id}` ? "生成视频…" : "转动态"}
+                      {busyShotId === `i2v-${shot.id}`
+                        ? "生成视频…"
+                        : videoI2vEngine === "gemini_omni"
+                        ? "锁脸转动态"
+                        : "转动态"}
                     </button>
 
                     <label className="inline-flex min-h-9 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500 sm:flex-1">

@@ -173,7 +173,12 @@ export interface StudioSettings {
   upscale_enabled?: boolean;
   upscale_model?: "7b_fp16" | "7b_sharp_fp16" | "7b_int8" | "3b_int8" | string;
   auto_voice_anchor?: boolean;
-  video_i2v_engine?: "comfy_h3" | "openai_compat";
+  video_i2v_engine?: "comfy_h3" | "gemini_omni" | "openai_compat";
+  gemini_omni_model?: string;
+  gemini_omni_task?: "auto" | "reference_to_video" | "image_to_video" | string;
+  gemini_omni_face_crop?: boolean;
+  gemini_omni_resolution?: "360p" | "720p" | "1080p" | string;
+  gemini_omni_concurrency?: number;
   video_api_base_url?: string;
   video_api_key?: string;
   video_api_key_set?: boolean;

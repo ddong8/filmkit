@@ -46,6 +46,7 @@ export function App() {
   const [epDetail, setEpDetail] = useState<EpisodeDetail | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [presets, setPresets] = useState<Record<string, PresetInfo>>({});
+  const [videoI2vEngine, setVideoI2vEngine] = useState<"comfy_h3" | "gemini_omni" | "openai_compat">("comfy_h3");
 
   const [creatingProj, setCreatingProj] = useState(false);
   const [newProjName, setNewProjName] = useState("");
@@ -78,13 +79,17 @@ export function App() {
   const loadStudio = useCallback(
     async (preferProjId?: string | null, preferEpId?: string | null) => {
       try {
-        const [{ projects: plist }, { voices: vlist }, presetRes] = await Promise.all([
+        const [{ projects: plist }, { voices: vlist }, presetRes, settingsRes] = await Promise.all([
           studioApi.listProjects(),
           studioApi.listVoices(),
           studioApi.listPresets().catch(() => ({ presets: {} as Record<string, PresetInfo> })),
+          studioApi.getSettings().catch(() => null),
         ]);
         setProjects(plist);
         setVoices(vlist);
+        if (settingsRes?.settings?.video_i2v_engine) {
+          setVideoI2vEngine(settingsRes.settings.video_i2v_engine);
+        }
         if (presetRes.presets && Object.keys(presetRes.presets).length > 0) {
           setPresets(presetRes.presets);
         }
@@ -533,6 +538,7 @@ export function App() {
               episodes={episodes}
               activeEpisodeId={activeEpId}
               detail={epDetail}
+              videoI2vEngine={videoI2vEngine}
               onSelectEpisode={handleSelectEpisode}
               onRefreshAll={() => loadStudio(activeProjId, activeEpId)}
               onRendered={(task) => {
@@ -576,7 +582,14 @@ export function App() {
 
           {nav === "analytics" && <AnalyticsView onUnauthorized={handleUnauthorized} />}
 
-          {nav === "settings" && <SettingsView onUnauthorized={handleUnauthorized} />}
+          {nav === "settings" && (
+            <SettingsView
+              onUnauthorized={handleUnauthorized}
+              onSaved={(st) => {
+                if (st.video_i2v_engine) setVideoI2vEngine(st.video_i2v_engine);
+              }}
+            />
+          )}
         </main>
       </div>
     </div>

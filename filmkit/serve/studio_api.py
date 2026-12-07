@@ -202,6 +202,11 @@ class SettingsPatchReq(BaseModel):
     upscale_model: str | None = None
     auto_voice_anchor: bool | None = None
     video_i2v_engine: str | None = None
+    gemini_omni_model: str | None = None
+    gemini_omni_task: str | None = None
+    gemini_omni_face_crop: bool | None = None
+    gemini_omni_resolution: str | None = None
+    gemini_omni_concurrency: int | None = None
     video_api_base_url: str | None = None
     video_api_key: str | None = None
     video_api_model: str | None = None
@@ -1241,7 +1246,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         """若启用自动声纹锚点提取且该说话角色尚无参考音色，从首个干净 H3 说话片截出 3~4.5s WAV 回写角色库。"""
         if not st_cfg.get("auto_voice_anchor", True):
             return ""
-        if "h3" not in (source or "").lower():
+        src_low = (source or "").lower()
+        if not any(k in src_low for k in ("h3", "gemini_omni", "omni")):
             return ""
         dial = (shot.get("dialogue") or "").strip()
         if not dial:
@@ -1271,19 +1277,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     @router.post("/shots/{sid}/animate")
     def animate_shot(sid: str):
-        """单镜图生视频 (I2V): 基于当前选中的静态首帧生成动态视频候选 (ComfyUI MiniMax-H3 原生音画；仅剧情已确认时才叠加超分)。"""
+        """单镜转动态视频: 支持 ComfyUI MiniMax-H3 / Google Gemini Omni 多图原照锁脸 (免首帧图直出) / 商业网关；仅剧情已确认时才叠加超分。"""
         shot = studio.get_shot(sid)
         if not shot:
             raise HTTPException(status_code=404, detail="分镜不存在")
         ep = studio.get_episode(shot["episode_id"])
         proj = studio.get_project(ep["project_id"])
-        active = shot.get("active_candidate")
-        img_cand = active if (active and active.get("kind") == "image") else next(
-            (c for c in reversed(shot.get("candidates") or []) if c.get("kind") == "image"), None
-        )
-        if not img_cand or not img_cand.get("path"):
-            raise HTTPException(status_code=400, detail="请先为该分镜生成或上传一张静态首帧图，再执行图转动态视频")
-        src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
         chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
         dial = (shot.get("dialogue") or "").strip()
         spk_name, _ = engines._split_dialogue_speaker(dial)
@@ -1294,6 +1293,20 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             shot.get("shot_scale", ""), shot.get("camera_angle", ""),
         )
         st = studio.get_settings()
+        i2v_engine = (st.get("video_i2v_engine") or "comfy_h3").strip()
+        scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(shot, proj)
+        cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(shot, chars, spk_name)
+
+        active = shot.get("active_candidate")
+        img_cand = active if (active and active.get("kind") == "image") else next(
+            (c for c in reversed(shot.get("candidates") or []) if c.get("kind") == "image"), None
+        )
+        src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
+        if not src_img or not src_img.is_file():
+            if not (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs)):
+                raise HTTPException(status_code=400, detail="请先为该分镜生成或上传一张静态首帧图（或在 Gemini Omni 模式下为角色/场景上传原照），再执行转动态视频")
+            src_img = None
+
         rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_i2v_{uuid.uuid4().hex[:6]}.mp4"
         target = (srv.root / rel).resolve()
         spk_char = chars.get(spk_name)
@@ -1301,14 +1314,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
             if (spk_char and spk_char.get("voice_ref_path")) else None
         )
-        scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(shot, proj)
-        cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(shot, chars, spk_name)
         # R-STORY-BEFORE-UPSCALE：未确认剧情的单镜图生视频强制先出原分辨率，不提前烧超分算力
         allow_upscale = bool(ep.get("story_confirmed")) and bool(st.get("upscale_enabled", False))
+        dur_val = float(shot.get("duration") or 5.0)
         t0 = time.time()
         try:
             _, source = engines.animate_shot_i2v(
-                src_img, full_prompt, ep["aspect"], float(shot.get("duration") or 4.0), st, target,
+                src_img, full_prompt, ep["aspect"], dur_val, st, target,
                 dialogue=dial,
                 acting=shot.get("acting") or "",
                 speaker_info=spk_char,
@@ -1327,13 +1339,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             )
         except Exception as e:
             studio.record_usage(
-                action="shot_i2v", engine=st.get("video_i2v_engine", "comfy_h3"), target_id=sid,
+                action="shot_i2v", engine=i2v_engine, target_id=sid,
                 duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e),
             )
             raise HTTPException(status_code=400, detail=str(e))
+        est_cost = round(0.072 * max(3.0, min(15.0, dur_val)), 3) if i2v_engine == "gemini_omni" else 0.15
         studio.record_usage(
             action="shot_i2v", engine=source.split(":")[0], model=source, target_id=sid,
-            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.15,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=est_cost,
         )
         captured_vref = _maybe_capture_voice_anchor(shot, target, source, proj, chars, st)
         updated = studio.add_shot_candidate(sid, path=rel, kind="clip", source=source)
@@ -1793,8 +1806,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
         has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
         st_cfg = studio.get_settings()
-        use_chain = bool(body.chain_frames) or any(bool(s.get("link_prev")) for s in targets)
-        is_cloud_api = (st_cfg.get("video_i2v_engine") or "comfy_h3") == "openai_compat"
+        i2v_engine = (st_cfg.get("video_i2v_engine") or "comfy_h3").strip()
+        is_cloud_api = i2v_engine in ("openai_compat", "gemini_omni")
+        # Gemini Omni 多图锁脸模式无需抽上镜尾帧串联（除非该镜显式开启 link_prev 且强制 image_to_video）
+        has_explicit_link = any(bool(s.get("link_prev")) for s in targets)
+        use_chain = (
+            (has_explicit_link and (st_cfg.get("gemini_omni_task") or "auto") == "image_to_video")
+            if i2v_engine == "gemini_omni"
+            else (bool(body.chain_frames) or has_explicit_link)
+        )
         # R-STORY-BEFORE-UPSCALE：仅当本集「剧情已确认」且开启超分开关时，批量动效才会自动衔接阶段二超分
         do_stage2_upscale = (
             (not is_cloud_api)
@@ -1803,26 +1823,21 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         )
         comfy_workers = _resolve_h3_worker_hosts(st_cfg) if not is_cloud_api else []
         use_dual_comfy_h3 = (not is_cloud_api) and (not use_chain) and len(comfy_workers) >= 2
+        omni_conc = max(1, min(4, int(st_cfg.get("gemini_omni_concurrency") or body.max_workers or 3)))
+        cloud_workers = omni_conc if i2v_engine == "gemini_omni" else max(1, min(3, int(body.max_workers or 3)))
         workers = (
             len(comfy_workers)
             if use_dual_comfy_h3
-            else (1 if (use_chain or not is_cloud_api) else max(1, min(3, int(body.max_workers or 3))))
+            else (1 if (use_chain or not is_cloud_api) else cloud_workers)
         )
 
         def _anim_one(s: dict[str, Any], host_override: str | None = None) -> tuple[str, Path, str]:
             fresh = studio.get_shot(s["id"]) or s
-            if (body.chain_frames and fresh.get("link_prev")) and fresh["sort_order"] > 1:
+            if (use_chain and body.chain_frames and fresh.get("link_prev")) and fresh["sort_order"] > 1:
                 try:
                     fresh, _ = _extract_prev_frame_for_shot(fresh, ep, proj)
                 except Exception:
                     pass
-            active = fresh.get("active_candidate")
-            img_cand = active if (active and active.get("kind") == "image") else next(
-                (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
-            )
-            if not img_cand or not img_cand.get("path"):
-                raise RuntimeError(f"第 {fresh['sort_order']} 镜缺少静态首帧图，请先批量生图")
-            src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
             dial = (fresh.get("dialogue") or "").strip()
             spk_name, _ = engines._split_dialogue_speaker(dial)
             spk_char = chars.get(spk_name)
@@ -1832,6 +1847,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             )
             scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(fresh, proj)
             cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(fresh, chars, spk_name)
+            active = fresh.get("active_candidate")
+            img_cand = active if (active and active.get("kind") == "image") else next(
+                (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
+            )
+            src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
+            if not src_img or not src_img.is_file():
+                if not (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs)):
+                    raise RuntimeError(f"第 {fresh['sort_order']} 镜缺少静态首帧图，请先批量生图（或在 Gemini Omni 模式下绑定角色/场景原照）")
+                src_img = None
             full_prompt = engines.compose_shot_prompt(
                 proj.get("style", ""), fresh.get("prompt", ""),
                 fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
@@ -2002,10 +2026,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 raw_outputs.append((s, out_abs, src_tag))
                                 with batch_lock:
                                     state["succeeded"] += 1
+                                    _persist_batch("episode", eid, state)
                             except Exception as e:
                                 with batch_lock:
                                     state["failed"] += 1
                                     state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+                                    _persist_batch("episode", eid, state)
 
                 # 阶段二：仅在剧情已确认且开启超分时集中跑 SeedVR2（多 Worker 自动并行 2x 提速）
                 if do_stage2_upscale and raw_outputs:
@@ -2056,8 +2082,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         force = bool(body and body.force)
         chain_frames = bool(body and body.chain_frames)
         st_cfg = studio.get_settings()
-        is_cloud_api = (st_cfg.get("video_i2v_engine") or "comfy_h3") == "openai_compat"
-        worker_hosts = _resolve_h3_worker_hosts(st_cfg) if not is_cloud_api else [""]
+        i2v_engine = (st_cfg.get("video_i2v_engine") or "comfy_h3").strip()
+        is_cloud_api = i2v_engine in ("openai_compat", "gemini_omni")
+        omni_conc = max(1, min(4, int(st_cfg.get("gemini_omni_concurrency") or 3)))
+        worker_hosts = _resolve_h3_worker_hosts(st_cfg) if not is_cloud_api else ([""] * (omni_conc if i2v_engine == "gemini_omni" else 2))
         if not worker_hosts:
             raise HTTPException(status_code=400, detail="尚未配置或启动 ComfyUI 云算力")
         active_hosts = worker_hosts[:max(1, len(target_eps))]
@@ -2129,13 +2157,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 fresh, _ = _extract_prev_frame_for_shot(fresh, ep, proj)
                             except Exception:
                                 pass
-                        active = fresh.get("active_candidate")
-                        img_cand = active if (active and active.get("kind") == "image") else next(
-                            (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
-                        )
-                        if not img_cand or not img_cand.get("path"):
-                            raise RuntimeError(f"{ep['slug']} #{fresh['sort_order']} 缺少静态首帧图")
-                        src_img = (srv.root / img_cand["path"].lstrip("/")).resolve()
                         dial = (fresh.get("dialogue") or "").strip()
                         spk_name, _ = engines._split_dialogue_speaker(dial)
                         with chars_lock:
@@ -2147,6 +2168,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                         )
                         scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(fresh, proj)
                         cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(fresh, chars, spk_name)
+                        active = fresh.get("active_candidate")
+                        img_cand = active if (active and active.get("kind") == "image") else next(
+                            (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
+                        )
+                        src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
+                        if not src_img or not src_img.is_file():
+                            if not (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs)):
+                                raise RuntimeError(f"{ep['slug']} #{fresh['sort_order']} 缺少静态首帧图")
+                            src_img = None
                         full_prompt = engines.compose_shot_prompt(
                             proj.get("style", ""), fresh.get("prompt", ""),
                             fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
@@ -2904,14 +2934,20 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             ready = (srv.compute.get_status() or {}).get("status") == "ready"
         except Exception:
             ready = False
+        cur_i2v = (studio.get_settings().get("video_i2v_engine") or "comfy_h3").strip()
         for ent in entries.values():
-            fn_body = resume_fns.get(ent.get("fn") or "")
+            fn_name = ent.get("fn") or ""
+            fn_body = resume_fns.get(fn_name)
             if not fn_body:
                 continue
             fn, model = fn_body
             body_d = {**(ent.get("body") or {}), "force": False}
             jobs = batch_jobs if ent.get("scope") == "episode" else project_batch_jobs
-            if not ready:
+            cloud_no_gpu = (
+                fn_name in ("batch_animate_episode", "batch_animate_project_episodes")
+                and cur_i2v in ("gemini_omni", "openai_compat")
+            )
+            if not ready and not cloud_no_gpu:
                 scope_kind = "episode" if ent.get("scope") == "episode" else "project"
                 with batch_lock:
                     jobs[ent["id"]] = {

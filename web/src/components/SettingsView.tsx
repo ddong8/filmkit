@@ -5,9 +5,10 @@ import { studioApi, type StudioSettings } from "../api/studio";
 
 interface Props {
   onUnauthorized: () => void;
+  onSaved?: (settings: StudioSettings) => void;
 }
 
-export function SettingsView({ onUnauthorized }: Props) {
+export function SettingsView({ onUnauthorized, onSaved }: Props) {
   const [form, setForm] = useState<StudioSettings | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
@@ -31,6 +32,7 @@ export function SettingsView({ onUnauthorized }: Props) {
     try {
       const res = await studioApi.updateSettings(form);
       setForm(res.settings);
+      onSaved?.(res.settings);
       setNotice({ text: "引擎配置已保存并生效", ok: true });
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
@@ -682,9 +684,77 @@ export function SettingsView({ onUnauthorized }: Props) {
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
               <option value="comfy_h3">ComfyUI 云端 MiniMax-H3 图生视频（走 Colab A100，含原生立体声）</option>
+              <option value="gemini_omni">Google Gemini Omni 多图原照锁脸（官方 API，免抢卡/自带原生中文对白）</option>
               <option value="openai_compat">商业视频 API 网关（Kling 3.0 可灵 / Seedance 2.5 / Veo 3.1）</option>
             </select>
           </div>
+          {form.video_i2v_engine === "gemini_omni" && (
+            <div className="space-y-3 rounded-lg border border-blue-800/60 bg-slate-950/70 p-3">
+              <div className="text-xs leading-relaxed text-blue-200/90">
+                直传角色真实原照 + 纯像素人脸特写裁切 + 空景板（单镜上限 6 图 / 2 角色），跳过 AI 重绘首帧漂移，免开 Colab GPU 并自动保留 48kHz 原生中文对白。复用已配置的 Gemini API Key / 网关（{form.gemini_key_set ? "已就绪" : "请在环境变量或下方填写 Key"}）。
+              </div>
+              <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">Gemini Omni 模型 ID</label>
+                  <input
+                    value={form.gemini_omni_model || "gemini-omni-1.2-flash"}
+                    onChange={(e) => setForm({ ...form, gemini_omni_model: e.target.value })}
+                    placeholder="gemini-omni-1.2-flash"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">生成模式</label>
+                  <select
+                    value={form.gemini_omni_task || "auto"}
+                    onChange={(e) => setForm({ ...form, gemini_omni_task: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  >
+                    <option value="auto">智能多图优先（有角色/场景原照走 reference_to_video，否则走首帧）</option>
+                    <option value="reference_to_video">强制多图原照锁脸（reference_to_video，真人微电影推荐）</option>
+                    <option value="image_to_video">首帧图生视频（image_to_video，严格锁定分镜首帧）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">输出分辨率</label>
+                  <select
+                    value={form.gemini_omni_resolution || "720p"}
+                    onChange={(e) => setForm({ ...form, gemini_omni_resolution: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  >
+                    <option value="720p">720p（推荐：性价比最高，约 $0.36/5秒镜）</option>
+                    <option value="1080p">1080p（高清直出）</option>
+                    <option value="360p">360p（快速草稿试镜）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">批量并发路数（1～4）</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={4}
+                    value={form.gemini_omni_concurrency ?? 3}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        gemini_omni_concurrency: Math.max(1, Math.min(4, Number(e.target.value) || 3)),
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  />
+                </div>
+                <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={form.gemini_omni_face_crop !== false}
+                    onChange={(e) => setForm({ ...form, gemini_omni_face_crop: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+                  />
+                  <span className="min-w-0">自动对角色原照做纯像素级人脸特写裁切（零 AI 重绘，将全图 + 五官特写同时喂给模型，大幅提升本人相似度）</span>
+                </label>
+              </div>
+            </div>
+          )}
           {form.video_i2v_engine === "openai_compat" && (
             <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
               <div className="sm:col-span-2">

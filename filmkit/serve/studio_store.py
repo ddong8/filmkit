@@ -164,7 +164,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "upscale_enabled": False,                # 默认遵循「先完成剧情，确认无误后再超分」(R-STORY-BEFORE-UPSCALE)，避免剧情返工浪费超分算力
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
     "auto_voice_anchor": True,               # H3 首次出声自动提取 3~4.5s 干净声纹锚点，后续同角色自动启用 ref2va (<Audio 1>) 锁声线
-    "video_i2v_engine": "comfy_h3",          # comfy_h3 | openai_compat
+    "video_i2v_engine": "comfy_h3",          # comfy_h3 | gemini_omni | openai_compat
+    "gemini_omni_model": "gemini-omni-1.2-flash",  # 官方 Google Gemini Omni 模型 ID（可随官方更新配置，不硬编码）
+    "gemini_omni_task": "auto",              # auto（有角色/场景原照走 reference_to_video，否则 image_to_video）| reference_to_video | image_to_video
+    "gemini_omni_face_crop": True,           # 自动对角色原照做纯像素人脸特写裁切（零 AI 重绘，大幅提升真人相似度）
+    "gemini_omni_resolution": "720p",        # 360p | 720p | 1080p
+    "gemini_omni_concurrency": 3,            # 批量并发路数（1~4，免抢卡云端并发）
     "video_api_base_url": "",
     "video_api_key": "",
     "video_api_model": "kling-3.0",
@@ -1116,7 +1121,8 @@ class StudioStore:
                     item["clip"] = rel
                     if dial_str:
                         spoken_shots_clip += 1
-                        if "h3" in str(active.get("source") or "").lower():
+                        src_low = str(active.get("source") or "").lower()
+                        if any(k in src_low for k in ("h3", "gemini_omni", "omni")):
                             spoken_shots_h3_clip += 1
                 elif engine == "h3":
                     # H3 引擎下静态分镜图直接作为 MiniMaxH3ImageToVideo 的首帧锚点，而不是回退成静态 Ken Burns 运镜
