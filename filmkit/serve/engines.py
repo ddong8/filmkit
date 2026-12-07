@@ -1367,7 +1367,10 @@ def build_gemini_omni_prompt(
         space_clause = f" ({voice_space.strip()} acoustics)" if (voice_space or "").strip() else ""
         spk_who = f"{spk_name}" if spk_name else "The speaking character"
         parts.append(
-            f"{spk_who} speaks naturally in everyday Mandarin Chinese{v_desc}{space_clause} with clear synchronized lip movement: \"{spoken_line}\""
+            f"{spk_who} starts speaking promptly around 0.4 seconds and finishes cleanly before the clip ends, "
+            f"speaking in clear, natural standard Mainland Mandarin Chinese with accurate four tones, steady crisp enunciation, "
+            f"zero foreign accent, and zero slurred dialect{v_desc}{space_clause}, with crisp synchronized lip movement: \"{spoken_line}\" "
+            "Speak EVERY single Chinese character completely and clearly with no dropped or truncated words."
         )
         listeners = [c for c in (other_cast or []) if c and c != spk_name]
         if listeners:

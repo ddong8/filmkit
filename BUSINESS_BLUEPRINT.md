@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 8（✅ 8 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 8
+- 汇总：规则 9（✅ 9 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 8
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L86 |
 | 2. 关键流程 | L88-L121 |
-| 3. 业务规则 | L123-L182 |
-| 4. 状态归属 | L184-L235 |
-| 自动核对 (Auto Check) | L238-L280 |
+| 3. 业务规则 | L123-L189 |
+| 4. 状态归属 | L191-L242 |
+| 自动核对 (Auto Check) | L245-L288 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -181,6 +181,13 @@
 - 要求: `overflow-x: clip;` @ `web/src/index.css`; `min-h-[100dvh] w-full overflow-x-clip` @ `web/src/App.tsx`
 - 说明: 1) `html` / `body` / `#root` 统一 `width: 100%` + `overflow-x: clip`（`clip` 不像 `hidden` 那样生成滚动容器，顶栏 `md:sticky` 不受影响），表单控件 `max-width: 100%` + `min-width: 0` 防止撑破容器；2) 根节点用 `100dvh` 适配移动浏览器地址栏伸缩，并留 `safe-area-inset-bottom`；3) 顶栏、分镜台（含「确认剧情」「1080P 超分」按钮）、设置页（含 VLM 质检开关）、角色库、数据分析、分发中心在窄屏下改为换行 / 自适应宽度；4) 目前只有构建（`cd web && npm run build`）和人工 320px / 390px 视口检查，没有自动化的视口截图测试。
 
+### R-NATIVE-AUDIO-SUBTITLE-SYNC 原生有声视频必须标准普通话发声且字幕与真实语音起止毫秒对齐
+- 来源: 用户 2026-12-07 审片反馈「口音和字幕对不上啊」（复听实测发现原生 5 秒镜头长台词后半句截断/漏句、伪方言提示词导致声调漂移、且字幕未按真实人声起止对齐）
+- 代码: `filmkit/pipeline/audio_sync.py#detect_vocal_intervals`, `filmkit/pipeline/audio_sync.py#detect_speech_window`, `filmkit/pipeline/audio_sync.py#asr_audit_clip`, `filmkit/pipeline/audio_sync.py#align_clauses_to_audio`, `filmkit/serve/engines.py#build_gemini_omni_prompt`, `make_film.py#main`
+- 测试: `scripts/test_v14_audio_subtitle_sync.py#test_char_coverage_ratio`, `scripts/test_v14_audio_subtitle_sync.py#test_vocal_intervals_and_alignment`, `scripts/test_v14_audio_subtitle_sync.py#test_omni_prompt_mandarin_guard`
+- 要求: `standard Mainland Mandarin Chinese` @ `filmkit/serve/engines.py`; `def detect_vocal_intervals` @ `filmkit/pipeline/audio_sync.py`; `detect_speech_window` @ `make_film.py`
+- 说明: 1) Gemini Omni 提示词明确要求标准大陆普通话与准确四声（禁止让模型自由脑补“农村口音”导致洋腔或声调漂移），并要求 0.4s 自然开口、全字完整说完；2) 5 秒单镜对白控制在 12–16 汉字以内，避免尾部截断或跳读；3) 合成阶段通过 `filmkit/pipeline/audio_sync.py` 对 220–3200Hz 人声频段做 20ms RMS 包络检测（离线即可生效），配合 Gemini Flash 逐字听写覆盖率校验（< 0.85 拦截）与分句波形锚定，确保画面口型、人声和字幕严格一致。
+
 ## 4. 状态归属
 
 ### S-STORY-SHOTS 剧情文本与分镜
@@ -239,7 +246,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 8（✅ 8 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 8
+- 汇总：规则 9（✅ 9 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 8
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -266,6 +273,7 @@
 | `R-AI-LABEL-ON-PUBLISH` | 视频号发布自动勾选「内容由AI生成」，不勾「声明原创」 | 2/2 | 1/1 | 1/1 | ✅ |
 | `R-FINAL-SELF-CHECK` | 成片必须过自检，黑屏、音轨截断的废片不交付 | 3/3 | 2/2 | 3/3 | ✅ |
 | `R-STUDIO-MOBILE-ADAPT` | 演播台网页手机端完整适配，窄屏不横向溢出 | 7/7 | — | 2/2 | ✅ |
+| `R-NATIVE-AUDIO-SUBTITLE-SYNC` | 原生有声视频必须标准普通话发声且字幕与真实语音起止毫秒对齐 | 6/6 | 3/3 | 3/3 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 12/12 | 2/2 | — | ✅ |

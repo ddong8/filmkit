@@ -698,7 +698,12 @@ def main():
         kept_shot_indices.append(index)
         shot_starts[index] = clock
         if sub:
-            subtitles.append((clock + 0.14, clock + dur - 0.12, sub))
+            if not dial_lines and vid.has_audio(path, ffmpeg, ffprobe):
+                from filmkit.pipeline.audio_sync import detect_speech_window
+                sp_st, sp_en, _ = detect_speech_window(ffmpeg, path, dur)
+                subtitles.append((clock + sp_st, clock + sp_en, sub))
+            else:
+                subtitles.append((clock + 0.14, clock + dur - 0.12, sub))
             subtitle_shot_indices.append(index)
         clock += dur
 
@@ -724,14 +729,17 @@ def main():
             else:
                 subtitle_pauses.append([])
     elif subtitle_shot_indices:
-        # 原生音画模式（如 MiniMax-H3）：直接对每镜原生音轨检测真实气口停顿，实现字幕卡点吸附
+        # 原生音画模式（如 Gemini Omni / MiniMax-H3）：直接对每镜原生音轨检测 220–3200Hz 人声气口停顿，实现字幕卡点吸附
+        from filmkit.pipeline.audio_sync import detect_vocal_intervals
         seg_by_idx = dict(zip(kept_shot_indices, segments))
         subtitle_pauses = []
         for s_idx in subtitle_shot_indices:
             rel_seg = seg_by_idx.get(s_idx)
             seg_path = (workdir / rel_seg) if rel_seg else None
             if seg_path and seg_path.is_file() and vid.has_audio(seg_path, ffmpeg, ffprobe):
-                pauses = detect_speech_pauses(ffmpeg, seg_path, noise_db=-30.0, min_dur=0.18)
+                _, pauses = detect_vocal_intervals(ffmpeg, seg_path)
+                if not pauses:
+                    pauses = detect_speech_pauses(ffmpeg, seg_path, noise_db=-30.0, min_dur=0.18)
                 subtitle_pauses.append([shot_starts[s_idx] + t for t in pauses])
             else:
                 subtitle_pauses.append([])
