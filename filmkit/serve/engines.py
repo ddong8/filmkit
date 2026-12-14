@@ -43,9 +43,23 @@ def _resolve_endpoint(base_url: str, suffix: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if base.endswith(suffix):
         return base
-    if base.endswith("/v1"):
+    if re.search(r"/v\d+$", base):
         return f"{base}{suffix}"
     return f"{base}/v1{suffix}"
+
+
+def is_volc_ark_video_settings(settings: dict[str, Any] | None) -> bool:
+    """判断当前视频引擎配置是否命中火山方舟 Ark (Seedance) 异步任务协议。"""
+    st = settings or {}
+    if (st.get("video_i2v_engine") or "").strip() != "openai_compat":
+        return False
+    base = (st.get("video_api_base_url") or "").strip().lower()
+    if not base:
+        return False
+    return any(
+        tok in base
+        for tok in ("volces.com", "volcengine.com", "/api/v3", "/contents/generations/tasks")
+    )
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
@@ -1167,6 +1181,217 @@ def _animate_via_comfy_h3(
     return out_path, f"{base_tag}{qc_suffix}{fl_suffix}:{models.get('diffusion', 'h3')}"
 
 
+def _encode_data_url(img_path: Path) -> str:
+    mime = mimetypes.guess_type(str(img_path))[0] or "image/png"
+    b64_img = base64.b64encode(img_path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64_img}"
+
+
+def _extract_ark_video_url(data: dict[str, Any]) -> str:
+    content = data.get("content")
+    if isinstance(content, dict):
+        u = content.get("video_url") or content.get("url")
+        if isinstance(u, str) and u.strip():
+            return u.strip()
+        if isinstance(u, dict) and isinstance(u.get("url"), str):
+            return u["url"].strip()
+    elif isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            u = item.get("video_url") or item.get("url")
+            if isinstance(u, str) and u.strip():
+                return u.strip()
+            if isinstance(u, dict) and isinstance(u.get("url"), str):
+                return u["url"].strip()
+    for k in ("video_url", "url"):
+        val = data.get(k)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    arr = data.get("data")
+    if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+        u = arr[0].get("video_url") or arr[0].get("url")
+        if isinstance(u, str) and u.strip():
+            return u.strip()
+    return ""
+
+
+def _build_volc_ark_prompt(
+    prompt: str,
+    *,
+    dialogue: str = "",
+    acting: str = "",
+    speaker_info: dict[str, Any] | None = None,
+    other_cast: list[str] | None = None,
+    sfx: str = "",
+    motion: str = "",
+    has_first_frame: bool = False,
+) -> str:
+    parts: list[str] = []
+    clean_prompt = (prompt or "").strip()
+    if clean_prompt:
+        parts.append(clean_prompt)
+    if not has_first_frame and speaker_info:
+        look = str(speaker_info.get("look") or "").strip()
+        name = str(speaker_info.get("name") or "").strip()
+        if look:
+            parts.append(f"Character appearance anchor ({name or 'lead'}): {look[:200]}.")
+    if (motion or "").strip():
+        parts.append(f"Camera movement: {motion.strip()}.")
+    if (acting or "").strip():
+        parts.append(f"Performance & expression: {acting.strip()}.")
+    spk_name, spoken_line = _split_dialogue_speaker(dialogue)
+    if spoken_line:
+        who = spk_name or "The speaker"
+        parts.append(
+            f"{who} speaks naturally with clear synchronized lip movement: \"{spoken_line}\""
+        )
+        listeners = [c for c in (other_cast or []) if c and c != spk_name]
+        if listeners:
+            parts.append(f"{', '.join(listeners)} listen silently without speaking.")
+    if (sfx or "").strip():
+        parts.append(f"Ambient foley sound: {sfx.strip()}.")
+    return " ".join(p for p in parts if p).strip() or "Cinematic shot, natural movement."
+
+
+def _animate_via_volc_ark(
+    image_path: Path | None,
+    prompt: str,
+    aspect: str,
+    duration: float,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    dialogue: str = "",
+    acting: str = "",
+    speaker_info: dict[str, Any] | None = None,
+    other_cast: list[str] | None = None,
+    sfx: str = "",
+    motion: str = "",
+    last_frame_path: Path | None = None,
+    scene_ref_path: Path | None = None,
+) -> tuple[Path, str]:
+    """火山方舟 Ark (Seedance 2.0) 异步视频任务协议:
+    - 创建: POST {base_url}/contents/generations/tasks
+    - 轮询: GET  {base_url}/contents/generations/tasks/{task_id}
+    - 鉴权: Authorization: Bearer <VOLC_ARK_API_KEY>
+    - 支持无首帧图直接文本/场景参考出片（规避个人实名账号传人脸图隐私风控 400）与原生音画同出。
+    """
+    base_url = (settings.get("video_api_base_url") or "").strip().rstrip("/")
+    api_key = (settings.get("video_api_key") or "").strip()
+    model = (settings.get("video_api_model") or "doubao-seedance-2-0-mini-260615").strip()
+    if not base_url or not api_key:
+        raise RuntimeError("尚未配置火山方舟 Ark Base URL 或 API Key，请先在「系统设置」填写。")
+
+    if base_url.endswith("/contents/generations/tasks"):
+        create_url = base_url
+    elif re.search(r"/v\d+$", base_url):
+        create_url = f"{base_url}/contents/generations/tasks"
+    else:
+        create_url = f"{base_url}/api/v3/contents/generations/tasks"
+
+    has_first = bool(image_path and Path(image_path).is_file())
+    has_last = bool(last_frame_path and Path(last_frame_path).is_file())
+    has_scene = bool(scene_ref_path and Path(scene_ref_path).is_file())
+
+    ark_prompt = _build_volc_ark_prompt(
+        prompt,
+        dialogue=dialogue,
+        acting=acting,
+        speaker_info=speaker_info,
+        other_cast=other_cast,
+        sfx=sfx,
+        motion=motion,
+        has_first_frame=has_first,
+    )
+
+    content_items: list[dict[str, Any]] = [{"type": "text", "text": ark_prompt}]
+    if has_first and image_path is not None:
+        content_items.append({
+            "type": "image_url",
+            "image_url": {"url": _encode_data_url(Path(image_path))},
+            "role": "first_frame",
+        })
+        if has_last and last_frame_path is not None:
+            content_items.append({
+                "type": "image_url",
+                "image_url": {"url": _encode_data_url(Path(last_frame_path))},
+                "role": "last_frame",
+            })
+    elif has_scene and scene_ref_path is not None:
+        content_items.append({
+            "type": "image_url",
+            "image_url": {"url": _encode_data_url(Path(scene_ref_path))},
+            "role": "reference_image",
+        })
+
+    ratio = {"vertical": "9:16", "square": "1:1", "landscape": "16:9"}.get(aspect, "9:16")
+    max_dur = 30 if "2-5" in model.lower() or "2.5" in model.lower() else 15
+    dur = max(4, min(max_dur, int(round(float(duration or 5.0)))))
+    resolution = (
+        str(settings.get("volc_seedance_resolution") or os.environ.get("VOLC_SEEDANCE_RESOLUTION") or "720p").strip()
+        or "720p"
+    )
+    _, spoken_line = _split_dialogue_speaker(dialogue)
+    want_audio = bool(spoken_line or (sfx or "").strip())
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "content": content_items,
+        "ratio": ratio,
+        "resolution": resolution,
+        "duration": dur,
+        "generate_audio": want_audio,
+    }
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+    req = urllib.request.Request(
+        create_url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            res = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:320]
+        raise RuntimeError(f"火山方舟视频任务提交失败 ({e.code}): {body}") from e
+
+    video_url = _extract_ark_video_url(res)
+    task_id = str(res.get("id") or res.get("task_id") or "").strip()
+    if not video_url:
+        if not task_id:
+            raise RuntimeError(f"火山方舟未返回任务 ID: {str(res)[:240]}")
+        poll_url = f"{create_url}/{task_id}"
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            time.sleep(3)
+            preq = urllib.request.Request(poll_url, headers={"Authorization": f"Bearer {api_key}"}, method="GET")
+            try:
+                with urllib.request.urlopen(preq, timeout=45) as pr:
+                    pres = json.loads(pr.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="replace")[:300]
+                raise RuntimeError(f"火山方舟任务轮询失败 ({e.code}): {body}") from e
+            status = str(pres.get("status") or "").lower()
+            if status in ("failed", "error", "canceled", "cancelled", "expired"):
+                err_obj = pres.get("error") or pres
+                raise RuntimeError(f"火山方舟视频生成失败 ({status}): {str(err_obj)[:320]}")
+            video_url = _extract_ark_video_url(pres)
+            if video_url or status in ("succeeded", "completed", "done"):
+                break
+        if not video_url:
+            raise RuntimeError(f"火山方舟任务超时或未返回成片链接 (task_id={task_id})")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with urllib.request.urlopen(video_url, timeout=180) as vr:
+        out_path.write_bytes(vr.read())
+    if not out_path.is_file() or out_path.stat().st_size < 10_000:
+        raise RuntimeError("火山方舟下载的成片文件为空或损坏。")
+    tag_prefix = "volc_ark_audio" if want_audio else "volc_ark"
+    return out_path, f"{tag_prefix}:{model}"
+
+
 def _animate_via_openai_compat(
     image_path: Path, prompt: str, aspect: str, duration: float, settings: dict[str, Any], out_path: Path
 ) -> tuple[Path, str]:
@@ -1179,7 +1404,8 @@ def _animate_via_openai_compat(
     mime = mimetypes.guess_type(str(image_path))[0] or "image/png"
     b64_img = base64.b64encode(image_path.read_bytes()).decode("ascii")
     ratio = {"vertical": "9:16", "square": "1:1", "landscape": "16:9"}.get(aspect, "9:16")
-    dur = max(4, min(15, int(round(float(duration or 5.0)))))
+    max_dur = 30 if "2-5" in model.lower() or "2.5" in model.lower() else 15
+    dur = max(4, min(max_dur, int(round(float(duration or 5.0)))))
     url = _resolve_endpoint(base_url, "/videos/generations")
     payload = {
         "model": model,
@@ -1740,6 +1966,18 @@ def animate_shot_i2v(
             last_frame_path=last_frame_path,
             scene_ref_path=scene_ref_path,
             vlm_qc=vlm_qc,
+        )
+    if engine == "openai_compat" and is_volc_ark_video_settings(settings):
+        return _animate_via_volc_ark(
+            image_path, prompt, aspect, duration, settings, out_path,
+            dialogue=dialogue,
+            acting=acting,
+            speaker_info=speaker_info,
+            other_cast=other_cast,
+            sfx=sfx,
+            motion=motion,
+            last_frame_path=last_frame_path,
+            scene_ref_path=scene_ref_path,
         )
     if not image_path or not image_path.is_file():
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")

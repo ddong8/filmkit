@@ -685,7 +685,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             >
               <option value="comfy_h3">ComfyUI 云端 MiniMax-H3 图生视频（走 Colab A100，含原生立体声）</option>
               <option value="gemini_omni">Google Gemini Omni 多图原照锁脸（官方 API，免抢卡/自带原生中文对白）</option>
-              <option value="openai_compat">商业视频 API 网关（Kling 3.0 可灵 / Seedance 2.5 / Veo 3.1）</option>
+              <option value="openai_compat">商业视频 API 网关（火山方舟 Seedance 2.0 / Kling 3.0 / Veo 3.1）</option>
             </select>
           </div>
           {form.video_i2v_engine === "gemini_omni" && (
@@ -762,7 +762,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 <input
                   value={form.video_api_base_url || ""}
                   onChange={(e) => setForm({ ...form, video_api_base_url: e.target.value })}
-                  placeholder="https://oneapi.aiphacas.com/v1"
+                  placeholder="https://ark.cn-beijing.volces.com/api/v3 或 https://oneapi.example.com/v1"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
                 />
               </div>
@@ -783,7 +783,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 <input
                   value={form.video_api_model || "kling-3.0"}
                   onChange={(e) => setForm({ ...form, video_api_model: e.target.value })}
-                  placeholder="kling-3.0 / seedance-2.5 / veo-3.1"
+                  placeholder="doubao-seedance-2-0-mini-260615 / kling-3.0 / veo-3.1"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
                 />
               </div>

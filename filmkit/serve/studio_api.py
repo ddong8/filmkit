@@ -1247,7 +1247,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not st_cfg.get("auto_voice_anchor", True):
             return ""
         src_low = (source or "").lower()
-        if not any(k in src_low for k in ("h3", "gemini_omni", "omni")):
+        if not any(k in src_low for k in ("h3", "gemini_omni", "omni", "volc_ark_audio")):
             return ""
         dial = (shot.get("dialogue") or "").strip()
         if not dial:
@@ -1303,8 +1303,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         )
         src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
         if not src_img or not src_img.is_file():
-            if not (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs)):
-                raise HTTPException(status_code=400, detail="请先为该分镜生成或上传一张静态首帧图（或在 Gemini Omni 模式下为角色/场景上传原照），再执行转动态视频")
+            if not (
+                (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs))
+                or engines.is_volc_ark_video_settings(st)
+            ):
+                raise HTTPException(status_code=400, detail="请先为该分镜生成或上传一张静态首帧图（或在 Gemini Omni / 火山方舟模式下直接转动态），再执行转动态视频")
             src_img = None
 
         rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_i2v_{uuid.uuid4().hex[:6]}.mp4"
@@ -1853,8 +1856,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             )
             src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
             if not src_img or not src_img.is_file():
-                if not (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs)):
-                    raise RuntimeError(f"第 {fresh['sort_order']} 镜缺少静态首帧图，请先批量生图（或在 Gemini Omni 模式下绑定角色/场景原照）")
+                if not (
+                    (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs))
+                    or engines.is_volc_ark_video_settings(st_cfg)
+                ):
+                    raise RuntimeError(f"第 {fresh['sort_order']} 镜缺少静态首帧图，请先批量生图（或在 Gemini Omni / 火山方舟模式下直接转动态）")
                 src_img = None
             full_prompt = engines.compose_shot_prompt(
                 proj.get("style", ""), fresh.get("prompt", ""),
@@ -2174,7 +2180,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                         )
                         src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
                         if not src_img or not src_img.is_file():
-                            if not (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs)):
+                            if not (
+                                (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs))
+                                or engines.is_volc_ark_video_settings(st_cfg)
+                            ):
                                 raise RuntimeError(f"{ep['slug']} #{fresh['sort_order']} 缺少静态首帧图")
                             src_img = None
                         full_prompt = engines.compose_shot_prompt(

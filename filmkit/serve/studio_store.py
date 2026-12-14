@@ -1122,7 +1122,7 @@ class StudioStore:
                     if dial_str:
                         spoken_shots_clip += 1
                         src_low = str(active.get("source") or "").lower()
-                        if any(k in src_low for k in ("h3", "gemini_omni", "omni")):
+                        if any(k in src_low for k in ("h3", "gemini_omni", "omni", "volc_ark_audio")):
                             spoken_shots_h3_clip += 1
                 elif engine == "h3":
                     # H3 引擎下静态分镜图直接作为 MiniMaxH3ImageToVideo 的首帧锚点，而不是回退成静态 Ken Burns 运镜
