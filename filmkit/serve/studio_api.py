@@ -210,6 +210,7 @@ class SettingsPatchReq(BaseModel):
     video_api_base_url: str | None = None
     video_api_key: str | None = None
     video_api_model: str | None = None
+    volc_seedance_resolution: str | None = None
     comfy_host: str | None = None
     comfy_worker_hosts: str | None = None
     compute_provider: str | None = None
@@ -1811,12 +1812,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         st_cfg = studio.get_settings()
         i2v_engine = (st_cfg.get("video_i2v_engine") or "comfy_h3").strip()
         is_cloud_api = i2v_engine in ("openai_compat", "gemini_omni")
-        # Gemini Omni 多图锁脸模式无需抽上镜尾帧串联（除非该镜显式开启 link_prev 且强制 image_to_video）
+        # Gemini Omni / 火山方舟等云端 API 仅在存在显式 link_prev 时才串行衔接上一镜尾帧，否则启用并发提速
         has_explicit_link = any(bool(s.get("link_prev")) for s in targets)
         use_chain = (
             (has_explicit_link and (st_cfg.get("gemini_omni_task") or "auto") == "image_to_video")
             if i2v_engine == "gemini_omni"
-            else (bool(body.chain_frames) or has_explicit_link)
+            else (
+                (bool(body.chain_frames) and has_explicit_link)
+                if is_cloud_api
+                else (bool(body.chain_frames) or has_explicit_link)
+            )
         )
         # R-STORY-BEFORE-UPSCALE：仅当本集「剧情已确认」且开启超分开关时，批量动效才会自动衔接阶段二超分
         do_stage2_upscale = (

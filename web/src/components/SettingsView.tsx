@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Cpu, PlugZap, RefreshCw, Save, Video } from "lucide-react";
 import { UnauthorizedError } from "../api/client";
-import { studioApi, type StudioSettings } from "../api/studio";
+import { isVolcArkVideoSettings, studioApi, type StudioSettings } from "../api/studio";
 
 interface Props {
   onUnauthorized: () => void;
@@ -756,37 +756,71 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             </div>
           )}
           {form.video_i2v_engine === "openai_compat" && (
-            <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-xs text-slate-400">视频 API 网关 Base URL</label>
-                <input
-                  value={form.video_api_base_url || ""}
-                  onChange={(e) => setForm({ ...form, video_api_base_url: e.target.value })}
-                  placeholder="https://ark.cn-beijing.volces.com/api/v3 或 https://oneapi.example.com/v1"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-                />
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs text-slate-400">视频 API 网关 Base URL</label>
+                  <input
+                    value={form.video_api_base_url || ""}
+                    onChange={(e) => setForm({ ...form, video_api_base_url: e.target.value })}
+                    placeholder="https://ark.cn-beijing.volces.com/api/v3 或 https://oneapi.example.com/v1"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    视频 API Key {form.video_api_key_set ? "（已保存，留空则保持不变）" : ""}
+                  </label>
+                  <input
+                    type="password"
+                    value={form.video_api_key || ""}
+                    onChange={(e) => setForm({ ...form, video_api_key: e.target.value })}
+                    placeholder={form.video_api_key_set ? "••••••••" : "sk-..."}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">视频模型 ID</label>
+                  <input
+                    value={form.video_api_model || "kling-3.0"}
+                    onChange={(e) => setForm({ ...form, video_api_model: e.target.value })}
+                    placeholder="doubao-seedance-2-0-mini-260615 / kling-3.0 / veo-3.1"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="mb-1 block text-xs text-slate-400">
-                  视频 API Key {form.video_api_key_set ? "（已保存，留空则保持不变）" : ""}
-                </label>
-                <input
-                  type="password"
-                  value={form.video_api_key || ""}
-                  onChange={(e) => setForm({ ...form, video_api_key: e.target.value })}
-                  placeholder={form.video_api_key_set ? "••••••••" : "sk-..."}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-slate-400">视频模型 ID</label>
-                <input
-                  value={form.video_api_model || "kling-3.0"}
-                  onChange={(e) => setForm({ ...form, video_api_model: e.target.value })}
-                  placeholder="doubao-seedance-2-0-mini-260615 / kling-3.0 / veo-3.1"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-                />
-              </div>
+              {isVolcArkVideoSettings(form) && (
+                <div className="space-y-2.5 rounded-lg border border-blue-800/60 bg-slate-950/70 p-3">
+                  <div className="text-xs leading-relaxed text-blue-200/90">
+                    已识别为火山方舟 Ark（Seedance 2.0 / 2.5）异步视频协议：演播台支持无静态首帧图直接文本/场景参考出片，有对白或音效时自动开启原生音画同出并跳过外置 TTS 防叠音。
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-400">Seedance 输出分辨率</label>
+                      <select
+                        value={form.volc_seedance_resolution || "720p"}
+                        onChange={(e) => setForm({ ...form, volc_seedance_resolution: e.target.value })}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                      >
+                        <option value="720p">720p（推荐：画质与耗时均衡）</option>
+                        <option value="1080p">1080p（高清直出）</option>
+                        <option value="480p">480p（快速草稿试镜）</option>
+                      </select>
+                    </div>
+                    {(form.video_api_model || "").trim() === "kling-3.0" && (
+                      <div className="flex items-end">
+                        <button
+                          type="button"
+                          onClick={() => setForm({ ...form, video_api_model: "doubao-seedance-2-0-mini-260615" })}
+                          className="w-full rounded-lg border border-amber-700/70 bg-amber-950/40 px-3 py-2 text-left text-xs text-amber-200 hover:border-amber-500"
+                        >
+                          当前模型仍是 kling-3.0，点此填入 doubao-seedance-2-0-mini-260615
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

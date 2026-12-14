@@ -173,6 +173,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "video_api_base_url": "",
     "video_api_key": "",
     "video_api_model": "kling-3.0",
+    "volc_seedance_resolution": "720p",      # 火山方舟 Seedance 分辨率: 480p | 720p | 1080p
     "comfy_host": "http://127.0.0.1:8188",
     "comfy_worker_hosts": "",                # 多 Worker 并发超分地址（逗号分隔，大显存 GPU 双路启动时自动回填）
     # auto：装了官方 Colab 命令行工具且授权过就用它（无人值守），否则用浏览器 colab-mcp；也可固定 colab_cli / colab_mcp / manual

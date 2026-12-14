@@ -44,6 +44,31 @@ export interface Character {
   voice_ref_path: string;
 }
 
+export function isVolcArkVideoSettings(
+  settings?: Pick<StudioSettings, "video_i2v_engine" | "video_api_base_url" | "video_api_model"> | null
+): boolean {
+  if (!settings || (settings.video_i2v_engine || "").trim() !== "openai_compat") {
+    return false;
+  }
+  const base = (settings.video_api_base_url || "").trim().toLowerCase();
+  if (!base) return false;
+  if (
+    base.includes("volces.com") ||
+    base.includes("volcengine.com") ||
+    base.includes("bytepluses.com") ||
+    base.includes("/contents/generations/tasks")
+  ) {
+    return true;
+  }
+  if (base.includes("/api/v3")) {
+    const model = (settings.video_api_model || "").trim().toLowerCase();
+    if (!model || model.includes("seedance") || model.includes("doubao") || model.includes("dreamina")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface Episode {
   id: string;
   project_id: string;
@@ -183,6 +208,7 @@ export interface StudioSettings {
   video_api_key?: string;
   video_api_key_set?: boolean;
   video_api_model?: string;
+  volc_seedance_resolution?: "480p" | "720p" | "1080p" | string;
   comfy_host: string;
   comfy_worker_hosts?: string;
   compute_provider?: "auto" | "colab_cli" | "colab_mcp" | "manual";

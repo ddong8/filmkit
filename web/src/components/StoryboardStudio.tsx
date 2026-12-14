@@ -46,6 +46,7 @@ interface Props {
   activeEpisodeId: string | null;
   detail: EpisodeDetail | null;
   videoI2vEngine?: "comfy_h3" | "gemini_omni" | "openai_compat";
+  isVolcArkVideo?: boolean;
   onSelectEpisode: (eid: string) => void;
   onRefreshAll: () => Promise<void>;
   onRendered: (task: TaskItem) => void;
@@ -117,6 +118,7 @@ export function StoryboardStudio({
   activeEpisodeId,
   detail,
   videoI2vEngine = "comfy_h3",
+  isVolcArkVideo = false,
   onSelectEpisode,
   onRefreshAll,
   onRendered,
@@ -600,6 +602,8 @@ export function StoryboardStudio({
         text:
           videoI2vEngine === "gemini_omni"
             ? "已启动后台批量转动态（Gemini Omni 多图原照锁脸并发直出，免抢卡）…"
+            : isVolcArkVideo
+            ? "已启动后台批量转动态（火山方舟 Seedance 并发直出，自动原生音画同出）…"
             : "已启动后台批量转动态（原分辨率原生音画 + 自动声纹锁定 + 场景/尾帧锁）…",
         ok: true,
       });
@@ -745,7 +749,7 @@ export function StoryboardStudio({
             disabled={
               Boolean(serverBatch?.running) ||
               !episode ||
-              (videoI2vEngine === "gemini_omni" ? shots.length === 0 : readyCount === 0)
+              (videoI2vEngine === "gemini_omni" || isVolcArkVideo ? shots.length === 0 : readyCount === 0)
             }
             onClick={handleBatchAnimate}
             className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45 sm:px-3"
@@ -1497,6 +1501,7 @@ export function StoryboardStudio({
                       disabled={
                         busyShotId === `i2v-${shot.id}` ||
                         (!shot.candidates.some((c) => c.kind === "image") &&
+                          !isVolcArkVideo &&
                           !(
                             videoI2vEngine === "gemini_omni" &&
                             (Boolean(shot.scene_id) ||

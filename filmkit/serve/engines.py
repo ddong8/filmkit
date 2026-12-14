@@ -56,10 +56,16 @@ def is_volc_ark_video_settings(settings: dict[str, Any] | None) -> bool:
     base = (st.get("video_api_base_url") or "").strip().lower()
     if not base:
         return False
-    return any(
+    if any(
         tok in base
-        for tok in ("volces.com", "volcengine.com", "/api/v3", "/contents/generations/tasks")
-    )
+        for tok in ("volces.com", "volcengine.com", "bytepluses.com", "/contents/generations/tasks")
+    ):
+        return True
+    if "/api/v3" in base:
+        model = (st.get("video_api_model") or "").strip().lower()
+        if not model or any(k in model for k in ("seedance", "doubao", "dreamina")):
+            return True
+    return False
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
@@ -1225,6 +1231,8 @@ def _build_volc_ark_prompt(
     other_cast: list[str] | None = None,
     sfx: str = "",
     motion: str = "",
+    preset: str = "",
+    has_bgm: bool = False,
     has_first_frame: bool = False,
 ) -> str:
     parts: list[str] = []
@@ -1244,13 +1252,24 @@ def _build_volc_ark_prompt(
     if spoken_line:
         who = spk_name or "The speaker"
         parts.append(
-            f"{who} speaks naturally with clear synchronized lip movement: \"{spoken_line}\""
+            f"{who} speaks naturally in clear standard Mainland Mandarin Chinese with accurate four tones, "
+            f"crisp enunciation, and synchronized lip movement, completing every word cleanly before the clip ends: \"{spoken_line}\""
         )
         listeners = [c for c in (other_cast or []) if c and c != spk_name]
         if listeners:
             parts.append(f"{', '.join(listeners)} listen silently without speaking.")
     if (sfx or "").strip():
         parts.append(f"Ambient foley sound: {sfx.strip()}.")
+    is_stylized = (preset or "").strip().lower() in ("guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime")
+    if is_stylized:
+        parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")
+    else:
+        parts.append(
+            "Authentic live-action cinematography, natural skin texture, zero beauty filter, "
+            "no background music, no text, no subtitles, no watermark."
+            if not has_bgm
+            else "Authentic live-action cinematography, natural skin texture, zero beauty filter, no text, no subtitles, no watermark."
+        )
     return " ".join(p for p in parts if p).strip() or "Cinematic shot, natural movement."
 
 
@@ -1268,10 +1287,12 @@ def _animate_via_volc_ark(
     other_cast: list[str] | None = None,
     sfx: str = "",
     motion: str = "",
+    preset: str = "",
+    has_bgm: bool = False,
     last_frame_path: Path | None = None,
     scene_ref_path: Path | None = None,
 ) -> tuple[Path, str]:
-    """火山方舟 Ark (Seedance 2.0) 异步视频任务协议:
+    """火山方舟 Ark (Seedance 2.0 / 2.5) 异步视频任务协议:
     - 创建: POST {base_url}/contents/generations/tasks
     - 轮询: GET  {base_url}/contents/generations/tasks/{task_id}
     - 鉴权: Authorization: Bearer <VOLC_ARK_API_KEY>
@@ -1302,6 +1323,8 @@ def _animate_via_volc_ark(
         other_cast=other_cast,
         sfx=sfx,
         motion=motion,
+        preset=preset,
+        has_bgm=has_bgm,
         has_first_frame=has_first,
     )
 
@@ -1364,15 +1387,27 @@ def _animate_via_volc_ark(
             raise RuntimeError(f"火山方舟未返回任务 ID: {str(res)[:240]}")
         poll_url = f"{create_url}/{task_id}"
         deadline = time.time() + 600
+        transient_errs = 0
         while time.time() < deadline:
             time.sleep(3)
             preq = urllib.request.Request(poll_url, headers={"Authorization": f"Bearer {api_key}"}, method="GET")
             try:
                 with urllib.request.urlopen(preq, timeout=45) as pr:
                     pres = json.loads(pr.read().decode("utf-8"))
+                transient_errs = 0
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", errors="replace")[:300]
+                if e.code in (429, 500, 502, 503, 504) and transient_errs < 3:
+                    transient_errs += 1
+                    time.sleep(min(10, 2 * transient_errs))
+                    continue
                 raise RuntimeError(f"火山方舟任务轮询失败 ({e.code}): {body}") from e
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as e:
+                if transient_errs < 3:
+                    transient_errs += 1
+                    time.sleep(min(10, 2 * transient_errs))
+                    continue
+                raise RuntimeError(f"火山方舟任务轮询网络异常: {e}") from e
             status = str(pres.get("status") or "").lower()
             if status in ("failed", "error", "canceled", "cancelled", "expired"):
                 err_obj = pres.get("error") or pres
@@ -1383,9 +1418,31 @@ def _animate_via_volc_ark(
         if not video_url:
             raise RuntimeError(f"火山方舟任务超时或未返回成片链接 (task_id={task_id})")
 
+    if not video_url.lower().startswith(("http://", "https://")):
+        raise RuntimeError(f"火山方舟返回了非法的成片下载地址: {video_url[:120]}")
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(video_url, timeout=180) as vr:
-        out_path.write_bytes(vr.read())
+    last_dl_err: Exception | None = None
+    for dl_attempt in range(2):
+        try:
+            with urllib.request.urlopen(video_url, timeout=180) as vr:
+                out_path.write_bytes(vr.read())
+            last_dl_err = None
+            break
+        except urllib.error.HTTPError as e:
+            last_dl_err = e
+            if e.code in (429, 500, 502, 503, 504) and dl_attempt == 0:
+                time.sleep(2)
+                continue
+            raise RuntimeError(f"火山方舟下载成片失败 ({e.code})") from e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_dl_err = e
+            if dl_attempt == 0:
+                time.sleep(2)
+                continue
+            raise RuntimeError(f"火山方舟下载成片网络异常: {e}") from e
+    if last_dl_err is not None:
+        raise RuntimeError(f"火山方舟下载成片失败: {last_dl_err}") from last_dl_err
     if not out_path.is_file() or out_path.stat().st_size < 10_000:
         raise RuntimeError("火山方舟下载的成片文件为空或损坏。")
     tag_prefix = "volc_ark_audio" if want_audio else "volc_ark"
@@ -1976,6 +2033,8 @@ def animate_shot_i2v(
             other_cast=other_cast,
             sfx=sfx,
             motion=motion,
+            preset=preset,
+            has_bgm=has_bgm,
             last_frame_path=last_frame_path,
             scene_ref_path=scene_ref_path,
         )

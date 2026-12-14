@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { api, UnauthorizedError, type TaskItem } from "./api/client";
 import {
+  isVolcArkVideoSettings,
   studioApi,
   type Episode,
   type EpisodeDetail,
@@ -47,6 +48,7 @@ export function App() {
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [presets, setPresets] = useState<Record<string, PresetInfo>>({});
   const [videoI2vEngine, setVideoI2vEngine] = useState<"comfy_h3" | "gemini_omni" | "openai_compat">("comfy_h3");
+  const [isVolcArkVideo, setIsVolcArkVideo] = useState(false);
 
   const [creatingProj, setCreatingProj] = useState(false);
   const [newProjName, setNewProjName] = useState("");
@@ -90,6 +92,7 @@ export function App() {
         if (settingsRes?.settings?.video_i2v_engine) {
           setVideoI2vEngine(settingsRes.settings.video_i2v_engine);
         }
+        setIsVolcArkVideo(isVolcArkVideoSettings(settingsRes?.settings));
         if (presetRes.presets && Object.keys(presetRes.presets).length > 0) {
           setPresets(presetRes.presets);
         }
@@ -539,6 +542,7 @@ export function App() {
               activeEpisodeId={activeEpId}
               detail={epDetail}
               videoI2vEngine={videoI2vEngine}
+              isVolcArkVideo={isVolcArkVideo}
               onSelectEpisode={handleSelectEpisode}
               onRefreshAll={() => loadStudio(activeProjId, activeEpId)}
               onRendered={(task) => {
@@ -587,6 +591,7 @@ export function App() {
               onUnauthorized={handleUnauthorized}
               onSaved={(st) => {
                 if (st.video_i2v_engine) setVideoI2vEngine(st.video_i2v_engine);
+                setIsVolcArkVideo(isVolcArkVideoSettings(st));
               }}
             />
           )}

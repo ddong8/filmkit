@@ -49,15 +49,15 @@
 - 说明: `--proxy` 换了分辨率和 title，正片要重新生成，不能复用预览产物；`--no-upscale` 与正片同分辨率同目录，确认后去掉开关（或加 `--upscale`）重跑只补超分。已知不一致：`--proxy` 只把配置里的 upscale 置 False，`do_upscale` 仍会被 `--upscale` 打开，两个开关同时传会给 832x448 预览档跑超分。
 
 ### T-ENGINE 出片引擎与图生视频引擎
-- 定义: 剧集/配置的 `engine`：h3（MiniMax-H3 原生音画）、ltx25（LTX-2.5）、external（外部素材：clip 动态片段或 image 静态图）。Studio 单镜视频生成另有 `video_i2v_engine`：comfy_h3（走 ComfyUI MiniMax-H3）、gemini_omni（官方 Google Gemini Omni 多图原照锁脸 `reference_to_video`，免抢卡/自带原生中文对白）或 openai_compat（Kling 等商业网关）。
-- 代码: `filmkit/graphs.py#h3_graph`, `filmkit/graphs.py#ltx25_graph`, `filmkit/pipeline/shots.py#is_external_shot`, `filmkit/serve/engines.py#animate_shot_i2v`, `filmkit/serve/engines.py#_animate_via_gemini_omni`
-- 测试: `scripts/test_v13_gemini_omni_r2v.py#test_animate_via_gemini_omni_modes`, `scripts/test_v13_gemini_omni_r2v.py#test_studio_api_and_compile_integration`
-- 说明: 配置里一镜写了 clip 或 image 就按外部素材处理，即使剧集 engine 是 h3（Studio 编译时已选 clip 的镜会这样进入流水线）；`gemini_omni` 模式下有角色原照或场景空景板时免静态首帧图即可直接并发转动态。
+- 定义: 剧集/配置的 `engine`：h3（MiniMax-H3 原生音画）、ltx25（LTX-2.5）、external（外部素材：clip 动态片段或 image 静态图）。Studio 单镜视频生成另有 `video_i2v_engine`：comfy_h3（走 ComfyUI MiniMax-H3）、gemini_omni（官方 Google Gemini Omni 多图原照锁脸 `reference_to_video`，免抢卡/自带原生中文对白）或 openai_compat（商业视频网关，命中火山方舟 Ark 域名或 Seedance `/api/v3` 时自动走异步任务协议支持无首帧图直出与 4~30s 原生音画同出，其余走 `/v1/videos/generations`）。
+- 代码: `filmkit/graphs.py#h3_graph`, `filmkit/graphs.py#ltx25_graph`, `filmkit/pipeline/shots.py#is_external_shot`, `filmkit/serve/engines.py#animate_shot_i2v`, `filmkit/serve/engines.py#_animate_via_gemini_omni`, `filmkit/serve/engines.py#_animate_via_volc_ark`
+- 测试: `scripts/test_v13_gemini_omni_r2v.py#test_animate_via_gemini_omni_modes`, `scripts/test_v13_gemini_omni_r2v.py#test_studio_api_and_compile_integration`, `scripts/test_volc_ark_adapter.py#test_volc_ark_studio_api_settings_and_no_first_frame_batch`
+- 说明: 配置里一镜写了 clip 或 image 就按外部素材处理，即使剧集 engine 是 h3（Studio 编译时已选 clip 的镜会这样进入流水线）；`gemini_omni` 模式下有角色原照或场景空景板时免静态首帧图即可直接并发转动态；火山方舟 Ark（Seedance 2.0/2.5）模式同样免静态首帧图即可单镜/批量并发直出。
 
 ### T-NATIVE-AUDIO 原生音画与外置配音
-- 定义: 原生音画 = MiniMax-H3 或 Google Gemini Omni 生成时直接带对白/音效的音轨（`tts_engine: native_h3` 或候选 source 含 `h3` / `gemini_omni`，编译后 `tts: none`，不再外置 TTS 防双重叠音）；外置配音 = edge_tts / gemini_tts / indextts 等先合成对白再混音或驱动口型。
+- 定义: 原生音画 = MiniMax-H3、Google Gemini Omni 或火山方舟 Seedance 生成时直接带对白/音效的音轨（`tts_engine: native_h3` 或候选 source 含 `h3` / `gemini_omni` / `volc_ark_audio`，编译后 `tts: none`，不再外置 TTS 防双重叠音）；外置配音 = edge_tts / gemini_tts / indextts 等先合成对白再混音或驱动口型。
 - 代码: `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/pipeline/dialogue.py#synth_dialogue_audio`
-- 测试: `scripts/test_v3_pipeline_polish.py#test_studio_store_compile_modes`, `scripts/test_v13_gemini_omni_r2v.py#test_studio_api_and_compile_integration`
+- 测试: `scripts/test_v3_pipeline_polish.py#test_studio_store_compile_modes`, `scripts/test_v13_gemini_omni_r2v.py#test_studio_api_and_compile_integration`, `scripts/test_volc_ark_adapter.py#test_volc_ark_no_first_frame_and_audio_compile`
 
 ### T-TASK-VS-BATCH 渲染任务与批量作业
 - 定义: 渲染任务 = 队列库 tasks 表里的一条，调度器以子进程跑整条 `make_film.py`，有 queued/running/succeeded/failed/canceled 状态机；批量作业 = Studio 的 batch-generate（批量生首帧图）/ batch-animate（批量图生视频）/ batch-upscale（确认剧情后批量超分）与项目级跨集 batch-animate，进度实时持久化到 Studio SQLite `batch_jobs` 表（重启后保留已完成计数/错误并自动把残留 running 回收为 interrupted）；运行中的批量参数同时每 5 秒同步到 `.filmkit_serve/batch_resume.json`，用于云算力就绪时自动续跑。
@@ -255,8 +255,8 @@
 | `T-SHOT-ARTIFACTS` | 生成片、口型片与超分片（gen / lips / up） | 4/4 | — | — | ✅ |
 | `T-UPSCALE` | 超分（SeedVR2） | 5/5 | 3/3 | — | ✅ |
 | `T-PREVIEW-ROUGH-FINAL` | 预览档、粗剪与正片 | 3/3 | 1/1 | — | ✅ |
-| `T-ENGINE` | 出片引擎与图生视频引擎 | 5/5 | 2/2 | — | ✅ |
-| `T-NATIVE-AUDIO` | 原生音画与外置配音 | 2/2 | 2/2 | — | ✅ |
+| `T-ENGINE` | 出片引擎与图生视频引擎 | 6/6 | 3/3 | — | ✅ |
+| `T-NATIVE-AUDIO` | 原生音画与外置配音 | 2/2 | 3/3 | — | ✅ |
 | `T-TASK-VS-BATCH` | 渲染任务与批量作业 | 8/8 | 2/2 | — | ✅ |
 | `T-COMPUTE` | 云算力会话与 ComfyUI 地址 | 2/2 | 1/1 | — | ✅ |
 | `T-FIRST-FRAME` | 首帧、参考图、场景空景与尾帧衔接 | 9/9 | 4/4 | — | ✅ |
