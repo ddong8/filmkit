@@ -4,6 +4,7 @@ import {
   Clock,
   Copy,
   Cpu,
+  Download,
   Link2,
   Power,
   RefreshCw,
@@ -428,6 +429,18 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
                     >
                       <Square className="h-3.5 w-3.5" />
                       {busyAction === "stop" ? "正在释放…" : "立即关闭并释放算力"}
+                    </button>
+                  )}
+
+                  {isRunning && state?.has_control_channel && !(state.models || []).some((m) => m.includes("seedvr2")) && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== ""}
+                      onClick={() => runAction("hot-sr", () => studioApi.computeInstallModels("seedvr2_fp16"))}
+                      className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-emerald-700/80 bg-emerald-950/60 px-3 py-2 text-xs font-medium text-emerald-200 hover:border-emerald-500 disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {busyAction === "hot-sr" ? "热补装中…" : "热补装 SeedVR2 超分"}
                     </button>
                   )}
 

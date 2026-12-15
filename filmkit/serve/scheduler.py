@@ -201,7 +201,7 @@ class Scheduler:
             cfg = yaml.safe_load(task["config_text"]) or {}
             engine = cfg.get("engine", "h3")
             shots = cfg.get("shots") or []
-            default_upscale = False if engine == "external" else True
+            default_upscale = False
             do_upscale = bool(cfg.get("upscale", default_upscale))
             do_lips = bool(cfg.get("lip_sync", False)) and any(s.get("dialogue") for s in shots)
             if do_upscale or do_lips:
@@ -222,7 +222,7 @@ class Scheduler:
             cfg = yaml.safe_load(task["config_text"]) or {}
             shots = cfg.get("shots") or []
             engine = cfg.get("engine", "h3")
-            default_upscale = False if engine == "external" else True
+            default_upscale = False
             do_upscale = bool(cfg.get("upscale", default_upscale))
             do_lips = bool(cfg.get("lip_sync", False)) and any(s.get("dialogue") for s in shots)
             peaks = [0.0]

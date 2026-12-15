@@ -171,9 +171,10 @@ def prepare_external_shot(cfg, config_path, index, shot, length, dest, ffmpeg, *
 
 def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None,
                   first_frame=None, ffmpeg=None, ref_audio_names=None,
-                  last_frame=None, first_frame_local=None, vlm_qc_caller=None):
+                  last_frame=None, first_frame_local=None, vlm_qc_caller=None,
+                  asr_qc_caller=None, ref_local_items=None):
     import shutil
-    from . import vlm_qc as vlm_qc_mod
+    from . import audio_sync as audio_sync_mod, face_lock as face_lock_mod, vlm_qc as vlm_qc_mod
 
     raw_prompt = shot["prompt"]
     if "integrated_multimodal_description:" in raw_prompt or raw_prompt.startswith("For the target video"):
@@ -233,7 +234,12 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         log(f"shot{index:02d}: 生成中({engine}{ff_note}, {width}x{height}, {length} 帧)…")
 
     do_vlm_qc = bool(eff_cfg.get("vlm_qc_enabled", False))
-    max_qc_retries = max(0, min(2, int(eff_cfg.get("vlm_qc_max_retries", 1)))) if do_vlm_qc else 0
+    shot_dialogue = str(shot.get("dialogue") or "").strip()
+    do_asr_qc = bool(eff_cfg.get("asr_qc_enabled", False)) and bool(shot_dialogue)
+    max_qc_retries = max(0, min(2, int(eff_cfg.get("vlm_qc_max_retries", 1)))) if (do_vlm_qc or do_asr_qc) else 0
+    if hasattr(client, "ensure_model_clean"):
+        model_tag = f"gen:{models.get('diffusion') or ('h3_ref2va' if use_ref2va else engine)}"
+        client.ensure_model_clean(model_tag)
     base_seed = int(shot.get("seed", 1000 + index))
     dest_path = Path(dest)
     cur_text = base_text
@@ -246,33 +252,65 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
             graph = _build_for(cur_text, cur_seed)
             run_graph(client, graph, cand_dest, cfg["timeout_generate"],
                       f"shot{index:02d} 生成" + (f" (QC重抽{attempt})" if attempt else ""), ffmpeg=ffmpeg)
-            if not do_vlm_qc:
+            if not do_vlm_qc and not do_asr_qc:
                 best_file = cand_dest
                 break
-            qc = vlm_qc_mod.evaluate_shot_clip(
-                cand_dest,
-                first_frame_path=Path(first_frame_local) if first_frame_local else None,
-                prompt_context=raw_prompt,
-                settings=eff_cfg,
-                ffmpeg=ffmpeg,
-                vision_caller=vlm_qc_caller,
-                log=log,
+            qc = (
+                vlm_qc_mod.evaluate_shot_clip(
+                    cand_dest,
+                    first_frame_path=Path(first_frame_local) if first_frame_local else None,
+                    prompt_context=raw_prompt,
+                    settings=eff_cfg,
+                    ffmpeg=ffmpeg,
+                    vision_caller=vlm_qc_caller,
+                    log=log,
+                )
+                if do_vlm_qc
+                else {"passed": True, "skipped": True, "overall_score": 10.0}
             )
-            score = float(qc.get("overall_score") or 0.0)
+            asr = (
+                audio_sync_mod.evaluate_shot_audio(
+                    cand_dest,
+                    shot_dialogue,
+                    settings=eff_cfg,
+                    ffmpeg=ffmpeg,
+                    asr_caller=asr_qc_caller,
+                    log=log,
+                )
+                if do_asr_qc
+                else {"passed": True, "skipped": True, "match_ratio": 1.0}
+            )
+            v_score = float(qc.get("overall_score") or (10.0 if qc.get("passed") else 0.0))
+            a_score = float(asr.get("match_ratio") or 1.0) * 10.0
+            score = v_score if asr.get("skipped") else (a_score if qc.get("skipped") else round(0.6 * v_score + 0.4 * a_score, 2))
             if score >= best_score:
                 best_score = score
                 if best_file and best_file != cand_dest and best_file != dest_path:
                     best_file.unlink(missing_ok=True)
                 best_file = cand_dest
-            if qc.get("skipped") or qc.get("passed") or attempt >= max_qc_retries:
+            all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True))
+            all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True))
+            if all_skipped or all_passed or attempt >= max_qc_retries:
                 if not qc.get("skipped"):
-                    log(f"  [vlm-qc] shot{index:02d} 打分 {score:.1f}/10 ({'PASS' if qc.get('passed') else 'KEEP_BEST'})"
+                    log(f"  [vlm-qc] shot{index:02d} 打分 {v_score:.1f}/10 ({'PASS' if qc.get('passed') else 'KEEP_BEST'})"
                         + (f" issues={qc.get('issues')}" if qc.get("issues") else ""))
+                if not asr.get("skipped"):
+                    log(f"  [asr-qc] shot{index:02d} 覆盖率 {float(asr.get('match_ratio') or 0):.2f} "
+                        f"({'PASS' if asr.get('passed') else 'KEEP_BEST'})"
+                        + (f" issues={asr.get('issues')}" if asr.get("issues") else ""))
                 break
-            log(f"  [vlm-qc] shot{index:02d} 打分 {score:.1f} 未达标 (issues={qc.get('issues')})，趁热卡自动重抽 ({attempt + 1}/{max_qc_retries})…")
-            cur_text = vlm_qc_mod.build_reroll_prompt(base_text, str(qc.get("fix_hint") or ""))
+            next_text = base_text
+            if not qc.get("passed") and not qc.get("skipped"):
+                log(f"  [vlm-qc] shot{index:02d} 打分 {v_score:.1f} 未达标 (issues={qc.get('issues')})，趁热卡自动重抽 ({attempt + 1}/{max_qc_retries})…")
+                next_text = vlm_qc_mod.build_reroll_prompt(next_text, str(qc.get("fix_hint") or ""))
+            if not asr.get("passed") and not asr.get("skipped"):
+                log(f"  [asr-qc] shot{index:02d} 听写未达标 (issues={asr.get('issues')})，趁热卡自动重抽 ({attempt + 1}/{max_qc_retries})…")
+                next_text = audio_sync_mod.build_audio_reroll_prompt(next_text, asr)
+            cur_text = next_text
         if best_file and best_file != dest_path and best_file.is_file():
             shutil.move(str(best_file), str(dest_path))
+        if eff_cfg.get("face_lock_enabled") and ref_local_items and dest_path.is_file():
+            face_lock_mod.apply_shot_face_lock(dest_path, ref_local_items, eff_cfg, log=log)
     finally:
         for attempt in range(1, max_qc_retries + 1):
             leftover = dest_path.with_name(f"{dest_path.stem}_qcr{attempt}{dest_path.suffix}")
@@ -328,6 +366,10 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
         shutil.copy2(source, dest)
         log(f"shot{index:02d}: 源片已达 {src_w}x{src_h} (>={target_res}p)，跳过重复超分")
         return
+
+    if hasattr(client, "ensure_model_clean"):
+        up_key = f"upscale:{models.get('upscale') or cfg.get('upscale_model', 'seedvr2')}"
+        client.ensure_model_clean(up_key)
 
     total = 0
     if seg_frames > 0:

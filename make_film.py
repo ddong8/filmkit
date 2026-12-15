@@ -279,7 +279,7 @@ def main():
         for shot in cfg["shots"]:
             shot["length"] = min(int(shot.get("length", cfg["length"])), 61)
         cfg["length"] = min(int(cfg.get("length", 121)), 61)
-    do_upscale = (bool(cfg.get("upscale", False)) or bool(args.upscale)) and not args.no_upscale
+    do_upscale = (bool(cfg.get("upscale", False)) or bool(args.upscale)) and not args.no_upscale and not args.proxy
     do_lips = bool(cfg.get("lip_sync")) and any(s.get("dialogue") for s in cfg["shots"])
     wanted = parse_shot_filter(args.shots, len(cfg["shots"]))
     has_comfy_gen = any(
@@ -358,12 +358,18 @@ def main():
     # 每镜:算出场角色 -> 本镜参考图与下标 -> 展开 prompt 里的 {名字}
     # 下标按**本镜实际用到的图**算,所以新增角色不会打乱别人的 <Picture N>
     per_shot_refs = []
+    per_shot_local_refs = []
     for shot in shots:
         cast = characters.shot_cast(shot, chars) if chars else []
         paths, index = characters.plan_shot_references(cast, chars, explicit_refs)
         if chars and shot.get("prompt"):
             shot["prompt"] = characters.expand_prompt(shot.get("prompt", ""), cast, chars, index)
         per_shot_refs.append([uploaded[p] for p in paths if p in uploaded] or None)
+        local_items = []
+        for lp in paths:
+            lbl = next((nm for nm, info in chars.items() if info.get("reference") == lp), lp.stem)
+            local_items.append((lp, lbl))
+        per_shot_local_refs.append(local_items)
     ref_names = per_shot_refs[0] if per_shot_refs else None   # 供 link_frames 判断用
     if uploaded:
         log("  ! prompt 里用 {角色名} 引用角色(自动展开外观+定妆图),"
@@ -581,7 +587,8 @@ def main():
                                           first_frame=shot_first_frame, ffmpeg=ffmpeg,
                                           ref_audio_names=shot_voice_refs,
                                           last_frame=shot_last_frame,
-                                          first_frame_local=shot_first_local)
+                                          first_frame_local=shot_first_local,
+                                          ref_local_items=per_shot_local_refs[index - 1])
                         else:
                             # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
                             # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
@@ -597,7 +604,8 @@ def main():
                                               first_frame=shot_first_frame, ffmpeg=ffmpeg,
                                               ref_audio_names=shot_voice_refs,
                                               last_frame=shot_last_frame,
-                                              first_frame_local=shot_first_local)
+                                              first_frame_local=shot_first_local,
+                                              ref_local_items=per_shot_local_refs[index - 1])
                             chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
                             if ready(chosen):
                                 shutil.copyfile(chosen, gen)
@@ -699,12 +707,21 @@ def main():
         shot_starts[index] = clock
         if sub:
             if not dial_lines and vid.has_audio(path, ffmpeg, ffprobe):
-                from filmkit.pipeline.audio_sync import detect_speech_window
-                sp_st, sp_en, _ = detect_speech_window(ffmpeg, path, dur)
-                subtitles.append((clock + sp_st, clock + sp_en, sub))
+                from filmkit.pipeline.audio_sync import align_clauses_to_audio, detect_speech_window
+                aligned = align_clauses_to_audio(
+                    ffmpeg, path, dur, expected_line=sub, offset=clock,
+                )
+                if aligned:
+                    for al_entry in aligned:
+                        subtitles.append(al_entry)
+                        subtitle_shot_indices.append(index)
+                else:
+                    sp_st, sp_en, _ = detect_speech_window(ffmpeg, path, dur)
+                    subtitles.append((clock + sp_st, clock + sp_en, sub))
+                    subtitle_shot_indices.append(index)
             else:
                 subtitles.append((clock + 0.14, clock + dur - 0.12, sub))
-            subtitle_shot_indices.append(index)
+                subtitle_shot_indices.append(index)
         clock += dur
 
     if not segments:

@@ -590,6 +590,35 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 />
               </div>
             </div>
+            <div className="grid grid-cols-1 gap-2 border-t border-slate-800/80 pt-2.5 [&>*]:min-w-0 sm:grid-cols-3">
+              <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-200 sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={form.asr_qc_enabled ?? true}
+                  onChange={(e) => setForm({ ...form, asr_qc_enabled: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+                />
+                <span className="min-w-0">热卡原生对白 ASR 普通话听写质检（吞字、漏句或口音漂移时自动趁热卡换 seed 重抽）</span>
+              </label>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">ASR 逐字覆盖门槛 (0.5~1.0)</label>
+                <input
+                  type="number"
+                  step={0.05}
+                  min={0.5}
+                  max={1.0}
+                  disabled={!(form.asr_qc_enabled ?? true)}
+                  value={form.asr_qc_min_ratio ?? 0.85}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      asr_qc_min_ratio: Math.max(0.5, Math.min(1.0, Number(e.target.value) || 0.85)),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+            </div>
           </div>
           <div className="min-w-0 space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
             <label className="flex items-start gap-2 text-xs font-medium leading-relaxed text-slate-200">
@@ -599,9 +628,22 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 onChange={(e) => setForm({ ...form, face_lock_enabled: e.target.checked })}
                 className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
               />
-              <span className="min-w-0">真人生物特征逐帧锁脸后处理（FaceFusion HyperSwap 256 + GPEN-BFR-512，真实照片微电影防变脸，无本地环境时自动跳过）</span>
+              <span className="min-w-0">真人生物特征逐帧锁脸后处理（FaceFusion HyperSwap 256 + GPEN-BFR-512，全引擎统一支持远端 GPU 或本机）</span>
             </label>
-            <div className="grid grid-cols-1 gap-2 [&>*]:min-w-0 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 [&>*]:min-w-0 sm:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">锁脸执行端</label>
+                <select
+                  value={form.face_lock_backend || "auto"}
+                  disabled={!form.face_lock_enabled}
+                  onChange={(e) => setForm({ ...form, face_lock_backend: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                >
+                  <option value="auto">自动（优先远端 CUDA GPU）</option>
+                  <option value="remote_gpu">仅远端 Colab GPU</option>
+                  <option value="local">仅本机 FaceFusion</option>
+                </select>
+              </div>
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">H3 参考照精度 (ref2va)</label>
                 <select
@@ -664,6 +706,51 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             />
             <span className="min-w-0">提交需要 ComfyUI（H3 / 超分 / 口型）的渲染任务且算力离线时，自动拉起 Colab 云算力</span>
           </label>
+          <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 [&>*]:min-w-0 sm:col-span-2 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">长镜分段超分帧数 (防 OOM)</label>
+              <input
+                type="number"
+                min={0}
+                max={480}
+                step={24}
+                value={form.upscale_segment_frames ?? 121}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    upscale_segment_frames: Math.max(0, Math.min(480, Number(e.target.value) || 0)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">月度费用警戒线 (USD, 0=不限)</label>
+              <input
+                type="number"
+                min={0}
+                step={5}
+                value={form.monthly_budget_usd ?? 0}
+                onChange={(e) =>
+                  setForm({ ...form, monthly_budget_usd: Math.max(0, Number(e.target.value) || 0) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">单日算力警戒线 (CU, 0=不限)</label>
+              <input
+                type="number"
+                min={0}
+                step={10}
+                value={form.daily_cu_limit ?? 0}
+                onChange={(e) =>
+                  setForm({ ...form, daily_cu_limit: Math.max(0, Number(e.target.value) || 0) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+          </div>
         </div>
 
         {/* 单镜图生视频 I2V 通道 */}

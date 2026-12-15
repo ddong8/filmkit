@@ -39,6 +39,7 @@ import {
   type SceneAsset,
   type Shot,
 } from "../api/studio";
+import { EpisodeQcPanel } from "./studio/EpisodeQcPanel";
 
 interface Props {
   project: Project;
@@ -1241,6 +1242,11 @@ export function StoryboardStudio({
           </div>
         )}
       </div>
+
+      {/* 剧集可视化质检接触表与 ASR 语音体检 */}
+      {episode && shots.length > 0 && (
+        <EpisodeQcPanel episodeId={episode.id} onUnauthorized={onUnauthorized} />
+      )}
 
       {/* 可视化时间轴概览条 */}
       {shots.length > 0 && (

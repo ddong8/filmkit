@@ -3,6 +3,11 @@
 *.pth
 *.ckpt
 models/
+checkpoints/
+
+# 本地一次性实验脚本与单剧制片脚本（通用编排器放在 scripts/ 下正常入库）
+scripts/experiments/
+scripts/productions/
 
 # 产物与运行时素材
 output/

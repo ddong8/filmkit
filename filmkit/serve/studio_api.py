@@ -18,337 +18,47 @@ _MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 _SAFE_EXT = re.compile(r"^\.[a-z0-9]{1,6}$")
 
 
-class ProjectCreateReq(BaseModel):
-    name: str
-    slug: str = ""
-    style: str = ""
-    aspect: str = "vertical"
-    default_engine: str = "external"
-    preset: str = "chinese_viral_skit"
-
-
-class ProjectPatchReq(BaseModel):
-    name: str | None = None
-    style: str | None = None
-    aspect: str | None = None
-    default_engine: str | None = None
-    bgm_path: str | None = None
-    preset: str | None = None
-    apply_preset_style: bool = False
-
-
-class SceneCreateReq(BaseModel):
-    name: str
-    description: str = ""
-
-
-class ScenePatchReq(BaseModel):
-    name: str | None = None
-    description: str | None = None
-
-
-class CharacterCreateReq(BaseModel):
-    name: str
-    role: str = ""
-    look: str = ""
-    voice: str = "zh-CN-YunxiNeural"
-    rate: str = "+0%"
-    pitch: str = "+0Hz"
-
-
-class CharacterPatchReq(BaseModel):
-    name: str | None = None
-    role: str | None = None
-    look: str | None = None
-    voice: str | None = None
-    rate: str | None = None
-    pitch: str | None = None
-
-
-class EpisodeCreateReq(BaseModel):
-    title: str
-    slug: str = ""
-    aspect: str = "vertical"
-    engine: str = "external"
-    story_text: str = ""
-    subtitle_preset: str = ""
-    title_banner: str = ""
-    export_profile: str = ""
-
-
-class EpisodePatchReq(BaseModel):
-    title: str | None = None
-    aspect: str | None = None
-    engine: str | None = None
-    transition: str | None = None
-    transition_duration: float | None = None
-    subtitle_preset: str | None = None
-    title_banner: str | None = None
-    end_card: str | None = None
-    duck_bgm: bool | None = None
-    bgm_volume: float | None = None
-    bgm_path: str | None = None
-    story_text: str | None = None
-    story_confirmed: bool | None = None
-    export_profile: str | None = None
-
-
-class ConfirmStoryReq(BaseModel):
-    confirmed: bool = True
-
-
-class BatchUpscaleReq(BaseModel):
-    force: bool = False
-
-
-class ProjectBatchAnimateReq(BaseModel):
-    episode_ids: list[str] = Field(default_factory=list)
-    force: bool = False
-    chain_frames: bool = False
-
-
-class BreakdownReq(BaseModel):
-    story_text: str
-    shots: int = 6
-
-
-class ShotCreateReq(BaseModel):
-    shot_type: str = "image"
-    duration: float = 3.5
-    motion: str = "zoom_in"
-    cast: list[str] = Field(default_factory=list)
-    dialogue: str = ""
-    subtitle: str = ""
-    prompt: str = ""
-    scene_id: str = ""
-    last_frame_path: str = ""
-
-
-class ShotPatchReq(BaseModel):
-    shot_type: str | None = None
-    duration: float | None = None
-    motion: str | None = None
-    transition: str | None = None
-    sfx: str | None = None
-    fx: str | None = None
-    acting: str | None = None
-    voice_space: str | None = None
-    overlay_text: str | None = None
-    shot_scale: str | None = None
-    camera_angle: str | None = None
-    lip_sync: bool | None = None
-    link_prev: bool | None = None
-    scene_id: str | None = None
-    last_frame_path: str | None = None
-    cast: list[str] | None = None
-    dialogue: str | None = None
-    subtitle: str | None = None
-    prompt: str | None = None
-
-
-class BatchGenerateReq(BaseModel):
-    force: bool = False
-    max_workers: int = 3
-
-
-class BatchAnimateReq(BaseModel):
-    force: bool = False
-    chain_frames: bool = True
-    max_workers: int = 3
-
-
-class BgmGenerateReq(BaseModel):
-    prompt: str
-    name: str = "lyria_score"
-    model: str = "lyria-3-pro-preview"
-
-
-class ReorderReq(BaseModel):
-    shot_ids: list[str]
-
-
-class PickCandidateReq(BaseModel):
-    candidate_id: str
-
-
-class GenerateShotReq(BaseModel):
-    count: int = 1
-
-
-class TtsTestReq(BaseModel):
-    text: str
-    voice: str = "zh-CN-YunxiNeural"
-    rate: str = "+0%"
-    pitch: str = "+0Hz"
-
-
-class SettingsPatchReq(BaseModel):
-    llm_provider: str | None = None
-    llm_base_url: str | None = None
-    llm_api_key: str | None = None
-    llm_model: str | None = None
-    gemini_model: str | None = None
-    image_engine: str | None = None
-    gemini_image_model: str | None = None
-    openai_image_base_url: str | None = None
-    openai_image_api_key: str | None = None
-    openai_image_model: str | None = None
-    tts_engine: str | None = None
-    tts_fallback_engine: str | None = None
-    tts_base_url: str | None = None
-    tts_api_key: str | None = None
-    tts_model: str | None = None
-    upscale_enabled: bool | None = None
-    upscale_model: str | None = None
-    auto_voice_anchor: bool | None = None
-    video_i2v_engine: str | None = None
-    gemini_omni_model: str | None = None
-    gemini_omni_task: str | None = None
-    gemini_omni_face_crop: bool | None = None
-    gemini_omni_resolution: str | None = None
-    gemini_omni_concurrency: int | None = None
-    video_api_base_url: str | None = None
-    video_api_key: str | None = None
-    video_api_model: str | None = None
-    volc_seedance_resolution: str | None = None
-    comfy_host: str | None = None
-    comfy_worker_hosts: str | None = None
-    compute_provider: str | None = None
-    compute_colab_mcp_bin: str | None = None
-    compute_colab_cli_bin: str | None = None
-    compute_colab_gpus: str | None = None
-    compute_colab_high_mem: bool | None = None
-    compute_colab_session: str | None = None
-    compute_models: str | None = None
-    compute_dual_worker: bool | None = None
-    compute_h3_safe_sage_attention: bool | None = None
-    compute_h3_teacache: bool | None = None
-    compute_h3_teacache_thresh: float | None = None
-    compute_colab_auto_attach: bool | None = None
-    vlm_qc_enabled: bool | None = None
-    vlm_qc_model: str | None = None
-    vlm_qc_min_score: float | None = None
-    vlm_qc_max_retries: int | None = None
-    h3_precision: str | None = None
-    h3_resolution: str | None = None
-    h3_steps: int | None = None
-    h3_ref_image_size: str | None = None
-    face_lock_enabled: bool | None = None
-    face_lock_model: str | None = None
-    face_lock_enhancer: str | None = None
-    face_lock_enhancer_blend: int | None = None
-    face_lock_facefusion_dir: str | None = None
-    compute_with_indextts: bool | None = None
-    compute_gdrive_cache: bool | None = None
-    compute_gdrive_dir: str | None = None
-    compute_auto_start: bool | None = None
-    compute_auto_shutdown_min: int | None = None
-    compute_hourly_cu_rate: float | None = None
-    default_aspect: str | None = None
-    default_transition: str | None = None
-    default_subtitle_preset: str | None = None
-    default_export_profile: str | None = None
-    publish_agent_url: str | None = None
-    publish_agent_token: str | None = None
-    publish_default_mode: str | None = None
-    publish_dedup_remux: bool | None = None
-
-
-class PublishPrepareReq(BaseModel):
-    platforms: list[str] = Field(default_factory=lambda: ["weixin_channels", "douyin", "xiaohongshu", "kuaishou", "bilibili"])
-    mode: str = ""
-    force_copy: bool = False
-
-
-class PublishJobPatchReq(BaseModel):
-    title: str | None = None
-    description: str | None = None
-    tags: list[str] | None = None
-    cover_path: str | None = None
-    mode: str | None = None
-    scheduled_at: str | None = None
-
-
-class PublishDispatchReq(BaseModel):
-    force: bool = False
-
-
-class PublishBatchDispatchReq(BaseModel):
-    job_ids: list[str] = Field(default_factory=list)
-    force: bool = False
-
-
-class PublishAgentLoginReq(BaseModel):
-    platform: str
-
-
-class RegisterFilmReq(BaseModel):
-    project_slug: str
-    episode_slug: str
-    title: str = ""
-    rel_path: str
-    duration: float = 0.0
-    aspect: str = "vertical"
-    project_name: str = ""
-    note: str = ""
-
-
-class PublishAgentHeartbeatReq(BaseModel):
-    agent_id: str = "mac"
-    playwright: bool = False
-    biliup: bool = False
-    chrome: bool = False
-    platforms: list[dict[str, Any]] = Field(default_factory=list)
-    active_job_ids: list[str] = Field(default_factory=list)
-
-
-class PublishAgentClaimReq(BaseModel):
-    agent_id: str = "mac"
-    # 本机已登录、可以马上执行的平台；None 表示旧版代理没报（不按平台过滤）
-    platforms: list[str] | None = None
-
-
-class PublishAgentReportReq(BaseModel):
-    job_id: str
-    claim_tag: str = ""
-    status: str
-    published_url: str | None = None
-    error: str | None = None
-    logs: list[str] | None = None
-    screenshot_path: str | None = None
-
-
-class ComfyProbeReq(BaseModel):
-    host: str
-
-
-class ListGatewayModelsReq(BaseModel):
-    base_url: str
-    api_key: str = ""
-    scope: str = ""  # llm | image | tts | video (留空 api_key 时可复用已保存密钥)
-
-
-class ComputeStartReq(BaseModel):
-    models: str | None = None
-    gpus: str | None = None
-
-
-class ComputeStopSessionReq(BaseModel):
-    name: str = ""
-    endpoint: str = ""
-
-
-class ComputeExtendReq(BaseModel):
-    minutes: int = 15
-
-
-class ComputeBindReq(BaseModel):
-    comfy_url: str
-    control_url: str = ""
-    control_token: str = ""
-    tts_url: str = ""
-    comfy_worker_urls: list[str] = Field(default_factory=list)
-
+from filmkit.serve.studio_schemas import (
+    BatchAnimateReq,
+    BatchGenerateReq,
+    BatchUpscaleReq,
+    BgmGenerateReq,
+    BreakdownReq,
+    CharacterCreateReq,
+    CharacterPatchReq,
+    ComfyProbeReq,
+    ComputeBindReq,
+    ComputeExtendReq,
+    ComputeInstallModelsReq,
+    ComputeStartReq,
+    ComputeStopSessionReq,
+    ConfirmStoryReq,
+    EpisodeCreateReq,
+    EpisodePatchReq,
+    EpisodeQcAuditReq,
+    GenerateShotReq,
+    ListGatewayModelsReq,
+    PickCandidateReq,
+    ProjectBatchAnimateReq,
+    ProjectCreateReq,
+    ProjectPatchReq,
+    PublishAgentClaimReq,
+    PublishAgentHeartbeatReq,
+    PublishAgentLoginReq,
+    PublishAgentReportReq,
+    PublishBatchDispatchReq,
+    PublishDispatchReq,
+    PublishJobPatchReq,
+    PublishPrepareReq,
+    RegisterFilmReq,
+    ReorderReq,
+    SceneCreateReq,
+    ScenePatchReq,
+    SettingsPatchReq,
+    ShotCreateReq,
+    ShotPatchReq,
+    TtsTestReq,
+)
 
 async def _read_upload(request: Request) -> tuple[bytes, str]:
     ctype = (request.headers.get("content-type") or "").lower()
@@ -479,6 +189,26 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         }
         return {**summary, "render_tasks": task_stats}
 
+    def _with_compute_channel(st_cfg: dict[str, Any]) -> dict[str, Any]:
+        """将当前在线云算力的控制通道注入临时配置字典，供远端 GPU 真人锁脸自动优先使用。"""
+        out_cfg = dict(st_cfg)
+        if hasattr(srv, "compute") and hasattr(srv.compute, "get_control_channel"):
+            cu, ct = srv.compute.get_control_channel()
+            if cu and ct:
+                out_cfg.setdefault("_compute_control_url", cu)
+                out_cfg.setdefault("_compute_control_token", ct)
+        return out_cfg
+
+    @router.get("/storage/backup")
+    def download_studio_db_backup():
+        """基于 SQLite Online Backup API 导出零停机一致性热备份文件。"""
+        from fastapi.responses import FileResponse
+
+        bk_dir = srv.root / ".filmkit_serve" / "backups"
+        bk_file = bk_dir / f"studio_backup_{time.strftime('%Y%m%d_%H%M%S')}.db"
+        studio.backup_to(bk_file)
+        return FileResponse(path=str(bk_file), media_type="application/octet-stream", filename=bk_file.name)
+
     @router.get("/settings")
     def get_settings():
         st = studio.get_settings()
@@ -567,6 +297,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             models = body.models if body else None
             gpus = body.gpus if body else None
             return {"compute": srv.compute.start(models=models, gpus=gpus)}
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.post("/compute/install-models")
+    def install_compute_models(body: ComputeInstallModelsReq):
+        """在已启动的热卡上免重启按需补装权重（如剧情确认后补装 SeedVR2 7B FP16）。"""
+        try:
+            return srv.compute.install_models(body.models)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -929,6 +667,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=400, detail=f"AI 拆镜失败: {e}")
         studio.record_usage(
             action="ai_breakdown", engine="gemini", model=used_model, target_id=eid,
+            project_id=proj["id"], episode_id=eid,
             duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.002,
             detail=f"{len(spec.get('shots') or [])} shots",
         )
@@ -987,6 +726,38 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             "characters": studio.list_characters(proj["id"]),
             "shots": shots,
         }
+
+    @router.get("/episodes/{eid}/qc-summary")
+    def episode_qc_summary(eid: str, rebuild: bool = False):
+        """返回整集 3 帧/镜质检接触表与逐镜分辨率/时长/超分/锁脸/ASR 体检报告。"""
+        from filmkit.serve.studio_qc import inspect_episode_qc
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        shots = studio.list_shots(eid)
+        return inspect_episode_qc(srv.root, proj, ep, shots, studio.get_settings(), run_asr=False, rebuild_sheet=rebuild)
+
+    @router.post("/episodes/{eid}/qc-audit")
+    def episode_qc_audit(eid: str, body: EpisodeQcAuditReq | None = None):
+        """主动触发整集接触表重建与/或逐镜原生对白 ASR 听写体检。"""
+        from filmkit.serve.studio_qc import inspect_episode_qc
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        shots = studio.list_shots(eid)
+        req = body or EpisodeQcAuditReq()
+        return inspect_episode_qc(
+            srv.root, proj, ep, shots, studio.get_settings(),
+            run_asr=bool(req.run_asr), rebuild_sheet=bool(req.rebuild_sheet),
+        )
 
     # ---------- Shots ----------
     @router.post("/episodes/{eid}/shots", status_code=201)
@@ -1323,8 +1094,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         dur_val = float(shot.get("duration") or 5.0)
         t0 = time.time()
         try:
+            st_exec = _with_compute_channel(st)
             _, source = engines.animate_shot_i2v(
-                src_img, full_prompt, ep["aspect"], dur_val, st, target,
+                src_img, full_prompt, ep["aspect"], dur_val, st_exec, target,
                 dialogue=dial,
                 acting=shot.get("acting") or "",
                 speaker_info=spk_char,
@@ -1347,9 +1119,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e),
             )
             raise HTTPException(status_code=400, detail=str(e))
-        est_cost = round(0.072 * max(3.0, min(15.0, dur_val)), 3) if i2v_engine == "gemini_omni" else 0.15
+        est_cost = (
+            round(0.072 * max(3.0, min(15.0, dur_val)), 3)
+            if i2v_engine == "gemini_omni"
+            else (0.08 if "volc_ark" in source else 0.15)
+        )
         studio.record_usage(
             action="shot_i2v", engine=source.split(":")[0], model=source, target_id=sid,
+            project_id=proj["id"], episode_id=ep["id"],
             duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=est_cost,
         )
         captured_vref = _maybe_capture_voice_anchor(shot, target, source, proj, chars, st)
@@ -1464,6 +1241,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         studio.record_usage(
             action="render_submit", engine=cfg.get("engine", "external"),
             model=cfg.get("subtitle_preset", "manga_gold"), target_id=task["id"],
+            project_id=ep["project_id"], episode_id=eid,
             duration_ms=0, status="ok", est_cost_usd=0.0,
             detail=f"{cfg['title']} ({len(cfg.get('shots') or [])} shots)",
         )
@@ -1874,8 +1652,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
             out_abs = (srv.root / out_rel).resolve()
             # 阶段一严格只出原分辨率原生音画（不逐镜切换 SeedVR2）；若已确认剧情则阶段二集中多路并发超分
+            t_shot = time.time()
+            st_exec = _with_compute_channel(st_cfg)
+            dur_s = float(fresh.get("duration") or 4.0)
             _, source = engines.animate_shot_i2v(
-                src_img, full_prompt, ep["aspect"], float(fresh.get("duration") or 4.0), st_cfg, out_abs,
+                src_img, full_prompt, ep["aspect"], dur_s, st_exec, out_abs,
                 dialogue=dial,
                 acting=fresh.get("acting") or "",
                 speaker_info=spk_char,
@@ -1895,6 +1676,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             )
             _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars, st_cfg)
             studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
+            est_c = round(0.072 * max(3.0, min(15.0, dur_s)), 3) if i2v_engine == "gemini_omni" else (0.08 if "volc_ark" in source else 0.12)
+            studio.record_usage(
+                action="shot_i2v", engine=source.split(":")[0], model=source, target_id=fresh["id"],
+                project_id=proj["id"], episode_id=eid,
+                duration_ms=int((time.time() - t_shot) * 1000), status="ok", est_cost_usd=est_c,
+                detail=f"batch #{fresh['sort_order']}",
+            )
             return fresh["id"], out_abs, source
 
         def _run_parallel_upscale(items: list[tuple[dict[str, Any], Path, str]], worker_hosts: list[str]):
@@ -2197,8 +1985,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                         )
                         out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
                         out_abs = (srv.root / out_rel).resolve()
+                        t_ps = time.time()
+                        st_exec = _with_compute_channel(st_cfg)
+                        dur_ps = float(fresh.get("duration") or 4.0)
                         _, source = engines.animate_shot_i2v(
-                            src_img, full_prompt, ep["aspect"], float(fresh.get("duration") or 4.0), st_cfg, out_abs,
+                            src_img, full_prompt, ep["aspect"], dur_ps, st_exec, out_abs,
                             dialogue=dial,
                             acting=fresh.get("acting") or "",
                             speaker_info=spk_char,
@@ -2220,6 +2011,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             chars_latest = {c["name"]: c for c in studio.list_characters(proj["id"])}
                             _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars_latest, st_cfg)
                         studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
+                        est_pc = round(0.072 * max(3.0, min(15.0, dur_ps)), 3) if i2v_engine == "gemini_omni" else (0.08 if "volc_ark" in source else 0.12)
+                        studio.record_usage(
+                            action="shot_i2v", engine=source.split(":")[0], model=source, target_id=fresh["id"],
+                            project_id=proj["id"], episode_id=ep["id"],
+                            duration_ms=int((time.time() - t_ps) * 1000), status="ok", est_cost_usd=est_pc,
+                            detail=f"project_batch {ep['slug']} #{fresh['sort_order']}",
+                        )
                         with batch_lock:
                             state["succeeded"] += 1
                             state["done_shots"] += 1
@@ -2326,6 +2124,24 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
         def _runner():
             try:
+                # 若云算力已热启动但未预装当前超分权重，自动免重启热补装
+                if hasattr(srv, "compute") and hasattr(srv.compute, "install_models"):
+                    cst = srv.compute.get_status()
+                    if cst.get("status") == "ready" and cst.get("has_control_channel"):
+                        loaded_models = [str(m).lower() for m in (cst.get("models") or [])]
+                        up_m = str(st_cfg.get("upscale_model") or "7b_fp16").strip().lower()
+                        want_bundle = (
+                            "flashvsr" if up_m.startswith("flashvsr")
+                            else ("seedvr2_sharp_fp16" if "sharp" in up_m else ("seedvr2" if "int8" in up_m else "seedvr2_fp16"))
+                        )
+                        if want_bundle not in loaded_models and not any(
+                            ("flashvsr" in m if want_bundle == "flashvsr" else "seedvr2" in m) for m in loaded_models
+                        ):
+                            try:
+                                srv.compute.install_models(want_bundle)
+                            except Exception as _he:
+                                with batch_lock:
+                                    state["errors"].append(f"热补装超分权重警告: {str(_he)[:100]}")
                 buckets: list[list[tuple[dict[str, Any], Path, str]]] = [[] for _ in active_hosts]
                 for idx_it, it in enumerate(items):
                     buckets[idx_it % len(active_hosts)].append(it)
@@ -2342,10 +2158,17 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             state["updated_at"] = time.time()
                         try:
                             sr_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_1080p_{uuid.uuid4().hex[:6]}.mp4"
+                            t_sr = time.time()
                             sr_abs = (srv.root / sr_rel).resolve()
                             _, sr_tag = engines.upscale_clip_via_seedvr2(raw_abs, st_cfg, sr_abs, client=sr_client)
                             base_src = (src_tag or "clip").split("+")[0]
                             studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"{base_src}+{sr_tag}")
+                            studio.record_usage(
+                                action="shot_upscale", engine=sr_tag.split(":")[0], model=sr_tag, target_id=s["id"],
+                                project_id=proj["id"], episode_id=eid,
+                                duration_ms=int((time.time() - t_sr) * 1000), status="ok", est_cost_usd=0.05,
+                                detail=f"1080p #{s['sort_order']}",
+                            )
                             with batch_lock:
                                 state["succeeded"] += 1
                         except Exception as e:

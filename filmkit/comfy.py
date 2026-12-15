@@ -6,6 +6,7 @@
 import json
 import mimetypes
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +37,8 @@ class ComfyClient:
         self.client_id = client_id or f"filmkit-{uuid.uuid4().hex[:8]}"
         self.timeout = timeout
         self._object_info = {}
+        self._active_model_key = ""
+        self._model_lock = threading.Lock()
 
     # ---------- 底层 ----------
     def _request(self, path, data=None, headers=None, method=None, timeout=None, raw=False):
@@ -266,10 +269,34 @@ class ComfyClient:
             return True
         return bool(q.get("queue_running") or q.get("queue_pending"))
 
+    def ensure_model_clean(self, model_key):
+        """跨重型工作流切换（如 ref2va_bf16 <-> fl2va_bf16 / h3 <-> seedvr2）且后端空闲时主动卸载显存，
+        避免 80GB 显存上双 40GB UNet 并存触发首次 OOM 重试；后端正忙时绝不调用 /free（遵守 R-NO-FREE-BUSY-BACKEND）。"""
+        key = str(model_key or "").strip()
+        if not key:
+            return False
+        need_free = False
+        with self._model_lock:
+            prev = self._active_model_key
+            if prev and prev != key:
+                need_free = True
+            else:
+                self._active_model_key = key
+        if not need_free:
+            return False
+        if self.busy():
+            return False
+        freed = self.free()
+        with self._model_lock:
+            self._active_model_key = key
+        return freed
+
     def free(self, unload_models=True, free_memory=True):
         """让 ComfyUI 卸模型放显存。单卡机上生成/超分换阶段时很关键。"""
         try:
             self.post("/free", {"unload_models": unload_models, "free_memory": free_memory}, timeout=120)
+            with self._model_lock:
+                self._active_model_key = ""
             return True
         except ComfyError:
             return False

@@ -648,11 +648,12 @@ class FilmServer:
         self.scheduler.stop()
         if self._server:
             self._server.should_exit = True
-        if self._sock:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
+        else:
+            if self._sock:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
         self.store.close()
         self.studio.close()
 

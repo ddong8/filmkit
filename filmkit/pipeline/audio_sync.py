@@ -353,3 +353,129 @@ def align_clauses_to_audio(
             s_t = aligned[-1][1] - offset
         aligned.append((round(offset + s_t, 3), round(offset + e_t, 3), txt))
     return aligned
+
+
+_ACCENT_OK_VALUES = {"", "无", "无异常", "无明显口音", "正常", "自然", "标准", "none", "no", "ok", "n/a"}
+
+
+def _accent_has_issue(accent_text: Any) -> bool:
+    s = str(accent_text or "").strip().lower().strip("。.，,；;！! ")
+    if s in _ACCENT_OK_VALUES:
+        return False
+    if any(tok in s for tok in ("无明显", "无口音", "无异常", "无问题", "没有明显", "自然清晰", "标准普通话")):
+        return False
+    return bool(s)
+
+
+def _load_gemini_key(explicit: str = "") -> str:
+    k = (explicit or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    if k:
+        return k
+    sec_file = Path.home() / ".secrets" / "gemini_api_key"
+    if sec_file.is_file():
+        try:
+            return sec_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def evaluate_shot_audio(
+    clip_path: Path | str,
+    expected_line: str,
+    *,
+    settings: dict[str, Any] | None = None,
+    ffmpeg: str | None = None,
+    asr_caller: Any = None,
+    log: Any = None,
+) -> dict[str, Any]:
+    """热卡单镜原生音轨 ASR 听写质检：校验标准普通话清晰度、吞字漏句与文字覆盖率。
+
+    - 无对白、关闭 `asr_qc_enabled`、无 Gemini Key 或接口瞬断时一律 fail-open 跳过，绝不阻塞出片。
+    - 可注入 `asr_caller(clip_path, expected_line)` 用于离线单测。
+    """
+    st = settings or {}
+    clean_line = str(expected_line or "").strip()
+    if ":" in clean_line or "：" in clean_line:
+        parts = re.split(r"[:：]", clean_line, maxsplit=1)
+        if len(parts) == 2 and len(parts[0].strip()) <= 8:
+            clean_line = parts[1].strip()
+    if not clean_line or not bool(st.get("asr_qc_enabled", True)):
+        return {"passed": True, "skipped": True, "reason": "disabled_or_silent", "match_ratio": 1.0}
+
+    min_ratio = max(0.5, min(1.0, float(st.get("asr_qc_min_ratio") or 0.85)))
+    from filmkit import video as vid
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    if asr_caller is None:
+        key = _load_gemini_key(str(st.get("asr_api_key") or st.get("gemini_api_key") or ""))
+        if not key:
+            return {"passed": True, "skipped": True, "reason": "no_api_key", "match_ratio": 1.0}
+        ffp = vid.find_ffprobe(ff)
+        if not vid.has_audio(clip_path, ff, ffp):
+            return {"passed": True, "skipped": True, "reason": "no_audio_stream", "match_ratio": 1.0}
+    try:
+        if asr_caller is not None:
+            raw = asr_caller(Path(clip_path), clean_line)
+        else:
+            model = str(st.get("asr_qc_model") or st.get("vlm_qc_model") or "gemini-2.5-flash").strip()
+            raw = asr_audit_clip(ff, clip_path, clean_line, api_key=key, model=model)
+    except Exception as exc:
+        if log:
+            log(f"  [asr-qc] 听写质检失败跳过 (fail-open): {exc}")
+        return {"passed": True, "skipped": True, "reason": f"error:{str(exc)[:120]}", "match_ratio": 1.0}
+
+    if not isinstance(raw, dict):
+        return {"passed": True, "skipped": True, "reason": "invalid_payload", "match_ratio": 1.0}
+
+    spoken = str(raw.get("spoken_text") or "").strip()
+    ratio = float(raw.get("match_ratio") if raw.get("match_ratio") is not None else char_coverage_ratio(spoken, clean_line))
+    complete = bool(raw.get("complete", ratio >= min_ratio)) and ratio >= min_ratio
+    accent_txt = str(raw.get("accent_issues") or "无").strip()
+    accent_bad = _accent_has_issue(accent_txt)
+    missing = str(raw.get("missing") or "").strip()
+
+    issues: list[str] = []
+    if ratio < min_ratio:
+        issues.append(f"覆盖率偏低({ratio:.2f}<{min_ratio:.2f})")
+    if not complete:
+        issues.append(f"台词截断或漏读({missing or '未说完'})")
+    if accent_bad:
+        issues.append(f"口音/发音异常({accent_txt[:40]})")
+
+    passed = (ratio >= min_ratio) and complete and (not accent_bad)
+    fix_hint = ""
+    if not passed:
+        hints = [
+            "Speak in crisp, natural standard Mainland Mandarin Chinese (普通话) with accurate four tones and zero regional/foreign accent.",
+            "Start speaking within 0.4s at a steady, natural pace and finish every single word completely before the clip ends.",
+        ]
+        if missing:
+            hints.append(f"Do not omit or clip: {missing}.")
+        fix_hint = " ".join(hints)
+
+    return {
+        "passed": passed,
+        "skipped": False,
+        "match_ratio": round(ratio, 3),
+        "complete": complete,
+        "accent_issues": accent_txt,
+        "missing": missing,
+        "spoken_text": spoken,
+        "segments": raw.get("segments") if isinstance(raw.get("segments"), list) else [],
+        "issues": issues,
+        "fix_hint": fix_hint,
+    }
+
+
+def build_audio_reroll_prompt(base_prompt: str, asr_result: dict[str, Any]) -> str:
+    """在热卡 ASR 质检未通过时，将标准普通话与完整读完的发声约束追加到重抽提示词末尾。"""
+    hint = str((asr_result or {}).get("fix_hint") or "").strip()
+    if not hint:
+        hint = (
+            "Speak clearly in standard Mainland Mandarin Chinese with accurate tones; "
+            "begin speaking promptly at 0.4s and deliver every single character completely without cutoff."
+        )
+    guard = f"\n\n[Audio Reroll Fix] {hint}"
+    if guard.strip() in (base_prompt or ""):
+        return base_prompt
+    return (base_prompt or "").rstrip() + guard

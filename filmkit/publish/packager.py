@@ -295,6 +295,7 @@ def sanitize_weixin_copy(
     max_title: int | None = None,
     max_desc: int | None = None,
     max_tags: int | None = None,
+    ensure_complete_ending: bool = True,
 ) -> tuple[str, str, list[str], list[str]]:
     """清洗微信视频号标题/简介/话题：去除内部构建词与短剧高敏触发词，返回 (title, desc, tags, removed_tags)。"""
     meta = PLATFORMS["weixin_channels"]
@@ -317,6 +318,13 @@ def sanitize_weixin_copy(
     clean_title = clean_title[:t_lim].strip()
 
     clean_desc = _clean_text(description)[:d_lim].strip()
+    if ensure_complete_ending and "完整" not in clean_desc:
+        suffix = "全篇完整结局一次看完。"
+        if clean_desc:
+            keep_len = max(0, d_lim - len(suffix) - 1)
+            clean_desc = (clean_desc[:keep_len].rstrip() + "\n" + suffix).strip()
+        else:
+            clean_desc = suffix[:d_lim]
 
     raw_tags = _clean_tags(tags, max_tags=20)
     kept: list[str] = []

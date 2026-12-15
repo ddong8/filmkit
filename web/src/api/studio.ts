@@ -197,6 +197,7 @@ export interface StudioSettings {
   tts_model: string;
   upscale_enabled?: boolean;
   upscale_model?: "7b_fp16" | "7b_sharp_fp16" | "7b_int8" | "3b_int8" | string;
+  upscale_segment_frames?: number;
   auto_voice_anchor?: boolean;
   video_i2v_engine?: "comfy_h3" | "gemini_omni" | "openai_compat";
   gemini_omni_model?: string;
@@ -227,11 +228,14 @@ export interface StudioSettings {
   vlm_qc_model?: string;
   vlm_qc_min_score?: number;
   vlm_qc_max_retries?: number;
+  asr_qc_enabled?: boolean;
+  asr_qc_min_ratio?: number;
   h3_precision?: "bf16" | "int8" | string;
   h3_resolution?: "768p" | "576p" | string;
   h3_steps?: number;
   h3_ref_image_size?: "max" | "match" | string;
   face_lock_enabled?: boolean;
+  face_lock_backend?: "auto" | "remote_gpu" | "local" | string;
   face_lock_model?: string;
   face_lock_enhancer?: string;
   face_lock_enhancer_blend?: number;
@@ -242,6 +246,8 @@ export interface StudioSettings {
   compute_auto_start?: boolean;
   compute_auto_shutdown_min?: number;
   compute_hourly_cu_rate?: number;
+  monthly_budget_usd?: number;
+  daily_cu_limit?: number;
   default_aspect: string;
   default_transition: string;
   default_subtitle_preset: string;
@@ -389,7 +395,59 @@ export interface UsageEngineStat {
   calls: number;
   ok_calls: number;
   total_cost_usd: number;
+  total_cu?: number;
   avg_ms: number;
+}
+
+export interface EpisodeCostStat {
+  episode_id: string;
+  episode_title: string;
+  project_name: string;
+  calls: number;
+  ok_calls: number;
+  total_cost_usd: number;
+  total_cu: number;
+  total_ms: number;
+  engines: string;
+}
+
+export interface EpisodeQcShotItem {
+  shot_id: string;
+  sort_order: number;
+  has_media: boolean;
+  is_video: boolean;
+  width: number;
+  height: number;
+  duration: number;
+  source: string;
+  upscaled: boolean;
+  face_locked: boolean;
+  dialogue: string;
+  asr: {
+    passed?: boolean;
+    skipped?: boolean;
+    match_ratio?: number;
+    complete?: boolean;
+    accent_issues?: string;
+    spoken_text?: string;
+    issues?: string[];
+  } | null;
+}
+
+export interface EpisodeQcSummary {
+  episode_id: string;
+  story_confirmed: boolean;
+  contact_sheet_path: string;
+  contact_sheet_url: string;
+  totals: {
+    shots: number;
+    ready_clips: number;
+    upscaled: number;
+    face_locked: number;
+    asr_checked: number;
+    asr_passed: number;
+  };
+  shots: EpisodeQcShotItem[];
 }
 
 export interface UsageLogItem {
@@ -398,9 +456,12 @@ export interface UsageLogItem {
   engine: string;
   model: string;
   target_id: string;
+  project_id?: string;
+  episode_id?: string;
   duration_ms: number;
   status: string;
   est_cost_usd: number;
+  compute_units?: number;
   detail: string;
   created_at: number;
 }
@@ -417,6 +478,15 @@ export interface AnalyticsSummary {
     calls: number;
     ok_calls: number;
     est_cost_usd: number;
+    total_cu?: number;
+  };
+  budget?: {
+    month_cost_usd: number;
+    monthly_budget_usd: number;
+    month_over_budget: boolean;
+    day_cu: number;
+    daily_cu_limit: number;
+    day_over_cu: boolean;
   };
   render_tasks: {
     total: number;
@@ -425,6 +495,7 @@ export interface AnalyticsSummary {
     running: number;
   };
   by_engine: UsageEngineStat[];
+  by_episode?: EpisodeCostStat[];
   recent: UsageLogItem[];
 }
 
@@ -466,6 +537,16 @@ export const studioApi = {
   },
 
   getAnalytics: (limit = 40) => req<AnalyticsSummary>(`/api/studio/analytics?limit=${limit}`),
+  storageBackupUrl: () => "/api/studio/storage/backup",
+  computeInstallModels: (models = "seedvr2_fp16") =>
+    req<{ ok: boolean; via: string; models: string[]; compute: ComputeState }>(
+      "/api/studio/compute/install-models",
+      jsonInit("POST", { models })
+    ),
+  getEpisodeQcSummary: (eid: string, rebuild = false) =>
+    req<EpisodeQcSummary>(`/api/studio/episodes/${eid}/qc-summary${rebuild ? "?rebuild=true" : ""}`),
+  runEpisodeQcAudit: (eid: string, payload?: { run_asr?: boolean; rebuild_sheet?: boolean }) =>
+    req<EpisodeQcSummary>(`/api/studio/episodes/${eid}/qc-audit`, jsonInit("POST", payload || {})),
 
   getSettings: () => req<{ settings: StudioSettings }>("/api/studio/settings"),
   updateSettings: (patch: Partial<StudioSettings>) =>

@@ -163,6 +163,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tts_model": "gemini-3.1-flash-tts-preview",
     "upscale_enabled": False,                # 默认遵循「先完成剧情，确认无误后再超分」(R-STORY-BEFORE-UPSCALE)，避免剧情返工浪费超分算力
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
+    "upscale_segment_frames": 121,           # Studio/CLI 长镜 SeedVR2 超分自动切段帧数阈值（防长镜/24G卡 OOM）
     "auto_voice_anchor": True,               # H3 首次出声自动提取 3~4.5s 干净声纹锚点，后续同角色自动启用 ref2va (<Audio 1>) 锁声线
     "video_i2v_engine": "comfy_h3",          # comfy_h3 | gemini_omni | openai_compat
     "gemini_omni_model": "gemini-omni-1.2-flash",  # 官方 Google Gemini Omni 模型 ID（可随官方更新配置，不硬编码）
@@ -193,11 +194,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "vlm_qc_model": "gemini-2.5-flash",      # 在线视觉质检模型（无 Key 时自动安全跳过，绝不阻塞渲染）
     "vlm_qc_min_score": 7.0,                 # 在线质检最低及格分（0~10）
     "vlm_qc_max_retries": 1,                 # 单镜热卡自动重抽上限（0~2）
+    "asr_qc_enabled": True,                  # 热卡原生对白 ASR 听写质检：校验标准普通话清晰度与台词完整性，不达标自动重抽
+    "asr_qc_min_ratio": 0.85,                # ASR 逐字覆盖率最低门槛（0.50~1.00）
     "h3_precision": "bf16",                  # bf16（高精无量化 40GB + Qwen3-VL INT8，80G/96G 推荐）| int8（21GB 轻量速出，24G 适用）
     "h3_resolution": "768p",                 # 768p（768x1344 官方原生高清画质，推荐）| 576p（576x1024 剧情速出）
     "h3_steps": 24,                          # MiniMax-H3 默认采样步数（高精 BF16 + 768P 推荐 24 步，12~30 可调）
     "h3_ref_image_size": "max",              # ref2va 角色参考图分辨率：max（2048px 短边保真锁脸，推荐）| match
     "face_lock_enabled": False,              # 真人生物特征逐帧锁脸（FaceFusion HyperSwap 256 + GPEN-BFR-512，真人微电影推荐开启）
+    "face_lock_backend": "auto",             # auto（有远端 GPU 控制通道优先 CUDA 秒级锁脸，否则降级本机）| remote_gpu | local
     "face_lock_model": "hyperswap_1b_256",   # 真人锁脸模型（hyperswap_1b_256 保留皱纹与多角度）
     "face_lock_enhancer": "gpen_bfr_512",    # 真人皮肤纹理还原器（gpen_bfr_512 保留毛孔皱纹不磨皮，none 关闭）
     "face_lock_enhancer_blend": 65,          # 纹理融合权重（0~100，60~75 兼顾清晰度与自然真实）
@@ -208,6 +212,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_auto_start": False,
     "compute_auto_shutdown_min": 15,
     "compute_hourly_cu_rate": 12.0,
+    "monthly_budget_usd": 0.0,               # 月度预算软警戒线（USD，0 表示不限，超限在看板提示）
+    "daily_cu_limit": 0.0,                   # 日算力消耗软警戒线（Colab CU，0 表示不限）
     "default_aspect": "vertical",
     "default_transition": "fade",
     "default_subtitle_preset": "cinema_sub",
@@ -230,10 +236,12 @@ class StudioStore:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=15000")
+        self._conn.execute("PRAGMA cache_size=-16000")
         with self._lock:
             self._conn.executescript(_SCHEMA)
             self._migrate()
@@ -295,6 +303,9 @@ class StudioStore:
             ("shots", "link_prev", "INTEGER NOT NULL DEFAULT 0"),
             ("shots", "scene_id", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "last_frame_path", "TEXT NOT NULL DEFAULT ''"),
+            ("usage_logs", "project_id", "TEXT NOT NULL DEFAULT ''"),
+            ("usage_logs", "episode_id", "TEXT NOT NULL DEFAULT ''"),
+            ("usage_logs", "compute_units", "REAL NOT NULL DEFAULT 0.0"),
         ]
         for table, col, spec in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -308,6 +319,22 @@ class StudioStore:
                 self._conn.close()
             except sqlite3.Error:
                 pass
+
+    def backup_to(self, dst_path: Path) -> Path:
+        """基于 SQLite Online Backup API 做零停机一致性热备份（不阻塞读写）。"""
+        dst = Path(dst_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        with self._lock:
+            self._conn.commit()
+            dst_conn = sqlite3.connect(str(tmp))
+            try:
+                self._conn.backup(dst_conn)
+                dst_conn.commit()
+            finally:
+                dst_conn.close()
+        tmp.replace(dst)
+        return dst
 
     def _ensure_default_project(self):
         if self.list_projects():
@@ -709,6 +736,16 @@ class StudioStore:
             self._conn.commit()
         return self.list_shots(episode_id)
 
+    def _invalidate_story_confirmed_locked(self, episode_id: str, now: float | None = None) -> None:
+        """任意剧情相关分镜增删改排后自动重置该集「剧情已确认」标记，守牢 R-STORY-BEFORE-UPSCALE 硬门槛。"""
+        if not episode_id:
+            return
+        ts = now if now is not None else time.time()
+        self._conn.execute(
+            "UPDATE episodes SET story_confirmed=0, story_confirmed_at=0, updated_at=? WHERE id=? AND story_confirmed!=0",
+            (ts, episode_id),
+        )
+
     def add_shot(self, episode_id: str, **fields) -> dict[str, Any]:
         now = time.time()
         sid = uuid.uuid4().hex[:10]
@@ -736,8 +773,16 @@ class StudioStore:
                     now,
                 ),
             )
+            self._invalidate_story_confirmed_locked(episode_id, now)
             self._conn.commit()
         return self.get_shot(sid)
+
+    _STORY_MUTATION_FIELDS = frozenset({
+        "shot_type", "duration", "motion", "transition", "sfx", "fx",
+        "acting", "voice_space", "overlay_text", "shot_scale", "camera_angle",
+        "scene_id", "last_frame_path", "dialogue", "subtitle", "prompt",
+        "sort_order", "lip_sync", "link_prev", "cast_json",
+    })
 
     def update_shot(self, sid: str, **fields) -> dict[str, Any] | None:
         updates: dict[str, Any] = {}
@@ -755,10 +800,15 @@ class StudioStore:
             updates["cast_json"] = json.dumps(fields["cast"], ensure_ascii=False)
         if not updates:
             return self.get_shot(sid)
-        updates["updated_at"] = time.time()
+        story_changed = any(k in self._STORY_MUTATION_FIELDS for k in updates)
+        now = time.time()
+        updates["updated_at"] = now
         sql = ", ".join(f"{k}=?" for k in updates)
         with self._lock:
+            ep_row = self._conn.execute("SELECT episode_id FROM shots WHERE id=?", (sid,)).fetchone()
             self._conn.execute(f"UPDATE shots SET {sql} WHERE id=?", (*updates.values(), sid))
+            if story_changed and ep_row:
+                self._invalidate_story_confirmed_locked(ep_row["episode_id"], now)
             self._conn.commit()
         return self.get_shot(sid)
 
@@ -792,12 +842,16 @@ class StudioStore:
                     "UPDATE shots SET sort_order=?, updated_at=? WHERE id=? AND episode_id=?",
                     (idx, now, sid, episode_id),
                 )
+            self._invalidate_story_confirmed_locked(episode_id, now)
             self._conn.commit()
         return self.list_shots(episode_id)
 
     def delete_shot(self, sid: str) -> bool:
         with self._lock:
+            ep_row = self._conn.execute("SELECT episode_id FROM shots WHERE id=?", (sid,)).fetchone()
             cur = self._conn.execute("DELETE FROM shots WHERE id=?", (sid,))
+            if cur.rowcount > 0 and ep_row:
+                self._invalidate_story_confirmed_locked(ep_row["episode_id"])
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -979,19 +1033,28 @@ class StudioStore:
     # ---------- Usage & Cost Audit ----------
     def record_usage(self, *, action: str, engine: str = "", model: str = "", target_id: str = "",
                      duration_ms: int = 0, status: str = "ok", est_cost_usd: float = 0.0,
-                     detail: str = "") -> dict[str, Any]:
+                     detail: str = "", project_id: str = "", episode_id: str = "",
+                     compute_units: float = 0.0) -> dict[str, Any]:
         uid = uuid.uuid4().hex[:12]
         now = time.time()
         with self._lock:
             self._conn.execute(
-                "INSERT INTO usage_logs(id,action,engine,model,target_id,duration_ms,status,est_cost_usd,detail,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (uid, action, engine, model, target_id, int(duration_ms), status, float(est_cost_usd), detail[:300], now),
+                "INSERT INTO usage_logs(id,action,engine,model,target_id,duration_ms,status,est_cost_usd,detail,"
+                "project_id,episode_id,compute_units,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    uid, action, engine, model, target_id, int(duration_ms), status,
+                    float(est_cost_usd), detail[:300], str(project_id or ""), str(episode_id or ""),
+                    float(compute_units or 0.0), now,
+                ),
             )
             self._conn.commit()
         return {"id": uid, "action": action, "engine": engine, "model": model, "status": status, "created_at": now}
 
     def get_usage_summary(self, limit: int = 40) -> dict[str, Any]:
+        now = time.time()
+        day_since = now - 86400.0
+        month_since = now - 30.0 * 86400.0
+        st = self.get_settings()
         with self._lock:
             projects_cnt = self._conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
             episodes_cnt = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
@@ -1005,22 +1068,52 @@ class StudioStore:
                     "SELECT action, engine, model, COUNT(*) AS calls, "
                     "SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok_calls, "
                     "ROUND(SUM(est_cost_usd), 4) AS total_cost_usd, "
+                    "ROUND(SUM(compute_units), 3) AS total_cu, "
                     "ROUND(AVG(duration_ms), 0) AS avg_ms "
                     "FROM usage_logs GROUP BY action, engine, model ORDER BY calls DESC"
+                ).fetchall()
+            ]
+            by_episode = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT u.episode_id, COALESCE(e.title, u.episode_id) AS episode_title, "
+                    "COALESCE(p.name, '') AS project_name, "
+                    "COUNT(*) AS calls, "
+                    "SUM(CASE WHEN u.status='ok' THEN 1 ELSE 0 END) AS ok_calls, "
+                    "ROUND(SUM(u.est_cost_usd), 4) AS total_cost_usd, "
+                    "ROUND(SUM(u.compute_units), 3) AS total_cu, "
+                    "SUM(u.duration_ms) AS total_ms, "
+                    "GROUP_CONCAT(DISTINCT u.engine) AS engines "
+                    "FROM usage_logs u "
+                    "LEFT JOIN episodes e ON e.id = u.episode_id "
+                    "LEFT JOIN projects p ON p.id = COALESCE(NULLIF(u.project_id, ''), e.project_id) "
+                    "WHERE u.episode_id != '' "
+                    "GROUP BY u.episode_id ORDER BY MAX(u.created_at) DESC LIMIT 30"
                 ).fetchall()
             ]
             totals = self._conn.execute(
                 "SELECT COUNT(*) AS total_calls, "
                 "SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok_calls, "
-                "ROUND(COALESCE(SUM(est_cost_usd), 0), 4) AS total_cost_usd "
+                "ROUND(COALESCE(SUM(est_cost_usd), 0), 4) AS total_cost_usd, "
+                "ROUND(COALESCE(SUM(compute_units), 0), 3) AS total_cu "
                 "FROM usage_logs"
             ).fetchone()
+            month_cost = float(self._conn.execute(
+                "SELECT ROUND(COALESCE(SUM(est_cost_usd), 0), 4) FROM usage_logs WHERE created_at >= ?",
+                (month_since,),
+            ).fetchone()[0] or 0.0)
+            day_cu = float(self._conn.execute(
+                "SELECT ROUND(COALESCE(SUM(compute_units), 0), 3) FROM usage_logs WHERE created_at >= ?",
+                (day_since,),
+            ).fetchone()[0] or 0.0)
             recent = [
                 dict(r)
                 for r in self._conn.execute(
                     "SELECT * FROM usage_logs ORDER BY created_at DESC LIMIT ?", (int(limit),)
                 ).fetchall()
             ]
+        monthly_limit = float(st.get("monthly_budget_usd") or 0.0)
+        daily_cu_limit = float(st.get("daily_cu_limit") or 0.0)
         return {
             "inventory": {
                 "projects": projects_cnt,
@@ -1033,8 +1126,18 @@ class StudioStore:
                 "calls": int(totals["total_calls"] or 0),
                 "ok_calls": int(totals["ok_calls"] or 0),
                 "est_cost_usd": float(totals["total_cost_usd"] or 0.0),
+                "total_cu": float(totals["total_cu"] or 0.0),
+            },
+            "budget": {
+                "month_cost_usd": month_cost,
+                "monthly_budget_usd": monthly_limit,
+                "month_over_budget": bool(monthly_limit > 0 and month_cost >= monthly_limit),
+                "day_cu": day_cu,
+                "daily_cu_limit": daily_cu_limit,
+                "day_over_cu": bool(daily_cu_limit > 0 and day_cu >= daily_cu_limit),
             },
             "by_engine": by_engine,
+            "by_episode": by_episode,
             "recent": recent,
         }
 
@@ -1266,6 +1369,11 @@ class StudioStore:
             "vlm_qc_model": str(st.get("vlm_qc_model") or "gemini-2.5-flash").strip(),
             "vlm_qc_min_score": float(st.get("vlm_qc_min_score") or 7.0),
             "vlm_qc_max_retries": max(0, min(2, int(st.get("vlm_qc_max_retries", 1)))),
+            "asr_qc_enabled": bool(st.get("asr_qc_enabled", True)),
+            "asr_qc_min_ratio": float(st.get("asr_qc_min_ratio") or 0.85),
+            "upscale_segment_frames": int(st.get("upscale_segment_frames", 121) or 121),
+            "face_lock_enabled": bool(st.get("face_lock_enabled", False)),
+            "face_lock_backend": str(st.get("face_lock_backend") or "auto").strip(),
             "keep_native_audio": True,
             "transition": ep.get("transition") or ("cut" if engine == "h3" else "fade"),
             "transition_duration": float(ep.get("transition_duration") or 0.35),

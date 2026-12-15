@@ -53,8 +53,26 @@ jobs:
           done
           exit $fail
 
+  web-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web deps & verify TypeScript + Vite build
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
   build-and-push:
-    needs: test
+    needs: [test, web-check]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

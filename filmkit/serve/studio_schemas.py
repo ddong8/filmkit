@@ -1,0 +1,351 @@
+"""Studio FastAPI 请求模型定义（抽离自 studio_api.py，保持向后兼容 re-export）。"""
+from __future__ import annotations
+
+from typing import Any
+from pydantic import BaseModel, Field
+
+
+class ProjectCreateReq(BaseModel):
+    name: str
+    slug: str = ""
+    style: str = ""
+    aspect: str = "vertical"
+    default_engine: str = "external"
+    preset: str = "chinese_viral_skit"
+
+
+class ProjectPatchReq(BaseModel):
+    name: str | None = None
+    style: str | None = None
+    aspect: str | None = None
+    default_engine: str | None = None
+    bgm_path: str | None = None
+    preset: str | None = None
+    apply_preset_style: bool = False
+
+
+class SceneCreateReq(BaseModel):
+    name: str
+    description: str = ""
+
+
+class ScenePatchReq(BaseModel):
+    name: str | None = None
+    description: str | None = None
+
+
+class CharacterCreateReq(BaseModel):
+    name: str
+    role: str = ""
+    look: str = ""
+    voice: str = "zh-CN-YunxiNeural"
+    rate: str = "+0%"
+    pitch: str = "+0Hz"
+
+
+class CharacterPatchReq(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    look: str | None = None
+    voice: str | None = None
+    rate: str | None = None
+    pitch: str | None = None
+
+
+class EpisodeCreateReq(BaseModel):
+    title: str
+    slug: str = ""
+    aspect: str = "vertical"
+    engine: str = "external"
+    story_text: str = ""
+    subtitle_preset: str = ""
+    title_banner: str = ""
+    export_profile: str = ""
+
+
+class EpisodePatchReq(BaseModel):
+    title: str | None = None
+    aspect: str | None = None
+    engine: str | None = None
+    transition: str | None = None
+    transition_duration: float | None = None
+    subtitle_preset: str | None = None
+    title_banner: str | None = None
+    end_card: str | None = None
+    duck_bgm: bool | None = None
+    bgm_volume: float | None = None
+    bgm_path: str | None = None
+    story_text: str | None = None
+    story_confirmed: bool | None = None
+    export_profile: str | None = None
+
+
+class ConfirmStoryReq(BaseModel):
+    confirmed: bool = True
+
+
+class BatchUpscaleReq(BaseModel):
+    force: bool = False
+
+
+class ProjectBatchAnimateReq(BaseModel):
+    episode_ids: list[str] = Field(default_factory=list)
+    force: bool = False
+    chain_frames: bool = False
+
+
+class BreakdownReq(BaseModel):
+    story_text: str
+    shots: int = 6
+
+
+class ShotCreateReq(BaseModel):
+    shot_type: str = "image"
+    duration: float = 3.5
+    motion: str = "zoom_in"
+    cast: list[str] = Field(default_factory=list)
+    dialogue: str = ""
+    subtitle: str = ""
+    prompt: str = ""
+    scene_id: str = ""
+    last_frame_path: str = ""
+
+
+class ShotPatchReq(BaseModel):
+    shot_type: str | None = None
+    duration: float | None = None
+    motion: str | None = None
+    transition: str | None = None
+    sfx: str | None = None
+    fx: str | None = None
+    acting: str | None = None
+    voice_space: str | None = None
+    overlay_text: str | None = None
+    shot_scale: str | None = None
+    camera_angle: str | None = None
+    lip_sync: bool | None = None
+    link_prev: bool | None = None
+    scene_id: str | None = None
+    last_frame_path: str | None = None
+    cast: list[str] | None = None
+    dialogue: str | None = None
+    subtitle: str | None = None
+    prompt: str | None = None
+
+
+class BatchGenerateReq(BaseModel):
+    force: bool = False
+    max_workers: int = 3
+
+
+class BatchAnimateReq(BaseModel):
+    force: bool = False
+    chain_frames: bool = True
+    max_workers: int = 3
+
+
+class BgmGenerateReq(BaseModel):
+    prompt: str
+    name: str = "lyria_score"
+    model: str = "lyria-3-pro-preview"
+
+
+class ReorderReq(BaseModel):
+    shot_ids: list[str]
+
+
+class PickCandidateReq(BaseModel):
+    candidate_id: str
+
+
+class GenerateShotReq(BaseModel):
+    count: int = 1
+
+
+class TtsTestReq(BaseModel):
+    text: str
+    voice: str = "zh-CN-YunxiNeural"
+    rate: str = "+0%"
+    pitch: str = "+0Hz"
+
+
+class SettingsPatchReq(BaseModel):
+    llm_provider: str | None = None
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
+    gemini_model: str | None = None
+    image_engine: str | None = None
+    gemini_image_model: str | None = None
+    openai_image_base_url: str | None = None
+    openai_image_api_key: str | None = None
+    openai_image_model: str | None = None
+    tts_engine: str | None = None
+    tts_fallback_engine: str | None = None
+    tts_base_url: str | None = None
+    tts_api_key: str | None = None
+    tts_model: str | None = None
+    upscale_enabled: bool | None = None
+    upscale_model: str | None = None
+    upscale_segment_frames: int | None = None
+    auto_voice_anchor: bool | None = None
+    video_i2v_engine: str | None = None
+    gemini_omni_model: str | None = None
+    gemini_omni_task: str | None = None
+    gemini_omni_face_crop: bool | None = None
+    gemini_omni_resolution: str | None = None
+    gemini_omni_concurrency: int | None = None
+    video_api_base_url: str | None = None
+    video_api_key: str | None = None
+    video_api_model: str | None = None
+    volc_seedance_resolution: str | None = None
+    comfy_host: str | None = None
+    comfy_worker_hosts: str | None = None
+    compute_provider: str | None = None
+    compute_colab_mcp_bin: str | None = None
+    compute_colab_cli_bin: str | None = None
+    compute_colab_gpus: str | None = None
+    compute_colab_high_mem: bool | None = None
+    compute_colab_session: str | None = None
+    compute_models: str | None = None
+    compute_dual_worker: bool | None = None
+    compute_h3_safe_sage_attention: bool | None = None
+    compute_h3_teacache: bool | None = None
+    compute_h3_teacache_thresh: float | None = None
+    compute_colab_auto_attach: bool | None = None
+    vlm_qc_enabled: bool | None = None
+    vlm_qc_model: str | None = None
+    vlm_qc_min_score: float | None = None
+    vlm_qc_max_retries: int | None = None
+    asr_qc_enabled: bool | None = None
+    asr_qc_min_ratio: float | None = None
+    h3_precision: str | None = None
+    h3_resolution: str | None = None
+    h3_steps: int | None = None
+    h3_ref_image_size: str | None = None
+    face_lock_enabled: bool | None = None
+    face_lock_backend: str | None = None
+    face_lock_model: str | None = None
+    face_lock_enhancer: str | None = None
+    face_lock_enhancer_blend: int | None = None
+    face_lock_facefusion_dir: str | None = None
+    compute_with_indextts: bool | None = None
+    compute_gdrive_cache: bool | None = None
+    compute_gdrive_dir: str | None = None
+    compute_auto_start: bool | None = None
+    compute_auto_shutdown_min: int | None = None
+    compute_hourly_cu_rate: float | None = None
+    monthly_budget_usd: float | None = None
+    daily_cu_limit: float | None = None
+    default_aspect: str | None = None
+    default_transition: str | None = None
+    default_subtitle_preset: str | None = None
+    default_export_profile: str | None = None
+    publish_agent_url: str | None = None
+    publish_agent_token: str | None = None
+    publish_default_mode: str | None = None
+    publish_dedup_remux: bool | None = None
+
+
+class PublishPrepareReq(BaseModel):
+    platforms: list[str] = Field(default_factory=lambda: ["weixin_channels", "douyin", "xiaohongshu", "kuaishou", "bilibili"])
+    mode: str = ""
+    force_copy: bool = False
+
+
+class PublishJobPatchReq(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    cover_path: str | None = None
+    mode: str | None = None
+    scheduled_at: str | None = None
+
+
+class PublishDispatchReq(BaseModel):
+    force: bool = False
+
+
+class PublishBatchDispatchReq(BaseModel):
+    job_ids: list[str] = Field(default_factory=list)
+    force: bool = False
+
+
+class PublishAgentLoginReq(BaseModel):
+    platform: str
+
+
+class RegisterFilmReq(BaseModel):
+    project_slug: str
+    episode_slug: str
+    title: str = ""
+    rel_path: str
+    duration: float = 0.0
+    aspect: str = "vertical"
+    project_name: str = ""
+    note: str = ""
+
+
+class PublishAgentHeartbeatReq(BaseModel):
+    agent_id: str = "mac"
+    playwright: bool = False
+    biliup: bool = False
+    chrome: bool = False
+    platforms: list[dict[str, Any]] = Field(default_factory=list)
+    active_job_ids: list[str] = Field(default_factory=list)
+
+
+class PublishAgentClaimReq(BaseModel):
+    agent_id: str = "mac"
+    platforms: list[str] | None = None
+
+
+class PublishAgentReportReq(BaseModel):
+    job_id: str
+    claim_tag: str = ""
+    status: str
+    published_url: str | None = None
+    error: str | None = None
+    logs: list[str] | None = None
+    screenshot_path: str | None = None
+
+
+class ComfyProbeReq(BaseModel):
+    host: str
+
+
+class ListGatewayModelsReq(BaseModel):
+    base_url: str
+    api_key: str = ""
+    scope: str = ""
+
+
+class ComputeStartReq(BaseModel):
+    models: str | None = None
+    gpus: str | None = None
+
+
+class ComputeInstallModelsReq(BaseModel):
+    models: str = "seedvr2_fp16"
+
+
+class ComputeStopSessionReq(BaseModel):
+    name: str = ""
+    endpoint: str = ""
+
+
+class ComputeExtendReq(BaseModel):
+    minutes: int = 15
+
+
+class ComputeBindReq(BaseModel):
+    comfy_url: str
+    control_url: str = ""
+    control_token: str = ""
+    tts_url: str = ""
+    comfy_worker_urls: list[str] = Field(default_factory=list)
+
+
+class EpisodeQcAuditReq(BaseModel):
+    run_asr: bool = False
+    rebuild_sheet: bool = False
