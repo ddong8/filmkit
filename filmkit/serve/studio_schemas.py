@@ -41,6 +41,7 @@ class CharacterCreateReq(BaseModel):
     voice: str = "zh-CN-YunxiNeural"
     rate: str = "+0%"
     pitch: str = "+0Hz"
+    voice_ref_text: str = ""
 
 
 class CharacterPatchReq(BaseModel):
@@ -50,6 +51,7 @@ class CharacterPatchReq(BaseModel):
     voice: str | None = None
     rate: str | None = None
     pitch: str | None = None
+    voice_ref_text: str | None = None
 
 
 class EpisodeCreateReq(BaseModel):
@@ -243,6 +245,7 @@ class SettingsPatchReq(BaseModel):
     scene_color_match: bool | None = None
     true_lcut_enabled: bool | None = None
     mandarin_strict_clone: bool | None = None
+    shot_loudness_match: bool | None = None
     face_id_qc_enabled: bool | None = None
     face_id_min_sim: float | None = None
     multi_shot_enabled: bool | None = None

@@ -613,6 +613,16 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
               placeholder="英文外观描述(失焦自动保存)…"
               className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500"
             />
+            <input
+              defaultValue={c.voice_ref_text || ""}
+              onBlur={(e) => {
+                if (e.target.value !== (c.voice_ref_text || "")) {
+                  handleUpdate(c.id, { voice_ref_text: e.target.value });
+                }
+              }}
+              placeholder="克隆参考音频的纯普通话原文（供 OmniVoice 精准锁音色去口音，失焦自动保存）…"
+              className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500"
+            />
           </div>
         ))}
         {characters.length === 0 && (

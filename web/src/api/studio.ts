@@ -42,6 +42,7 @@ export interface Character {
   pitch: string;
   reference_path: string;
   voice_ref_path: string;
+  voice_ref_text?: string;
 }
 
 export function isVolcArkVideoSettings(
@@ -254,6 +255,7 @@ export interface StudioSettings {
   scene_color_match?: boolean;
   true_lcut_enabled?: boolean;
   mandarin_strict_clone?: boolean;
+  shot_loudness_match?: boolean;
   face_id_qc_enabled?: boolean;
   face_id_min_sim?: number;
   multi_shot_enabled?: boolean;

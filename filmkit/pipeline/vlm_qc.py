@@ -59,6 +59,104 @@ def _cosine_sim(a: list[float], b: list[float]) -> float:
     return max(-1.0, min(1.0, dot / (na * nb)))
 
 
+def _compute_arcface_via_remote_gpu(
+    ref_p: Path,
+    frame_p: Path,
+    control_url: str,
+    control_token: str,
+    *,
+    min_sim: float,
+    timeout: float = 25.0,
+) -> dict[str, Any] | None:
+    """调用运行中的 Colab 控制通道 POST /face-similarity 执行 GPU 512 维 ArcFace 余弦相似度比对。"""
+    base = (control_url or "").strip().rstrip("/")
+    tok = (control_token or "").strip()
+    if not base or not tok:
+        return None
+    try:
+        payload = {
+            "ref_image_b64": base64.b64encode(ref_p.read_bytes()).decode("ascii"),
+            "frame_image_b64": base64.b64encode(frame_p.read_bytes()).decode("ascii"),
+        }
+        req = urllib.request.Request(
+            f"{base}/face-similarity",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("ok") and "similarity" in data:
+            sim = float(data["similarity"])
+            return {
+                "passed": sim >= float(min_sim),
+                "skipped": False,
+                "similarity": round(sim, 4),
+                "min_sim": float(min_sim),
+                "method": str(data.get("method") or "arcface_remote_gpu"),
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _compute_arcface_via_local_facefusion(
+    ref_p: Path,
+    frame_p: Path,
+    facefusion_dir: str = "",
+    *,
+    min_sim: float,
+) -> dict[str, Any] | None:
+    """直连本机已安装的 FaceFusion .venv 现成 ONNX ArcFace 模型，零重复装包实现 512 维余弦硬门禁。"""
+    try:
+        from filmkit.pipeline.face_lock import resolve_facefusion_env
+
+        env_pair = resolve_facefusion_env(facefusion_dir)
+        if env_pair is None:
+            return None
+        ff_dir, py_bin = env_pair
+        probe = (
+            "import json, sys, numpy as np\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from facefusion import state_manager\n"
+            "from facefusion.vision import read_static_image\n"
+            "from facefusion.face_analyser import get_one_face\n"
+            "state_manager.init_item('face_detector_model', 'yolo_face')\n"
+            "state_manager.init_item('face_detector_size', '640x640')\n"
+            "state_manager.init_item('face_detector_score', 0.35)\n"
+            "state_manager.init_item('face_detector_angles', [0])\n"
+            "state_manager.init_item('face_landmarker_model', '2dfan4')\n"
+            "state_manager.init_item('face_landmarker_score', 0.5)\n"
+            "state_manager.init_item('execution_providers', ['cpu'])\n"
+            "f1 = get_one_face(read_static_image(sys.argv[2]))\n"
+            "f2 = get_one_face(read_static_image(sys.argv[3]))\n"
+            "if f1 is None or f2 is None:\n"
+            "    print(json.dumps({'ok': False}))\n"
+            "else:\n"
+            "    sim = float(np.dot(np.asarray(f1.normed_embedding, dtype=np.float32), np.asarray(f2.normed_embedding, dtype=np.float32)))\n"
+            "    print(json.dumps({'ok': True, 'similarity': round(sim, 4)}))\n"
+        )
+        r = subprocess.run(
+            [str(py_bin), "-c", probe, str(ff_dir), str(ref_p), str(frame_p)],
+            cwd=str(ff_dir), capture_output=True, text=True, timeout=30,
+        )
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
+        if r.returncode == 0 and lines:
+            data = json.loads(lines[-1])
+            if data.get("ok") and "similarity" in data:
+                sim = float(data["similarity"])
+                return {
+                    "passed": sim >= float(min_sim),
+                    "skipped": False,
+                    "similarity": round(sim, 4),
+                    "min_sim": float(min_sim),
+                    "method": "arcface_facefusion",
+                }
+    except Exception:
+        return None
+    return None
+
+
 def compute_face_identity_similarity(
     ref_image: Path,
     clip_path: Path,
@@ -66,11 +164,14 @@ def compute_face_identity_similarity(
     ffmpeg: str | None = None,
     ffprobe: str | None = None,
     min_sim: float = DEFAULT_FACE_ID_MIN_SIM,
+    settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """计算参考人脸原照与视频中段帧的客观身份余弦相似度（生物特征门禁）：
-    - 优先尝试 InsightFace ArcFace 512 维人脸向量余弦相似度（当机器装有 insightface 时作为硬门禁）；
-    - 未安装 insightface 时自动降级为纯 FFmpeg 零依赖结构余弦参考评分（fail-open 不误杀）。
+    """计算参考人脸原照与视频中段帧的客观身份余弦相似度（三级生物特征门禁）：
+    1) 优先调用运行中的 Colab GPU 控制通道 POST /face-similarity（FaceFusion CUDA ONNX ArcFace 512 维向量硬门禁）；
+    2) 其次直连本机 FaceFusion .venv 现成 ONNX ArcFace 或本地 insightface（512 维余弦硬门禁）；
+    3) 均未安装时安全降级纯 FFmpeg 零依赖结构余弦参考评分（fail-open 不误杀）。
     """
+    st = settings or {}
     ref_p = Path(ref_image)
     clip_p = Path(clip_path)
     if not ref_p.is_file() or not clip_p.is_file():
@@ -91,7 +192,22 @@ def compute_face_identity_similarity(
         except Exception as exc:
             return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "error", "reason": str(exc)[:120]}
 
-        # 优先使用 InsightFace ArcFace 512 维嵌入向量做严格生物特征比对
+        # 1a) 优先走远端 Colab CUDA GPU /face-similarity（零本机算力开销）
+        ctrl_url = str(st.get("face_lock_control_url") or st.get("_compute_control_url") or "").strip()
+        ctrl_tok = str(st.get("face_lock_control_token") or st.get("_compute_control_token") or "").strip()
+        if ctrl_url and ctrl_tok:
+            rem_res = _compute_arcface_via_remote_gpu(ref_p, mid_jpg, ctrl_url, ctrl_tok, min_sim=float(min_sim))
+            if rem_res is not None:
+                return rem_res
+
+        # 1b) 复用本机 FaceFusion .venv 现成 ONNX ArcFace 权重
+        ff_res = _compute_arcface_via_local_facefusion(
+            ref_p, mid_jpg, str(st.get("face_lock_facefusion_dir") or ""), min_sim=float(min_sim),
+        )
+        if ff_res is not None:
+            return ff_res
+
+        # 1c) 其次尝试本机直接安装的 insightface
         try:
             import cv2  # type: ignore
             import numpy as np  # type: ignore
@@ -377,7 +493,7 @@ def evaluate_shot_clip(
     if ref_face_path and Path(ref_face_path).is_file() and bool(st.get("face_id_qc_enabled", True)):
         fid_min = float(st.get("face_id_min_sim", DEFAULT_FACE_ID_MIN_SIM) or DEFAULT_FACE_ID_MIN_SIM)
         face_id_res = compute_face_identity_similarity(
-            Path(ref_face_path), Path(clip_path), ffmpeg=ffmpeg, ffprobe=ffprobe, min_sim=fid_min,
+            Path(ref_face_path), Path(clip_path), ffmpeg=ffmpeg, ffprobe=ffprobe, min_sim=fid_min, settings=st,
         )
 
     if not st.get("vlm_qc_enabled", True):

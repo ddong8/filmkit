@@ -326,6 +326,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             lip_sync_flags=lip_sync_flags,
             audio_segments=audio_segments,
             audio_durations=audio_durations,
+            normalize_shots=bool(cfg.get("shot_loudness_match", True)),
         )
         if native:
             glue_notes = []
@@ -373,7 +374,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        video_fade_out=video_fade_out,
                        output_fps=cfg.get("output_fps"),
                        bgm_emotion_filter=bgm_emotion_filter,
-                       bgm_vocal_pocket=bool(cfg.get("bgm_vocal_pocket", True)))
+                       bgm_vocal_pocket=bool(cfg.get("bgm_vocal_pocket", True)),
+                       suppress_native_speech=bool(cfg.get("suppress_native_speech", False)))
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out

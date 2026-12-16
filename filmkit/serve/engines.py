@@ -106,6 +106,7 @@ async def synth_preview_tts(
     pitch: str = "+0Hz",
     settings: dict[str, Any] | None = None,
     voice_ref_path: Path | None = None,
+    voice_ref_text: str = "",
     emotion: str = "",
 ) -> tuple[Path, str]:
     """为单句对白生成可直接在浏览器播放的音频文件，支持 IndexTTS 2/2.5、CosyVoice 3、Fish Speech、OpenAI TTS 与 edge-tts。"""
@@ -143,13 +144,15 @@ async def synth_preview_tts(
                     "m = OmniVoice.from_pretrained('k2-fsa/OmniVoice', device_map=dev)\n"
                     "kw = {'text': sys.argv[1], 'language': 'zh'}\n"
                     "if sys.argv[2]: kw['ref_audio'] = sys.argv[2]\n"
+                    "if sys.argv[4]: kw['ref_text'] = sys.argv[4]\n"
                     "w = m.generate(**kw)\n"
                     "if isinstance(w, (list, tuple)): w = w[0]\n"
                     "if w.dim() == 1: w = w.unsqueeze(0)\n"
                     "torchaudio.save(sys.argv[3], w.detach().cpu(), 24000)\n"
                 )
                 ref_s = str(voice_ref_path) if (voice_ref_path and voice_ref_path.is_file()) else ""
-                r = subprocess.run([str(py_bin), "-c", runner, clean, ref_s, str(tmp_wav)], capture_output=True, text=True)
+                ref_txt_s = sanitize_mandarin_dialogue_text(voice_ref_text, strict_mandarin=strict_cn) if voice_ref_text else ""
+                r = subprocess.run([str(py_bin), "-c", runner, clean, ref_s, str(tmp_wav), ref_txt_s], capture_output=True, text=True)
                 if r.returncode != 0 or not tmp_wav.is_file():
                     raise RuntimeError(f"OmniVoice 试听失败: {((r.stderr or '') + (r.stdout or ''))[-240:]}")
                 ff = vid.find_ffmpeg(None)
@@ -228,6 +231,8 @@ async def synth_preview_tts(
             payload["emotion"] = emotion
         if voice_ref_path and voice_ref_path.is_file():
             payload["reference_audio_b64"] = base64.b64encode(voice_ref_path.read_bytes()).decode("ascii")
+            if voice_ref_text:
+                payload["reference_text"] = sanitize_mandarin_dialogue_text(voice_ref_text, strict_mandarin=strict_cn)
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"

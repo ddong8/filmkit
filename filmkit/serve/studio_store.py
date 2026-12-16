@@ -218,7 +218,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "scene_color_match": True,               # 同场景跨镜曝光与白平衡自动对齐（消除冷暖跳变）
     "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
-    "face_id_qc_enabled": True,              # 生物特征人脸余弦相似度门禁（装有 InsightFace 时严格拦截变脸）
+    "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
+    "face_id_qc_enabled": True,              # 生物特征人脸余弦相似度门禁（装有 InsightFace 或 FaceFusion 时严格拦截变脸）
     "face_id_min_sim": 0.55,                 # 人脸向量余弦相似度最低阈值（0.35~0.85）
     "multi_shot_enabled": True,              # 商业多镜通道（Seedance 2.0/2.5 & Kling 3.0）自动将同场景分镜编组生成
     "lip_redrive_mode": "auto",              # 后期配音像素级口型重驱动后端：auto | latentsync | musetalk | infinitetalk | off
@@ -299,6 +300,7 @@ class StudioStore:
             ("characters", "rate", "TEXT NOT NULL DEFAULT '+0%'"),
             ("characters", "pitch", "TEXT NOT NULL DEFAULT '+0Hz'"),
             ("characters", "voice_ref_path", "TEXT NOT NULL DEFAULT ''"),
+            ("characters", "voice_ref_text", "TEXT NOT NULL DEFAULT ''"),
             ("episodes", "subtitle_preset", "TEXT NOT NULL DEFAULT 'manga_gold'"),
             ("episodes", "title_banner", "TEXT NOT NULL DEFAULT ''"),
             ("episodes", "end_card", "TEXT NOT NULL DEFAULT ''"),
@@ -460,17 +462,18 @@ class StudioStore:
 
     def create_character(self, project_id: str, name: str, role: str = "", look: str = "",
                          voice: str = "zh-CN-YunxiNeural", reference_path: str = "",
-                         rate: str = "+0%", pitch: str = "+0Hz", voice_ref_path: str = "") -> dict[str, Any]:
+                         rate: str = "+0%", pitch: str = "+0Hz", voice_ref_path: str = "",
+                         voice_ref_text: str = "") -> dict[str, Any]:
         now = time.time()
         cid = uuid.uuid4().hex[:10]
         with self._lock:
             self._conn.execute(
-                "INSERT INTO characters(id,project_id,name,role,look,voice,rate,pitch,reference_path,voice_ref_path,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO characters(id,project_id,name,role,look,voice,rate,pitch,reference_path,voice_ref_path,voice_ref_text,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (cid, project_id, name.strip(), role.strip(), look.strip(),
                  voice.strip() or "zh-CN-YunxiNeural",
                  (rate or "+0%").strip(), (pitch or "+0Hz").strip(),
-                 reference_path.strip(), voice_ref_path.strip(), now, now),
+                 reference_path.strip(), voice_ref_path.strip(), (voice_ref_text or "").strip(), now, now),
             )
             self._conn.commit()
         return self.get_character(cid)
@@ -486,7 +489,7 @@ class StudioStore:
         return self.create_character(project_id, clean, look=look, voice=voice or "zh-CN-YunxiNeural")
 
     def update_character(self, cid: str, **fields) -> dict[str, Any] | None:
-        allowed = {"name", "role", "look", "voice", "rate", "pitch", "reference_path", "voice_ref_path"}
+        allowed = {"name", "role", "look", "voice", "rate", "pitch", "reference_path", "voice_ref_path", "voice_ref_text"}
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if not updates:
             return self.get_character(cid)
@@ -1204,9 +1207,12 @@ class StudioStore:
         voice_rates: dict[str, str] = {}
         voice_pitches: dict[str, str] = {}
         voice_refs: dict[str, str] = {}
+        voice_ref_texts: dict[str, str] = {}
         for c in chars:
             if c.get("voice_ref_path"):
                 voice_refs[c["name"]] = str((root / c["voice_ref_path"].lstrip("/")).resolve())
+            if (c.get("voice_ref_text") or "").strip():
+                voice_ref_texts[c["name"]] = str(c["voice_ref_text"]).strip()
             if tts_engine == "cosyvoice" and c.get("voice_ref_path"):
                 voices[c["name"]] = str((root / c["voice_ref_path"].lstrip("/")).resolve())
             elif c.get("voice"):
@@ -1339,15 +1345,21 @@ class StudioStore:
             compiled_shots.append(item)
 
         # 原生音画智能判断：
-        # 1) tts_engine 设为 native_h3（默认）且走 H3 引擎或全集对白镜已是动态视频
-        # 2) 全集对白镜均已是 MiniMax-H3 原生音画片段（source 含 h3），杜绝外部 TTS 双重叠音
-        # 若用户显式选择 indextts / gemini_tts 且素材为 Kling 等无声动态镜，则尊重用户外置 TTS 配置
+        # 1) 用户显式选择声音克隆引擎（omnivoice / cosyvoice / cosyvoice3 / indextts / fish_speech）时，
+        #    尊重克隆配音覆盖需求：自动压制原视频人声频段防叠音，并在口型模式开启时联动嘴部像素重驱动；
+        # 2) 默认 native_h3 或非克隆配音引擎遇到 H3/Omni 原生音画成片时，跳过外部 TTS 杜绝双重叠音。
+        explicit_clone_override = tts_engine in ("omnivoice", "cosyvoice", "cosyvoice3", "indextts", "fish_speech")
         use_native_dialogue = (
-            (tts_engine in ("native_h3", "native", "none") and (
-                engine == "h3" or (spoken_shots_total > 0 and spoken_shots_clip == spoken_shots_total)
-            ))
-            or (spoken_shots_total > 0 and spoken_shots_h3_clip == spoken_shots_total)
+            False
+            if explicit_clone_override
+            else (
+                (tts_engine in ("native_h3", "native", "none") and (
+                    engine == "h3" or (spoken_shots_total > 0 and spoken_shots_clip == spoken_shots_total)
+                ))
+                or (spoken_shots_total > 0 and spoken_shots_h3_clip == spoken_shots_total)
+            )
         )
+        replacing_native_speech = bool(explicit_clone_override and spoken_shots_h3_clip > 0)
         effective_tts = tts_engine
         if use_native_dialogue:
             effective_tts = "none"
@@ -1414,6 +1426,9 @@ class StudioStore:
             "scene_color_match": bool(st.get("scene_color_match", True)),
             "true_lcut_enabled": bool(st.get("true_lcut_enabled", True)),
             "mandarin_strict_clone": bool(st.get("mandarin_strict_clone", True)),
+            "shot_loudness_match": bool(st.get("shot_loudness_match", True)),
+            "suppress_native_speech": replacing_native_speech,
+            "redrive_dubbed_lips": bool(replacing_native_speech and str(st.get("lip_redrive_mode") or "auto").strip().lower() not in ("off", "none")),
             "face_id_qc_enabled": bool(st.get("face_id_qc_enabled", True)),
             "face_id_min_sim": float(st.get("face_id_min_sim", 0.55) or 0.55),
             "multi_shot_enabled": bool(st.get("multi_shot_enabled", True)),
@@ -1430,7 +1445,7 @@ class StudioStore:
             "trim_dead_air": trim_dead_air,
             "duck_bgm": bool(ep.get("duck_bgm", True)),
             "bgm_volume": float(ep.get("bgm_volume") or 0.32),
-            "native_volume": 1.0 if use_native_dialogue else 0.6,
+            "native_volume": 1.0 if use_native_dialogue else (0.35 if replacing_native_speech else 0.6),
             "audio_mode": "mix" if has_bgm else ("native" if use_native_dialogue else "mix"),
             "style": proj.get("style") or "",
             "voices": voices,
@@ -1464,6 +1479,8 @@ class StudioStore:
             cfg["voice_pitches"] = voice_pitches
         if voice_refs:
             cfg["voice_refs"] = voice_refs
+        if voice_ref_texts:
+            cfg["voice_ref_texts"] = voice_ref_texts
         if effective_tts == "none":
             cfg["tts"] = "none"
         elif effective_tts == "gemini_tts":

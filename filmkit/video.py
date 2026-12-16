@@ -774,6 +774,25 @@ def concat_video_xfade(
     return out_name, adjusted, overlaps
 
 
+def detect_scene_cuts(ffmpeg, src_clip, *, threshold: float = 0.28) -> list[float]:
+    """用 FFmpeg 场景变化检测探测连续多镜视频中的真实画面换镜时间戳（秒），供多镜精准切分吸附使用。"""
+    src_clip = Path(src_clip)
+    if not src_clip.is_file():
+        return []
+    th = max(0.08, min(0.85, float(threshold)))
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-v", "info", "-i", str(src_clip),
+            "-vf", f"select='gt(scene,{th:.2f})',showinfo",
+            "-f", "null", "-",
+        ],
+        capture_output=True, text=True, errors="replace",
+    )
+    txt = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    cuts = sorted({float(m) for m in re.findall(r"pts_time:\s*([0-9.]+)", txt) if float(m) > 0.25})
+    return cuts
+
+
 def split_multishot_clip(
     ffmpeg,
     src_clip,
@@ -781,11 +800,18 @@ def split_multishot_clip(
     out_paths,
     *,
     ffprobe=None,
+    snap_scene_cuts: bool = True,
+    snap_window: float = 1.2,
+    scene_threshold: float = 0.28,
     crf: int = 16,
     preset: str = "medium",
     threads: int = 2,
 ):
-    """将原生多镜引擎（Seedance 2.0/2.5 或 Kling 3.0 Multi-Shot）产出的连续多镜视频按分镜时长比例无漂移切分为单镜候选视频。"""
+    """将原生多镜引擎（Seedance 2.0/2.5 或 Kling 3.0 Multi-Shot）产出的连续多镜视频切分为单镜候选视频。
+
+    snap_scene_cuts=True 时，用 FFmpeg 画面转场帧检测把计划切点吸附到 ±snap_window 内的真实换镜帧，
+    彻底消除切镜开头残留上一镜头 3~6 帧残影的问题。
+    """
     src_clip = Path(src_clip)
     if ffprobe is None:
         ffprobe = find_ffprobe(ffmpeg)
@@ -796,16 +822,38 @@ def split_multishot_clip(
     w_sum = sum(weights)
     keep_audio = has_audio(src_clip, ffmpeg, ffprobe)
 
-    cursor = 0.0
-    written: list[Path] = []
+    # 先按权重计算计划切点，再在 ±snap_window 窗口内吸附到真实换镜帧
     n = len(out_paths)
-    for idx, (w, dst) in enumerate(zip(weights, out_paths)):
+    planned_cuts: list[float] = []
+    acc = 0.0
+    for w in weights[:-1]:
+        acc += total * (w / w_sum)
+        planned_cuts.append(acc)
+
+    detected = detect_scene_cuts(ffmpeg, src_clip, threshold=scene_threshold) if (snap_scene_cuts and n >= 2) else []
+    boundaries: list[float] = [0.0]
+    win = max(0.2, float(snap_window or 1.2))
+    for k, target_t in enumerate(planned_cuts):
+        prev_b = boundaries[-1]
+        min_b = prev_b + 0.5
+        max_b = total - 0.5 * (n - 1 - k)
+        chosen = max(min_b, min(max_b, target_t))
+        if detected:
+            cands = [ct for ct in detected if abs(ct - target_t) <= win and min_b <= ct <= max_b]
+            if cands:
+                chosen = min(cands, key=lambda ct: abs(ct - target_t))
+        boundaries.append(chosen)
+    boundaries.append(total)
+
+    written: list[Path] = []
+    for idx, dst in enumerate(out_paths):
         dst_p = Path(dst)
         dst_p.parent.mkdir(parents=True, exist_ok=True)
-        seg_dur = max(0.3, total - cursor) if idx == n - 1 else max(0.3, total * (w / w_sum))
+        st_t = boundaries[idx]
+        seg_dur = max(0.3, boundaries[idx + 1] - st_t)
         cmd = [
             ffmpeg, "-y", "-v", "error",
-            "-ss", f"{cursor:.3f}", "-i", str(src_clip),
+            "-ss", f"{st_t:.3f}", "-i", str(src_clip),
             "-t", f"{seg_dur:.3f}",
             "-c:v", "libx264", "-crf", str(int(crf)), "-preset", str(preset),
             "-threads", str(max(1, int(threads))), "-pix_fmt", "yuv420p",
@@ -817,7 +865,6 @@ def split_multishot_clip(
         cmd += ["-movflags", "+faststart", str(dst_p)]
         run(cmd)
         written.append(dst_p)
-        cursor += seg_dur
     return written
 
 
@@ -1265,15 +1312,35 @@ def trim_clip_dead_air(ffmpeg, src, dst, *, ffprobe=None, lead_max=0.22, tail_ke
     return dst, new_dur, True
 
 
+def probe_mean_volume_db(ffmpeg, audio_or_video_path) -> float | None:
+    """用 FFmpeg volumedetect 快速测量单镜平均响度（dB），供逐镜人声响度自动对齐使用。"""
+    p = Path(audio_or_video_path)
+    if not p.is_file():
+        return None
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-v", "info", "-i", str(p), "-vn", "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace",
+    )
+    m = re.search(r"mean_volume:\s*(-?[0-9.]+)\s*dB", proc.stderr or "")
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
 def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *,
                  room_tone=False, room_tone_amp=0.0010,
                  jcut_sec=0.0, lcut_sec=0.0,
                  shot_audio_bridges=None, lip_sync_flags=None,
-                 audio_segments=None, audio_durations=None):
+                 audio_segments=None, audio_durations=None,
+                 normalize_shots=True, shot_target_rms_db=-19.5):
     """拼原生音轨。每段先解码重写成**诚实的 PCM wav**(不足视频时长的补齐静音),
     再拼接。返回 out_name 或 None。
 
-    升级电影级 J-Cut / L-Cut 声画交错剪辑（jcut_sec / lcut_sec / shot_audio_bridges / 真语音 L-Cut）：
+    升级电影级逐镜响度对齐 + J-Cut / L-Cut 声画交错剪辑：
+    - normalize_shots=True 时对每个有声镜头做温和有界响度归一化（统一对白响度，静音空镜不动，杜绝相邻镜头一轻一重）；
     - 当传入 audio_segments + audio_durations（如说话镜画面已提前切入反应镜，但 audio_durations[i] 保留完整台词原长）时，
       第 i 镜原声仍从视频起点 starts[i] 完整播放并自然延伸覆盖下一反应镜画面（0ms 口型零漂移 + 真电影 L-Cut）；
     - 在线对口型镜头（lip_sync=True）主音轨严格锚定在 start_i（0ms 口型零漂移），
@@ -1295,6 +1362,14 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
         args = [ffmpeg, "-y"]
         if ok:
             af_parts = [f"apad=whole_dur={duration:.3f}", f"atrim=0:{duration:.3f}", "highpass=f=55"]
+            if normalize_shots:
+                mv = probe_mean_volume_db(ffmpeg, workdir / segment)
+                # 仅对有真实对白/声音的镜头做有界对齐（静默/极低底噪空镜 <= -48dB 不拉升防放大底噪）
+                if mv is not None and -48.0 < mv < -5.0:
+                    gain_db = max(-6.0, min(8.0, float(shot_target_rms_db) - mv))
+                    if abs(gain_db) >= 0.8:
+                        af_parts.append(f"volume={gain_db:+.2f}dB")
+                        af_parts.append("alimiter=limit=0.95:attack=3:release=40")
             if duration > 0.25:
                 fade_out_st = max(0.0, duration - 0.040)
                 af_parts.append("afade=t=in:st=0:d=0.030")
@@ -1657,7 +1732,7 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
              fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
              transition_filter=None, duck_bgm=True, loudnorm=True, target_lufs=-15.0,
              film_finish=True, video_fade_out=0.0, output_fps=None, strip_metadata=True,
-             bgm_emotion_filter=None, bgm_vocal_pocket=True):
+             bgm_emotion_filter=None, bgm_vocal_pocket=True, suppress_native_speech=False):
     """最后一道:全片质感收口 + 烧字幕 + 可选自然淡出/30fps手机感帧率 + 48kHz真立体声混音（支持 BGM 无缝自动循环、人声频段 2.2kHz 让位雕刻、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + h264/faststart。"""
     args = [ffmpeg, "-y", "-i", video_name]
     audio_inputs = []
@@ -1717,7 +1792,11 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             if not do_duck:
                 labels.append("[bg]")
         elif kind == "native":
-            chain = f"[{index}:a]{stereo_fmt},volume={native_volume}"
+            chain = f"[{index}:a]{stereo_fmt}"
+            if suppress_native_speech and has_dl:
+                # 克隆配音覆盖原生说话片时深度抑制原片 300–3400Hz 人声频段，仅保留柔和低频环境氛围防双重叠音
+                chain += ",lowpass=f=280,equalizer=f=1200:t=q:w=0.6:g=-24"
+            chain += f",volume={native_volume}"
             if do_duck and duck_source == "native":
                 if total:
                     chain += ",apad"

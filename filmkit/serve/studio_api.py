@@ -453,7 +453,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not body.name.strip():
             raise HTTPException(status_code=400, detail="角色名不能为空")
         c = studio.create_character(
-            pid, body.name, body.role, body.look, body.voice, rate=body.rate, pitch=body.pitch
+            pid, body.name, body.role, body.look, body.voice,
+            rate=body.rate, pitch=body.pitch, voice_ref_text=body.voice_ref_text,
         )
         return {"character": c}
 
@@ -1012,7 +1013,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         try:
             _, used_engine = await engines.synth_preview_tts(
                 text, voice, target, rate=rate, pitch=pitch, settings=st,
-                voice_ref_path=voice_ref_abs, emotion=shot.get("acting") or "",
+                voice_ref_path=voice_ref_abs, voice_ref_text=c_info.get("voice_ref_text") or "",
+                emotion=shot.get("acting") or "",
             )
         except Exception as e:
             studio.record_usage(
@@ -1234,7 +1236,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             target = (srv.root / rel).resolve()
             try:
                 await engines.synth_preview_tts(
-                    text, voice, target, rate=rate, pitch=pitch, settings=st, voice_ref_path=voice_ref_abs
+                    text, voice, target, rate=rate, pitch=pitch, settings=st,
+                    voice_ref_path=voice_ref_abs, voice_ref_text=c_info.get("voice_ref_text") or "",
                 )
                 audio_sec = float(vid.probe_duration(target, ffmpeg, ffprobe))
             except Exception as e:
@@ -1473,7 +1476,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             audio_abs = (srv.root / audio_rel).resolve()
             await engines.synth_preview_tts(
                 text, voice, audio_abs, rate=rate, pitch=pitch, settings=st,
-                voice_ref_path=voice_ref_abs, emotion=shot.get("acting") or "",
+                voice_ref_path=voice_ref_abs, voice_ref_text=c_info.get("voice_ref_text") or "",
+                emotion=shot.get("acting") or "",
             )
             studio.update_shot(sid, tts_preview_path=audio_rel)
 

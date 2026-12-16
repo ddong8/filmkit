@@ -1120,6 +1120,15 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
               <input
                 type="checkbox"
+                checked={form.shot_loudness_match ?? true}
+                onChange={(e) => setForm({ ...form, shot_loudness_match: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">多镜拼接前逐镜人声响度自动对齐（消除相邻镜一轻一重）</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
                 checked={form.bgm_vocal_pocket ?? true}
                 onChange={(e) => setForm({ ...form, bgm_vocal_pocket: e.target.checked })}
                 className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"

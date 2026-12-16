@@ -1038,6 +1038,52 @@ def _run_remote_facelock(payload):
             }},
         }}
 
+def _run_remote_face_similarity(payload):
+    # 复用远端已安装的 FaceFusion ONNX ArcFace 人脸识别器，毫秒级计算参考照与生成帧的 512 维余弦相似度
+    ff_dir, py_bin = _ensure_remote_facefusion()
+    ref_b64 = payload.get("ref_image_b64") or ""
+    frm_b64 = payload.get("frame_image_b64") or ""
+    if not ref_b64 or not frm_b64:
+        raise ValueError("ref_image_b64 与 frame_image_b64 不能为空")
+    with tempfile.TemporaryDirectory(prefix="filmkit_gpu_sim_") as td_s:
+        td = Path(td_s)
+        ref_p = td / "ref.jpg"
+        frm_p = td / "frame.jpg"
+        ref_p.write_bytes(base64.b64decode(ref_b64))
+        frm_p.write_bytes(base64.b64decode(frm_b64))
+        probe_script = "\\n".join([
+            "import json, sys, numpy as np",
+            "sys.path.insert(0, sys.argv[1])",
+            "from facefusion import state_manager",
+            "from facefusion.vision import read_static_image",
+            "from facefusion.face_analyser import get_one_face",
+            "state_manager.init_item('face_detector_model', 'yolo_face')",
+            "state_manager.init_item('face_detector_size', '640x640')",
+            "state_manager.init_item('face_detector_score', 0.35)",
+            "state_manager.init_item('face_detector_angles', [0])",
+            "state_manager.init_item('face_landmarker_model', '2dfan4')",
+            "state_manager.init_item('face_landmarker_score', 0.5)",
+            "state_manager.init_item('execution_providers', ['cuda'] if sys.argv[4] == '1' else ['cpu'])",
+            "f1 = get_one_face(read_static_image(sys.argv[2]))",
+            "f2 = get_one_face(read_static_image(sys.argv[3]))",
+            "if f1 is None or f2 is None:",
+            "    print(json.dumps({{'ok': False, 'reason': 'no_face_detected'}}))",
+            "else:",
+            "    e1 = np.asarray(f1.normed_embedding, dtype=np.float32)",
+            "    e2 = np.asarray(f2.normed_embedding, dtype=np.float32)",
+            "    sim = float(np.dot(e1, e2))",
+            "    print(json.dumps({{'ok': True, 'similarity': round(sim, 4), 'method': 'arcface_remote_gpu'}}))",
+        ])
+        has_gpu = "1" if shutil.which("nvidia-smi") else "0"
+        r = subprocess.run(
+            [str(py_bin), "-c", probe_script, str(ff_dir), str(ref_p), str(frm_p), has_gpu],
+            cwd=str(ff_dir), capture_output=True, text=True, timeout=45,
+        )
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{{")]
+        if r.returncode != 0 or not lines:
+            raise RuntimeError(f"remote arcface failed: {{((r.stderr or '') + (r.stdout or ''))[-240:]}}")
+        return json.loads(lines[-1])
+
 # 3. 同进程守护线程起安全控制端点 (127.0.0.1:8199)，支持 /health, /install-models, /face-lock, /shutdown
 if getattr(globals().get("_FILMKIT_CTRL_SRV"), "shutdown", None):
     try:
@@ -1088,7 +1134,7 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
                 "ok": True,
                 "comfy_alive": comfy_proc.poll() is None,
                 "tts_alive": (tts_proc is not None and tts_proc.poll() is None),
-                "capabilities": ["health", "shutdown", "install_models", "face_lock"],
+                "capabilities": ["health", "shutdown", "install_models", "face_lock", "face_similarity"],
                 "uptime_sec": round(time.time() - STARTED_AT, 1),
                 "shutdown_requested_at": SHUTDOWN_STATE["requested_at"],
                 "shutdown_error": SHUTDOWN_STATE["error"],
@@ -1116,6 +1162,14 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
                 body = self._read_json()
                 with _FACELOCK_LOCK:
                     res = _run_remote_facelock(body)
+                return self._json(200, res)
+            except Exception as e:
+                return self._json(500, {{"ok": False, "error": str(e)[:400]}})
+        if route == "/face-similarity":
+            try:
+                body = self._read_json()
+                with _FACELOCK_LOCK:
+                    res = _run_remote_face_similarity(body)
                 return self._json(200, res)
             except Exception as e:
                 return self._json(500, {{"ok": False, "error": str(e)[:400]}})

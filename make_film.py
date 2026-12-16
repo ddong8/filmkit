@@ -394,7 +394,11 @@ def main():
     actual_dur = [0.0] * len(shots)
 
     def is_lip(shot):
-        return do_lips and bool(shot.get("dialogue"))
+        if not shot.get("dialogue"):
+            return False
+        if do_lips:
+            return True
+        return bool(cfg.get("redrive_dubbed_lips") and dial_lines and client is not None)
 
     prev_first = None   # 上一镜尾帧在 ComfyUI input 里的文件名,喂给下一镜 first_frame
     stage = None
