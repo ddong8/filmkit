@@ -152,6 +152,9 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         if (outro_badge_text and total >= 3.0)
         else None
     )
+    # 词级卡点高亮：非纯净电影模式默认开启（可通过 subtitle_karaoke 显式开关覆盖）
+    raw_karaoke = cfg.get("subtitle_karaoke")
+    use_karaoke = (bool(raw_karaoke) if raw_karaoke is not None else (not is_clean_film))
     if subtitles or title_banner or overlays or top_badge or outro_badge:
         if subtitles:
             srt_name = f"{cfg['title']}.srt"   # 留着,想单独发字幕文件时能直接用
@@ -173,13 +176,15 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 top_badge=top_badge or None,
                 top_badge_dur=float(cfg.get("top_badge_dur") or 6.0),
                 outro_badge=outro_badge,
+                karaoke=use_karaoke,
             )
             subtitle_filter = vid.build_ass_filter(ass_name, cfg.get("fontsdir"))
             profile_tag = (
                 "爆梗轻综艺版·顶部贴条+完整闭环" if is_viral_skit
                 else ("纯净电影版·去说话人前缀" if is_clean_film else "音频气口对齐+抖音安全区")
             )
-            log(f"  字幕模板: ASS 动态花字 ({sub_preset}, {profile_tag})"
+            log(f"  字幕模板: ASS 动态花字 ({sub_preset}, {profile_tag}"
+                + (" + 词级卡点高亮" if use_karaoke else "") + ")"
                 + (f" + 顶部贴条「{top_badge}」" if top_badge else "")
                 + (f" + 收尾闭环「{outro_badge_text}」" if outro_badge_text else "")
                 + (f" + 片头卡「{title_banner}」" if title_banner else "")
@@ -254,6 +259,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                         top_badge=top_badge or None,
                         top_badge_dur=float(cfg.get("top_badge_dur") or 6.0),
                         outro_badge=outro_badge,
+                        karaoke=use_karaoke,
                     )
                 else:
                     vid.write_srt(workdir / f"{cfg['title']}.srt", subtitles, strip_speaker=strip_speaker)
@@ -353,6 +359,32 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         if bgm_emotion_filter:
             log("  BGM 动态情绪包络: 已启用（随剧情铺垫/留白/反转自动起伏 + 对白自动闪避）")
 
+    # 同场景连续环境底噪（Room Tone）：贯穿同场景多镜不断开，抹平剪辑切缝
+    room_tone_track = None
+    room_tone_setting = str(cfg.get("room_tone", "auto") or "none").strip()
+    if mode in ("mix", "native") and room_tone_setting.lower() not in ("none", "off", "false", "0", ""):
+        from filmkit import sfx as sfx_mod
+        base_rt = sfx_mod.infer_room_tone_for_episode(
+            raw_shots, preset=str(cfg.get("preset_key") or ""), explicit_tone=room_tone_setting,
+        )
+        if base_rt:
+            rt_segments: list[tuple[float, str]] = []
+            for i, d in enumerate(durations):
+                sh = raw_shots[i] if (i < len(raw_shots) and isinstance(raw_shots[i], dict)) else {}
+                sh_rt = sfx_mod.infer_room_tone_for_episode([sh], explicit_tone=str(sh.get("room_tone") or "auto")) if sh.get("voice_space") else base_rt
+                rt_segments.append((float(d), sh_rt or base_rt))
+            rt_name = "_room_tone.m4a"
+            try:
+                sfx_mod.build_continuous_room_tone(
+                    ffmpeg, workdir / rt_name, tone=base_rt, total_sec=total,
+                    scene_segments=rt_segments if len(rt_segments) > 1 else None,
+                )
+                room_tone_track = rt_name
+                cleanup_extra.append(rt_name)
+                log(f"  同场景连续底噪 Room Tone: 已铺设 ({base_rt}, 跨镜零断层)")
+            except Exception as e:
+                log(f"  ! 连续底噪生成跳过: {e}")
+
     out_name = f"{cfg['title']}_final.mp4"
     # 有对白时把原生音效压低(给人声让位);没对白时原生音效就是主音,保持原声。
     native_volume = cfg.get("native_volume", 0.6) if dialogue_track else 1.0
@@ -371,11 +403,14 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        loudnorm=bool(cfg.get("loudnorm", True)),
                        target_lufs=float(cfg.get("target_lufs", -15.0)),
                        film_finish=cfg.get("film_finish", True),
+                       film_mastering=cfg.get("film_mastering"),
                        video_fade_out=video_fade_out,
                        output_fps=cfg.get("output_fps"),
                        bgm_emotion_filter=bgm_emotion_filter,
                        bgm_vocal_pocket=bool(cfg.get("bgm_vocal_pocket", True)),
-                       suppress_native_speech=bool(cfg.get("suppress_native_speech", False)))
+                       suppress_native_speech=bool(cfg.get("suppress_native_speech", False)),
+                       room_tone_audio=room_tone_track,
+                       room_tone_volume=float(cfg.get("room_tone_volume", 0.06) or 0.06))
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out

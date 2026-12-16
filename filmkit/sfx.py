@@ -446,3 +446,256 @@ def generate_lyria_bgm(prompt: str, out_path: Path, *, api_key: str = "",
         raise RuntimeError(f"Lyria 3 ({model}) 未返回音频载荷: {note[:160]}")
     out_path.write_bytes(audio_bytes)
     return {"path": str(out_path), "bytes": len(audio_bytes), "mime": mime, "model": model, "note": note[:200]}
+
+
+# 电影级同场景连续底噪（Room Tone）预置：用极轻柔且跨镜不断开的真实空气底噪黏合剪辑切痕，避免切镜或台词停顿时露“死寂接缝”
+ROOM_TONE_PRESETS: dict[str, dict[str, str]] = {
+    # 温馨家庭/现代客厅空气感（低频温暖、人声核心区柔和避让）
+    "warm_indoor": {
+        "color": "pink",
+        "amp": "0.028",
+        "filter": "highpass=f=65,lowpass=f=1850,equalizer=f=320:t=q:w=1.2:g=2.0,equalizer=f=1200:t=q:w=1.0:g=-3.0,aecho=0.92:0.5:22:0.08",
+    },
+    # 写字楼/会议室/医院柔和中央空调低噪
+    "office_ac": {
+        "color": "brown",
+        "amp": "0.036",
+        "filter": "highpass=f=55,lowpass=f=1100,equalizer=f=115:t=q:w=1.8:g=3.2,equalizer=f=420:t=q:w=1.4:g=-2.5",
+    },
+    # 室外街景/城市远处空气感（极轻城市远噪，不抢人声）
+    "street_distant": {
+        "color": "pink",
+        "amp": "0.032",
+        "filter": "highpass=f=75,lowpass=f=2400,equalizer=f=240:t=q:w=1.0:g=2.5,equalizer=f=1800:t=q:w=1.2:g=-4.0,aecho=0.88:0.45:42:0.12",
+    },
+    # 深夜安静室内/微风呼吸空气感
+    "night_quiet": {
+        "color": "brown",
+        "amp": "0.022",
+        "filter": "highpass=f=48,lowpass=f=900,aecho=0.90:0.55:35:0.10",
+    },
+    # 窗外细雨室内氛围（柔和雨声高频滚降）
+    "rain_window": {
+        "color": "pink",
+        "amp": "0.038",
+        "filter": "highpass=f=180,lowpass=f=3600,equalizer=f=2200:t=q:w=1.1:g=-3.5,aecho=0.86:0.50:28|64:0.16|0.09",
+    },
+    # 酒店大堂/宽广走廊空气微混响
+    "hall_air": {
+        "color": "pink",
+        "amp": "0.026",
+        "filter": "highpass=f=60,lowpass=f=1600,aecho=0.84:0.62:48|96:0.22|0.12",
+    },
+}
+
+
+def infer_room_tone_for_episode(shots: list[dict] | None, *, preset: str = "", explicit_tone: str = "auto") -> str:
+    """根据剧集设置与分镜声学空间/场景文案自动推断最匹配的连续底噪类型；返回空串表示不铺底噪。"""
+    raw = (explicit_tone or "auto").strip().lower()
+    if raw in ("none", "off", "false", "0", ""):
+        return ""
+    if raw in ROOM_TONE_PRESETS:
+        return raw
+
+    # auto 模式：优先看分镜 voice_space 分布与剧情关键词
+    spaces: list[str] = []
+    blob_parts: list[str] = [preset or ""]
+    for sh in (shots or []):
+        if not isinstance(sh, dict):
+            continue
+        sp = (sh.get("voice_space") or "").strip().lower()
+        if sp:
+            spaces.append(sp)
+        blob_parts.append(str(sh.get("prompt") or ""))
+    blob = " ".join(blob_parts).lower()
+
+    if any(k in blob for k in ("rain", "下雨", "雨夜", "细雨", "窗外雨")):
+        return "rain_window"
+    if spaces:
+        if spaces.count("outdoor_street") >= max(1, len(spaces) // 2):
+            return "street_distant"
+        if spaces.count("hall_reverb") >= max(1, len(spaces) // 2):
+            return "hall_air"
+        if spaces.count("behind_door_ghost") or spaces.count("cemetery_outdoor"):
+            return "night_quiet"
+        if spaces.count("warm_living_room") >= 1:
+            return "warm_indoor"
+    if any(k in blob for k in ("office", "interview", "meeting", "公司", "面试", "办公室", "会议室", "医院")):
+        return "office_ac"
+    if any(k in blob for k in ("street", "market", "square", "街头", "马路", "菜市场", "户外")):
+        return "street_distant"
+    if any(k in blob for k in ("lobby", "corridor", "hotel", "大堂", "走廊", "酒店")):
+        return "hall_air"
+    if any(k in blob for k in ("night", "midnight", "深夜", "夜里", "凌晨")):
+        return "night_quiet"
+    return "warm_indoor"
+
+
+def build_continuous_room_tone(
+    ffmpeg: str,
+    out_path: Path,
+    *,
+    tone: str = "warm_indoor",
+    total_sec: float = 30.0,
+    scene_segments: list[tuple[float, str]] | None = None,
+) -> Path:
+    """零依赖生成电影级同场景连续底噪轨（48kHz 立体声），同场景切镜 100% 不断开，仅在跨场景时做 0.35s 柔顺交叉淡化。"""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(1.5, float(total_sec or 30.0))
+
+    # 整理场景分段：合并相邻同类型底噪区间，确保同场景所有镜头共享一条完全连续的底噪
+    merged: list[tuple[float, str]] = []
+    if scene_segments:
+        for seg_d, seg_t in scene_segments:
+            sd = max(0.2, float(seg_d or 0.0))
+            st = (seg_t or tone or "warm_indoor").strip().lower()
+            if st not in ROOM_TONE_PRESETS:
+                st = tone if tone in ROOM_TONE_PRESETS else "warm_indoor"
+            if merged and merged[-1][1] == st:
+                merged[-1] = (merged[-1][0] + sd, st)
+            else:
+                merged.append((sd, st))
+    if not merged:
+        tk = tone if tone in ROOM_TONE_PRESETS else "warm_indoor"
+        merged = [(dur, tk)]
+
+    ext = out_path.suffix.lower()
+    codec_args = ["-c:a", "pcm_s16le"] if ext == ".wav" else ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k"]
+
+    if len(merged) == 1:
+        seg_dur, tk = merged[0]
+        eff_dur = max(dur, seg_dur)
+        p = ROOM_TONE_PRESETS[tk]
+        t_out = max(0.2, eff_dur - 0.6)
+        flt = (
+            f"anoisesrc=color={p['color']}:sample_rate=48000:amplitude={p['amp']}:duration={eff_dur:.3f}:seed=4207,"
+            f"{p['filter']},"
+            f"afade=t=in:st=0:d=0.45,afade=t=out:st={t_out:.3f}:d=0.60,"
+            "aformat=sample_rates=48000:channel_layouts=stereo[out]"
+        )
+        vid.run([ffmpeg, "-y", "-v", "error", "-filter_complex", flt, "-map", "[out]"] + codec_args + [str(out_path)])
+        return out_path
+
+    # 多场景：逐段合成并以 0.35s 交叉淡化无痕衔接
+    xfade = 0.35
+    chains: list[str] = []
+    for i, (seg_dur, tk) in enumerate(merged):
+        p = ROOM_TONE_PRESETS[tk]
+        # 除首段外每段补 xfade 余量，保持总时长准确
+        gen_d = max(0.8, seg_dur + (xfade if i < len(merged) - 1 else 0.0))
+        chains.append(
+            f"anoisesrc=color={p['color']}:sample_rate=48000:amplitude={p['amp']}:duration={gen_d:.3f}:seed={4207 + i * 31},"
+            f"{p['filter']},aformat=sample_rates=48000:channel_layouts=stereo[rt{i}]"
+        )
+    prev = "[rt0]"
+    for i in range(1, len(merged)):
+        nxt = f"[rtm{i}]"
+        chains.append(f"{prev}[rt{i}]acrossfade=d={xfade:.2f}:c1=tri:c2=tri{nxt}")
+        prev = nxt
+    t_out = max(0.2, dur - 0.6)
+    chains.append(f"{prev}atrim=0:{dur:.3f},afade=t=in:st=0:d=0.45,afade=t=out:st={t_out:.3f}:d=0.60[out]")
+    vid.run([ffmpeg, "-y", "-v", "error", "-filter_complex", ";".join(chains), "-map", "[out]"] + codec_args + [str(out_path)])
+    return out_path
+
+
+def generate_remote_gpu_bgm(
+    control_url: str,
+    control_token: str,
+    prompt: str,
+    out_path: Path,
+    *,
+    duration_sec: float = 45.0,
+    mood: str = "warm_drama",
+    timeout: int = 240,
+) -> dict:
+    """调用自有云端 Colab GPU 控制端 /generate-bgm（开源 ACE-Step / MusicGen）生成本地免 Key 商用纯器乐配乐。"""
+    import base64
+    import json
+    import urllib.request
+
+    url = f"{str(control_url or '').strip().rstrip('/')}/generate-bgm"
+    tok = str(control_token or "").strip()
+    if not url.startswith("http") or not tok:
+        raise RuntimeError("未配置云端 GPU 控制端地址或令牌")
+
+    payload = json.dumps({
+        "prompt": (prompt or "").strip(),
+        "duration_sec": max(10.0, min(180.0, float(duration_sec or 45.0))),
+        "mood": (mood or "warm_drama").strip(),
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {tok}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not data.get("ok") or not data.get("audio_b64"):
+        raise RuntimeError(str(data.get("error") or "云端 GPU 未返回配乐数据"))
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = base64.b64decode(data["audio_b64"])
+    out_path.write_bytes(raw)
+    return {
+        "path": str(out_path),
+        "bytes": len(raw),
+        "model": str(data.get("model") or "remote_gpu_bgm"),
+        "engine": str(data.get("engine") or "remote_gpu"),
+    }
+
+
+def generate_remote_foley(
+    control_url: str,
+    control_token: str,
+    video_path: Path,
+    out_path: Path,
+    *,
+    prompt: str = "",
+    timeout: int = 180,
+) -> dict:
+    """调用云端 GPU 控制端 /foley（如 MMAudio 视频条件拟音模型）按画面动作自动生成同步微音效。"""
+    import base64
+    import json
+    import urllib.request
+
+    url = f"{str(control_url or '').strip().rstrip('/')}/foley"
+    tok = str(control_token or "").strip()
+    vp = Path(video_path)
+    if not url.startswith("http") or not tok or not vp.is_file():
+        return {"applied": False, "reason": "missing_config_or_video"}
+
+    payload = json.dumps({
+        "video_b64": base64.b64encode(vp.read_bytes()).decode("ascii"),
+        "prompt": (prompt or "subtle realistic live-action room foley and natural object movement").strip(),
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {tok}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not data.get("ok") or not data.get("audio_b64"):
+            return {"applied": False, "reason": str(data.get("error") or "no_audio")}
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        raw = base64.b64decode(data["audio_b64"])
+        out_path.write_bytes(raw)
+        return {
+            "applied": True,
+            "path": str(out_path),
+            "bytes": len(raw),
+            "model": str(data.get("model") or "mmaudio"),
+        }
+    except Exception as exc:
+        return {"applied": False, "reason": f"remote_error:{str(exc)[:140]}"}

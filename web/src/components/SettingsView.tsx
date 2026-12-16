@@ -1129,6 +1129,56 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
               <input
                 type="checkbox"
+                checked={form.adapt_video_to_speech ?? true}
+                onChange={(e) => setForm({ ...form, adapt_video_to_speech: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">台词长于镜头时无感微缓速延展画面（防止人声发赶或切镜截断）</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.subtitle_karaoke ?? true}
+                onChange={(e) => setForm({ ...form, subtitle_karaoke: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">词级卡点渐亮字幕（短剧竖屏逐词高亮，纯净电影模式自动克制）</span>
+            </label>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">整片胶片母带封装</label>
+                <select
+                  value={form.film_mastering ?? "cinema_35mm"}
+                  onChange={(e) => setForm({ ...form, film_mastering: e.target.value })}
+                  className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="cinema_35mm">35mm 电影胶片（柔高光+微颗粒+轻暗角）</option>
+                  <option value="natural_doc">自然纪实去油（无暗角）</option>
+                  <option value="clean_digital">纯净高光保护（零颗粒）</option>
+                  <option value="none">关闭母带封装</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">同场景连续底噪 (Room Tone)</label>
+                <select
+                  value={form.room_tone ?? "auto"}
+                  onChange={(e) => setForm({ ...form, room_tone: e.target.value })}
+                  className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="auto">智能匹配场景（推荐）</option>
+                  <option value="warm_indoor">温馨室内空气感</option>
+                  <option value="office_ac">写字楼/医院柔和空调</option>
+                  <option value="street_distant">室外街景远噪</option>
+                  <option value="hall_air">酒店大堂/走廊空气</option>
+                  <option value="rain_window">窗外细雨氛围</option>
+                  <option value="night_quiet">深夜静谧空气</option>
+                  <option value="none">关闭连续底噪</option>
+                </select>
+              </div>
+            </div>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
                 checked={form.bgm_vocal_pocket ?? true}
                 onChange={(e) => setForm({ ...form, bgm_vocal_pocket: e.target.checked })}
                 className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"

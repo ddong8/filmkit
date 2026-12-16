@@ -124,6 +124,7 @@ export interface Shot {
   last_frame_path?: string;
   emotion?: string;
   audio_bridge?: string;
+  speaker_side?: "left" | "right" | "center" | "" | string;
   cast: string[];
   dialogue: string;
   subtitle: string;
@@ -256,6 +257,11 @@ export interface StudioSettings {
   true_lcut_enabled?: boolean;
   mandarin_strict_clone?: boolean;
   shot_loudness_match?: boolean;
+  film_mastering?: "cinema_35mm" | "natural_doc" | "clean_digital" | "none" | string;
+  room_tone?: "auto" | "warm_indoor" | "office_ac" | "street_distant" | "night_quiet" | "rain_window" | "hall_air" | "none" | string;
+  room_tone_volume?: number;
+  subtitle_karaoke?: boolean;
+  adapt_video_to_speech?: boolean;
   face_id_qc_enabled?: boolean;
   face_id_min_sim?: number;
   multi_shot_enabled?: boolean;

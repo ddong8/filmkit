@@ -1084,7 +1084,119 @@ def _run_remote_face_similarity(payload):
             raise RuntimeError(f"remote arcface failed: {{((r.stderr or '') + (r.stdout or ''))[-240:]}}")
         return json.loads(lines[-1])
 
-# 3. 同进程守护线程起安全控制端点 (127.0.0.1:8199)，支持 /health, /install-models, /face-lock, /shutdown
+_AUDIO_TOOL_LOCK = threading.Lock()
+
+def _run_remote_bgm_gen(body):
+    # 云端 GPU 开源纯器乐配乐（优先 ACE-Step 商用开源音乐模型，其次 transformers MusicGen）
+    import base64 as _b64
+    import tempfile as _tf
+    prompt = str(body.get("prompt") or "warm cinematic instrumental film score, piano and cello, no vocals").strip()
+    dur = max(10.0, min(180.0, float(body.get("duration_sec") or 45.0)))
+    with _tf.TemporaryDirectory(prefix="filmkit_bgm_") as td:
+        out_wav = Path(td) / "bgm.wav"
+        out_mp3 = Path(td) / "bgm.mp3"
+        try:
+            from acestep.pipeline_ace_step import ACEStepPipeline
+            pipe = globals().get("_ACESTEP_PIPE")
+            if pipe is None:
+                pipe = ACEStepPipeline(dtype="bfloat16", cpu_offload=True)
+                globals()["_ACESTEP_PIPE"] = pipe
+            pipe(audio_duration=dur, prompt=prompt, lyrics="[instrumental]", save_path=str(out_wav), infer_step=27)
+            if out_wav.is_file() and out_wav.stat().st_size > 4096:
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(out_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(out_mp3)], check=True)
+                return {{"ok": True, "engine": "acestep", "model": "ACE-Step-v1-3.5B", "audio_b64": _b64.b64encode(out_mp3.read_bytes()).decode("ascii")}}
+        except Exception:
+            pass
+        try:
+            import torch
+            import scipy.io.wavfile as wavfile
+            from transformers import AutoProcessor, MusicgenForConditionalGeneration
+            proc = globals().get("_MUSICGEN_PROC")
+            mdl = globals().get("_MUSICGEN_MDL")
+            if proc is None or mdl is None:
+                proc = AutoProcessor.from_pretrained("facebook/musicgen-small")
+                mdl = MusicgenForConditionalGeneration.from_pretrained("facebook/musicgen-small")
+                if torch.cuda.is_available():
+                    mdl = mdl.to("cuda")
+                globals()["_MUSICGEN_PROC"] = proc
+                globals()["_MUSICGEN_MDL"] = mdl
+            inputs = proc(text=[prompt], padding=True, return_tensors="pt")
+            if torch.cuda.is_available():
+                inputs = {{k: v.to("cuda") for k, v in inputs.items()}}
+            max_tokens = max(256, min(1500, int(dur * 50)))
+            audio_values = mdl.generate(**inputs, max_new_tokens=max_tokens)
+            sr = int(mdl.config.audio_encoder.sampling_rate)
+            wavfile.write(str(out_wav), rate=sr, data=audio_values[0, 0].cpu().numpy())
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(out_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(out_mp3)], check=True)
+            return {{"ok": True, "engine": "musicgen", "model": "facebook/musicgen-small", "audio_b64": _b64.b64encode(out_mp3.read_bytes()).decode("ascii")}}
+        except Exception as e:
+            return {{"ok": False, "error": f"no_local_bgm_model: {{str(e)[:180]}}"}}
+
+def _run_remote_align_words(body):
+    # 利用云端 GPU 已安装的 faster-whisper / openai-whisper 提取词级时间戳，供卡点字幕零漂移对齐
+    import base64 as _b64
+    import tempfile as _tf
+    aud_b64 = str(body.get("audio_b64") or "").strip()
+    if not aud_b64:
+        return {{"ok": False, "error": "missing audio_b64"}}
+    lang = str(body.get("language") or "zh").strip() or "zh"
+    with _tf.TemporaryDirectory(prefix="filmkit_align_") as td:
+        aud_p = Path(td) / "speech.wav"
+        aud_p.write_bytes(_b64.b64decode(aud_b64))
+        words = []
+        try:
+            from faster_whisper import WhisperModel
+            wm = globals().get("_FASTER_WHISPER_MDL")
+            if wm is None:
+                dev = "cuda" if shutil.which("nvidia-smi") else "cpu"
+                wm = WhisperModel("small", device=dev, compute_type="float16" if dev == "cuda" else "int8")
+                globals()["_FASTER_WHISPER_MDL"] = wm
+            segs, _ = wm.transcribe(str(aud_p), language=lang, word_timestamps=True)
+            for sg in segs:
+                for w in (sg.words or []):
+                    words.append({{"word": w.word, "start": round(float(w.start), 3), "end": round(float(w.end), 3)}})
+            return {{"ok": True, "method": "faster_whisper", "words": words}}
+        except Exception:
+            pass
+        try:
+            import whisper
+            wm = globals().get("_OPENAI_WHISPER_MDL")
+            if wm is None:
+                wm = whisper.load_model("small")
+                globals()["_OPENAI_WHISPER_MDL"] = wm
+            res = wm.transcribe(str(aud_p), language=lang, word_timestamps=True)
+            for sg in (res.get("segments") or []):
+                for w in (sg.get("words") or []):
+                    words.append({{"word": w.get("word", ""), "start": round(float(w.get("start") or 0.0), 3), "end": round(float(w.get("end") or 0.0), 3)}})
+            return {{"ok": True, "method": "openai_whisper", "words": words}}
+        except Exception as e:
+            return {{"ok": False, "error": f"whisper_unavailable: {{str(e)[:180]}}"}}
+
+def _run_remote_foley(body):
+    # 视频条件动作拟音接口（接入 MMAudio，按画面动作自动补全放杯子/脚步/衣物摩擦等微音效）
+    import base64 as _b64
+    import tempfile as _tf
+    vid_b64 = str(body.get("video_b64") or "").strip()
+    prompt = str(body.get("prompt") or "realistic live-action subtle room foley").strip()
+    if not vid_b64:
+        return {{"ok": False, "error": "missing video_b64"}}
+    with _tf.TemporaryDirectory(prefix="filmkit_foley_") as td:
+        in_mp4 = Path(td) / "clip.mp4"
+        out_wav = Path(td) / "foley.wav"
+        in_mp4.write_bytes(_b64.b64decode(vid_b64))
+        try:
+            import mmaudio
+            cli_bin = shutil.which("mmaudio-demo") or ""
+            if cli_bin:
+                subprocess.run([cli_bin, "--video", str(in_mp4), "--prompt", prompt, "--output", str(td)], check=True, timeout=150)
+                wavs = list(Path(td).glob("*.wav"))
+                if wavs:
+                    return {{"ok": True, "model": "mmaudio", "audio_b64": _b64.b64encode(wavs[0].read_bytes()).decode("ascii")}}
+            return {{"ok": False, "error": "mmaudio_cli_not_found"}}
+        except Exception as e:
+            return {{"ok": False, "error": f"mmaudio_not_installed: {{str(e)[:160]}}"}}
+
+# 3. 同进程守护线程起安全控制端点 (127.0.0.1:8199)，支持 /health, /install-models, /face-lock, /face-similarity, /generate-bgm, /align-words, /foley, /shutdown
 if getattr(globals().get("_FILMKIT_CTRL_SRV"), "shutdown", None):
     try:
         globals()["_FILMKIT_CTRL_SRV"].shutdown()
@@ -1134,7 +1246,7 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
                 "ok": True,
                 "comfy_alive": comfy_proc.poll() is None,
                 "tts_alive": (tts_proc is not None and tts_proc.poll() is None),
-                "capabilities": ["health", "shutdown", "install_models", "face_lock", "face_similarity"],
+                "capabilities": ["health", "shutdown", "install_models", "face_lock", "face_similarity", "bgm_gen", "align_words", "foley"],
                 "uptime_sec": round(time.time() - STARTED_AT, 1),
                 "shutdown_requested_at": SHUTDOWN_STATE["requested_at"],
                 "shutdown_error": SHUTDOWN_STATE["error"],
@@ -1170,6 +1282,30 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
                 body = self._read_json()
                 with _FACELOCK_LOCK:
                     res = _run_remote_face_similarity(body)
+                return self._json(200, res)
+            except Exception as e:
+                return self._json(500, {{"ok": False, "error": str(e)[:400]}})
+        if route == "/generate-bgm":
+            try:
+                body = self._read_json()
+                with _AUDIO_TOOL_LOCK:
+                    res = _run_remote_bgm_gen(body)
+                return self._json(200, res)
+            except Exception as e:
+                return self._json(500, {{"ok": False, "error": str(e)[:400]}})
+        if route == "/align-words":
+            try:
+                body = self._read_json()
+                with _AUDIO_TOOL_LOCK:
+                    res = _run_remote_align_words(body)
+                return self._json(200, res)
+            except Exception as e:
+                return self._json(500, {{"ok": False, "error": str(e)[:400]}})
+        if route == "/foley":
+            try:
+                body = self._read_json()
+                with _AUDIO_TOOL_LOCK:
+                    res = _run_remote_foley(body)
                 return self._json(200, res)
             except Exception as e:
                 return self._json(500, {{"ok": False, "error": str(e)[:400]}})

@@ -456,7 +456,8 @@ def run_ai_breakdown(
         "- `link_prev`: boolean (`true` when this shot continues directly in the exact same location & action from the previous shot)\n"
         "- `acting`: concise Chinese/English vocal acting direction for MiniMax-H3 / TTS (e.g. `一本正经憋笑，接地气口语` or `deadpan earnest yet ironic`)\n"
         "- `duration`: vary shot pacing organically like real cinema — `2.0`–`3.2` seconds for sharp reaction cutaways, eye-contact beats, or tactile prop inserts; `3.2`–`5.5` seconds for punchy conversational exchanges (8–18 spoken Chinese chars); and `5.5`–`7.0` seconds ONLY for pivotal emotional monologues or uninterrupted two-shot beats (strictly FORBID robotic equal 5.0s durations across every shot)\n"
-        "- `voice_space`: one of `indoor_room`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry`\n"
+        "- `voice_space`: one of `indoor_room`, `warm_living_room`, `car_interior`, `outdoor_street`, `hall_reverb`, `phone_call`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry` (match the shot's real acoustic environment so modern dialogue, phone calls, cars, streets, halls, and living rooms sound authentically filmed on location)\n"
+        "- `speaker_side`: optional (`left`, `right`, `center`, or empty string; fill `left` or `right` whenever TWO people appear in frame together and one is speaking, so lip-sync and face-lock isolate the exact speaker)\n"
         "- `transition`: one of `cut` (default within same scene), `dissolve` (gentle time/mood passage), `dip_black` (chapter beat), `flash` / `whip_flash` (shock twist), `fade` (major scene jump)\n"
         "- `emotion`: one of `setup`, `tension`, `pause` (brief dramatic music drop right before a revelation or punchline), `twist`, `climax`, `heal` (drives dynamic BGM emotion envelope)\n"
         "- `audio_bridge`: one of `jcut` (incoming room tone/voice leads slightly before cut), `lcut` (outgoing tone/voice carries over next shot's reaction), `jlcut`, or `none`\n"
@@ -687,6 +688,11 @@ _H3_MOTION_HINTS = {
 
 _H3_SOUNDSCAPE_HINTS = {
     "indoor_room": "Authentic live-set indoor room tone with natural off-axis boom microphone presence, subtle clothing rustle, faint natural breathing, and realistic everyday room acoustics.",
+    "warm_living_room": "Warm lived-in Chinese home living room acoustics with soft domestic room tone, gentle fabric movement, and intimate conversational clarity.",
+    "car_interior": "Intimate enclosed car cabin acoustics with very faint low engine hum, close conversational proximity, and zero exterior echo.",
+    "outdoor_street": "Authentic open-air mainland Chinese city street acoustics with subtle distant ambient traffic air, soft natural footsteps, and crisp close-mic voice.",
+    "hall_reverb": "Spacious marble hotel lobby or hospital corridor acoustics with subtle natural architectural early reflections and realistic room air.",
+    "phone_call": "Natural close-mic speaker audio with subtle telephone receiver vocal presence for the voice on the other end.",
     "close_whisper": "Intimate quiet indoor room acoustics with close microphone presence and soft natural breath.",
     "behind_door_ghost": "Eerie damp indoor corridor ambiance with distant night rain and hollow spatial echo.",
     "cemetery_outdoor": "Open-air outdoor environmental acoustics with light wind breeze and crisp natural footsteps.",

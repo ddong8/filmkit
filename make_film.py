@@ -156,7 +156,8 @@ from filmkit.pipeline.shots import (run_graph, generate_shot,             # noqa
                                     resolve_shot_asset)
 from filmkit.pipeline.lips import lips_shot, _mux_video_audio             # noqa: E402
 from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa: E402
-                                       shot_dialogue_audio, build_dialogue_track,
+                                       shot_dialogue_audio, prepare_lipsync_shot_audio,
+                                       build_dialogue_track,
                                        collect_shot_speech_pauses,
                                        detect_speech_pauses,
                                        _dialogue_subtitle_text)
@@ -631,10 +632,26 @@ def main():
                     if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
                         client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B
                     stage = "lips"
-                    lip_audio, _ = shot_dialogue_audio(workdir, index, dial_lines, dial_files,
-                                                       ffmpeg, ffprobe)
+                    cur_gen_dur = shot_duration(gen)
+                    lip_audio, req_vid_dur, _ = prepare_lipsync_shot_audio(
+                        workdir, index, dial_lines, dial_files, ffmpeg, ffprobe,
+                        shot_dur=cur_gen_dur,
+                    )
                     if lip_audio:
-                        lips_shot(client, cfg, shot, index, gen, lip_audio, lips, ffmpeg, ffprobe)
+                        lip_src_video = gen
+                        if bool(cfg.get("adapt_video_to_speech", True)) and cur_gen_dur > 0.2 and req_vid_dur > cur_gen_dur + 0.08:
+                            adapt_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_adapt.mp4"
+                            lip_src_video, new_ad_dur, ad_meta = vid.adapt_clip_duration_to_speech(
+                                ffmpeg, ffprobe, gen, adapt_path, req_vid_dur,
+                                crf=int(cfg.get("crf", 18)), preset=str(cfg.get("preset", "medium")),
+                                threads=int(cfg.get("encode_threads", 1)),
+                            )
+                            if ad_meta.get("adapted"):
+                                log(f"  [声画自适应] shot{index:02d} 画面 {cur_gen_dur:.2f}s -> {new_ad_dur:.2f}s 匹配台词（缓速 {ad_meta.get('slowdown')}x）")
+                        lips_shot(
+                            client, cfg, shot, index, lip_src_video, lip_audio, lips, ffmpeg, ffprobe,
+                            speaker_side=str(shot.get("speaker_side") or ""),
+                        )
                     else:
                         log(f"  ! shot{index:02d} 取不到对白音频,跳过口型,用原 gen")
                         lip = False
@@ -666,9 +683,10 @@ def main():
     # 单卡上每次换阶段都要卸一个模型再从盘读另一个,实测生成耗时逐镜递增
     # 74s -> 112s -> 137s(8 镜要付 7 次 21G 重载)。按阶段跑只各加载一次。
     # 语义等价、断点续跑不受影响;stage_major: false 回到按镜顺序。
+    has_any_lips = do_lips or bool(cfg.get("redrive_dubbed_lips") and dial_lines and client is not None)
     if cfg.get("stage_major", True):
         for ph in ("generate", "lips", "upscale"):
-            if ph == "lips" and not do_lips:
+            if ph == "lips" and not has_any_lips:
                 continue
             if ph == "upscale" and not do_upscale:
                 continue
@@ -681,12 +699,13 @@ def main():
     segments, kept_durations, kept_shot_indices, subtitles, subtitle_shot_indices, clock = [], [], [], [], [], 0.0
     shot_starts = {}
     trim_dead_air = bool(cfg.get("trim_dead_air", False)) and not dial_lines
+    adapt_speech = bool(cfg.get("adapt_video_to_speech", True)) and bool(dial_lines)
     for index, shot in enumerate(shots, 1):
         gen = workdir / "video" / f"{cfg['title']}_shot{index:02d}_gen.mp4"
         lips = workdir / "video" / f"{cfg['title']}_shot{index:02d}_lips.mp4"
         up = workdir / "up" / f"{cfg['title']}_shot{index:02d}_up.mp4"
         lip = is_lip(shot)
-        path = up if do_upscale else (lips if lip else gen)
+        path = up if (do_upscale and ready(up)) else (lips if (lip and ready(lips)) else gen)
         if not ready(path):
             continue
         sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
@@ -705,6 +724,21 @@ def main():
                 dur = actual_dur[index - 1] or new_dur
         else:
             dur = actual_dur[index - 1] or vid.probe_duration(path, ffmpeg, ffprobe)
+        if adapt_speech and dur > 0.2:
+            _, req_dur, _ = prepare_lipsync_shot_audio(
+                workdir, index, dial_lines, dial_files, ffmpeg, ffprobe, shot_dur=dur,
+            )
+            if req_dur > dur + 0.08:
+                adapt_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_adapt.mp4"
+                adapted_p, new_ad_dur, ad_meta = vid.adapt_clip_duration_to_speech(
+                    ffmpeg, ffprobe, path, adapt_path, req_dur,
+                    crf=int(cfg.get("crf", 18)), preset=str(cfg.get("preset", "medium")),
+                    threads=int(cfg.get("encode_threads", 1)),
+                )
+                if ad_meta.get("adapted"):
+                    log(f"  [声画自适应] shot{index:02d} 画面 {dur:.2f}s -> {new_ad_dur:.2f}s 完整承接配音")
+                    path = adapted_p
+                    dur = new_ad_dur
         segments.append(path.relative_to(workdir).as_posix())
         kept_durations.append(dur)
         kept_shot_indices.append(index)

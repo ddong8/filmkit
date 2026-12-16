@@ -668,7 +668,62 @@ def shot_dialogue_audio(workdir, index, lines, files, ffmpeg, ffprobe):
     return out, vid.probe_duration(out, ffmpeg, ffprobe)
 
 
-def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdir, ffmpeg, ffprobe):
+SPEECH_LEAD_IN_SEC = 0.18
+MAX_NATURAL_SPEECH_TEMPO = 1.08
+
+
+def prepare_lipsync_shot_audio(
+    workdir,
+    index: int,
+    lines,
+    files,
+    ffmpeg: str,
+    ffprobe: str,
+    *,
+    shot_dur: float | None = None,
+    lead_in: float = SPEECH_LEAD_IN_SEC,
+    max_tempo: float = MAX_NATURAL_SPEECH_TEMPO,
+) -> tuple[Path | None, float, float]:
+    """生成与最终对白混音轨（build_dialogue_track）完全零偏移锁定的单镜口型驱动 WAV：
+    - 统一前导静音 lead_in（0.18s），与混音轨入点毫秒级一致，杜绝口型与最终声音差 0.18s；
+    - 人声最大允许加速收紧至 1.08x 保持克隆音色自然，若台词仍长于 shot_dur 则返回推荐延长后的画面时长 required_dur，供上游无感微缓速延展画面。
+    返回: (aligned_wav_path, required_video_dur, tempo_used)
+    """
+    raw_wav, raw_dur = shot_dialogue_audio(workdir, index, lines, files, ffmpeg, ffprobe)
+    if not raw_wav or raw_dur <= 0.05:
+        return None, float(shot_dur or 0.0), 1.0
+
+    li = max(0.0, float(lead_in))
+    tail_pad = 0.14
+    cur_shot_dur = float(shot_dur or 0.0)
+    tempo = 1.0
+    if cur_shot_dur > 0.5:
+        avail = max(0.8, cur_shot_dur - li - 0.12)
+        if raw_dur > avail:
+            tempo = min(max(1.0, float(max_tempo or MAX_NATURAL_SPEECH_TEMPO)), raw_dur / avail)
+    eff_dur = raw_dur / tempo
+    required_dur = max(cur_shot_dur, li + eff_dur + tail_pad)
+
+    ddir = Path(workdir) / "dialogue"
+    ddir.mkdir(parents=True, exist_ok=True)
+    out = ddir / f"_shot{index:02d}_lips_sync.wav"
+    li_ms = int(round(li * 1000))
+    flt_parts = ["aformat=sample_rates=48000:channel_layouts=mono"]
+    if tempo > 1.005:
+        flt_parts.append(f"atempo={tempo:.4f}")
+    if li_ms > 0:
+        flt_parts.append(f"adelay={li_ms}|{li_ms}")
+    flt_parts.append(f"apad=whole_dur={required_dur:.3f},atrim=0:{required_dur:.3f}")
+    vid.run([
+        ffmpeg, "-y", "-v", "error", "-i", str(raw_wav),
+        "-af", ",".join(flt_parts),
+        "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1", str(out),
+    ], cwd=workdir)
+    return out, round(required_dur, 3), round(tempo, 4)
+
+
+def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdir, ffmpeg, ffprobe,
+                         *, max_tempo: float = MAX_NATURAL_SPEECH_TEMPO):
     """把已合成的对白音频按整片时间轴排布,混成一条带广播级精修与空间声学的对白轨。
 
     kept_durations / kept_shot_indices:成片**实际保留**的镜头时长和原始 shot 索引
@@ -686,6 +741,7 @@ def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdi
         kept_start[idx] = acc
         kept_len[idx] = kept_durations[ki]
         acc += kept_durations[ki]
+    cap_tempo = max(1.0, float(max_tempo or MAX_NATURAL_SPEECH_TEMPO))
     for i, (idx, line, speaker, extra) in enumerate(lines):
         path = files[i]
         dur = vid.probe_duration(path, ffmpeg, ffprobe)
@@ -694,12 +750,12 @@ def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdi
         shot_start = kept_start[idx]
         shot_dur = kept_len[idx]
         if idx not in cursor:
-            cursor[idx] = shot_start + 0.18
+            cursor[idx] = shot_start + SPEECH_LEAD_IN_SEC
         start = cursor[idx]
         avail = max(0.8, (shot_start + shot_dur - 0.12) - start)
         tempo = 1.0
         if dur > avail and dur > 0.5:
-            tempo = min(1.22, max(1.0, dur / avail))
+            tempo = min(cap_tempo, max(1.0, dur / avail))
         eff_dur = dur / tempo
         cursor[idx] = start + eff_dur + 0.15
         space = (extra.get("voice_space") or "indoor_room").strip()
@@ -710,21 +766,23 @@ def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdi
     return vid.make_dialogue_track(ffmpeg, workdir, items, "_dialogue.m4a", total=total)
 
 
-def collect_shot_speech_pauses(lines, files, kept_durations, kept_shot_indices, ffmpeg, ffprobe):
+def collect_shot_speech_pauses(lines, files, kept_durations, kept_shot_indices, ffmpeg, ffprobe,
+                               *, max_tempo: float = MAX_NATURAL_SPEECH_TEMPO):
     """返回 {shot_idx: ([相对本镜起点的停顿中点秒, ...], 音频起点相对本镜偏移, 音频有效时长)}，供字幕逐句卡点对齐。"""
     out = {}
     kept_len = {idx: kept_durations[ki] for ki, idx in enumerate(kept_shot_indices)}
+    cap_tempo = max(1.0, float(max_tempo or MAX_NATURAL_SPEECH_TEMPO))
     for i, (idx, _line, _spk, _extra) in enumerate(lines):
         if idx not in kept_len or idx in out:
             continue
         p = files[i]
         dur = vid.probe_duration(p, ffmpeg, ffprobe)
         shot_dur = kept_len[idx]
-        avail = max(0.8, shot_dur - 0.30)
-        tempo = min(1.22, max(1.0, dur / avail)) if (dur > avail and dur > 0.5) else 1.0
+        avail = max(0.8, shot_dur - (SPEECH_LEAD_IN_SEC + 0.12))
+        tempo = min(cap_tempo, max(1.0, dur / avail)) if (dur > avail and dur > 0.5) else 1.0
         pauses = detect_speech_pauses(ffmpeg, p)
-        scaled_pauses = [0.18 + (t / tempo) for t in pauses]
-        out[idx] = (scaled_pauses, 0.18, dur / tempo)
+        scaled_pauses = [SPEECH_LEAD_IN_SEC + (t / tempo) for t in pauses]
+        out[idx] = (scaled_pauses, SPEECH_LEAD_IN_SEC, dur / tempo)
     return out
 
 

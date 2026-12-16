@@ -111,6 +111,7 @@ class ShotCreateReq(BaseModel):
     prompt: str = ""
     scene_id: str = ""
     last_frame_path: str = ""
+    speaker_side: str = ""
 
 
 class ShotPatchReq(BaseModel):
@@ -131,6 +132,7 @@ class ShotPatchReq(BaseModel):
     last_frame_path: str | None = None
     emotion: str | None = None
     audio_bridge: str | None = None
+    speaker_side: str | None = None
     cast: list[str] | None = None
     dialogue: str | None = None
     subtitle: str | None = None
@@ -246,6 +248,11 @@ class SettingsPatchReq(BaseModel):
     true_lcut_enabled: bool | None = None
     mandarin_strict_clone: bool | None = None
     shot_loudness_match: bool | None = None
+    film_mastering: str | None = None
+    room_tone: str | None = None
+    room_tone_volume: float | None = None
+    subtitle_karaoke: bool | None = None
+    adapt_video_to_speech: bool | None = None
     face_id_qc_enabled: bool | None = None
     face_id_min_sim: float | None = None
     multi_shot_enabled: bool | None = None

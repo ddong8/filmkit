@@ -399,12 +399,134 @@ def _split_subtitle_chunks(text, start, end, pause_points=None):
     return out
 
 
+def align_subtitle_words(
+    text: str,
+    start_sec: float,
+    end_sec: float,
+    *,
+    audio_path=None,
+    control_url: str = "",
+    control_token: str = "",
+    timeout: float = 30.0,
+) -> list[tuple[float, float, str]]:
+    """为单句字幕生成词级时间戳 [(w_start, w_end, token), ...]：
+    1) 当提供 audio_path + 云端 GPU 控制端时，优先调用 /align-words（Whisper 词级强制对齐）；
+    2) 离线/零依赖时按中文词素韵律权重与标点停顿自然切分，保证卡拉 OK 逐词高亮流畅跟嘴。
+    """
+    clean = (text or "").strip()
+    st = float(start_sec)
+    ed = max(st + 0.12, float(end_sec))
+    if not clean:
+        return []
+
+    # 1) 可选云端 GPU Whisper 词级对齐（安全 fail-open，绝不阻塞出片）
+    if audio_path and control_url and control_token:
+        try:
+            import base64
+            import json
+            import urllib.request
+            ap = Path(audio_path)
+            if ap.is_file() and ap.stat().st_size > 256:
+                url = f"{str(control_url).strip().rstrip('/')}/align-words"
+                payload = json.dumps({
+                    "audio_b64": base64.b64encode(ap.read_bytes()).decode("ascii"),
+                    "text": clean,
+                    "language": "zh",
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {str(control_token).strip()}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                words = data.get("words") or []
+                if isinstance(words, list) and words:
+                    parsed: list[tuple[float, float, str]] = []
+                    span = ed - st
+                    raw_end = max((float(w.get("end") or 0.0) for w in words), default=0.0)
+                    scale = (span / raw_end) if raw_end > 0.1 else 1.0
+                    for w in words:
+                        tok = str(w.get("word") or w.get("text") or "")
+                        if not tok:
+                            continue
+                        ws = st + max(0.0, float(w.get("start") or 0.0) * scale)
+                        we = st + max(ws - st + 0.04, float(w.get("end") or (ws - st + 0.15)) * scale)
+                        parsed.append((min(ed, ws), min(ed, we), tok))
+                    if parsed:
+                        return parsed
+        except Exception:
+            pass
+
+    # 2) 零依赖韵律词素切分：中文按 1~2 字自然节拍、英文/数字按词整块，标点给合理气口停顿权重
+    tokens: list[tuple[str, float]] = []
+    i = 0
+    n = len(clean)
+    punct_pause = set("，,、；;。！？!?…：:")
+    while i < n:
+        ch = clean[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch.isascii() and (ch.isalnum() or ch in "'_-"):
+            j = i + 1
+            while j < n and clean[j].isascii() and (clean[j].isalnum() or clean[j] in "'_-"):
+                j += 1
+            word = clean[i:j]
+            tokens.append((word, max(1.0, len(word) * 0.42)))
+            i = j
+            continue
+        if ch in punct_pause:
+            if tokens:
+                prev_tok, prev_w = tokens[-1]
+                tokens[-1] = (prev_tok + ch, prev_w + (0.95 if ch in "。！？!?…" else 0.55))
+            else:
+                tokens.append((ch, 0.45))
+            i += 1
+            continue
+        # 中文字符：凑成 2 字词组（末尾落单保持 1 字），避免单字跳闪太碎
+        if i + 1 < n and (not clean[i + 1].isascii()) and (clean[i + 1] not in punct_pause) and (not clean[i + 1].isspace()):
+            tokens.append((clean[i:i + 2], 2.0))
+            i += 2
+        else:
+            tokens.append((ch, 1.05))
+            i += 1
+
+    if not tokens:
+        return [(st, ed, clean)]
+    total_w = sum(w for _, w in tokens) or 1.0
+    dur = ed - st
+    cur = st
+    out: list[tuple[float, float, str]] = []
+    for idx_t, (tok, w) in enumerate(tokens):
+        nxt = ed if idx_t == len(tokens) - 1 else min(ed, cur + dur * (w / total_w))
+        out.append((cur, max(cur + 0.03, nxt), tok))
+        cur = nxt
+    return out
+
+
+def _build_karaoke_ass_line(line_text: str, start_sec: float, end_sec: float, *, word_timings=None) -> str:
+    """把单行字幕编译成标准 ASS \\kf 逐词渐亮高亮语句。"""
+    spans = word_timings if word_timings else align_subtitle_words(line_text, start_sec, end_sec)
+    if not spans:
+        return _escape_ass(line_text)
+    parts: list[str] = []
+    for ws, we, tok in spans:
+        cs = max(4, int(round((float(we) - float(ws)) * 100.0)))
+        parts.append(f"{{\\kf{cs}}}{_escape_ass(tok)}")
+    return "".join(parts)
+
+
 def write_ass(path, entries, *, width=1080, height=1920, preset="manga_gold",
               font=None, title_banner=None, split_sentences=True,
               highlight_keywords=None, subtitle_pauses=None, overlays=None,
               strip_speaker=False, top_badge=None, top_badge_dur=6.0,
-              outro_badge=None):
-    """生成商业漫剧/纯净电影/轻综艺段子风格的动态 ASS 字幕(安全区避让、音频气口对齐逐句弹入、可选去说话人前缀、顶部段子贴条与片尾完整闭环花字)。"""
+              outro_badge=None, karaoke=False, word_timings=None):
+    """生成商业漫剧/纯净电影/轻综艺段子风格的动态 ASS 字幕(安全区避让、音频气口对齐逐句弹入、可选词级 \\kf 卡点高亮、去说话人前缀与顶部/片尾花字)。"""
     p = SUBTITLE_PRESETS.get(preset, SUBTITLE_PRESETS["manga_gold"])
     font_name = font or default_font()
     vertical = height > width
@@ -417,6 +539,9 @@ def write_ass(path, entries, *, width=1080, height=1920, preset="manga_gold",
     margin_v = int(round((height * 0.21) if vertical else (height * 0.08)))
     margin_lr = int(round(width * 0.07))
     kw_list = _DEFAULT_HIGHLIGHT_KEYWORDS if highlight_keywords is None else highlight_keywords
+    # ASS \kf 卡拉 OK 规范：未读完时显示 SecondaryColour，读到对应词素平滑推进到 PrimaryColour
+    def_primary = p['accent'] if karaoke else p['primary']
+    def_secondary = p['primary'] if karaoke else "&H000000FF"
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -427,7 +552,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},{font_size},{p['primary']},&H000000FF,{p['outline']},{p['shadow']},{p['bold']},0,0,0,100,100,1,0,1,{p['outline_w']},{p['shadow_w']},2,{margin_lr},{margin_lr},{margin_v},1
+Style: Default,{font_name},{font_size},{def_primary},{def_secondary},{p['outline']},{p['shadow']},{p['bold']},0,0,0,100,100,1,0,1,{p['outline_w']},{p['shadow_w']},2,{margin_lr},{margin_lr},{margin_v},1
 Style: TitleCard,{font_name},{title_size},{p['accent']},&H000000FF,{p['outline']},{p['shadow']},-1,0,0,0,100,100,4,0,1,{p['outline_w'] + 1},3,8,{margin_lr},{margin_lr},{int(round(height * 0.13))},1
 Style: RuleStamp,{font_name},{badge_size},&H00E8EEFF,&H000000FF,&H0012082A,&HC8080412,-1,0,0,0,100,100,2,0,3,14,0,8,{margin_lr},{margin_lr},{int(round(height * 0.15))},1
 Style: TopSkitBadge,{font_name},{top_pill_size},&H0038D4FF,&H000000FF,&H00181210,&HB416100C,-1,0,0,0,100,100,2,0,3,12,0,8,{margin_lr},{margin_lr},{int(round(height * 0.075))},1
@@ -500,13 +625,43 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             expanded.append((start, end, cleaned))
 
     max_sub_chars = 14 if vertical else 24
-    for start, end, text in expanded:
+    for exp_idx, (start, end, text) in enumerate(expanded):
         raw_lines = (text or "").splitlines()
         styled_lines = []
+        ext_timings = (
+            word_timings[exp_idx]
+            if (word_timings and exp_idx < len(word_timings))
+            else None
+        )
+        # 逐行折行并在 karaoke 模式下按行字符权重切分起止时间，使多行逐词顺序平滑高亮
+        flat_wrapped: list[tuple[int, str]] = []
         for raw_ln in raw_lines:
-            # 显式按竖屏安全字宽做均衡折行，防止无空格长中文句在 libass 下撑破左右屏幕边界
-            wrapped_lns = _wrap_title_banner_line(raw_ln, max_chars=max_sub_chars) or [raw_ln]
-            for wi, ln in enumerate(wrapped_lns):
+            w_lns = _wrap_title_banner_line(raw_ln, max_chars=max_sub_chars) or [raw_ln]
+            for wi, ln in enumerate(w_lns):
+                flat_wrapped.append((wi, ln))
+        total_chars = sum(max(1, len(ln)) for _, ln in flat_wrapped) or 1
+        line_cur = float(start)
+        span_dur = max(0.12, float(end) - float(start))
+        for li, (wi, ln) in enumerate(flat_wrapped):
+            line_end = float(end) if li == len(flat_wrapped) - 1 else min(
+                float(end), line_cur + span_dur * (max(1, len(ln)) / total_chars)
+            )
+            if karaoke:
+                use_wt = ext_timings if (ext_timings and len(flat_wrapped) == 1) else None
+                body_for_k = ln
+                prefix_ass = ""
+                if wi == 0 and not strip_speaker:
+                    for sep in ("：", ":"):
+                        if sep in ln:
+                            spk, body = ln.split(sep, 1)
+                            if 0 < len(spk.strip()) <= 10:
+                                prefix_ass = f"{{\\kf8}}{_escape_ass(spk.strip())}："
+                                body_for_k = body.strip()
+                                break
+                styled_lines.append(
+                    prefix_ass + _build_karaoke_ass_line(body_for_k, line_cur, line_end, word_timings=use_wt)
+                )
+            else:
                 matched = False
                 if wi == 0 and not strip_speaker:
                     for sep in ("：", ":"):
@@ -521,6 +676,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                                 break
                 if not matched:
                     styled_lines.append(_highlight_ass_body(ln, p['primary'], keywords=kw_list))
+            line_cur = line_end
         joined = r"\N".join(styled_lines)
         ev_lines.append(
             f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Default,,0,0,0,,{p['anim']}{joined}"
@@ -868,25 +1024,212 @@ def split_multishot_clip(
     return written
 
 
-def resolve_film_finish_filter(film_finish):
-    """按模式返回母带光学收口滤镜：
-    - False / None / 'none' / 'off': 不叠加
-    - 'natural' / 'matte': 真人实拍去 AI 油光光学收口（高光柔和滚落曲线压制额头/鼻梁反光尖峰 + 轻微抑制过饱和 + 细微单色 35mm 颗粒，绝不加暗角压暗，不拉高对比度）
-    - True / 'cinematic' / 'suspense': 悬疑暗黑电影收口（带暗角与较强胶片颗粒）
+def build_film_mastering_filter(mode="cinema_35mm"):
+    """35mm 电影胶片母带封装滤镜，把不同镜头的 AI 生成光影统一拉入同一台电影摄影机的宽容度与质感：
+    - 'cinema_35mm': ARRI/35mm 高光柔和滚落 + 极轻暗部通透微抬 + 细微单色 35mm 动态胶片颗粒 + 极轻光学镜头边缘晕影
+    - 'natural_doc' / 'natural' / 'matte': 真人实拍去油高光滚落 + 细微单色颗粒（无暗角，适合纪实/日常剧）
+    - 'clean_digital': 纯高光防数码过曝保护曲线（零颗粒、零暗角）
+    - 'suspense' / 'cinematic': 暗黑悬疑电影收口（带强暗角与胶片颗粒）
+    - 'none' / 'off': 关闭
     """
+    if not mode:
+        return None
+    m = str(mode).strip().lower()
+    if m in ("", "none", "off", "false", "0"):
+        return None
+    if m in ("cinema_35mm", "35mm", "film_35mm", "arri"):
+        return (
+            "curves=master='0/0.012 0.12/0.125 0.56/0.56 0.80/0.775 0.93/0.885 1/0.955',"
+            "eq=saturation=0.985:gamma=1.01,"
+            "noise=c0s=2.2:c0f=t+u:c1s=0:c2s=0,"
+            "vignette=PI/9.0"
+        )
+    if m in ("natural_doc", "natural", "live_action", "deai", "real", "matte", "matte_cinema"):
+        return (
+            "curves=master='0/0 0.58/0.58 0.78/0.755 0.92/0.875 1/0.96',"
+            "eq=saturation=0.985,"
+            "noise=c0s=1.8:c0f=t+u:c1s=0:c2s=0"
+        )
+    if m in ("clean_digital", "digital", "clean"):
+        return "curves=master='0/0 0.62/0.62 0.84/0.825 1/0.965'"
+    return "eq=contrast=1.03:saturation=1.04,vignette=PI/6.5,noise=alls=3:allf=t+u"
+
+
+def resolve_film_finish_filter(film_finish):
+    """按模式返回母带光学收口滤镜（兼容旧版 bool/str 参数与 v1.9.0 build_film_mastering_filter 预设）。"""
     if not film_finish:
         return None
     if isinstance(film_finish, str):
-        mode = film_finish.strip().lower()
-        if mode in ("", "none", "off", "false", "0"):
-            return None
-        if mode in ("natural", "live_action", "deai", "real", "matte", "matte_cinema"):
-            return (
-                "curves=master='0/0 0.58/0.58 0.78/0.755 0.92/0.875 1/0.96',"
-                "eq=saturation=0.985,"
-                "noise=c0s=2:c0f=t+u:c1s=0:c2s=0"
-            )
-    return "eq=contrast=1.03:saturation=1.04,vignette=PI/6.5,noise=alls=3:allf=t+u"
+        return build_film_mastering_filter(film_finish)
+    return build_film_mastering_filter("cinematic")
+
+
+def adapt_clip_duration_to_speech(
+    ffmpeg,
+    ffprobe,
+    src,
+    dst,
+    target_dur: float,
+    *,
+    max_slowdown: float = 1.18,
+    crf: int = 18,
+    preset: str = "medium",
+    threads: int = 1,
+):
+    """当克隆/配音台词超过镜头画面时长时，通过无感微缓速（<=1.18x）+ 柔顺尾帧延展让画面自然配合台词说完，避免把人声强行加速到发赶或话未说完就切镜。"""
+    src_p = Path(src)
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    orig_dur = probe_duration(src_p, ffmpeg, ffprobe)
+    want = float(target_dur or 0.0)
+    if orig_dur <= 0.05 or want <= orig_dur + 0.05:
+        if src_p.resolve() != dst_p.resolve():
+            import shutil
+            shutil.copy2(src_p, dst_p)
+        return dst_p, orig_dur, {"adapted": False, "orig_dur": round(orig_dur, 3), "new_dur": round(orig_dur, 3)}
+
+    ratio = want / orig_dur
+    max_sl = max(1.0, float(max_slowdown or 1.18))
+    slowdown = min(ratio, max_sl)
+    slowed_dur = orig_dur * slowdown
+    pad_sec = max(0.0, want - slowed_dur)
+
+    vf_parts = []
+    if slowdown > 1.005:
+        vf_parts.append(f"setpts={slowdown:.5f}*PTS")
+    if pad_sec > 0.02:
+        vf_parts.append(f"tpad=stop_mode=clone:stop_duration={pad_sec + 0.05:.3f}")
+    vf = ",".join(vf_parts) if vf_parts else "null"
+
+    has_aud = has_audio(src_p, ffmpeg, ffprobe)
+    tmp_p = dst_p.with_suffix(".adapt.mp4") if src_p.resolve() == dst_p.resolve() else dst_p
+    cmd = [ffmpeg, "-y", "-v", "error", "-i", str(src_p), "-vf", vf]
+    if has_aud:
+        # 原片环境音同步微拉长并柔和补尾，防容器音频短于视频
+        atempo_val = max(0.5, min(2.0, 1.0 / slowdown))
+        af = f"atempo={atempo_val:.5f},apad=whole_dur={want:.3f},atrim=0:{want:.3f}"
+        cmd += ["-af", af, "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
+    else:
+        cmd += ["-an"]
+    cmd += [
+        "-t", f"{want:.3f}",
+        "-c:v", "libx264", "-crf", str(int(crf)), "-preset", str(preset),
+        "-threads", str(int(threads)), "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(tmp_p),
+    ]
+    run(cmd)
+    if tmp_p != dst_p:
+        tmp_p.replace(dst_p)
+    new_dur = probe_duration(dst_p, ffmpeg, ffprobe)
+    return dst_p, new_dur, {
+        "adapted": True,
+        "orig_dur": round(orig_dur, 3),
+        "new_dur": round(new_dur, 3),
+        "slowdown": round(slowdown, 4),
+        "pad_sec": round(pad_sec, 3),
+    }
+
+
+def crop_speaker_region_for_lipsync(
+    ffmpeg,
+    ffprobe,
+    src,
+    dst,
+    *,
+    speaker_side: str = "left",
+    width_ratio: float = 0.58,
+    crf: int = 16,
+    preset: str = "medium",
+    threads: int = 1,
+) -> dict:
+    """双人同框镜头局部说话人区域裁剪：只将说话人半区送入 LatentSync/MuseTalk 驱动嘴型，物理隔绝另一位静默听众不被误驱动。"""
+    src_p = Path(src)
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    W, H = probe_resolution(src_p, ffmpeg, ffprobe)
+    if W <= 0 or H <= 0:
+        raise FFmpegError(f"无法探测待裁剪视频分辨率: {src_p}")
+    side = (speaker_side or "left").strip().lower()
+    ratio = max(0.36, min(0.85, float(width_ratio or 0.58)))
+    cw = max(64, min(W, (int(round(W * ratio)) // 2) * 2))
+    ch = max(64, (H // 2) * 2)
+    if side == "right":
+        x = max(0, ((W - cw) // 2) * 2)
+    elif side == "center":
+        x = max(0, (((W - cw) // 2) // 2) * 2)
+    else:
+        side = "left"
+        x = 0
+    cmd = [
+        ffmpeg, "-y", "-v", "error", "-i", str(src_p),
+        "-vf", f"crop={cw}:{ch}:{x}:0",
+        "-c:v", "libx264", "-crf", str(int(crf)), "-preset", str(preset),
+        "-threads", str(int(threads)), "-pix_fmt", "yuv420p",
+    ]
+    if has_audio(src_p, ffmpeg, ffprobe):
+        cmd += ["-c:a", "copy"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-movflags", "+faststart", str(dst_p)]
+    run(cmd)
+    return {
+        "path": dst_p,
+        "x": x,
+        "y": 0,
+        "w": cw,
+        "h": ch,
+        "full_w": W,
+        "full_h": H,
+        "side": side,
+    }
+
+
+def composite_lipsync_region(
+    ffmpeg,
+    orig_video,
+    driven_crop,
+    dst,
+    crop_meta: dict,
+    *,
+    feather_px: int = 24,
+    crf: int = 16,
+    preset: str = "medium",
+    threads: int = 1,
+) -> Path:
+    """将局部口型重驱动后的说话人半区，按内侧接缝羽化透明渐变无缝贴回原全画幅视频，另一侧听众像素 100% 原样保留。"""
+    orig_p = Path(orig_video)
+    crop_p = Path(driven_crop)
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    x = int(crop_meta.get("x", 0))
+    y = int(crop_meta.get("y", 0))
+    cw = int(crop_meta.get("w", 0))
+    ch = int(crop_meta.get("h", 0))
+    side = str(crop_meta.get("side") or "left").strip().lower()
+    fpx = max(4, min(int(feather_px or 24), max(4, cw // 6)))
+
+    if side == "left":
+        alpha_expr = f"if(gt(X,W-{fpx}),255*(W-X)/{fpx},255)"
+    elif side == "right":
+        alpha_expr = f"if(lt(X,{fpx}),255*X/{fpx},255)"
+    else:
+        alpha_expr = f"if(lt(X,{fpx}),255*X/{fpx},if(gt(X,W-{fpx}),255*(W-X)/{fpx},255))"
+
+    fc = (
+        f"[1:v]scale={cw}:{ch}:flags=lanczos,format=yuva420p,"
+        f"geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='{alpha_expr}'[patch];"
+        f"[0:v][patch]overlay=x={x}:y={y}:shortest=1[outv]"
+    )
+    run([
+        ffmpeg, "-y", "-v", "error",
+        "-i", str(orig_p), "-i", str(crop_p),
+        "-filter_complex", fc,
+        "-map", "[outv]", "-an",
+        "-c:v", "libx264", "-crf", str(int(crf)), "-preset", str(preset),
+        "-threads", str(int(threads)), "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart", str(dst_p),
+    ])
+    return dst_p
 
 
 def blend_upscale_matte(
@@ -1732,8 +2075,9 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
              fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
              transition_filter=None, duck_bgm=True, loudnorm=True, target_lufs=-15.0,
              film_finish=True, video_fade_out=0.0, output_fps=None, strip_metadata=True,
-             bgm_emotion_filter=None, bgm_vocal_pocket=True, suppress_native_speech=False):
-    """最后一道:全片质感收口 + 烧字幕 + 可选自然淡出/30fps手机感帧率 + 48kHz真立体声混音（支持 BGM 无缝自动循环、人声频段 2.2kHz 让位雕刻、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + h264/faststart。"""
+             bgm_emotion_filter=None, bgm_vocal_pocket=True, suppress_native_speech=False,
+             room_tone_audio=None, room_tone_volume=0.06, film_mastering=None):
+    """最后一道:全片 35mm 电影胶片母带收口 + 烧字幕 + 可选自然淡出/30fps手机感帧率 + 48kHz真立体声混音（支持 BGM 无缝自动循环、人声频段 2.2kHz 让位雕刻、同场景连续底噪 Room Tone 黏合、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + h264/faststart。"""
     args = [ffmpeg, "-y", "-i", video_name]
     audio_inputs = []
     if bgm:
@@ -1751,10 +2095,19 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     if sfx_audio:
         args += ["-i", str(sfx_audio)]
         audio_inputs.append(("sfx", len(audio_inputs) + 1))
+    if room_tone_audio:
+        if total and float(total) > 0:
+            args += ["-stream_loop", "-1"]
+        args += ["-i", str(room_tone_audio)]
+        audio_inputs.append(("room_tone", len(audio_inputs) + 1))
 
     chains, video_label = [], "0:v"
-    # 电影统一收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出与可选帧率规整放在字幕之后
-    finish_filter = resolve_film_finish_filter(film_finish)
+    # 电影统一母带收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出与可选帧率规整放在字幕之后
+    finish_filter = (
+        build_film_mastering_filter(film_mastering)
+        if film_mastering is not None
+        else resolve_film_finish_filter(film_finish)
+    )
     vfade_filter = None
     vfade_dur = float(video_fade_out or 0.0)
     if vfade_dur > 0.05 and total and float(total) > vfade_dur + 0.1:
@@ -1810,6 +2163,13 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
         elif kind == "sfx":
             chains.append(f"[{index}:a]{stereo_fmt},volume=0.95[sfx]")
             labels.append("[sfx]")
+        elif kind == "room_tone":
+            rt_vol = max(0.0, min(0.35, float(room_tone_volume if room_tone_volume is not None else 0.06)))
+            rt_chain = f"[{index}:a]{stereo_fmt},volume={rt_vol:.3f}"
+            if fade_start is not None:
+                rt_chain += f",afade=t=out:st={fade_start:.3f}:d={min(fade_out, 1.8):.2f}"
+            chains.append(f"{rt_chain}[rt]")
+            labels.append("[rt]")
         else:  # dialogue:人声最大,强制立体声与轻微人声存在感增强
             chain = f"[{index}:a]{stereo_fmt},volume=1.12"
             if total:

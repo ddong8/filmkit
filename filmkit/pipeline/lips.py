@@ -60,12 +60,14 @@ def lips_shot(
     *, speaker: str = "", speaker_look: str = "", first_frame_path: Path | None = None,
     lip_redrive_mode: str = "",
     mux_audio_src: Path | None = None,
+    speaker_side: str = "",
 ):
     """对白镜头口型:gen 视频 + 该镜对白音频 -> 嘴型跟台词的视频(保留原运镜)。
 
     支持多引擎自动调度（lip_redrive_mode: auto | latentsync | musetalk | infinitetalk | off）：
     - 单人镜头或后期克隆配音重驱动：auto 优先探测远端 LatentSync 1.5/1.6（嘴部局部像素重绘，零头偏/零背景漂移）
       -> 其次 MuseTalk 1.5 -> 兜底 InfiniteTalk-Single；
+    - 双人同框镜头指定 speaker_side=left/right 且使用 LatentSync/MuseTalk 时，自动裁剪说话人半区局部重驱并按内侧接缝羽化贴回原画面，另一侧静默听众 100% 像素无损；
     - 多人同框镜头且远端具备 InfiniteTalk-Multi 权重时，自动用空间掩码隔离非说话人口型；
     - mux_audio_src 默认复用 gen 原环境音，后期配音重驱动可显式传 dubbed_audio_path 直接无损封装克隆声。
     dest 已存在且完好时直接复用(对白音频变了会导致时长对不上,重跑前先删掉旧片)。
@@ -80,12 +82,12 @@ def lips_shot(
         cfg["_lip_engine_used"] = "off"
         return vid.probe_duration(dest, ffmpeg, ffprobe)
 
-    up_gen = client.upload(gen)
+    eff_speaker_side = (speaker_side or str(shot.get("speaker_side") or "")).strip().lower()
     up_aud = client.upload(audio)
 
     multi_kwargs: dict = {}
     isolate_enabled = bool(cfg.get("multi_speaker_isolate", True)) and req_mode in ("auto", "infinitetalk")
-    if isolate_enabled:
+    if isolate_enabled and eff_speaker_side not in ("left", "right"):
         sp_name = (speaker or _extract_speaker_hint(shot)).strip()
         sp_look = (speaker_look or (shot.get("speaker_look") or "")).strip()
         with tempfile.TemporaryDirectory(prefix="filmkit_mask_") as tmp_dir:
@@ -145,14 +147,32 @@ def lips_shot(
     else:
         chosen_engine = graphs.detect_available_lip_engine(client)
 
+    crop_meta: dict | None = None
+    crop_tmp: Path | None = None
+    src_for_upload = Path(gen)
+    if eff_speaker_side in ("left", "right") and chosen_engine in ("latentsync", "musetalk"):
+        crop_tmp = dest.with_name(dest.stem + f"_{eff_speaker_side}_crop.mp4")
+        try:
+            crop_meta = vid.crop_speaker_region_for_lipsync(
+                ffmpeg, ffprobe, gen, crop_tmp, speaker_side=eff_speaker_side,
+                threads=int(cfg.get("encode_threads", 1)),
+            )
+            src_for_upload = crop_tmp
+            log(f"shot{index:02d}: 双人同框局部口型隔离（speaker_side={eff_speaker_side}, crop={crop_meta['w']}x{crop_meta['h']}@x={crop_meta['x']}）")
+        except Exception as e:
+            log(f"shot{index:02d}: 局部裁剪降级全画幅驱动: {e}")
+            crop_meta = None
+            src_for_upload = Path(gen)
+
+    up_gen = client.upload(src_for_upload)
     seed = int(shot.get("seed", 1000 + index))
     prefix = f"filmkit/{cfg['title']}_shot{index:02d}_lips"
     if chosen_engine == "latentsync":
         graph = graphs.latentsync_lips_graph(cfg, up_gen["name"], up_aud["name"], seed, prefix, cfg["fps"])
-        mode_tag = "LatentSync 嘴部局部像素重驱动"
+        mode_tag = "LatentSync 局部说话人像素重驱动" if crop_meta else "LatentSync 嘴部局部像素重驱动"
     elif chosen_engine == "musetalk":
         graph = graphs.musetalk_lips_graph(cfg, up_gen["name"], up_aud["name"], seed, prefix, cfg["fps"])
-        mode_tag = "MuseTalk 1.5 高速嘴部重驱动"
+        mode_tag = "MuseTalk 1.5 局部说话人重驱动" if crop_meta else "MuseTalk 1.5 高速嘴部重驱动"
     else:
         graph, _ = graphs.infinitetalk_lips_graph(
             cfg, up_gen["name"], up_aud["name"], seed, prefix, cfg["fps"], **multi_kwargs,
@@ -160,12 +180,26 @@ def lips_shot(
         mode_tag = "InfiniteTalk-Multi 多人隔离" if multi_kwargs else "InfiniteTalk-Single"
 
     cfg["_lip_engine_used"] = chosen_engine
+    cfg["_lip_speaker_isolated"] = bool(crop_meta or multi_kwargs)
     log(f"shot{index:02d}: 口型中({mode_tag} V2V, 对白驱动嘴型, 保留运镜)…")
     raw = dest.with_name(dest.name + ".raw.mp4")
-    run_graph(client, graph, raw, cfg.get("timeout_lips", 3600), f"shot{index:02d} 口型",
-              ffmpeg=ffmpeg)
-    _mux_video_audio(ffmpeg, raw, mux_audio_src or gen, dest, ffprobe)
-    raw.unlink(missing_ok=True)
+    comp_tmp = dest.with_name(dest.name + ".comp.mp4")
+    try:
+        run_graph(client, graph, raw, cfg.get("timeout_lips", 3600), f"shot{index:02d} 口型",
+                  ffmpeg=ffmpeg)
+        video_for_mux = raw
+        if crop_meta is not None:
+            vid.composite_lipsync_region(
+                ffmpeg, gen, raw, comp_tmp, crop_meta,
+                threads=int(cfg.get("encode_threads", 1)),
+            )
+            video_for_mux = comp_tmp
+        _mux_video_audio(ffmpeg, video_for_mux, mux_audio_src or gen, dest, ffprobe)
+    finally:
+        raw.unlink(missing_ok=True)
+        comp_tmp.unlink(missing_ok=True)
+        if crop_tmp is not None:
+            crop_tmp.unlink(missing_ok=True)
     return vid.probe_duration(dest, ffmpeg, ffprobe)
 
 
@@ -180,6 +214,7 @@ def redrive_dubbed_lips(
     width: int = 720,
     height: int = 1280,
     seed: int = 1001,
+    speaker_side: str = "",
     ffmpeg: str | None = None,
     ffprobe: str | None = None,
     fail_open: bool = True,
@@ -187,7 +222,8 @@ def redrive_dubbed_lips(
     """后期替换真实克隆配音（如 OmniVoice / CosyVoice）后的像素级嘴型重驱动钩子。
 
     与 lips_shot 的区别：最终直接把 dubbed_audio_path 无损封装进重驱动后的视频，
-    让克隆音色与口型音素逐帧对齐；当远端 ComfyUI 不可用且 fail_open=True 时安全回退不阻塞出片。
+    让克隆音色与口型音素逐帧对齐；支持 speaker_side=left/right 双人同框局部隔绝重驱；
+    当远端 ComfyUI 不可用且 fail_open=True 时安全回退不阻塞出片。
     """
     video_p = Path(video_path)
     audio_p = Path(dubbed_audio_path)
@@ -215,13 +251,15 @@ def redrive_dubbed_lips(
     }
     try:
         dur = lips_shot(
-            client, cfg, {"seed": int(seed)}, 1, video_p, audio_p, out_p, ff, fp,
+            client, cfg, {"seed": int(seed), "speaker_side": speaker_side}, 1, video_p, audio_p, out_p, ff, fp,
             lip_redrive_mode=req_mode,
             mux_audio_src=audio_p,
+            speaker_side=speaker_side,
         )
         return out_p, {
             "applied": True,
             "engine": str(cfg.get("_lip_engine_used") or req_mode),
+            "speaker_isolated": bool(cfg.get("_lip_speaker_isolated", False)),
             "duration": round(float(dur or 0.0), 3),
         }
     except Exception as exc:

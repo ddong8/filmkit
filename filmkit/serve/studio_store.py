@@ -219,6 +219,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
     "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
+    "film_mastering": "cinema_35mm",         # 整片电影胶片母带封装：cinema_35mm | natural_doc | clean_digital | none
+    "room_tone": "auto",                     # 同场景连续底噪：auto | warm_indoor | office_ac | street_distant | night_quiet | rain_window | hall_air | none
+    "room_tone_volume": 0.06,                # 连续底噪音量（0.0~0.25，极轻隐形黏合切镜）
+    "subtitle_karaoke": True,                # 词级卡点渐亮字幕（纯净电影模式自动克制，短剧竖屏自动开启）
+    "adapt_video_to_speech": True,           # 台词长于画面时无感微缓速延展画面匹配配音，避免人声加速发赶或切镜截断
     "face_id_qc_enabled": True,              # 生物特征人脸余弦相似度门禁（装有 InsightFace 或 FaceFusion 时严格拦截变脸）
     "face_id_min_sim": 0.55,                 # 人脸向量余弦相似度最低阈值（0.35~0.85）
     "multi_shot_enabled": True,              # 商业多镜通道（Seedance 2.0/2.5 & Kling 3.0）自动将同场景分镜编组生成
@@ -323,6 +328,7 @@ class StudioStore:
             ("shots", "last_frame_path", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "emotion", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "audio_bridge", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "speaker_side", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "project_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "episode_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "compute_units", "REAL NOT NULL DEFAULT 0.0"),
@@ -697,6 +703,7 @@ class StudioStore:
         d["last_frame_path"] = d.get("last_frame_path") or ""
         d["emotion"] = d.get("emotion") or ""
         d["audio_bridge"] = d.get("audio_bridge") or ""
+        d["speaker_side"] = d.get("speaker_side") or ""
         active = next((c for c in d["candidates"] if c["id"] == d["active_candidate_id"]), None)
         if active is None and d["candidates"]:
             active = d["candidates"][-1]
@@ -729,8 +736,8 @@ class StudioStore:
                 self._conn.execute(
                     "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
                     "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,"
-                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,speaker_side,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         sid, episode_id, idx,
                         s.get("shot_type", "image"),
@@ -755,6 +762,7 @@ class StudioStore:
                         s.get("last_frame_path") or "",
                         s.get("emotion") or "",
                         s.get("audio_bridge") or "",
+                        s.get("speaker_side") or "",
                         now,
                     ),
                 )
@@ -781,8 +789,8 @@ class StudioStore:
             order = int(row["m"]) + 1
             self._conn.execute(
                 "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
-                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,scene_id,last_frame_path,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,scene_id,last_frame_path,speaker_side,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     sid, episode_id, order,
                     fields.get("shot_type") or "image",
@@ -795,6 +803,7 @@ class StudioStore:
                     "", "[]", "",
                     fields.get("scene_id") or "",
                     fields.get("last_frame_path") or "",
+                    fields.get("speaker_side") or "",
                     now,
                 ),
             )
@@ -805,7 +814,7 @@ class StudioStore:
     _STORY_MUTATION_FIELDS = frozenset({
         "shot_type", "duration", "motion", "transition", "sfx", "fx",
         "acting", "voice_space", "overlay_text", "shot_scale", "camera_angle",
-        "scene_id", "last_frame_path", "emotion", "audio_bridge",
+        "scene_id", "last_frame_path", "emotion", "audio_bridge", "speaker_side",
         "dialogue", "subtitle", "prompt",
         "sort_order", "lip_sync", "link_prev", "cast_json",
     })
@@ -815,7 +824,7 @@ class StudioStore:
         for k in ("shot_type", "duration", "motion", "transition", "sfx", "fx",
                   "acting", "voice_space", "overlay_text",
                   "shot_scale", "camera_angle", "scene_id", "last_frame_path",
-                  "emotion", "audio_bridge",
+                  "emotion", "audio_bridge", "speaker_side",
                   "dialogue", "subtitle", "prompt",
                   "active_candidate_id", "tts_preview_path", "sort_order"):
             if k in fields and fields[k] is not None:
@@ -1303,6 +1312,8 @@ class StudioStore:
                 item["emotion"] = s["emotion"]
             if s.get("audio_bridge"):
                 item["audio_bridge"] = s["audio_bridge"]
+            if s.get("speaker_side"):
+                item["speaker_side"] = s["speaker_side"]
             last_rel = (s.get("last_frame_path") or "").strip()
             if last_rel and (root / last_rel.lstrip("/")).resolve().is_file():
                 item["last_frame"] = f"../{last_rel.lstrip('/')}"
@@ -1427,6 +1438,12 @@ class StudioStore:
             "true_lcut_enabled": bool(st.get("true_lcut_enabled", True)),
             "mandarin_strict_clone": bool(st.get("mandarin_strict_clone", True)),
             "shot_loudness_match": bool(st.get("shot_loudness_match", True)),
+            "film_mastering": str(st.get("film_mastering") or "cinema_35mm").strip(),
+            "room_tone": str(st.get("room_tone") or "auto").strip(),
+            "room_tone_volume": float(st.get("room_tone_volume", 0.06) or 0.06),
+            "subtitle_karaoke": (False if is_clean_film else bool(st.get("subtitle_karaoke", True))),
+            "adapt_video_to_speech": bool(st.get("adapt_video_to_speech", True)),
+            "preset_key": proj_preset,
             "suppress_native_speech": replacing_native_speech,
             "redrive_dubbed_lips": bool(replacing_native_speech and str(st.get("lip_redrive_mode") or "auto").strip().lower() not in ("off", "none")),
             "face_id_qc_enabled": bool(st.get("face_id_qc_enabled", True)),

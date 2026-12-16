@@ -205,11 +205,32 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             used_model = res.get("model") or used_model
             est_cost = 0.06
         except Exception:
-            ff = vid.find_ffmpeg(None)
-            sfx_mod.build_cinematic_bgm(ff, target, mood=mood, total_sec=total_sec)
-            used_engine = "cinema_synth"
-            used_model = f"cinema_synth:{mood}"
-            est_cost = 0.0
+            # 二级兜底：若用户已启动自有云端 GPU 控制端，优先调用开源商用音乐模型 (/generate-bgm: ACE-Step / MusicGen)
+            st_cur = studio.get_settings()
+            ctrl_url = str(st_cur.get("face_lock_control_url") or st_cur.get("_compute_control_url") or "").strip()
+            ctrl_tok = str(st_cur.get("face_lock_control_token") or st_cur.get("_compute_control_token") or "").strip()
+            if not ctrl_url and hasattr(srv, "compute") and srv.compute is not None:
+                c_st = srv.compute.status()
+                ctrl_url = str(c_st.get("control_url") or "").strip()
+                ctrl_tok = str(c_st.get("control_token") or "").strip()
+            remote_ok = False
+            if ctrl_url and ctrl_tok:
+                try:
+                    r_bgm = sfx_mod.generate_remote_gpu_bgm(
+                        ctrl_url, ctrl_tok, prompt, target, duration_sec=total_sec, mood=mood,
+                    )
+                    used_engine = str(r_bgm.get("engine") or "remote_gpu")
+                    used_model = str(r_bgm.get("model") or "acestep")
+                    est_cost = 0.0
+                    remote_ok = True
+                except Exception:
+                    remote_ok = False
+            if not remote_ok:
+                ff = vid.find_ffmpeg(None)
+                sfx_mod.build_cinematic_bgm(ff, target, mood=mood, total_sec=total_sec)
+                used_engine = "cinema_synth"
+                used_model = f"cinema_synth:{mood}"
+                est_cost = 0.0
 
         studio.update_episode(eid, bgm_path=rel)
         studio.record_usage(
@@ -769,6 +790,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "transition": str(raw.get("transition") or ("cut" if idx > 1 else "")).strip(),
                 "emotion": str(raw.get("emotion") or "").strip(),
                 "audio_bridge": str(raw.get("audio_bridge") or "").strip(),
+                "speaker_side": str(raw.get("speaker_side") or "").strip().lower() if str(raw.get("speaker_side") or "").strip().lower() in ("left", "right", "center") else "",
                 "sfx": str(raw.get("sfx") or "").strip(),
                 "cast": cast,
                 "dialogue": dial,

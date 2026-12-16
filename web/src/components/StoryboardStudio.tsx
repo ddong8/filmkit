@@ -103,7 +103,15 @@ const VOICE_SPACE_OPTIONS = [
   ["phone_call", "电话/微信语音"],
   ["close_whisper", "贴耳低语"],
   ["behind_door_ghost", "隔门低闷/悬疑"],
+  ["cemetery_outdoor", "荒野空旷户外"],
   ["dry", "纯净干声"],
+] as const;
+
+const SPEAKER_SIDE_OPTIONS = [
+  ["", "自动（单人全幅）"],
+  ["left", "双人同框·左侧说话"],
+  ["right", "双人同框·右侧说话"],
+  ["center", "居中说话人"],
 ] as const;
 
 const EMOTION_OPTIONS = [
@@ -1885,6 +1893,20 @@ export function StoryboardStudio({
                           className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
                         >
                           {AUDIO_BRIDGE_OPTIONS.map(([val, label]) => (
+                            <option key={val} value={val}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">双人同框说话方位</label>
+                        <select
+                          value={shot.speaker_side || ""}
+                          onChange={(e) => handlePatchShot(shot.id, { speaker_side: e.target.value })}
+                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
+                        >
+                          {SPEAKER_SIDE_OPTIONS.map(([val, label]) => (
                             <option key={val} value={val}>
                               {label}
                             </option>
