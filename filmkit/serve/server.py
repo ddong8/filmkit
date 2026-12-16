@@ -309,6 +309,19 @@ def create_app(srv: "FilmServer") -> FastAPI:
         out["config_text"] = t["config_text"]
         return out
 
+    @app.get("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
+    def get_task_by_id(task_id: str):
+        if not _ID.match(task_id):
+            raise HTTPException(status_code=400, detail="需要合法 id")
+        t = srv.store.get(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="没有这个任务")
+        return {"task": srv.public_task(t)}
+
+    @app.get("/api/tasks/{task_id}/video", dependencies=[Depends(require_auth)])
+    def serve_task_video(request: Request, task_id: str, download: int = Query(0)):
+        return serve_film(request, id=task_id, download=download)
+
     @app.post("/api/tasks", status_code=201, dependencies=[Depends(require_auth)])
     def submit_task(body: SubmitTaskReq):
         if not body.config_text.strip():
