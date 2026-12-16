@@ -118,6 +118,62 @@ SFX_RECIPES: dict[str, list[str]] = {
         "[s0][s1][s2]amix=inputs=3:normalize=0,aecho=0.85:0.6:95|190:0.42|0.25,aformat=sample_rates=48000:channel_layouts=stereo[out]",
         "-map", "[out]",
     ],
+    # 电影镜头自然空气拂过转场（丝滑衔接时空/场景切镜）
+    "soft_whoosh": [
+        "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=0.42:amplitude=0.28",
+        "-af",
+        "bandpass=f=680:width_type=h:w=900,afade=t=in:st=0:d=0.14:curve=qsin,"
+        "afade=t=out:st=0.16:d=0.26:curve=exp,aformat=sample_rates=48000:channel_layouts=stereo",
+    ],
+    # 剧情反转/真相揭晓低频沉重落点（克制不刺耳）
+    "sub_impact": [
+        "-f", "lavfi", "-i", "sine=frequency=56:duration=1.15",
+        "-f", "lavfi", "-i", "anoisesrc=color=brown:duration=0.35:amplitude=0.55",
+        "-filter_complex",
+        "[0:a]volume=0.78,afade=t=in:st=0:d=0.01,afade=t=out:st=0.08:d=1.05:curve=exp[i0];"
+        "[1:a]lowpass=f=320,volume=0.55,afade=t=in:st=0:d=0.006,afade=t=out:st=0.03:d=0.30[i1];"
+        "[i0][i1]amix=inputs=2:normalize=0,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 温情治愈/善意揭示柔光和弦余韵
+    "warm_chime": [
+        "-f", "lavfi", "-i", "sine=frequency=523.25:duration=1.9",
+        "-f", "lavfi", "-i", "sine=frequency=659.25:duration=1.8",
+        "-f", "lavfi", "-i", "sine=frequency=783.99:duration=1.7",
+        "-filter_complex",
+        "[0:a]volume=0.28,afade=t=in:st=0:d=0.04,afade=t=out:st=0.25:d=1.60:curve=exp[c0];"
+        "[1:a]volume=0.22,afade=t=in:st=0:d=0.06,afade=t=out:st=0.22:d=1.52:curve=exp,adelay=45|45[c1];"
+        "[2:a]volume=0.16,afade=t=in:st=0:d=0.08,afade=t=out:st=0.20:d=1.45:curve=exp,adelay=90|90[c2];"
+        "[c0][c1][c2]amix=inputs=3:duration=longest:normalize=0,aecho=0.75:0.55:75|150:0.32|0.18,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 纸张/简历/信封轻脆摩擦声
+    "paper_rustle": [
+        "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=0.48:amplitude=0.30",
+        "-af",
+        "bandpass=f=2800:width_type=h:w=1600,afade=t=in:st=0:d=0.05,"
+        "afade=t=out:st=0.14:d=0.34,aformat=sample_rates=48000:channel_layouts=stereo",
+    ],
+    # 门栓轻响与推门声（自然进出场转场）
+    "door_open": [
+        "-f", "lavfi", "-i", "sine=frequency=195:duration=0.16",
+        "-f", "lavfi", "-i", "anoisesrc=color=brown:duration=0.52:amplitude=0.38",
+        "-filter_complex",
+        "[0:a]volume=0.55,afade=t=out:st=0.015:d=0.14[latch];"
+        "[1:a]bandpass=f=480:width_type=h:w=520,afade=t=in:st=0:d=0.08,afade=t=out:st=0.20:d=0.32,adelay=110|110[wood];"
+        "[latch][wood]amix=inputs=2:duration=longest:normalize=0,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 机械快门声（闪回/定格回忆转场）
+    "camera_shutter": [
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.09:amplitude=0.55",
+        "-f", "lavfi", "-i", "sine=frequency=2100:duration=0.045",
+        "-filter_complex",
+        "[0:a]highpass=f=2600,afade=t=out:st=0.015:d=0.07[s0];"
+        "[1:a]volume=0.35,afade=t=out:st=0.008:d=0.035,adelay=28|28[s1];"
+        "[s0][s1]amix=inputs=2:duration=longest:normalize=0,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
 }
 
 

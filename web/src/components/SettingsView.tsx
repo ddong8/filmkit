@@ -427,6 +427,28 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             />
             <span className="min-w-0">允许在剧情确认后启用 SeedVR2 7B FP16 1080P 超分（未确认剧情的剧集默认仅出 768P 剧情版，防返工浪费算力）</span>
           </label>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">超分色彩校正（防面部出油）</label>
+            <select
+              value={form.upscale_color_correction || "wavelet"}
+              onChange={(e) => setForm({ ...form, upscale_color_correction: e.target.value })}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="wavelet">wavelet（柔和防油光，真人微电影推荐）</option>
+              <option value="lab">lab（高反差经典）</option>
+              <option value="adain">adain（自适应统计匹配）</option>
+              <option value="none">none（关闭色彩校正）</option>
+            </select>
+          </div>
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:items-center">
+            <input
+              type="checkbox"
+              checked={form.upscale_matte_blend ?? true}
+              onChange={(e) => setForm({ ...form, upscale_matte_blend: e.target.checked })}
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600 sm:mt-0"
+            />
+            <span className="min-w-0">超分高光抑制哑光融合（保留 1080P 细节同时压制额头/鼻梁油光反光）</span>
+          </label>
           <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
@@ -676,11 +698,51 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                   max={100}
                   step={5}
                   disabled={!form.face_lock_enabled}
-                  value={form.face_lock_enhancer_blend ?? 65}
+                  value={form.face_lock_enhancer_blend ?? 35}
                   onChange={(e) =>
                     setForm({
                       ...form,
-                      face_lock_enhancer_blend: Math.max(0, Math.min(100, Number(e.target.value) || 65)),
+                      face_lock_enhancer_blend: Math.max(0, Math.min(100, Number(e.target.value) || 35)),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-2 border-t border-slate-800/80 pt-2 [&>*]:min-w-0 sm:grid-cols-3">
+              <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+                <input
+                  type="checkbox"
+                  disabled={!form.face_lock_enabled}
+                  checked={form.face_lock_color_match ?? true}
+                  onChange={(e) => setForm({ ...form, face_lock_color_match: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600 disabled:opacity-50"
+                />
+                <span className="min-w-0">片场光影色温对齐 + 亮部防油</span>
+              </label>
+              <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+                <input
+                  type="checkbox"
+                  disabled={!form.face_lock_enabled}
+                  checked={form.face_lock_angle_adaptive ?? true}
+                  onChange={(e) => setForm({ ...form, face_lock_angle_adaptive: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600 disabled:opacity-50"
+                />
+                <span className="min-w-0">侧脸/远近景自适应掩码与权重</span>
+              </label>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">时序抗闪烁强度 (0~0.5)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={0.5}
+                  step={0.05}
+                  disabled={!form.face_lock_enabled}
+                  value={form.face_lock_temporal_blend ?? 0.15}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      face_lock_temporal_blend: Math.max(0, Math.min(0.5, Number(e.target.value) || 0)),
                     })
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
@@ -977,6 +1039,73 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               <option value="clean_film">纯净电影版（去说话人前缀、无居中片头花字、无黑底尾卡自然淡出，适合视频号个人号）</option>
               <option value="standard">标准短剧包装版（保留角色高亮前缀、片头标题卡与片尾追更卡）</option>
             </select>
+          </div>
+          <div className="grid grid-cols-1 gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3 [&>*]:min-w-0 sm:col-span-2 sm:grid-cols-2">
+            <div className="sm:col-span-2 text-xs font-medium text-slate-200">
+              电影级剪辑、多镜编组与配音口型重驱动
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">J-Cut 声音前导时长（秒，0=关闭）</label>
+              <input
+                type="number"
+                min={0}
+                max={0.55}
+                step={0.05}
+                value={form.audio_jcut_sec ?? 0.25}
+                onChange={(e) =>
+                  setForm({ ...form, audio_jcut_sec: Math.max(0, Math.min(0.55, Number(e.target.value) || 0)) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">L-Cut 声音延尾时长（秒，0=关闭）</label>
+              <input
+                type="number"
+                min={0}
+                max={0.65}
+                step={0.05}
+                value={form.audio_lcut_sec ?? 0.3}
+                onChange={(e) =>
+                  setForm({ ...form, audio_lcut_sec: Math.max(0, Math.min(0.65, Number(e.target.value) || 0)) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">配音后像素级口型重驱动引擎</label>
+              <select
+                value={form.lip_redrive_mode || "auto"}
+                onChange={(e) => setForm({ ...form, lip_redrive_mode: e.target.value })}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                <option value="auto">自动探测（优先 LatentSync 嘴部局部 &gt; MuseTalk &gt; InfiniteTalk）</option>
+                <option value="latentsync">LatentSync 1.5/1.6（嘴部局部重绘，零头偏/零背景漂移）</option>
+                <option value="musetalk">MuseTalk 1.5（实时高速口型对齐）</option>
+                <option value="infinitetalk">InfiniteTalk（支持多人同框空间掩码隔离）</option>
+                <option value="off">关闭口型重驱动</option>
+              </select>
+            </div>
+            <div className="flex flex-col justify-center gap-2">
+              <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={form.bgm_emotion_curve ?? true}
+                  onChange={(e) => setForm({ ...form, bgm_emotion_curve: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+                />
+                <span className="min-w-0">BGM 动态情绪包络 + 原生对白自动闪避</span>
+              </label>
+              <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={form.multi_shot_enabled ?? true}
+                  onChange={(e) => setForm({ ...form, multi_shot_enabled: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+                />
+                <span className="min-w-0">商业多镜连续生成（Seedance 2.5 / Kling 3.0 同场景自动编组）</span>
+              </label>
+            </div>
           </div>
         </div>
 

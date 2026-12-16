@@ -127,6 +127,8 @@ class ShotPatchReq(BaseModel):
     link_prev: bool | None = None
     scene_id: str | None = None
     last_frame_path: str | None = None
+    emotion: str | None = None
+    audio_bridge: str | None = None
     cast: list[str] | None = None
     dialogue: str | None = None
     subtitle: str | None = None
@@ -188,6 +190,8 @@ class SettingsPatchReq(BaseModel):
     upscale_enabled: bool | None = None
     upscale_model: str | None = None
     upscale_segment_frames: int | None = None
+    upscale_color_correction: str | None = None
+    upscale_matte_blend: bool | None = None
     auto_voice_anchor: bool | None = None
     video_i2v_engine: str | None = None
     gemini_omni_model: str | None = None
@@ -228,7 +232,15 @@ class SettingsPatchReq(BaseModel):
     face_lock_model: str | None = None
     face_lock_enhancer: str | None = None
     face_lock_enhancer_blend: int | None = None
+    face_lock_color_match: bool | None = None
+    face_lock_temporal_blend: float | None = None
+    face_lock_angle_adaptive: bool | None = None
     face_lock_facefusion_dir: str | None = None
+    audio_jcut_sec: float | None = None
+    audio_lcut_sec: float | None = None
+    bgm_emotion_curve: bool | None = None
+    multi_shot_enabled: bool | None = None
+    lip_redrive_mode: str | None = None
     compute_with_indextts: bool | None = None
     compute_gdrive_cache: bool | None = None
     compute_gdrive_dir: str | None = None

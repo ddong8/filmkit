@@ -160,7 +160,8 @@ def test_compute_hot_install_and_remote_facelock(tmp: Path, ff: str):
             settings={"face_lock_backend": "auto", "_compute_control_url": ctrl_url, "_compute_control_token": "tok_v15"},
         )
         assert meta["applied"] is True and meta["backend"] == "remote_gpu"
-        assert out_p.is_file() and out_p.stat().st_size == len(mp4_bytes)
+        assert meta.get("color_match") is True
+        assert out_p.is_file() and out_p.stat().st_size > 10_000 and vid.mp4_valid(out_p, ff)
         assert len(calls["facelock"]) == 1
         st.close()
     finally:
@@ -472,6 +473,65 @@ def test_analytics_qc_panel_backup_and_series_runner(tmp: Path, ff: str):
     print("[PASS] Per-episode analytics/budget, QC contact sheet, SQLite hot backup & run_series_hot dry-run verified")
 
 
+def test_upscale_matte_blend_deoil_and_defaults(tmp: Path, ff: str):
+    """验证超分去油高光抑制融合、独立去油滤镜、natural 高光滚落收口、wavelet 色彩校正与 GPEN 默认强度。"""
+    from filmkit import graphs
+    from filmkit.pipeline import face_lock
+    from filmkit.serve.studio_store import DEFAULT_SETTINGS, StudioStore
+
+    assert face_lock.DEFAULT_FACE_LOCK_ENHANCER_BLEND == 35
+    assert DEFAULT_SETTINGS["face_lock_enhancer_blend"] == 35
+    assert DEFAULT_SETTINGS["upscale_color_correction"] == "wavelet"
+    assert DEFAULT_SETTINGS["upscale_matte_blend"] is True
+
+    f_nat = vid.resolve_film_finish_filter("natural")
+    assert f_nat and "curves=" in f_nat and "noise=" in f_nat and "contrast=1.015" not in f_nat and "vignette" not in f_nat, f_nat
+    assert vid.resolve_film_finish_filter("matte") == f_nat
+
+    g = graphs.seedvr2_graph({"upscale_res": 1080}, {"upscale": "seedvr2_7b_fp16.safetensors", "upscale_vae": "ema_vae.safetensors"}, "in.mp4", "pref")
+    assert g["13"]["inputs"]["color_correction_method"] == "wavelet"
+
+    # 验证 Studio 编译配置透传 color_correction 与 upscale_matte_blend
+    st_db = tmp / "matte_studio.db"
+    st = StudioStore(st_db)
+    try:
+        proj = st.create_project(name="MatteTest", slug="matte_test")
+        ep = st.create_episode(proj["id"], title="EP1", slug="ep1", engine="h3")
+        st.replace_episode_shots(ep["id"], [{"shot_type": "clip", "duration": 3.0, "prompt": "p", "dialogue": ""}])
+        compiled, _ = st.compile_episode_config(tmp, ep["id"])
+        assert compiled["color_correction"] == "wavelet"
+        assert compiled["upscale_matte_blend"] is True
+    finally:
+        st.close()
+
+    # 端到端真 FFmpeg 验证 blend_upscale_matte 与 apply_deoil_post（含非 16:9 尺寸如 288x504 -> 540x945 与无损保留音轨）
+    fp = vid.find_ffprobe(ff)
+    src_lo = tmp / "deoil_src_lo.mp4"
+    sr_hi = tmp / "deoil_sr_hi.mp4"
+    out_blend = tmp / "deoil_out_blend.mp4"
+    out_post = tmp / "deoil_out_post.mp4"
+    vid.run([
+        ff, "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=288x504:rate=24:duration=1.2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(src_lo),
+    ])
+    vid.run([
+        ff, "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=540x946:rate=24:duration=1.2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(sr_hi),
+    ])
+    vid.blend_upscale_matte(ff, src_lo, sr_hi, out_blend, ffprobe=fp, preset="ultrafast", threads=2)
+    assert vid.mp4_valid(out_blend, ff, fp) and vid.has_audio(out_blend, ff, fp)
+    assert vid.probe_resolution(out_blend, ff, fp) == (540, 946)
+
+    vid.apply_deoil_post(ff, sr_hi, out_post, ffprobe=fp, preset="ultrafast", threads=2)
+    assert vid.mp4_valid(out_post, ff, fp) and vid.has_audio(out_post, ff, fp)
+    assert vid.probe_resolution(out_post, ff, fp) == (540, 946)
+    print("[PASS] Upscale matte specular-suppression blend, standalone de-oil post & wavelet/GPEN defaults verified")
+
+
 def main():
     ff = vid.find_ffmpeg(None)
     with tempfile.TemporaryDirectory(prefix="filmkit_v15_") as td:
@@ -485,6 +545,7 @@ def main():
         test_weixin_copy_deterministic_complete_guard()
         test_verify_negative_cases(tmp, ff)
         test_analytics_qc_panel_backup_and_series_runner(tmp, ff)
+        test_upscale_matte_blend_deoil_and_defaults(tmp, ff)
     print("ALL_V15_FULL_PLATFORM_OPTIMIZATION_TESTS_PASSED")
 
 

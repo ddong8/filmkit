@@ -99,7 +99,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         elif subtitles:
             subtitle_filter = vid.build_subtitle_filter(f"{cfg['title']}.srt", style, cfg.get("fontsdir"))
 
-    # 转场:支持逐镜指定 (cut 硬切 / flash 闪白冲击 / fade 黑场淡化),不改总时长
+    # 转场:支持逐镜指定 (cut / flash / whip_flash / fade / dip_black 及真叠化 dissolve/smoothleft/fadeblack)
     shot_transitions = []
     for i in range(len(durations)):
         if end_card_text and i == len(durations) - 1:
@@ -109,15 +109,79 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         else:
             shot_transitions.append(None)
     has_custom_tr = any(shot_transitions)
-    transition = vid.build_transition_filter(
-        durations,
-        cfg.get("transition", "fade"),
-        float(cfg.get("transition_duration", 0.35)),
-        shot_transitions=shot_transitions if has_custom_tr else None,
+    default_tr = str(cfg.get("transition") or "fade").strip().lower()
+    use_xfade = (
+        len(segments) >= 2
+        and (
+            default_tr in vid.XFADE_TRANSITIONS
+            or any(str(t or "").strip().lower() in vid.XFADE_TRANSITIONS for t in shot_transitions)
+        )
     )
-    if transition:
-        tr_desc = "逐镜定制(硬切/闪白/淡化)" if has_custom_tr else f"{cfg.get('transition')} {cfg.get('transition_duration', 0.35)}s"
-        log(f"  转场:{tr_desc}")
+    xfade_overlaps = [0.0] * len(durations)
+    if use_xfade:
+        log(f"拼接 {len(segments)} 镜({total:.1f}s，启用 FFmpeg xfade 真叠化转场)…")
+        _, adjusted_durs, xfade_overlaps = vid.concat_video_xfade(
+            ffmpeg, workdir, segments, durations, "_cat.mp4",
+            shot_transitions=shot_transitions if has_custom_tr else None,
+            default_transition=default_tr if default_tr in vid.XFADE_TRANSITIONS else "dissolve",
+            xfade_dur=float(cfg.get("transition_duration", 0.30)),
+            crf=int(cfg.get("crf", 18)),
+            preset=str(cfg.get("preset", "medium")),
+            threads=int(cfg.get("encode_threads", 1)),
+        )
+        # xfade 重叠使后续时间轴整体前移，同步修正 durations 与字幕起止点确保音画字幕绝对零漂移
+        cum_shift = 0.0
+        old_starts = []
+        c0 = 0.0
+        for d in durations:
+            old_starts.append(c0)
+            c0 += float(d)
+        shift_by_shot = []
+        for ov in xfade_overlaps:
+            cum_shift += float(ov)
+            shift_by_shot.append(cum_shift)
+        if subtitles and cum_shift > 0.01:
+            shifted_subs = []
+            for st_s, ed_s, txt in subtitles:
+                # 定位该条字幕归属的分镜索引
+                idx_s = 0
+                for j, o_st in enumerate(old_starts):
+                    if st_s >= o_st - 0.05:
+                        idx_s = j
+                sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
+                shifted_subs.append((max(0.0, st_s - sh), max(0.1, ed_s - sh), txt))
+            subtitles = shifted_subs
+            if subtitle_filter:
+                if sub_preset and sub_preset != "classic_srt" and sub_preset in vid.SUBTITLE_PRESETS:
+                    ass_name = f"{cfg['title']}.ass"
+                    vid.write_ass(
+                        workdir / ass_name, subtitles,
+                        width=int(cfg.get("width", 1080)), height=int(cfg.get("height", 1920)),
+                        preset=sub_preset, title_banner=title_banner,
+                        split_sentences=bool(cfg.get("subtitle_split", True)),
+                        highlight_keywords=[] if is_clean_film else cfg.get("highlight_keywords"),
+                        subtitle_pauses=subtitle_pauses,
+                        overlays=[] if (is_clean_film or is_viral_skit) else overlays,
+                        strip_speaker=strip_speaker,
+                        top_badge=top_badge or None,
+                        top_badge_dur=float(cfg.get("top_badge_dur") or 6.0),
+                        outro_badge=outro_badge,
+                    )
+                else:
+                    vid.write_srt(workdir / f"{cfg['title']}.srt", subtitles, strip_speaker=strip_speaker)
+        durations = adjusted_durs
+        total = sum(durations)
+        transition = None
+    else:
+        transition = vid.build_transition_filter(
+            durations,
+            cfg.get("transition", "fade"),
+            float(cfg.get("transition_duration", 0.35)),
+            shot_transitions=shot_transitions if has_custom_tr else None,
+        )
+        if transition:
+            tr_desc = "逐镜定制(硬切/闪白/淡化)" if has_custom_tr else f"{cfg.get('transition')} {cfg.get('transition_duration', 0.35)}s"
+            log(f"  转场:{tr_desc}")
 
     # 点状 SFX 音效贴片轨:按每镜起始时间精准排轨 (48kHz 真立体声)
     sfx_track = None
@@ -140,13 +204,27 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         from .. import sfx as sfx_mod
         p_slam = sfx_mod.ensure_sfx(ffmpeg, "end_slam", sfx_dir)
         if p_slam:
-            sfx_items.append((end_card_start, p_slam, 0.92))
+            sfx_items.append((max(0.0, total - end_card_dur), p_slam, 0.92))
     if sfx_items:
         sfx_track = vid.make_sfx_track(ffmpeg, workdir, sfx_items, "_sfx.m4a", total=total)
         log(f"  点状 SFX 音效: 已精准排轨 {len(sfx_items)} 处")
 
-    log(f"拼接 {len(segments)} 镜({total:.1f}s)…")
-    vid.concat_video(ffmpeg, workdir, segments, "_cat.mp4")
+    if not use_xfade:
+        log(f"拼接 {len(segments)} 镜({total:.1f}s)…")
+        vid.concat_video(ffmpeg, workdir, segments, "_cat.mp4")
+
+    # 收集逐镜 J/L-Cut 声画桥接与情绪曲线配置
+    jcut_sec = float(cfg.get("audio_jcut_sec", 0.0) or 0.0)
+    lcut_sec = float(cfg.get("audio_lcut_sec", 0.0) or 0.0)
+    shot_audio_bridges = []
+    lip_sync_flags = []
+    shot_emotions = []
+    for i in range(len(durations)):
+        sh = raw_shots[i] if (i < len(raw_shots) and isinstance(raw_shots[i], dict)) else {}
+        shot_audio_bridges.append(sh.get("audio_bridge") or "")
+        # 默认保留口型保护（True）；仅明确 lip_sync=False 且非强口型对白镜允许真实前导
+        lip_sync_flags.append(bool(sh.get("lip_sync", True)))
+        shot_emotions.append(sh.get("emotion") or "")
 
     mode = cfg.get("audio_mode", "mix")
     native = None
@@ -154,9 +232,18 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         native = vid.concat_audio(
             ffmpeg, workdir, segments, durations, "_cat_audio.m4a", ffprobe,
             room_tone=bool(cfg.get("natural_audio_glue", False)),
+            jcut_sec=jcut_sec,
+            lcut_sec=lcut_sec,
+            shot_audio_bridges=shot_audio_bridges if any(shot_audio_bridges) else None,
+            lip_sync_flags=lip_sync_flags,
         )
         if native:
-            log("  原生音效已提取" + ("（已融合连贯片场环境底噪）" if cfg.get("natural_audio_glue") else ""))
+            glue_notes = []
+            if cfg.get("natural_audio_glue"):
+                glue_notes.append("连贯片场底噪")
+            if jcut_sec > 0.05 or lcut_sec > 0.05 or any(shot_audio_bridges):
+                glue_notes.append(f"J/L-Cut声画桥接({jcut_sec:.2f}s/{lcut_sec:.2f}s)")
+            log("  原生音效已提取" + (f"（{' + '.join(glue_notes)}）" if glue_notes else ""))
     bgm = cfg.get("bgm") if mode in ("mix", "bgm") else None
     if bgm and not Path(bgm).is_file():
         log(f"  ! 找不到 BGM {bgm},跳过")
@@ -168,6 +255,12 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                  "-t", f"{total + 4.0:.2f}", "-c:a", "libmp3lame", "-b:a", "192k", str(trimmed_bgm)])
         bgm = str(trimmed_bgm)
         cleanup_extra.append("_bgm_trim.mp3")
+
+    bgm_emotion_filter = None
+    if bgm and bool(cfg.get("bgm_emotion_curve", True)):
+        bgm_emotion_filter = vid.build_emotion_bgm_filter(durations, shot_emotions, auto_arc=True)
+        if bgm_emotion_filter:
+            log("  BGM 动态情绪包络: 已启用（随剧情铺垫/留白/反转自动起伏 + 对白自动闪避）")
 
     out_name = f"{cfg['title']}_final.mp4"
     # 有对白时把原生音效压低(给人声让位);没对白时原生音效就是主音,保持原声。
@@ -188,7 +281,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        target_lufs=float(cfg.get("target_lufs", -15.0)),
                        film_finish=cfg.get("film_finish", True),
                        video_fade_out=video_fade_out,
-                       output_fps=cfg.get("output_fps"))
+                       output_fps=cfg.get("output_fps"),
+                       bgm_emotion_filter=bgm_emotion_filter)
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out

@@ -164,6 +164,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "upscale_enabled": False,                # 默认遵循「先完成剧情，确认无误后再超分」(R-STORY-BEFORE-UPSCALE)，避免剧情返工浪费超分算力
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
     "upscale_segment_frames": 121,           # Studio/CLI 长镜 SeedVR2 超分自动切段帧数阈值（防长镜/24G卡 OOM）
+    "upscale_color_correction": "wavelet",   # SeedVR2 色彩校正：wavelet（柔和防油光，推荐）| lab | adain | none
+    "upscale_matte_blend": True,             # 超分后自动做高光抑制哑光融合（保留 1080p 清晰度同时消掉面部油光反光）
     "auto_voice_anchor": True,               # H3 首次出声自动提取 3~4.5s 干净声纹锚点，后续同角色自动启用 ref2va (<Audio 1>) 锁声线
     "video_i2v_engine": "comfy_h3",          # comfy_h3 | gemini_omni | openai_compat
     "gemini_omni_model": "gemini-omni-1.2-flash",  # 官方 Google Gemini Omni 模型 ID（可随官方更新配置，不硬编码）
@@ -204,8 +206,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "face_lock_backend": "auto",             # auto（有远端 GPU 控制通道优先 CUDA 秒级锁脸，否则降级本机）| remote_gpu | local
     "face_lock_model": "hyperswap_1b_256",   # 真人锁脸模型（hyperswap_1b_256 保留皱纹与多角度）
     "face_lock_enhancer": "gpen_bfr_512",    # 真人皮肤纹理还原器（gpen_bfr_512 保留毛孔皱纹不磨皮，none 关闭）
-    "face_lock_enhancer_blend": 65,          # 纹理融合权重（0~100，60~75 兼顾清晰度与自然真实）
+    "face_lock_enhancer_blend": 35,          # 纹理融合权重（0~100，25~40 防过锐与后续超分叠加出油光）
+    "face_lock_color_match": True,           # 锁脸后自动对齐原片片场光影色温并保护亮部哑光质感
+    "face_lock_temporal_blend": 0.15,        # 锁脸后温和时序抗微闪强度（0.0~0.5，零重影）
+    "face_lock_angle_adaptive": True,        # 大角度/远近景自适应掩码（box+occlusion+region）与景别权重收敛
     "face_lock_facefusion_dir": "",          # FaceFusion 安装目录（留空自动查找 ~/.filmkit/facefusion）
+    "audio_jcut_sec": 0.25,                  # 电影级 J-Cut 声画前导时长（秒，0=关闭；正面口型镜零漂移保护）
+    "audio_lcut_sec": 0.30,                  # 电影级 L-Cut 声音延尾时长（秒，0=关闭；自然衔接下一镜画面）
+    "bgm_emotion_curve": True,               # 动态三幕/逐镜 BGM 情绪音量包络（铺垫/留白/反转自动起伏）
+    "multi_shot_enabled": True,              # 商业多镜通道（Seedance 2.0/2.5 & Kling 3.0）自动将同场景分镜编组生成
+    "lip_redrive_mode": "auto",              # 后期配音像素级口型重驱动后端：auto | latentsync | musetalk | infinitetalk | off
     "compute_with_indextts": False,          # H3 原生音画模式默认不装 IndexTTS-2（省 2 分钟冷启）；切 InfiniteTalk/IndexTTS 时可勾选
     "compute_gdrive_cache": True,            # 默认开启 Colab Google Drive 模型缓存，下次免重下
     "compute_gdrive_dir": "/content/drive/MyDrive/filmkit_models",
@@ -303,6 +313,8 @@ class StudioStore:
             ("shots", "link_prev", "INTEGER NOT NULL DEFAULT 0"),
             ("shots", "scene_id", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "last_frame_path", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "emotion", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "audio_bridge", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "project_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "episode_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "compute_units", "REAL NOT NULL DEFAULT 0.0"),
@@ -674,6 +686,8 @@ class StudioStore:
         d["link_prev"] = bool(d.get("link_prev", 0))
         d["scene_id"] = d.get("scene_id") or ""
         d["last_frame_path"] = d.get("last_frame_path") or ""
+        d["emotion"] = d.get("emotion") or ""
+        d["audio_bridge"] = d.get("audio_bridge") or ""
         active = next((c for c in d["candidates"] if c["id"] == d["active_candidate_id"]), None)
         if active is None and d["candidates"]:
             active = d["candidates"][-1]
@@ -706,8 +720,8 @@ class StudioStore:
                 self._conn.execute(
                     "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
                     "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,"
-                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,scene_id,last_frame_path,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         sid, episode_id, idx,
                         s.get("shot_type", "image"),
@@ -730,6 +744,8 @@ class StudioStore:
                         1 if s.get("link_prev") else 0,
                         s.get("scene_id") or "",
                         s.get("last_frame_path") or "",
+                        s.get("emotion") or "",
+                        s.get("audio_bridge") or "",
                         now,
                     ),
                 )
@@ -780,7 +796,8 @@ class StudioStore:
     _STORY_MUTATION_FIELDS = frozenset({
         "shot_type", "duration", "motion", "transition", "sfx", "fx",
         "acting", "voice_space", "overlay_text", "shot_scale", "camera_angle",
-        "scene_id", "last_frame_path", "dialogue", "subtitle", "prompt",
+        "scene_id", "last_frame_path", "emotion", "audio_bridge",
+        "dialogue", "subtitle", "prompt",
         "sort_order", "lip_sync", "link_prev", "cast_json",
     })
 
@@ -789,6 +806,7 @@ class StudioStore:
         for k in ("shot_type", "duration", "motion", "transition", "sfx", "fx",
                   "acting", "voice_space", "overlay_text",
                   "shot_scale", "camera_angle", "scene_id", "last_frame_path",
+                  "emotion", "audio_bridge",
                   "dialogue", "subtitle", "prompt",
                   "active_candidate_id", "tts_preview_path", "sort_order"):
             if k in fields and fields[k] is not None:
@@ -1269,6 +1287,10 @@ class StudioStore:
                 item["lip_sync"] = True
             if s.get("link_prev"):
                 item["link_prev"] = True
+            if s.get("emotion"):
+                item["emotion"] = s["emotion"]
+            if s.get("audio_bridge"):
+                item["audio_bridge"] = s["audio_bridge"]
             last_rel = (s.get("last_frame_path") or "").strip()
             if last_rel and (root / last_rel.lstrip("/")).resolve().is_file():
                 item["last_frame"] = f"../{last_rel.lstrip('/')}"
@@ -1372,8 +1394,18 @@ class StudioStore:
             "asr_qc_enabled": bool(st.get("asr_qc_enabled", True)),
             "asr_qc_min_ratio": float(st.get("asr_qc_min_ratio") or 0.85),
             "upscale_segment_frames": int(st.get("upscale_segment_frames", 121) or 121),
+            "color_correction": str(st.get("upscale_color_correction") or "wavelet").strip().lower(),
+            "upscale_matte_blend": bool(st.get("upscale_matte_blend", True)),
             "face_lock_enabled": bool(st.get("face_lock_enabled", False)),
             "face_lock_backend": str(st.get("face_lock_backend") or "auto").strip(),
+            "face_lock_color_match": bool(st.get("face_lock_color_match", True)),
+            "face_lock_temporal_blend": float(st.get("face_lock_temporal_blend", 0.15) or 0.0),
+            "face_lock_angle_adaptive": bool(st.get("face_lock_angle_adaptive", True)),
+            "audio_jcut_sec": float(st.get("audio_jcut_sec", 0.25) or 0.0),
+            "audio_lcut_sec": float(st.get("audio_lcut_sec", 0.30) or 0.0),
+            "bgm_emotion_curve": bool(st.get("bgm_emotion_curve", True)),
+            "multi_shot_enabled": bool(st.get("multi_shot_enabled", True)),
+            "lip_redrive_mode": str(st.get("lip_redrive_mode") or "auto").strip().lower(),
             "keep_native_audio": True,
             "transition": ep.get("transition") or ("cut" if engine == "h3" else "fade"),
             "transition_duration": float(ep.get("transition_duration") or 0.35),

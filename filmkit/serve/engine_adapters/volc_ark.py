@@ -92,12 +92,123 @@ def build_volc_ark_prompt(
         parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")
     else:
         parts.append(
-            "Authentic live-action cinematography, natural skin texture, zero beauty filter, "
+            "Authentic live-action cinematography, dry matte natural skin texture with subtle pores, "
+            "soft diffused practical light, gentle filmic highlight roll-off, zero beauty filter, "
             "no background music, no text, no subtitles, no watermark."
             if not has_bgm
-            else "Authentic live-action cinematography, natural skin texture, zero beauty filter, no text, no subtitles, no watermark."
+            else "Authentic live-action cinematography, dry matte natural skin texture with subtle pores, "
+            "soft diffused practical light, gentle filmic highlight roll-off, zero beauty filter, no text, no subtitles, no watermark."
         )
     return " ".join(p for p in parts if p).strip() or "Cinematic shot, natural movement."
+
+
+def group_shots_for_multishot(
+    shots: list[dict[str, Any]],
+    *,
+    max_duration: float = 15.0,
+    max_cuts: int = 4,
+) -> list[list[dict[str, Any]]]:
+    """将相邻同场景且适合连续演出的分镜自动编组为原生多镜块（供 Seedance 2.0/2.5 与 Kling 3.0 Multi-Shot 使用）。
+
+    编组条件：
+    1) 后续分镜显式标记 link_prev=True，或与前一镜共享同一非空 scene_id；
+    2) 组内累计时长不超过 max_duration（Seedance 2.0 / Kling 3.0 默认 15s，Seedance 2.5 可到 30s）；
+    3) 单组最多 max_cuts 个切镜（默认 4 镜，Kling 3.0 最高支持 6 镜），防止单次生成过度拥挤。
+    """
+    if not shots:
+        return []
+    cap_dur = max(5.0, float(max_duration or 15.0))
+    cap_cuts = max(1, int(max_cuts or 4))
+    groups: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_dur = 0.0
+
+    for sh in shots:
+        sh_dur = max(1.5, float(sh.get("duration") or 4.0))
+        if not cur:
+            cur = [sh]
+            cur_dur = sh_dur
+            continue
+        prev = cur[-1]
+        prev_scene = str(prev.get("scene_id") or "").strip()
+        cur_scene = str(sh.get("scene_id") or "").strip()
+        same_scene = bool(sh.get("link_prev")) or (bool(prev_scene) and prev_scene == cur_scene)
+        if same_scene and len(cur) < cap_cuts and (cur_dur + sh_dur) <= cap_dur + 0.01:
+            cur.append(sh)
+            cur_dur += sh_dur
+        else:
+            groups.append(cur)
+            cur = [sh]
+            cur_dur = sh_dur
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def build_volc_ark_multishot_prompt(
+    sub_shots: list[dict[str, Any]],
+    split_speaker_fn: Callable[[str], tuple[str, str]],
+    *,
+    preset: str = "",
+    has_bgm: bool = False,
+) -> tuple[str, float, bool]:
+    """构造火山方舟 Seedance 2.0 / 2.5 原生多镜连续世界提示词，返回 (prompt, total_duration, want_audio)。
+
+    在单次潜空间视频生成内完成多角度正反打/反应切镜，从根本上消除逐镜拼接产生的环境光漂移与“每 5 秒重绘世界”割裂感。
+    """
+    parts: list[str] = [
+        "Multi-shot continuous cinema sequence in ONE unified physical world: "
+        "maintain 100% identical character faces, hairstyles, outfits, props, room layout, "
+        "practical light direction, and strict 180-degree eye-line axis across every internal cut."
+    ]
+    clock = 0.0
+    want_audio = False
+    for idx, seg in enumerate(sub_shots, 1):
+        seg_dur = max(1.5, float(seg.get("duration") or 4.0))
+        t0, t1 = clock, clock + seg_dur
+        clock = t1
+        scale = str(seg.get("shot_scale") or "").strip()
+        angle = str(seg.get("camera_angle") or "").strip()
+        cam_tag = ", ".join(x for x in (scale, angle) if x)
+        header = f"[Shot {idx} | {t0:.1f}s-{t1:.1f}s" + (f" | {cam_tag}]" if cam_tag else "]")
+        seg_bits: list[str] = [header]
+        p_txt = str(seg.get("prompt") or "").strip()
+        if p_txt:
+            seg_bits.append(p_txt)
+        motion = str(seg.get("motion") or "").strip()
+        if motion:
+            seg_bits.append(f"Camera: {motion}.")
+        acting = str(seg.get("acting") or "").strip()
+        if acting:
+            seg_bits.append(f"Acting: {acting}.")
+        dial = str(seg.get("dialogue") or "").strip()
+        spk, line = split_speaker_fn(dial)
+        if line:
+            want_audio = True
+            who = spk or "Speaker"
+            seg_bits.append(
+                f"{who} speaks naturally in clear standard Mainland Mandarin Chinese with synced lips: \"{line}\""
+            )
+            others = [c for c in (seg.get("cast") or []) if c and c != spk]
+            if others:
+                seg_bits.append(f"{', '.join(others)} listen silently with closed lips.")
+        sfx = str(seg.get("sfx") or "").strip()
+        if sfx:
+            want_audio = True
+            seg_bits.append(f"Foley: {sfx}.")
+        parts.append(" ".join(seg_bits))
+
+    is_stylized = (preset or "").strip().lower() in ("guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime")
+    if is_stylized:
+        parts.append("Consistent art direction across all cuts, no text, no subtitles, no watermark.")
+    else:
+        tail = (
+            "Authentic live-action cinematography, dry matte natural skin texture with subtle pores, "
+            "soft diffused practical light, gentle filmic highlight roll-off, zero beauty filter, "
+        )
+        tail += "no background music, no text, no subtitles, no watermark." if not has_bgm else "no text, no subtitles, no watermark."
+        parts.append(tail)
+    return "\n".join(parts), clock, want_audio
 
 
 def animate_via_volc_ark(
@@ -121,6 +232,7 @@ def animate_via_volc_ark(
     scene_ref_path: Path | None = None,
     ref_image_paths: list[Path] | None = None,
     ref_image_labels: list[str] | None = None,
+    multi_shot_segments: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, str]:
     """火山方舟 Ark (Seedance 2.0 / 2.5) 异步视频任务协议:
     - 创建: POST {base_url}/contents/generations/tasks
@@ -146,20 +258,33 @@ def animate_via_volc_ark(
     has_first = bool(image_path and Path(image_path).is_file())
     has_last = bool(last_frame_path and Path(last_frame_path).is_file())
     has_scene = bool(scene_ref_path and Path(scene_ref_path).is_file())
+    is_multishot = bool(multi_shot_segments and len(multi_shot_segments) >= 2)
 
-    ark_prompt = build_volc_ark_prompt(
-        prompt,
-        split_speaker_fn,
-        dialogue=dialogue,
-        acting=acting,
-        speaker_info=speaker_info,
-        other_cast=other_cast,
-        sfx=sfx,
-        motion=motion,
-        preset=preset,
-        has_bgm=has_bgm,
-        has_first_frame=has_first,
-    )
+    if is_multishot:
+        ark_prompt, ms_dur, want_audio = build_volc_ark_multishot_prompt(
+            list(multi_shot_segments or []),
+            split_speaker_fn,
+            preset=preset,
+            has_bgm=has_bgm,
+        )
+        eff_duration = ms_dur if ms_dur > 0 else float(duration or 10.0)
+    else:
+        ark_prompt = build_volc_ark_prompt(
+            prompt,
+            split_speaker_fn,
+            dialogue=dialogue,
+            acting=acting,
+            speaker_info=speaker_info,
+            other_cast=other_cast,
+            sfx=sfx,
+            motion=motion,
+            preset=preset,
+            has_bgm=has_bgm,
+            has_first_frame=has_first,
+        )
+        eff_duration = float(duration or 5.0)
+        _, spoken_line = split_speaker_fn(dialogue)
+        want_audio = bool(spoken_line or (sfx or "").strip())
 
     content_items: list[dict[str, Any]] = [{"type": "text", "text": ark_prompt}]
     if has_first and image_path is not None:
@@ -183,13 +308,11 @@ def animate_via_volc_ark(
 
     ratio = {"vertical": "9:16", "square": "1:1", "landscape": "16:9"}.get(aspect, "9:16")
     max_dur = 30 if "2-5" in model.lower() or "2.5" in model.lower() else 15
-    dur = max(4, min(max_dur, int(round(float(duration or 5.0)))))
+    dur = max(4, min(max_dur, int(round(eff_duration))))
     resolution = (
         str(settings.get("volc_seedance_resolution") or os.environ.get("VOLC_SEEDANCE_RESOLUTION") or "720p").strip()
         or "720p"
     )
-    _, spoken_line = split_speaker_fn(dialogue)
-    want_audio = bool(spoken_line or (sfx or "").strip())
 
     payload: dict[str, Any] = {
         "model": model,
@@ -291,5 +414,8 @@ def animate_via_volc_ark(
         if applied:
             fl_suffix = "+fl"
 
-    tag_prefix = "volc_ark_audio" if want_audio else "volc_ark"
+    if is_multishot:
+        tag_prefix = "volc_ark_multishot_audio" if want_audio else "volc_ark_multishot"
+    else:
+        tag_prefix = "volc_ark_audio" if want_audio else "volc_ark"
     return out_path, f"{tag_prefix}{fl_suffix}:{model}"

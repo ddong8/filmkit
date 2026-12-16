@@ -7,8 +7,10 @@ from filmkit.serve.engine_adapters.gemini_omni import (
 from filmkit.serve.engine_adapters.upscale import upscale_clip_via_seedvr2_impl
 from filmkit.serve.engine_adapters.volc_ark import (
     animate_via_volc_ark,
+    build_volc_ark_multishot_prompt,
     build_volc_ark_prompt,
     extract_ark_video_url,
+    group_shots_for_multishot,
 )
 
 __all__ = [
@@ -16,7 +18,9 @@ __all__ = [
     "animate_via_volc_ark",
     "build_gemini_omni_prompt",
     "build_pixel_face_crop",
+    "build_volc_ark_multishot_prompt",
     "build_volc_ark_prompt",
     "extract_ark_video_url",
+    "group_shots_for_multishot",
     "upscale_clip_via_seedvr2_impl",
 ]

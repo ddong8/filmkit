@@ -58,24 +58,33 @@ def _mux_video_audio(ffmpeg, video, audio_src, dest, ffprobe=None):
 def lips_shot(
     client, cfg, shot, index, gen, audio, dest, ffmpeg, ffprobe,
     *, speaker: str = "", speaker_look: str = "", first_frame_path: Path | None = None,
+    lip_redrive_mode: str = "",
+    mux_audio_src: Path | None = None,
 ):
     """对白镜头口型:gen 视频 + 该镜对白音频 -> 嘴型跟台词的视频(保留原运镜)。
 
-    支持多人同框说话人隔离:
-    - 当画面存在 >= 2 名可见人物且远端具备 InfiniteTalk-Multi 权重时，
-      自动用 Gemini Vision 识别说话人与其余人物，生成空间掩码 + 等长纯静音 audio_2，
-      切换 InfiniteTalk-Multi 仅驱动说话人张嘴、保持其他角色自然闭嘴。
-    - 单人镜头直接走 InfiniteTalk-Single 高速通道。
+    支持多引擎自动调度（lip_redrive_mode: auto | latentsync | musetalk | infinitetalk | off）：
+    - 单人镜头或后期克隆配音重驱动：auto 优先探测远端 LatentSync 1.5/1.6（嘴部局部像素重绘，零头偏/零背景漂移）
+      -> 其次 MuseTalk 1.5 -> 兜底 InfiniteTalk-Single；
+    - 多人同框镜头且远端具备 InfiniteTalk-Multi 权重时，自动用空间掩码隔离非说话人口型；
+    - mux_audio_src 默认复用 gen 原环境音，后期配音重驱动可显式传 dubbed_audio_path 直接无损封装克隆声。
     dest 已存在且完好时直接复用(对白音频变了会导致时长对不上,重跑前先删掉旧片)。
     """
     if dest.is_file() and vid.mp4_valid(dest, ffmpeg):
         log(f"shot{index:02d}: 口型片已存在,复用 {dest.name}")
         return vid.probe_duration(dest, ffmpeg, ffprobe)
+
+    req_mode = (lip_redrive_mode or str(cfg.get("lip_redrive_mode") or "auto")).strip().lower()
+    if req_mode in ("off", "none", "false", "0"):
+        _mux_video_audio(ffmpeg, gen, mux_audio_src or gen, dest, ffprobe)
+        cfg["_lip_engine_used"] = "off"
+        return vid.probe_duration(dest, ffmpeg, ffprobe)
+
     up_gen = client.upload(gen)
     up_aud = client.upload(audio)
 
     multi_kwargs: dict = {}
-    isolate_enabled = bool(cfg.get("multi_speaker_isolate", True))
+    isolate_enabled = bool(cfg.get("multi_speaker_isolate", True)) and req_mode in ("auto", "infinitetalk")
     if isolate_enabled:
         sp_name = (speaker or _extract_speaker_hint(shot)).strip()
         sp_look = (speaker_look or (shot.get("speaker_look") or "")).strip()
@@ -126,22 +135,99 @@ def lips_shot(
                     else:
                         log(
                             f"shot{index:02d}: 检测到多人同框，但远端缺少 {graphs.INFINITETALK_MODELS['talk_multi']}，"
-                            f"降级使用 InfiniteTalk-Single（建议在算力模型包启用 infinitetalk）"
+                            f"降级单人通道（建议在算力模型包启用 infinitetalk）"
                         )
 
-    graph, _ = graphs.infinitetalk_lips_graph(
-        cfg, up_gen["name"], up_aud["name"],
-        int(shot.get("seed", 1000 + index)),
-        f"filmkit/{cfg['title']}_shot{index:02d}_lips", cfg["fps"],
-        **multi_kwargs,
-    )
-    mode_tag = "InfiniteTalk-Multi 多人隔离" if multi_kwargs else "InfiniteTalk-Single"
+    if multi_kwargs:
+        chosen_engine = "infinitetalk"
+    elif req_mode in ("latentsync", "musetalk", "infinitetalk"):
+        chosen_engine = req_mode
+    else:
+        chosen_engine = graphs.detect_available_lip_engine(client)
+
+    seed = int(shot.get("seed", 1000 + index))
+    prefix = f"filmkit/{cfg['title']}_shot{index:02d}_lips"
+    if chosen_engine == "latentsync":
+        graph = graphs.latentsync_lips_graph(cfg, up_gen["name"], up_aud["name"], seed, prefix, cfg["fps"])
+        mode_tag = "LatentSync 嘴部局部像素重驱动"
+    elif chosen_engine == "musetalk":
+        graph = graphs.musetalk_lips_graph(cfg, up_gen["name"], up_aud["name"], seed, prefix, cfg["fps"])
+        mode_tag = "MuseTalk 1.5 高速嘴部重驱动"
+    else:
+        graph, _ = graphs.infinitetalk_lips_graph(
+            cfg, up_gen["name"], up_aud["name"], seed, prefix, cfg["fps"], **multi_kwargs,
+        )
+        mode_tag = "InfiniteTalk-Multi 多人隔离" if multi_kwargs else "InfiniteTalk-Single"
+
+    cfg["_lip_engine_used"] = chosen_engine
     log(f"shot{index:02d}: 口型中({mode_tag} V2V, 对白驱动嘴型, 保留运镜)…")
     raw = dest.with_name(dest.name + ".raw.mp4")
     run_graph(client, graph, raw, cfg.get("timeout_lips", 3600), f"shot{index:02d} 口型",
               ffmpeg=ffmpeg)
-    _mux_video_audio(ffmpeg, raw, gen, dest)
+    _mux_video_audio(ffmpeg, raw, mux_audio_src or gen, dest, ffprobe)
     raw.unlink(missing_ok=True)
     return vid.probe_duration(dest, ffmpeg, ffprobe)
+
+
+def redrive_dubbed_lips(
+    client,
+    video_path: Path,
+    dubbed_audio_path: Path,
+    out_path: Path,
+    *,
+    mode: str = "auto",
+    fps: int = 24,
+    width: int = 720,
+    height: int = 1280,
+    seed: int = 1001,
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
+    fail_open: bool = True,
+) -> tuple[Path, dict]:
+    """后期替换真实克隆配音（如 OmniVoice / CosyVoice）后的像素级嘴型重驱动钩子。
+
+    与 lips_shot 的区别：最终直接把 dubbed_audio_path 无损封装进重驱动后的视频，
+    让克隆音色与口型音素逐帧对齐；当远端 ComfyUI 不可用且 fail_open=True 时安全回退不阻塞出片。
+    """
+    video_p = Path(video_path)
+    audio_p = Path(dubbed_audio_path)
+    out_p = Path(out_path)
+    req_mode = (mode or "auto").strip().lower()
+    if req_mode in ("off", "none", "false", "0"):
+        return video_p, {"applied": False, "engine": "off", "reason": "disabled"}
+    if not video_p.is_file() or not audio_p.is_file():
+        return video_p, {"applied": False, "engine": req_mode, "reason": "missing_input"}
+    if client is None:
+        if fail_open:
+            return video_p, {"applied": False, "engine": req_mode, "reason": "no_comfy_client"}
+        raise RuntimeError("后期配音口型重驱动缺少 ComfyUI 客户端")
+
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = ffprobe or vid.find_ffprobe(ff)
+    cfg = {
+        "title": out_p.stem,
+        "fps": int(fps or 24),
+        "width": int(width or 720),
+        "height": int(height or 1280),
+        "timeout_lips": 1800,
+        "lip_redrive_mode": req_mode,
+        "multi_speaker_isolate": False,
+    }
+    try:
+        dur = lips_shot(
+            client, cfg, {"seed": int(seed)}, 1, video_p, audio_p, out_p, ff, fp,
+            lip_redrive_mode=req_mode,
+            mux_audio_src=audio_p,
+        )
+        return out_p, {
+            "applied": True,
+            "engine": str(cfg.get("_lip_engine_used") or req_mode),
+            "duration": round(float(dur or 0.0), 3),
+        }
+    except Exception as exc:
+        if fail_open:
+            log(f"[lips-redrive] 口型重驱动失败，安全回退原片: {exc}")
+            return video_p, {"applied": False, "engine": req_mode, "reason": f"error:{str(exc)[:140]}"}
+        raise
 
 

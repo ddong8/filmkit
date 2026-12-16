@@ -28,9 +28,30 @@ from filmkit import video as vid
 DEFAULT_FACE_LOCK_MODEL = "hyperswap_1b_256"
 DEFAULT_FACE_LOCK_PIXEL_BOOST = "512x512"
 DEFAULT_FACE_LOCK_ENHANCER = "gpen_bfr_512"
-DEFAULT_FACE_LOCK_ENHANCER_BLEND = 65
+DEFAULT_FACE_LOCK_ENHANCER_BLEND = 35
 DEFAULT_FACE_LOCK_OCCLUDER = "xseg_3"
 DEFAULT_FACE_LOCK_MASK_BLUR = 0.35
+DEFAULT_FACE_LOCK_COLOR_MATCH = True
+DEFAULT_FACE_LOCK_TEMPORAL_BLEND = 0.15
+DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE = True
+
+_FACE_LOCK_REGION_LIST = (
+    "skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye",
+    "nose", "mouth", "upper-lip", "lower-lip",
+)
+
+
+def resolve_adaptive_enhancer_blend(base_blend: int, shot_scale: str = "", *, angle_adaptive: bool = True) -> int:
+    """按景别自动衰减面部增强权重：特写保留纹理，中/远景收敛权重避免“浮脸”过锐和反光。"""
+    blend = max(0, min(100, int(base_blend)))
+    if not angle_adaptive:
+        return blend
+    sc = (shot_scale or "").strip().lower()
+    if sc in ("wide", "long", "establishing"):
+        return min(blend, 22)
+    if sc in ("medium", "medium_wide", "ots"):
+        return min(blend, 30)
+    return blend
 
 
 def default_execution_providers() -> list[str]:
@@ -80,6 +101,8 @@ def build_facefusion_cmd(
     reference_distance: float = 0.75,
     occluder_model: str = DEFAULT_FACE_LOCK_OCCLUDER,
     mask_blur: float = DEFAULT_FACE_LOCK_MASK_BLUR,
+    angle_adaptive: bool = DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE,
+    shot_scale: str = "",
     providers: list[str] | None = None,
     threads: int = 4,
     video_quality: int = 92,
@@ -101,7 +124,7 @@ def build_facefusion_cmd(
         "--face-swapper-pixel-boost", (pixel_boost or DEFAULT_FACE_LOCK_PIXEL_BOOST).strip(),
     ]
     if use_enh:
-        blend = max(0, min(100, int(enhancer_blend)))
+        blend = resolve_adaptive_enhancer_blend(int(enhancer_blend), shot_scale=shot_scale, angle_adaptive=angle_adaptive)
         cmd += [
             "--face-enhancer-model", enh,
             "--face-enhancer-blend", str(blend),
@@ -126,9 +149,16 @@ def build_facefusion_cmd(
             "--reference-face-distance", f"{dist:.2f}",
         ]
 
-    blur = max(0.0, min(1.0, round(float(mask_blur) / 0.05) * 0.05))
+    eff_blur = max(float(mask_blur), 0.40) if angle_adaptive else float(mask_blur)
+    blur = max(0.0, min(1.0, round(eff_blur / 0.05) * 0.05))
+    if angle_adaptive:
+        cmd += [
+            "--face-mask-types", "box", "occlusion", "region",
+            "--face-mask-regions", *_FACE_LOCK_REGION_LIST,
+        ]
+    else:
+        cmd += ["--face-mask-types", "box", "occlusion"]
     cmd += [
-        "--face-mask-types", "box", "occlusion",
         "--face-occluder-model", (occluder_model or DEFAULT_FACE_LOCK_OCCLUDER).strip(),
         "--face-mask-blur", f"{blur:.2f}",
         "--output-video-encoder", "libx264",
@@ -138,6 +168,41 @@ def build_facefusion_cmd(
         "--log-level", "warn",
     ]
     return cmd
+
+
+def _apply_post_color_and_stabilize(
+    ffmpeg: str | None,
+    ffprobe: str | None,
+    orig_video: Path,
+    locked_video: Path,
+    st: dict[str, Any],
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """对锁脸产物执行原片环境光色温对齐 + 亮部防油光 + 温和时序防闪烁，原地安全替换。"""
+    color_match = bool(st.get("face_lock_color_match", DEFAULT_FACE_LOCK_COLOR_MATCH))
+    tb = float(st.get("face_lock_temporal_blend", DEFAULT_FACE_LOCK_TEMPORAL_BLEND) or 0.0)
+    if not ffmpeg or (not color_match and tb <= 0.01):
+        return {"color_match": False, "temporal_blend": 0.0}
+    tmp_post = locked_video.with_name(f".{locked_video.stem}_postmatch{locked_video.suffix}")
+    try:
+        vid.match_face_lock_color_and_stabilize(
+            ffmpeg,
+            orig_video,
+            locked_video,
+            tmp_post,
+            ffprobe=ffprobe,
+            color_match=color_match,
+            temporal_blend=tb,
+            matte_protect=True,
+        )
+        if tmp_post.is_file() and tmp_post.stat().st_size > 10_000:
+            shutil.move(str(tmp_post), str(locked_video))
+            return {"color_match": color_match, "temporal_blend": round(tb, 3)}
+    except Exception as exc:
+        log(f"[face-lock] 光影对齐后处理失败，保留锁脸原产物: {exc}")
+    finally:
+        tmp_post.unlink(missing_ok=True)
+    return {"color_match": False, "temporal_blend": 0.0}
 
 
 def _remux_original_audio(ffmpeg: str, locked_video: Path, original_video: Path, dst: Path) -> None:
@@ -249,6 +314,10 @@ def lock_video_faces_remote(
     meta = dict(data.get("meta") or {})
     meta.setdefault("applied", True)
     meta.setdefault("backend", "remote_gpu")
+    ffmpeg = vid.find_ffmpeg(None)
+    ffprobe = vid.find_ffprobe(ffmpeg) if ffmpeg else None
+    post_meta = _apply_post_color_and_stabilize(ffmpeg, ffprobe, video_abs, out_abs, st, log=log)
+    meta.update(post_meta)
     meta.setdefault("elapsed_s", round(time.time() - t0, 2))
     return out_abs, meta
 
@@ -315,6 +384,8 @@ def lock_video_faces(
     enhancer_blend = int(st.get("face_lock_enhancer_blend", DEFAULT_FACE_LOCK_ENHANCER_BLEND))
     occluder_model = str(st.get("face_lock_occluder") or DEFAULT_FACE_LOCK_OCCLUDER).strip()
     mask_blur = float(st.get("face_lock_mask_blur", DEFAULT_FACE_LOCK_MASK_BLUR))
+    angle_adaptive = bool(st.get("face_lock_angle_adaptive", DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE))
+    shot_scale = str(st.get("_shot_scale") or "").strip()
     threads = int(st.get("face_lock_threads") or 4)
     providers = st.get("face_lock_providers") or default_execution_providers()
     if isinstance(providers, str):
@@ -351,6 +422,8 @@ def lock_video_faces(
                 reference_distance=float(tgt.get("distance", 0.75)),
                 occluder_model=occluder_model,
                 mask_blur=mask_blur,
+                angle_adaptive=angle_adaptive,
+                shot_scale=str(tgt.get("shot_scale") or shot_scale),
                 providers=providers,
                 threads=threads,
             )
@@ -376,6 +449,8 @@ def lock_video_faces(
         else:
             shutil.copy2(cur_in, out_abs)
 
+    post_meta = _apply_post_color_and_stabilize(ffmpeg, ffprobe, video_abs, out_abs, st, log=log)
+
     if ffmpeg and ffprobe and not vid.mp4_valid(out_abs, ffmpeg, ffprobe):
         if fail_open:
             log("[face-lock] 锁脸输出校验异常，保留原片")
@@ -387,6 +462,8 @@ def lock_video_faces(
         "backend": "local",
         "model": swapper_model,
         "enhancer": enhancer_model,
+        "angle_adaptive": angle_adaptive,
+        **post_meta,
         "labels": applied_labels,
         "elapsed_s": round(time.time() - t0, 1),
     }
@@ -397,11 +474,14 @@ def apply_shot_face_lock(
     char_ref_items: list[tuple[Path, str]],
     settings: dict[str, Any] | None = None,
     *,
+    shot_scale: str = "",
     fail_open: bool = True,
     log: Callable[[str], None] = print,
 ) -> tuple[bool, dict[str, Any]]:
     """统一的全引擎单镜锁脸钩子（供 H3 / Gemini Omni / Volc Ark Seedance / CLI 共用）：原地替换并返回 (applied, meta)。"""
-    st = settings or {}
+    st = dict(settings or {})
+    if shot_scale:
+        st["_shot_scale"] = shot_scale
     if not bool(st.get("face_lock_enabled", False)) or not char_ref_items or not Path(clip_path).is_file():
         return False, {"applied": False, "reason": "disabled_or_no_refs"}
     valid = [(Path(p), lbl) for p, lbl in char_ref_items if p and Path(p).is_file()]

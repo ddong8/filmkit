@@ -86,17 +86,31 @@ def upscale_clip_via_seedvr2_impl(
         except Exception:
             total_frames = 0
 
+    color_corr = str(settings.get("upscale_color_correction") or "wavelet").strip().lower()
+    if color_corr not in ("wavelet", "lab", "adain", "none"):
+        color_corr = "wavelet"
+    matte_blend = bool(settings.get("upscale_matte_blend", True))
+
     cfg = {
         "fps": int(round(fps)),
         "upscale_model": up_model,
         "upscale_res": upscale_res,
         "keep_native_audio": True,
-        "color_correction": "lab",
+        "color_correction": color_corr,
     }
     prefix_base = f"filmkit_sr_{uuid.uuid4().hex[:8]}"
 
+    def _maybe_matte_blend(sr_file: Path) -> None:
+        if not matte_blend:
+            return
+        try:
+            vid.blend_upscale_matte(ffmpeg, clip_path, sr_file, sr_file, ffprobe=ffprobe)
+        except Exception:
+            pass
+
     if seg_frames <= 0 or total_frames <= seg_frames:
         _run_seedvr2_single(client, cfg, models, clip_path, out_path, prefix_base)
+        _maybe_matte_blend(out_path)
         return out_path, f"seedvr2:{models.get('upscale', up_model)}"
 
     # 长镜按帧切段超分再无损拼接并回挂原片音轨
@@ -121,5 +135,6 @@ def upscale_clip_via_seedvr2_impl(
         final_tmp = f"{prefix_base}_final.mp4"
         vid.mux_audio_from(ffmpeg, td, merged, Path(clip_path).resolve(), final_tmp)
         shutil.move(str(td / final_tmp), str(out_path))
+        _maybe_matte_blend(out_path)
 
     return out_path, f"seedvr2:{models.get('upscale', up_model)}"

@@ -414,11 +414,16 @@ def run_ai_breakdown(
         "- `lip_sync`: boolean (`true` when a character speaks on-camera in `closeup`/`medium`/`ots`, `false` for voiceover/establishing shots)\n"
         "- `link_prev`: boolean (`true` when this shot continues directly in the exact same location & action from the previous shot)\n"
         "- `acting`: concise Chinese/English vocal acting direction for MiniMax-H3 / TTS (e.g. `一本正经憋笑，接地气口语` or `deadpan earnest yet ironic`)\n"
-        "- `duration`: vary shot pacing organically — `3.0`–`5.5` seconds for punchy conversational dialogue shots (8–20 Chinese chars, ~5.0 chars/sec + 1.0s natural breath) and `2.0`–`3.5` seconds for silent reaction/insert/establishing beats (never robotic equal durations or long 30-char stage recitations)\n"
+        "- `duration`: vary shot pacing organically like real cinema — `2.0`–`3.2` seconds for sharp reaction cutaways, eye-contact beats, or tactile prop inserts; `3.2`–`5.5` seconds for punchy conversational exchanges (8–18 spoken Chinese chars); and `5.5`–`7.0` seconds ONLY for pivotal emotional monologues or uninterrupted two-shot beats (strictly FORBID robotic equal 5.0s durations across every shot)\n"
         "- `voice_space`: one of `indoor_room`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry`\n"
-        "- `transition`: one of `cut`, `flash`, `fade`\n"
-        "- `sfx`: optional sound cue (`page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
-        "For live-action Chinese videos, describe characters as real ordinary mainland Chinese people photographed on location with ARRI Alexa / Sony FX6 cinema lenses (authentic natural human skin texture with subtle pores and creases, natural everyday hair and woven fabric texture, lived-in Chinese interiors with real practical props, candid relatable micro-expressions — NEVER airbrushed doll-like beauty-filter skin, sterile empty showrooms, or exaggerated cartoon shock).\n"
+        "- `transition`: one of `cut` (default within same scene), `dissolve` (gentle time/mood passage), `dip_black` (chapter beat), `flash` / `whip_flash` (shock twist), `fade` (major scene jump)\n"
+        "- `emotion`: one of `setup`, `tension`, `pause` (brief dramatic music drop right before a revelation or punchline), `twist`, `climax`, `heal` (drives dynamic BGM emotion envelope)\n"
+        "- `audio_bridge`: one of `jcut` (incoming room tone/voice leads slightly before cut), `lcut` (outgoing tone/voice carries over next shot's reaction), `jlcut`, or `none`\n"
+        "- `sfx`: optional sound cue (`soft_whoosh`, `sub_impact`, `warm_chime`, `paper_rustle`, `door_open`, `camera_shutter`, `page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
+        "For live-action Chinese videos, describe characters as real ordinary mainland Chinese people photographed on location with ARRI Alexa / Sony FX6 cinema lenses (dry matte natural human skin texture with subtle pores and creases, soft diffused practical lighting with gentle filmic highlight roll-off, natural everyday hair and woven fabric texture, lived-in Chinese interiors with real practical props, candid relatable micro-expressions — NEVER glossy oily forehead highlights, airbrushed doll-like skin, sterile empty showrooms, or exaggerated cartoon shock).\n"
+        "[Two-Person Shot-Reverse-Shot & 180-Degree Axis Continuity]\n"
+        "- In any two-person dialogue scene, shoot genuine TV/film shot-reverse-shot coverage: alternate Over-The-Shoulder (`ots`), tight speaker `closeup`, and silent listener reaction cutaways (`closeup`, `lip_sync: false`) while strictly locking the 180-degree eye-line axis (Speaker A always looks screen-right, Speaker B always looks screen-left).\n"
+        "- Mark consecutive same-scene coverage shots with `link_prev: true` and use `audio_bridge: \"jcut\"` or `\"lcut\"` so adjacent cuts flow like one continuous take rather than isolated 5-second clips.\n"
         "[Authentic Mainland Chinese Character & Environment Localization]\n"
         "- Every character `look` and shot `prompt` MUST specify genuine everyday native Han Chinese facial features (ordinary relatable non-influencer appearance, soft natural brow ridge and moderate nose bridge, natural monolid or inner-double eyelids, warm natural Chinese skin tone, age-appropriate everyday Chinese hairstyles & clothing) — strictly forbid mixed-race/Eurasian deep-set eyes, Korean plastic-surgery V-chin idol looks, or Western fashion-model styling.\n"
         "- Ground EVERY location in authentic mainland Chinese daily life (Chinese apartment living room with tiled floors/tea table, neighborhood grocery/vegetable market, local diner/tea house, Chinese company pantry/cubicle, community park/square, everyday Chinese props like stainless insulated flasks, ceramic tea cups, Chinese smartphone screens, Chinese street signs) — NEVER generic Western marble mansions or European moldings.\n"
@@ -847,6 +852,11 @@ def upscale_clip_via_flashvsr(
         raise RuntimeError("ComfyUI FlashVSR 超分已完成但未产出视频文件。")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     client.download(outs[0], out_path)
+    if bool(settings.get("upscale_matte_blend", True)):
+        try:
+            vid.blend_upscale_matte(ffmpeg, clip_path, out_path, out_path, ffprobe=ffprobe)
+        except Exception:
+            pass
     return out_path, f"flashvsr:{up_model}"
 
 
@@ -1222,6 +1232,7 @@ def _animate_via_volc_ark(
     scene_ref_path: Path | None = None,
     ref_image_paths: list[Path] | None = None,
     ref_image_labels: list[str] | None = None,
+    multi_shot_segments: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, str]:
     from filmkit.serve.engine_adapters.volc_ark import animate_via_volc_ark
     return animate_via_volc_ark(
@@ -1230,10 +1241,99 @@ def _animate_via_volc_ark(
         sfx=sfx, motion=motion, preset=preset, has_bgm=has_bgm,
         last_frame_path=last_frame_path, scene_ref_path=scene_ref_path,
         ref_image_paths=ref_image_paths, ref_image_labels=ref_image_labels,
+        multi_shot_segments=multi_shot_segments,
     )
 
+
+def build_kling_multishot_payload(
+    model: str,
+    prompt: str,
+    ratio: str,
+    duration: float,
+    *,
+    image_data_url: str = "",
+    multi_shot_segments: list[dict[str, Any]] | None = None,
+    has_audio: bool = True,
+) -> dict[str, Any]:
+    """构造商业视频网关请求体（原生支持 Kling 3.0 Custom Multi-Shot 最多 6 切镜/15s + 原生音频，兼容单镜回退）。"""
+    m_low = (model or "kling-3.0").strip().lower()
+    is_kling3 = "kling" in m_low and any(tok in m_low for tok in ("3.0", "3-0", "v3", "o3"))
+    max_dur = 30 if ("2-5" in m_low or "2.5" in m_low) else 15
+
+    segs = [s for s in (multi_shot_segments or []) if isinstance(s, dict)]
+    if len(segs) >= 2:
+        # Kling 3.0 Custom Multi-Shot 协议（上限 6 切镜、总长上限 15s，各切镜时长整数分配之和等于总时长）
+        clipped = segs[:6]
+        raw_durs = [max(2.0, float(s.get("duration") or 3.5)) for s in clipped]
+        total_raw = sum(raw_durs)
+        target_total = max(len(clipped) * 2, min(max_dur, int(round(total_raw))))
+        scale = target_total / max(1e-3, total_raw)
+        alloc = [max(1, int(round(d * scale))) for d in raw_durs]
+        diff = target_total - sum(alloc)
+        if diff != 0 and alloc:
+            alloc[-1] = max(1, alloc[-1] + diff)
+
+        multi_prompt = []
+        combined_lines = []
+        any_audio = False
+        for i, (seg, s_dur) in enumerate(zip(clipped, alloc), 1):
+            p_txt = str(seg.get("prompt") or "").strip()
+            dial = str(seg.get("dialogue") or "").strip()
+            spk, line = _split_dialogue_speaker(dial)
+            if line:
+                any_audio = True
+                who = spk or "Speaker"
+                p_txt = f"{p_txt} {who} speaks clearly in standard Mandarin: \"{line}\"".strip()
+            sfx = str(seg.get("sfx") or "").strip()
+            if sfx:
+                any_audio = True
+                p_txt = f"{p_txt} Ambient foley: {sfx}.".strip()
+            multi_prompt.append({
+                "index": i,
+                "prompt": p_txt or f"Shot {i}, natural live-action continuation",
+                "duration": str(int(s_dur)),
+            })
+            combined_lines.append(f"[Shot {i} ({s_dur}s)] {multi_prompt[-1]['prompt']}")
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": "\n".join(combined_lines),
+            "aspect_ratio": ratio,
+            "duration": int(sum(alloc)),
+            "multi_shot": True,
+            "shot_type": "customize",
+            "multi_prompt": multi_prompt,
+            "sound": "on" if (has_audio or any_audio) else "off",
+        }
+        if image_data_url:
+            payload["image"] = image_data_url
+        return payload
+
+    dur = max(4, min(max_dur, int(round(float(duration or 5.0)))))
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "aspect_ratio": ratio,
+        "duration": dur,
+    }
+    if image_data_url:
+        payload["image"] = image_data_url
+    if is_kling3 and has_audio:
+        payload["sound"] = "on"
+    return payload
+
+
 def _animate_via_openai_compat(
-    image_path: Path, prompt: str, aspect: str, duration: float, settings: dict[str, Any], out_path: Path
+    image_path: Path | None,
+    prompt: str,
+    aspect: str,
+    duration: float,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    dialogue: str = "",
+    sfx: str = "",
+    multi_shot_segments: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, str]:
     base_url = (settings.get("video_api_base_url") or "").strip().rstrip("/")
     api_key = (settings.get("video_api_key") or "").strip()
@@ -1241,21 +1341,24 @@ def _animate_via_openai_compat(
     if not base_url or not api_key:
         raise RuntimeError("尚未配置商业视频 API 网关地址或 Key，请先在「引擎设置」填写（支持 Kling 3.0 / Seedance 2.5 / Veo 3.1）。")
 
-    mime = mimetypes.guess_type(str(image_path))[0] or "image/png"
-    b64_img = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    image_data_url = ""
+    if image_path and Path(image_path).is_file():
+        mime = mimetypes.guess_type(str(image_path))[0] or "image/png"
+        b64_img = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+        image_data_url = f"data:{mime};base64,{b64_img}"
     ratio = {"vertical": "9:16", "square": "1:1", "landscape": "16:9"}.get(aspect, "9:16")
-    max_dur = 30 if "2-5" in model.lower() or "2.5" in model.lower() else 15
-    dur = max(4, min(max_dur, int(round(float(duration or 5.0)))))
+    _, spoken_line = _split_dialogue_speaker(dialogue)
+    has_audio = bool(spoken_line or (sfx or "").strip() or (multi_shot_segments and len(multi_shot_segments) >= 2))
     url = _resolve_endpoint(base_url, "/videos/generations")
-    payload = {
-        "model": model,
-        "prompt": prompt,
-        "image": f"data:{mime};base64,{b64_img}",
-        "aspect_ratio": ratio,
-        "duration": dur,
-    }
+    payload = build_kling_multishot_payload(
+        model, prompt, ratio, duration,
+        image_data_url=image_data_url,
+        multi_shot_segments=multi_shot_segments,
+        has_audio=has_audio,
+    )
+    is_multishot = bool(payload.get("multi_shot"))
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             res = json.loads(r.read().decode("utf-8"))
@@ -1295,13 +1398,14 @@ def _animate_via_openai_compat(
                 break
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tag_prefix = "video_api_multishot" if is_multishot else "video_api"
     if b64_vid:
         out_path.write_bytes(base64.b64decode(b64_vid))
-        return out_path, f"video_api:{model}"
+        return out_path, f"{tag_prefix}:{model}"
     if video_url:
         with urllib.request.urlopen(video_url, timeout=180) as vr:
             out_path.write_bytes(vr.read())
-        return out_path, f"video_api:{model}"
+        return out_path, f"{tag_prefix}:{model}"
     raise RuntimeError(f"视频网关未返回有效视频地址或数据: {str(res)[:240]}")
 
 
@@ -1406,6 +1510,7 @@ def animate_shot_i2v(
     scene_ref_path: Path | None = None,
     vlm_qc: bool | None = None,
     comfy_host: str | None = None,
+    multi_shot_segments: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, str]:
     """将单镜转为动态视频候选：
     - `comfy_h3`: ComfyUI MiniMax-H3 原生音画 / ref2va 声纹与原照锁脸 + VLM 质检 + 可选超分
@@ -1447,11 +1552,18 @@ def animate_shot_i2v(
             scene_ref_path=scene_ref_path,
             ref_image_paths=ref_image_paths,
             ref_image_labels=ref_image_labels,
+            multi_shot_segments=multi_shot_segments if settings.get("multi_shot_enabled", True) else None,
+        )
+    if engine == "openai_compat":
+        ms_segs = multi_shot_segments if settings.get("multi_shot_enabled", True) else None
+        if not ms_segs and (not image_path or not image_path.is_file()):
+            raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
+        return _animate_via_openai_compat(
+            image_path, prompt, aspect, duration, settings, out_path,
+            dialogue=dialogue, sfx=sfx, multi_shot_segments=ms_segs,
         )
     if not image_path or not image_path.is_file():
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
-    if engine == "openai_compat":
-        return _animate_via_openai_compat(image_path, prompt, aspect, duration, settings, out_path)
     return _animate_via_comfy_h3(
         image_path, prompt, aspect, duration, settings, out_path,
         dialogue=dialogue,
@@ -1527,6 +1639,7 @@ def lipsync_shot_video(
             "width": dims[0],
             "height": dims[1],
             "timeout_lips": 1800,
+            "lip_redrive_mode": str(settings.get("lip_redrive_mode") or "auto").strip().lower(),
         }
         lips_shot(
             client, cfg, {"seed": seed}, 1, gen_video, audio_path, out_path, ffmpeg, ffprobe,
@@ -1538,7 +1651,8 @@ def lipsync_shot_video(
         if tmp_clip and tmp_clip.is_file():
             tmp_clip.unlink(missing_ok=True)
 
-    return out_path, "comfy_infinitetalk:v2v"
+    used_mode = str(cfg.get("_lip_engine_used") or "infinitetalk")
+    return out_path, f"comfy_{used_mode}:v2v"
 
 
 def probe_comfyui(host: str) -> dict[str, Any]:

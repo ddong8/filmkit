@@ -711,6 +711,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "acting": str(raw.get("acting") or "").strip(),
                 "voice_space": str(raw.get("voice_space") or "indoor_room").strip(),
                 "transition": str(raw.get("transition") or ("cut" if idx > 1 else "")).strip(),
+                "emotion": str(raw.get("emotion") or "").strip(),
+                "audio_bridge": str(raw.get("audio_bridge") or "").strip(),
                 "sfx": str(raw.get("sfx") or "").strip(),
                 "cast": cast,
                 "dialogue": dial,

@@ -535,7 +535,7 @@ def seedvr2_graph(cfg, models, video_filename, filename_prefix):
                           "temporal_overlap": int(cfg.get("vae_temporal_overlap", 8))}},
         "13": {"class_type": "SeedVR2PostProcessing",
                "inputs": {"images": ["12", 0], "original_resized_images": ["5", 0],
-                          "color_correction_method": cfg.get("color_correction", "lab")}},
+                          "color_correction_method": cfg.get("color_correction", "wavelet")}},
         "14": {"class_type": "CreateVideo",
                "inputs": ({"images": ["13", 0], "fps": ["2", 2], "audio": ["2", 1], "bit_depth": 8}
                           if cfg.get("keep_native_audio", True)
@@ -876,3 +876,128 @@ def infinitetalk_i2v_graph(
     if silent_audio_name and speaker_mask_name and others_mask_name:
         _attach_multi_speaker_nodes(graph, silent_audio_name, speaker_mask_name, others_mask_name, bg_mask_name)
     return graph
+
+
+def detect_available_lip_engine(client) -> str:
+    """探测远端 ComfyUI 已安装的口型重驱动节点，优先选择嘴部局部重绘（零头偏、零背景漂移）。
+
+    优先级: latentsync (LatentSync 1.5/1.6) > musetalk > infinitetalk。
+    """
+    try:
+        info = client.object_info() or {}
+    except Exception:
+        return "infinitetalk"
+    if not isinstance(info, dict):
+        return "infinitetalk"
+    if "LatentSyncNode" in info or "LatentSync1_6Node" in info:
+        return "latentsync"
+    if "MuseTalkRun" in info or "MuseTalkSampler" in info:
+        return "musetalk"
+    return "infinitetalk"
+
+
+def latentsync_lips_graph(
+    cfg,
+    video_name: str,
+    audio_name: str,
+    seed: int,
+    filename_prefix: str,
+    fps: float,
+    *,
+    lips_expression: float = 1.5,
+    inference_steps: int = 20,
+    node_class: str = "LatentSyncNode",
+) -> dict:
+    """LatentSync 1.5 / 1.6 嘴部局部像素级重驱动图（保留原视频头姿/发丝/皮肤/背景 100% 不动，仅重绘口唇匹配替换配音）。"""
+    fps_f = float(fps or cfg.get("fps", 24))
+    steps = max(10, min(50, int(cfg.get("latentsync_steps", inference_steps))))
+    expr = max(0.8, min(3.0, float(cfg.get("latentsync_expression", lips_expression))))
+    return {
+        "1": {
+            "class_type": "VHS_LoadVideo",
+            "inputs": {
+                "video": video_name,
+                "force_rate": fps_f,
+                "custom_width": 0,
+                "custom_height": 0,
+                "frame_load_cap": 0,
+                "skip_first_frames": 0,
+                "select_every_nth": 1,
+            },
+        },
+        "2": {"class_type": "LoadAudio", "inputs": {"audio": audio_name}},
+        "3": {
+            "class_type": node_class,
+            "inputs": {
+                "images": ["1", 0],
+                "audio": ["2", 0],
+                "seed": int(seed),
+                "lips_expression": expr,
+                "inference_steps": steps,
+            },
+        },
+        "4": {
+            "class_type": "VHS_VideoCombine",
+            "inputs": {
+                "images": ["3", 0],
+                "frame_rate": fps_f,
+                "loop_count": 0,
+                "filename_prefix": filename_prefix,
+                "format": "video/h264-mp4",
+                "pingpong": False,
+                "save_output": True,
+            },
+        },
+    }
+
+
+def musetalk_lips_graph(
+    cfg,
+    video_name: str,
+    audio_name: str,
+    seed: int,
+    filename_prefix: str,
+    fps: float,
+    *,
+    bbox_shift: int = 0,
+    batch_size: int = 8,
+) -> dict:
+    """MuseTalk 1.5 高速嘴部口型重驱动图（实时级推理，适合批量克隆配音后口型对齐）。"""
+    fps_f = float(fps or cfg.get("fps", 24))
+    return {
+        "1": {
+            "class_type": "VHS_LoadVideo",
+            "inputs": {
+                "video": video_name,
+                "force_rate": fps_f,
+                "custom_width": 0,
+                "custom_height": 0,
+                "frame_load_cap": 0,
+                "skip_first_frames": 0,
+                "select_every_nth": 1,
+            },
+        },
+        "2": {"class_type": "LoadAudio", "inputs": {"audio": audio_name}},
+        "3": {
+            "class_type": "MuseTalkRun",
+            "inputs": {
+                "video": ["1", 0],
+                "audio": ["2", 0],
+                "bbox_shift": int(cfg.get("musetalk_bbox_shift", bbox_shift)),
+                "batch_size": max(1, int(cfg.get("musetalk_batch_size", batch_size))),
+                "fps": int(round(fps_f)),
+            },
+        },
+        "4": {
+            "class_type": "VHS_VideoCombine",
+            "inputs": {
+                "images": ["3", 0],
+                "frame_rate": fps_f,
+                "loop_count": 0,
+                "filename_prefix": filename_prefix,
+                "format": "video/h264-mp4",
+                "pingpong": False,
+                "save_output": True,
+            },
+        },
+    }

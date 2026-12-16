@@ -159,7 +159,8 @@ def build_gemini_omni_prompt(
         parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")
     else:
         parts.append(
-            "Authentic 35mm live-action documentary realism, zero beauty filter, zero AI smoothness, natural skin pores and fine wrinkles, "
+            "Authentic 35mm live-action documentary realism, dry matte natural skin with subtle pores and fine wrinkles, "
+            "soft diffused practical light, gentle filmic highlight roll-off, zero beauty filter, zero AI smoothness, "
             "no background music, no text, no subtitles, no watermark."
         )
     return " ".join(parts)

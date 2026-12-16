@@ -378,9 +378,21 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
         except vid.FFmpegError:
             total = 0        # 探不出来就按整段跑,行为和以前一致
 
+    def _maybe_matte_blend():
+        if not bool(cfg.get("upscale_matte_blend", True)):
+            return
+        try:
+            vid.blend_upscale_matte(
+                ffmpeg, source, dest, dest, ffprobe=ffprobe,
+                threads=int(cfg.get("encode_threads", 2)),
+            )
+        except Exception as e:
+            log(f"  ! shot{index:02d} 超分去油融合跳过（保留原生超分）: {e}")
+
     if seg_frames <= 0 or total <= seg_frames:
         log(f"shot{index:02d}: 超分中(短边 -> {cfg['upscale_res']})…")
         _upscale_once(client, cfg, models, index, source, dest, ffmpeg)
+        _maybe_matte_blend()
         return
 
     prefix = f"{cfg['title']}_shot{index:02d}"
@@ -402,6 +414,7 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
         # 音轨从原片整体接回:逐段重编码音频会在接缝处爆音,整体接就全程没被切过
         vid.mux_audio_from(ffmpeg, workdir, merged, Path(source).resolve(), dest.name,
                            threads=int(cfg.get("encode_threads", 1)))
+        _maybe_matte_blend()
         # 只在成功后清理:失败时留着中间产物才查得了问题(否则证据被自己删光)
         vid.cleanup(workdir, parts + ups + [f"{prefix}_upcat.mp4", "_list.txt"])
     except Exception:

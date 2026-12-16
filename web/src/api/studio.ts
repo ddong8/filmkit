@@ -121,6 +121,8 @@ export interface Shot {
   link_prev?: boolean;
   scene_id?: string;
   last_frame_path?: string;
+  emotion?: string;
+  audio_bridge?: string;
   cast: string[];
   dialogue: string;
   subtitle: string;
@@ -198,6 +200,8 @@ export interface StudioSettings {
   upscale_enabled?: boolean;
   upscale_model?: "7b_fp16" | "7b_sharp_fp16" | "7b_int8" | "3b_int8" | string;
   upscale_segment_frames?: number;
+  upscale_color_correction?: "wavelet" | "lab" | "adain" | "none" | string;
+  upscale_matte_blend?: boolean;
   auto_voice_anchor?: boolean;
   video_i2v_engine?: "comfy_h3" | "gemini_omni" | "openai_compat";
   gemini_omni_model?: string;
@@ -239,7 +243,15 @@ export interface StudioSettings {
   face_lock_model?: string;
   face_lock_enhancer?: string;
   face_lock_enhancer_blend?: number;
+  face_lock_color_match?: boolean;
+  face_lock_temporal_blend?: number;
+  face_lock_angle_adaptive?: boolean;
   face_lock_facefusion_dir?: string;
+  audio_jcut_sec?: number;
+  audio_lcut_sec?: number;
+  bgm_emotion_curve?: boolean;
+  multi_shot_enabled?: boolean;
+  lip_redrive_mode?: "auto" | "latentsync" | "musetalk" | "infinitetalk" | "off" | string;
   compute_with_indextts?: boolean;
   compute_gdrive_cache?: boolean;
   compute_gdrive_dir?: string;
