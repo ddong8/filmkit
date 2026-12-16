@@ -84,18 +84,44 @@ const CAMERA_ANGLE_OPTIONS = [
 const TRANSITION_OPTIONS = [
   ["", "跟随本集默认"],
   ["cut", "硬切 (Cut)"],
+  ["dissolve", "真叠化 (Dissolve)"],
+  ["dip_black", "黑场短切 (Dip Black)"],
+  ["flash", "闪白冲击 (Flash)"],
+  ["whip_flash", "甩镜闪切 (Whip)"],
   ["fade", "淡入淡出 (Fade)"],
-  ["dissolve", "叠化 (Dissolve)"],
-  ["wipeleft", "左推转场"],
+  ["smoothleft", "平滑左推"],
+  ["wipeleft", "左推擦除"],
 ] as const;
 
 const VOICE_SPACE_OPTIONS = [
   ["", "默认声场"],
   ["indoor_room", "室内自然房间"],
+  ["warm_living_room", "温馨家庭客厅"],
+  ["car_interior", "车厢私密对话"],
   ["outdoor_street", "室外街景空间"],
   ["hall_reverb", "大厅微混响"],
-  ["phone_call", "电话/语音通话"],
+  ["phone_call", "电话/微信语音"],
   ["close_whisper", "贴耳低语"],
+  ["behind_door_ghost", "隔门低闷/悬疑"],
+  ["dry", "纯净干声"],
+] as const;
+
+const EMOTION_OPTIONS = [
+  ["", "自动三幕弧线"],
+  ["setup", "铺垫日常 (Setup)"],
+  ["tension", "冲突升温 (Tension)"],
+  ["pause", "留白骤停 (Pause)"],
+  ["twist", "反转揭晓 (Twist)"],
+  ["climax", "情绪高潮 (Climax)"],
+  ["heal", "温情收尾 (Heal)"],
+] as const;
+
+const AUDIO_BRIDGE_OPTIONS = [
+  ["", "跟随全局设置"],
+  ["jcut", "J-Cut 声前导"],
+  ["lcut", "L-Cut 声延尾"],
+  ["jlcut", "J+L 双向桥接"],
+  ["none", "干净硬切无桥接"],
 ] as const;
 
 function parseQcBadge(source?: string): { score: number; retries: number } | null {
@@ -312,6 +338,28 @@ export function StoryboardStudio({
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
       setNotice({ text: err instanceof Error ? err.message : "AI 配乐生成失败", ok: false });
+    } finally {
+      setAiBgmBusy(false);
+    }
+  }
+
+  async function handleAutoComposeBgm() {
+    if (!episode) return;
+    setAiBgmBusy(true);
+    setNotice(null);
+    try {
+      const res = await studioApi.autoGenerateBgm(episode.id);
+      const listRes = await studioApi.listBgm();
+      setBgmList(listRes.items);
+      setShowAiBgm(false);
+      await onRefreshAll();
+      setNotice({
+        text: `已按本集剧情与情绪弧线自动谱曲「${res.item.name}」(${res.item.model || res.item.mood || "score"})`,
+        ok: true,
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "一键智能配乐失败", ok: false });
     } finally {
       setAiBgmBusy(false);
     }
@@ -995,15 +1043,24 @@ export function StoryboardStudio({
               placeholder="文件名（如 ep01_bgm）"
               className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 sm:col-span-3"
             />
-            <button
-              type="button"
-              disabled={aiBgmBusy || !aiBgmPrompt.trim()}
-              onClick={handleGenerateAiBgm}
-              className="inline-flex min-h-8 items-center justify-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 sm:col-span-2"
-            >
-              <Sparkles className="h-3.5 w-3.5 shrink-0" />
-              {aiBgmBusy ? "生成中…" : "AI 生成配乐"}
-            </button>
+              <button
+                type="button"
+                disabled={aiBgmBusy || !aiBgmPrompt.trim()}
+                onClick={handleGenerateAiBgm}
+                className="inline-flex min-h-8 items-center justify-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 sm:col-span-2"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                {aiBgmBusy ? "生成中…" : "AI 生成配乐"}
+              </button>
+              <button
+                type="button"
+                disabled={aiBgmBusy}
+                onClick={handleAutoComposeBgm}
+                className="inline-flex min-h-8 items-center justify-center gap-1 rounded-lg border border-emerald-700/70 bg-emerald-950/50 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:border-emerald-500 disabled:opacity-50 sm:col-span-12"
+              >
+                <Music className="h-3.5 w-3.5 shrink-0" />
+                {aiBgmBusy ? "智能谱曲中…" : "免手写提示词：一键按本集剧情与情绪弧线自动谱写并绑定电影配乐"}
+              </button>
           </div>
         )}
 
@@ -1748,8 +1805,8 @@ export function StoryboardStudio({
                       </div>
                     )}
 
-                    {/* 3) 景别 / 机位 / 转场 / 声场 */}
-                    <div className="grid grid-cols-2 gap-2 [&>*]:min-w-0 sm:grid-cols-4">
+                    {/* 3) 景别 / 机位 / 转场 / 声场 / 情绪弧线 / 声画桥接 */}
+                    <div className="grid grid-cols-2 gap-2 [&>*]:min-w-0 sm:grid-cols-3">
                       <div>
                         <label className="mb-1 block text-[11px] text-slate-400">景别</label>
                         <select
@@ -1800,6 +1857,34 @@ export function StoryboardStudio({
                           className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
                         >
                           {VOICE_SPACE_OPTIONS.map(([val, label]) => (
+                            <option key={val} value={val}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">情绪弧线 (BGM)</label>
+                        <select
+                          value={shot.emotion || ""}
+                          onChange={(e) => handlePatchShot(shot.id, { emotion: e.target.value })}
+                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
+                        >
+                          {EMOTION_OPTIONS.map(([val, label]) => (
+                            <option key={val} value={val}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">声画桥接 (J/L-Cut)</label>
+                        <select
+                          value={shot.audio_bridge || ""}
+                          onChange={(e) => handlePatchShot(shot.id, { audio_bridge: e.target.value })}
+                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
+                        >
+                          {AUDIO_BRIDGE_OPTIONS.map(([val, label]) => (
                             <option key={val} value={val}>
                               {label}
                             </option>

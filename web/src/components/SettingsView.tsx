@@ -78,7 +78,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
   }
 
   const ttsMode = form.tts_engine || "edge_tts";
-  const needsHttpTts = ["indextts", "cosyvoice3", "fish_speech", "openai_tts"].includes(ttsMode);
+  const needsHttpTts = ["indextts", "cosyvoice3", "fish_speech", "openai_tts", "omnivoice"].includes(ttsMode);
 
   return (
     <div className="w-full max-w-3xl min-w-0 space-y-4">
@@ -305,6 +305,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
               <option value="h3_bf16,h3_ref2va_bf16,seedvr2_fp16">MiniMax-H3 BF16 高精 + ref2va BF16 声纹锁 + Qwen3-VL INT8 + SeedVR2 FP16（80G/96G 旗舰推荐）</option>
+              <option value="h3_bf16,h3_ref2va_bf16,latentsync,seedvr2_fp16">MiniMax-H3 BF16 + ref2va + LatentSync 像素口型重驱动 + SeedVR2 FP16（全能电影套装）</option>
               <option value="h3_bf16,h3_ref2va_bf16">仅 MiniMax-H3 BF16 高精 + ref2va BF16（先出 768P 剧情版）</option>
               <option value="h3,h3_ref2va,seedvr2_fp16">MiniMax-H3 INT8 速出 + ref2va 声纹锁 + SeedVR2 7B FP16（省时/双路）</option>
               <option value="h3,seedvr2_fp16">MiniMax-H3 INT8 + SeedVR2 7B FP16 1080P</option>
@@ -1000,6 +1001,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
               <option value="native_h3">MiniMax-H3 原生音画（推荐：口型/自然口语/声场一步到位，免额外叠音）</option>
+              <option value="omnivoice">OmniVoice 纯普通话音色克隆（零样本还原音色，强制标准普通话去方言口音）</option>
               <option value="gemini_tts">Gemini 3.1 Flash / 2.5 Pro TTS（免部署情感演技配音，适合静态粗剪）</option>
               <option value="indextts">IndexTTS 2 / 2.5（B站开源：拼音防多音字 + 8维情绪 + 音色克隆）</option>
               <option value="cosyvoice3">CosyVoice 3（Fun-CosyVoice 3.0：高自然度 + 18 方言 + 克隆）</option>
@@ -1105,6 +1107,69 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 />
                 <span className="min-w-0">商业多镜连续生成（Seedance 2.5 / Kling 3.0 同场景自动编组）</span>
               </label>
+            </div>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.mandarin_strict_clone ?? true}
+                onChange={(e) => setForm({ ...form, mandarin_strict_clone: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">语音克隆强制纯普通话清洗（仅克隆音色，去方言口音与舞台括号）</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.bgm_vocal_pocket ?? true}
+                onChange={(e) => setForm({ ...form, bgm_vocal_pocket: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">BGM 2.2kHz 人声让位雕刻 + 短音乐无缝循环</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.scene_color_match ?? true}
+                onChange={(e) => setForm({ ...form, scene_color_match: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">同场景跨镜自动统一曝光与白平衡调色</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.true_lcut_enabled ?? true}
+                onChange={(e) => setForm({ ...form, true_lcut_enabled: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">说话镜切静默反应镜自动启用电影级真 L-Cut</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.face_id_qc_enabled ?? true}
+                onChange={(e) => setForm({ ...form, face_id_qc_enabled: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">生物特征人脸余弦相似度质检门禁（ArcFace）</span>
+            </label>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">人脸相似度最低阈值 (0.35~0.85)</label>
+              <input
+                type="number"
+                min={0.35}
+                max={0.85}
+                step={0.05}
+                disabled={!(form.face_id_qc_enabled ?? true)}
+                value={form.face_id_min_sim ?? 0.55}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    face_id_min_sim: Math.max(0.35, Math.min(0.85, Number(e.target.value) || 0.55)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+              />
             </div>
           </div>
         </div>

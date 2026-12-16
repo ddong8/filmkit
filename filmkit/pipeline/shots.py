@@ -259,6 +259,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                 vlm_qc_mod.evaluate_shot_clip(
                     cand_dest,
                     first_frame_path=Path(first_frame_local) if first_frame_local else None,
+                    ref_face_path=ref_local_items[0][0] if ref_local_items else None,
                     prompt_context=raw_prompt,
                     settings=eff_cfg,
                     ffmpeg=ffmpeg,
@@ -310,7 +311,10 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         if best_file and best_file != dest_path and best_file.is_file():
             shutil.move(str(best_file), str(dest_path))
         if eff_cfg.get("face_lock_enabled") and ref_local_items and dest_path.is_file():
-            face_lock_mod.apply_shot_face_lock(dest_path, ref_local_items, eff_cfg, log=log)
+            face_lock_mod.apply_shot_face_lock(
+                dest_path, ref_local_items, eff_cfg,
+                shot_scale=str(shot.get("shot_scale") or ""), log=log,
+            )
     finally:
         for attempt in range(1, max_qc_retries + 1):
             leftover = dest_path.with_name(f"{dest_path.stem}_qcr{attempt}{dest_path.suffix}")

@@ -280,6 +280,8 @@ def lock_video_faces_remote(
         "enhancer_blend": int(st.get("face_lock_enhancer_blend", DEFAULT_FACE_LOCK_ENHANCER_BLEND)),
         "occluder_model": str(st.get("face_lock_occluder") or DEFAULT_FACE_LOCK_OCCLUDER).strip(),
         "mask_blur": float(st.get("face_lock_mask_blur", DEFAULT_FACE_LOCK_MASK_BLUR)),
+        "angle_adaptive": bool(st.get("face_lock_angle_adaptive", DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE)),
+        "shot_scale": str(st.get("_shot_scale") or "").strip(),
         "threads": int(st.get("face_lock_threads") or 4),
         "video_quality": int(st.get("face_lock_video_quality") or 92),
     }

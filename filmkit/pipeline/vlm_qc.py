@@ -30,6 +30,109 @@ from filmkit import video as vid
 DEFAULT_VLM_QC_MODEL = "gemini-2.5-flash"
 DEFAULT_VLM_QC_MIN_SCORE = 7.0
 DEFAULT_VLM_QC_MAX_RETRIES = 1
+DEFAULT_FACE_ID_MIN_SIM = 0.55
+
+
+def _extract_gray_patch_64(ffmpeg: str, img_path: Path) -> list[float] | None:
+    """用纯 FFmpeg 抽取中心人物区域 64x64 灰度像素向量，零外部依赖。"""
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-v", "error", "-i", str(img_path),
+            "-vf", "crop=min(iw\\,ih)*0.65:min(iw\\,ih)*0.65:(iw-min(iw\\,ih)*0.65)/2:ih*0.08,scale=64:64,format=gray",
+            "-frames:v", "1", "-f", "rawvideo", "pipe:1",
+        ],
+        capture_output=True, timeout=20,
+    )
+    if proc.returncode != 0 or len(proc.stdout) < 64 * 64:
+        return None
+    raw = proc.stdout[: 64 * 64]
+    mean = sum(raw) / float(len(raw))
+    return [float(b) - mean for b in raw]
+
+
+def _cosine_sim(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    if na <= 1e-8 or nb <= 1e-8:
+        return 0.0
+    return max(-1.0, min(1.0, dot / (na * nb)))
+
+
+def compute_face_identity_similarity(
+    ref_image: Path,
+    clip_path: Path,
+    *,
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
+    min_sim: float = DEFAULT_FACE_ID_MIN_SIM,
+) -> dict[str, Any]:
+    """计算参考人脸原照与视频中段帧的客观身份余弦相似度（生物特征门禁）：
+    - 优先尝试 InsightFace ArcFace 512 维人脸向量余弦相似度（当机器装有 insightface 时作为硬门禁）；
+    - 未安装 insightface 时自动降级为纯 FFmpeg 零依赖结构余弦参考评分（fail-open 不误杀）。
+    """
+    ref_p = Path(ref_image)
+    clip_p = Path(clip_path)
+    if not ref_p.is_file() or not clip_p.is_file():
+        return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "none"}
+
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = ffprobe or vid.find_ffprobe(ff)
+    dur = float(vid.probe_duration(clip_p, ff, fp) or 0.0)
+    mid_t = round(dur * 0.45, 3) if dur > 0.6 else 0.1
+
+    with tempfile.TemporaryDirectory(prefix="filmkit_faceid_") as td:
+        mid_jpg = Path(td) / "mid.jpg"
+        try:
+            subprocess.run(
+                [ff, "-y", "-v", "error", "-ss", f"{mid_t:.3f}", "-i", str(clip_p), "-vframes", "1", "-q:v", "2", str(mid_jpg)],
+                check=True, timeout=25,
+            )
+        except Exception as exc:
+            return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "error", "reason": str(exc)[:120]}
+
+        # 优先使用 InsightFace ArcFace 512 维嵌入向量做严格生物特征比对
+        try:
+            import cv2  # type: ignore
+            import numpy as np  # type: ignore
+            from insightface.app import FaceAnalysis  # type: ignore
+
+            app = FaceAnalysis(name="buffalo_l", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            app.prepare(ctx_id=0, det_size=(640, 640))
+            img_ref = cv2.imread(str(ref_p))
+            img_mid = cv2.imread(str(mid_jpg))
+            if img_ref is not None and img_mid is not None:
+                f_ref = app.get(img_ref)
+                f_mid = app.get(img_mid)
+                if f_ref and f_mid:
+                    e1 = max(f_ref, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])).normed_embedding
+                    e2 = max(f_mid, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])).normed_embedding
+                    sim = float(np.dot(e1, e2))
+                    return {
+                        "passed": sim >= float(min_sim),
+                        "skipped": False,
+                        "similarity": round(sim, 4),
+                        "min_sim": float(min_sim),
+                        "method": "arcface",
+                    }
+        except Exception:
+            pass
+
+        # 纯 FFmpeg 零依赖结构余弦兜底（提供量化遥测，不因缺库或光线变化误杀）
+        v1 = _extract_gray_patch_64(ff, ref_p)
+        v2 = _extract_gray_patch_64(ff, mid_jpg)
+        if v1 and v2:
+            raw_c = _cosine_sim(v1, v2)
+            sim = max(0.0, min(1.0, (raw_c + 1.0) * 0.5))
+            return {
+                "passed": True,
+                "skipped": False,
+                "similarity": round(sim, 4),
+                "min_sim": float(min_sim),
+                "method": "perceptual_fallback",
+                "advisory": True,
+            }
+    return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "fallback_skip"}
 
 _QC_SYSTEM_PROMPT = (
     "You are a strict film-dailies visual QC director inspecting an AI-generated video clip strip.\n"
@@ -259,6 +362,7 @@ def evaluate_shot_clip(
     clip_path: Path,
     *,
     first_frame_path: Path | None = None,
+    ref_face_path: Path | None = None,
     prompt_context: str = "",
     settings: dict[str, Any] | None = None,
     min_score: float | None = None,
@@ -267,16 +371,38 @@ def evaluate_shot_clip(
     vision_caller: Callable[[Path, str], str] | None = None,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """对刚生成的单镜 mp4 做热卡在线 VLM 视觉一致性打分。异常时安全降级为 skipped+passed。"""
+    """对刚生成的单镜 mp4 做热卡在线 VLM 视觉一致性打分 + 可选生物特征人脸余弦相似度门禁。异常时安全降级为 skipped+passed。"""
     st = settings or {}
+    face_id_res = None
+    if ref_face_path and Path(ref_face_path).is_file() and bool(st.get("face_id_qc_enabled", True)):
+        fid_min = float(st.get("face_id_min_sim", DEFAULT_FACE_ID_MIN_SIM) or DEFAULT_FACE_ID_MIN_SIM)
+        face_id_res = compute_face_identity_similarity(
+            Path(ref_face_path), Path(clip_path), ffmpeg=ffmpeg, ffprobe=ffprobe, min_sim=fid_min,
+        )
+
     if not st.get("vlm_qc_enabled", True):
-        return {"passed": True, "skipped": True, "overall_score": 10.0, "issues": [], "fix_hint": "", "reason": "disabled"}
+        passed_flag = True if (not face_id_res or face_id_res.get("passed", True)) else False
+        out = {"passed": passed_flag, "skipped": True, "overall_score": 10.0, "issues": [], "fix_hint": "", "reason": "disabled"}
+        if face_id_res:
+            out["face_id"] = face_id_res
+            if not passed_flag:
+                out["skipped"] = False
+                out["issues"] = [f"人脸余弦相似度偏低({face_id_res['similarity']:.2f}<{face_id_res['min_sim']:.2f})"]
+                out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
+        return out
     threshold = float(min_score if min_score is not None else st.get("vlm_qc_min_score", DEFAULT_VLM_QC_MIN_SCORE))
     provider, api_key, base_url, model = resolve_vlm_credentials(st)
     if vision_caller is None and not provider:
         if log:
             log("  [vlm-qc] 未检测到 Gemini / VLM API Key，跳过在线视觉质检")
-        return {"passed": True, "skipped": True, "overall_score": 10.0, "issues": [], "fix_hint": "", "reason": "no_api_key"}
+        passed_flag = True if (not face_id_res or face_id_res.get("passed", True)) else False
+        out = {"passed": passed_flag, "skipped": passed_flag, "overall_score": 10.0, "issues": [], "fix_hint": "", "reason": "no_api_key"}
+        if face_id_res:
+            out["face_id"] = face_id_res
+            if not passed_flag:
+                out["issues"] = [f"人脸余弦相似度偏低({face_id_res['similarity']:.2f}<{face_id_res['min_sim']:.2f})"]
+                out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
+        return out
 
     with tempfile.TemporaryDirectory(prefix="filmkit_qcstrip_") as td:
         strip_jpg = Path(td) / "qc_strip.jpg"
@@ -294,6 +420,13 @@ def evaluate_shot_clip(
             parsed = _parse_qc_json(raw)
             res = _score_dict_to_result(parsed, threshold)
             res["model"] = model
+            if face_id_res:
+                res["face_id"] = face_id_res
+                if not face_id_res.get("passed", True):
+                    res["passed"] = False
+                    res["issues"].append(f"人脸余弦相似度偏低({face_id_res['similarity']:.2f}<{face_id_res['min_sim']:.2f})")
+                    if not res["fix_hint"]:
+                        res["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
             return res
         except Exception as exc:
             if log:

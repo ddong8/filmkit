@@ -239,6 +239,12 @@ class SettingsPatchReq(BaseModel):
     audio_jcut_sec: float | None = None
     audio_lcut_sec: float | None = None
     bgm_emotion_curve: bool | None = None
+    bgm_vocal_pocket: bool | None = None
+    scene_color_match: bool | None = None
+    true_lcut_enabled: bool | None = None
+    mandarin_strict_clone: bool | None = None
+    face_id_qc_enabled: bool | None = None
+    face_id_min_sim: float | None = None
     multi_shot_enabled: bool | None = None
     lip_redrive_mode: str | None = None
     compute_with_indextts: bool | None = None

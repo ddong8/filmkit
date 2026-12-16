@@ -87,6 +87,15 @@ MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
         ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
         ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan_2.1_vae.safetensors"),
     ],
+    # 嘴部局部像素级口型重驱动（不碰头姿/背景，配合 OmniVoice 克隆声使用）
+    "latentsync": [
+        ("ByteDance/LatentSync-1.6", "latentsync_unet.pt", "latentsync/latentsync_unet.pt"),
+        ("ByteDance/LatentSync-1.6", "whisper/tiny.pt", "latentsync/whisper/tiny.pt"),
+    ],
+    "musetalk": [
+        ("TMElyralab/MuseTalk", "musetalkV15/unet.pth", "musetalk/musetalkV15/unet.pth"),
+        ("TMElyralab/MuseTalk", "musetalkV15/musetalk.json", "musetalk/musetalkV15/musetalk.json"),
+    ],
 }
 
 

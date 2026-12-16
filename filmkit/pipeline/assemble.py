@@ -8,9 +8,95 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
              dialogue_track=None, subtitle_pauses=None):
     """拼接 + 混音 + 烧字幕 + 可选商业追更片尾卡。segments 是相对 workdir 的路径。"""
     segments = list(segments)
-    durations = list(durations)
+    durations = [float(d) for d in durations]
     raw_shots = cfg.get("shots") or []
     cleanup_extra = []
+    # 保留原始音轨来源与原长，供真语音 L-Cut 提前切画时延续说话人完整尾音
+    audio_segments = list(segments)
+    audio_durations = list(durations)
+
+    # 1) 同场景跨镜统一光色调色（消除相邻镜头白平衡一冷一暖、曝光一明一暗的拼盘感）
+    scene_cm_mode = cfg.get("scene_color_match", True)
+    if scene_cm_mode and len(segments) >= 2:
+        cm_count = 0
+        anchor_seg = segments[0]
+        anchor_scene = str((raw_shots[0] if raw_shots and isinstance(raw_shots[0], dict) else {}).get("scene_id") or "").strip()
+        for i in range(1, len(segments)):
+            sh = raw_shots[i] if (i < len(raw_shots) and isinstance(raw_shots[i], dict)) else {}
+            cur_scene = str(sh.get("scene_id") or "").strip()
+            same_group = (
+                str(scene_cm_mode).strip().lower() == "all"
+                or bool(sh.get("link_prev"))
+                or (bool(cur_scene) and cur_scene == anchor_scene)
+            )
+            if not same_group:
+                anchor_seg = segments[i]
+                anchor_scene = cur_scene
+                continue
+            cm_name = f"_cm_{i:02d}.mp4"
+            matched_p, applied = vid.match_scene_color_anchor(
+                ffmpeg, workdir / anchor_seg, workdir / segments[i], workdir / cm_name,
+                ffprobe=ffprobe, strength=float(cfg.get("scene_color_match_strength", 0.45)),
+                crf=int(cfg.get("crf", 18)), preset=str(cfg.get("preset", "medium")),
+                threads=int(cfg.get("encode_threads", 1)),
+            )
+            if applied and matched_p.is_file():
+                segments[i] = cm_name
+                cleanup_extra.append(cm_name)
+                cm_count += 1
+        if cm_count:
+            log(f"  同场景跨镜光色统一调色: 已自动对齐 {cm_count} 镜曝光与色温")
+
+    # 2) 真语音 L-Cut：说话镜切入静默反应镜时，提前 0.35–0.55s 切画面而让原声尾句自然说完在对方反应脸上
+    if bool(cfg.get("true_lcut_enabled", True)) and not dialogue_track and len(segments) >= 2:
+        lcut_shifts = [0.0] * len(segments)
+        lcut_applied = 0
+        for i in range(len(segments) - 1):
+            sh_cur = raw_shots[i] if (i < len(raw_shots) and isinstance(raw_shots[i], dict)) else {}
+            sh_nxt = raw_shots[i + 1] if (i + 1 < len(raw_shots) and isinstance(raw_shots[i + 1], dict)) else {}
+            cur_spoken = bool((sh_cur.get("dialogue") or "").strip()) or bool(sh_cur.get("lip_sync"))
+            nxt_silent_reaction = (not (sh_nxt.get("dialogue") or "").strip()) and (sh_nxt.get("lip_sync") is False)
+            bridge_cur = str(sh_cur.get("audio_bridge") or "").strip().lower()
+            if bridge_cur in ("none", "hard"):
+                continue
+            if cur_spoken and nxt_silent_reaction and durations[i] >= 2.4 and durations[i + 1] >= 1.8:
+                shift = min(0.55, durations[i] * 0.16, durations[i + 1] * 0.25)
+                if shift >= 0.22 and vid.has_audio(workdir / audio_segments[i], ffmpeg, ffprobe):
+                    lc_name = f"_lcutv_{i:02d}.mp4"
+                    new_v_dur = durations[i] - shift
+                    vid.trim_clip_video_end(
+                        ffmpeg, workdir / segments[i], workdir / lc_name, new_v_dur,
+                        crf=int(cfg.get("crf", 18)), preset=str(cfg.get("preset", "medium")),
+                        threads=int(cfg.get("encode_threads", 1)),
+                    )
+                    segments[i] = lc_name
+                    durations[i] = new_v_dur
+                    cleanup_extra.append(lc_name)
+                    lcut_shifts[i + 1] = shift
+                    lcut_applied += 1
+        if lcut_applied and subtitles:
+            # 后续分镜的字幕起止时间同步前移累计 shift，说话镜自身字幕留在原语音时刻
+            orig_starts = []
+            c0 = 0.0
+            for od in audio_durations:
+                orig_starts.append(c0)
+                c0 += od
+            cum = 0.0
+            cum_shifts = []
+            for sh_v in lcut_shifts:
+                cum += sh_v
+                cum_shifts.append(cum)
+            new_subs = []
+            for st_s, ed_s, txt in subtitles:
+                idx_s = 0
+                for j, o_st in enumerate(orig_starts):
+                    if st_s >= o_st - 0.05:
+                        idx_s = j
+                dt = cum_shifts[min(idx_s, len(cum_shifts) - 1)]
+                new_subs.append((max(0.0, st_s - dt), max(0.1, ed_s - dt), txt))
+            subtitles = new_subs
+        if lcut_applied:
+            log(f"  电影级真 L-Cut: 已在 {lcut_applied} 处说话镜->反应镜切点启用声画错位延尾")
 
     export_profile = str(cfg.get("export_profile") or "standard").strip().lower()
     is_clean_film = export_profile == "clean_film"
@@ -36,6 +122,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         )
         segments.append("_endcard.mp4")
         durations.append(end_card_dur)
+        audio_segments.append("_endcard.mp4")
+        audio_durations.append(end_card_dur)
         cleanup_extra.append("_endcard.mp4")
         log(f"  片尾悬念追更卡: 已生成 ({end_card_dur:.1f}s)")
 
@@ -236,6 +324,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             lcut_sec=lcut_sec,
             shot_audio_bridges=shot_audio_bridges if any(shot_audio_bridges) else None,
             lip_sync_flags=lip_sync_flags,
+            audio_segments=audio_segments,
+            audio_durations=audio_durations,
         )
         if native:
             glue_notes = []
@@ -282,7 +372,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        film_finish=cfg.get("film_finish", True),
                        video_fade_out=video_fade_out,
                        output_fps=cfg.get("output_fps"),
-                       bgm_emotion_filter=bgm_emotion_filter)
+                       bgm_emotion_filter=bgm_emotion_filter,
+                       bgm_vocal_pocket=bool(cfg.get("bgm_vocal_pocket", True)))
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out

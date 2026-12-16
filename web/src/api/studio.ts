@@ -191,7 +191,7 @@ export interface StudioSettings {
   openai_image_api_key: string;
   openai_image_api_key_set?: boolean;
   openai_image_model: string;
-  tts_engine: "native_h3" | "gemini_tts" | "edge_tts" | "indextts" | "cosyvoice3" | "fish_speech" | "openai_tts" | "cosyvoice";
+  tts_engine: "native_h3" | "omnivoice" | "gemini_tts" | "edge_tts" | "indextts" | "cosyvoice3" | "fish_speech" | "openai_tts" | "cosyvoice";
   tts_fallback_engine?: string;
   tts_base_url: string;
   tts_api_key: string;
@@ -250,6 +250,12 @@ export interface StudioSettings {
   audio_jcut_sec?: number;
   audio_lcut_sec?: number;
   bgm_emotion_curve?: boolean;
+  bgm_vocal_pocket?: boolean;
+  scene_color_match?: boolean;
+  true_lcut_enabled?: boolean;
+  mandarin_strict_clone?: boolean;
+  face_id_qc_enabled?: boolean;
+  face_id_min_sim?: number;
   multi_shot_enabled?: boolean;
   lip_redrive_mode?: "auto" | "latentsync" | "musetalk" | "infinitetalk" | "off" | string;
   compute_with_indextts?: boolean;
@@ -539,6 +545,11 @@ export const studioApi = {
       "/api/studio/bgm/generate",
       jsonInit("POST", { prompt, name, model })
     ),
+  autoGenerateBgm: (eid: string) =>
+    req<{
+      item: BgmItem & { model?: string; engine?: string; mood?: string; prompt?: string };
+      episode: Episode;
+    }>(`/api/studio/episodes/${eid}/auto-bgm`, { method: "POST" }),
   uploadBgm: (file: File) => {
     const form = new FormData();
     form.append("file", file, file.name);

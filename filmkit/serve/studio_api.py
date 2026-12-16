@@ -177,6 +177,61 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             }
         }
 
+    @router.post("/episodes/{eid}/auto-bgm", status_code=201)
+    def auto_generate_episode_bgm(eid: str):
+        """一键按本集剧情与分镜情绪弧线自动谱写并绑定电影纯器乐配乐（优先 Lyria 3 Pro，无 Key 时自动降级内置电影情绪合成器）。"""
+        from filmkit import sfx as sfx_mod, video as vid
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        shots = studio.list_shots(eid)
+        total_sec = max(30.0, sum(float(s.get("duration") or 4.0) for s in shots) + 4.0)
+        prompt, mood = sfx_mod.compose_episode_bgm_prompt(
+            (proj or {}).get("preset") or "live_action_drama",
+            ep.get("story_text") or "",
+            shots,
+            total_sec=total_sec,
+        )
+        stem = make_slug(f"{(proj or {}).get('slug') or 'ep'}_{ep['slug']}_score", "score")
+        rel = f"assets/_bgm/{stem}_{uuid.uuid4().hex[:6]}.mp3"
+        target = (srv.root / rel).resolve()
+        t0 = time.time()
+        used_engine = "lyria"
+        used_model = "lyria-3-pro-preview"
+        try:
+            res = sfx_mod.generate_lyria_bgm(prompt, target, model=used_model)
+            used_model = res.get("model") or used_model
+            est_cost = 0.06
+        except Exception:
+            ff = vid.find_ffmpeg(None)
+            sfx_mod.build_cinematic_bgm(ff, target, mood=mood, total_sec=total_sec)
+            used_engine = "cinema_synth"
+            used_model = f"cinema_synth:{mood}"
+            est_cost = 0.0
+
+        studio.update_episode(eid, bgm_path=rel)
+        studio.record_usage(
+            action="bgm_auto_generate", engine=used_engine, model=used_model, target_id=eid,
+            project_id=ep["project_id"], episode_id=eid,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=est_cost,
+            detail=f"mood={mood}",
+        )
+        return {
+            "item": {
+                "name": target.name,
+                "path": rel,
+                "size": target.stat().st_size if target.is_file() else 0,
+                "url": f"/api/assets?path={rel}",
+                "model": used_model,
+                "engine": used_engine,
+                "mood": mood,
+                "prompt": prompt,
+            },
+            "episode": studio.get_episode(eid),
+        }
+
     @router.get("/analytics")
     def get_analytics(limit: int = Query(default=40, ge=5, le=200)):
         summary = studio.get_usage_summary(limit=limit)
@@ -1114,6 +1169,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 ref_image_labels=cast_ref_labels,
                 scene_ref_path=scene_ref_abs,
                 last_frame_path=last_frame_abs,
+                shot_scale=shot.get("shot_scale") or "",
             )
         except Exception as e:
             studio.record_usage(
@@ -1675,6 +1731,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 scene_ref_path=scene_ref_abs,
                 last_frame_path=last_frame_abs,
                 comfy_host=host_override,
+                shot_scale=fresh.get("shot_scale") or "",
             )
             _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars, st_cfg)
             studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
@@ -1739,11 +1796,136 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     for fut in as_completed(futs):
                         fut.result()
 
+        def _anim_multishot_group(group: list[dict[str, Any]]) -> list[tuple[dict[str, Any], Path, str]]:
+            """将同场景多镜打包交给 Seedance 2.0/2.5 或 Kling 3.0 一次生成连续视频，再自动按时长比例切分回写各分镜。"""
+            from filmkit import video as vid
+
+            first = studio.get_shot(group[0]["id"]) or group[0]
+            scene_ref_abs, _ = _resolve_shot_scene_and_last_frame(first, proj)
+            cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(first, chars, "")
+            active = first.get("active_candidate")
+            img_cand = active if (active and active.get("kind") == "image") else next(
+                (c for c in reversed(first.get("candidates") or []) if c.get("kind") == "image"), None
+            )
+            src_img: Path | None = (
+                (srv.root / img_cand["path"].lstrip("/")).resolve()
+                if (img_cand and img_cand.get("path")) else None
+            )
+            if src_img and not src_img.is_file():
+                src_img = None
+            seg_payloads = []
+            for seg in group:
+                fr = studio.get_shot(seg["id"]) or seg
+                seg_payloads.append({
+                    "duration": float(fr.get("duration") or 4.0),
+                    "prompt": engines.compose_shot_prompt(
+                        proj.get("style", ""), fr.get("prompt", ""),
+                        fr.get("shot_scale", ""), fr.get("camera_angle", ""),
+                    ),
+                    "dialogue": (fr.get("dialogue") or "").strip(),
+                    "acting": fr.get("acting") or "",
+                    "sfx": fr.get("sfx") or "",
+                    "motion": fr.get("motion") or "",
+                    "shot_scale": fr.get("shot_scale") or "",
+                    "camera_angle": fr.get("camera_angle") or "",
+                    "cast": fr.get("cast") or [],
+                })
+            total_dur = sum(x["duration"] for x in seg_payloads)
+            ms_rel = f"assets/{proj['slug']}_{ep['slug']}/ms_{first['sort_order']:02d}_{len(group)}_{uuid.uuid4().hex[:6]}.mp4"
+            ms_abs = (srv.root / ms_rel).resolve()
+            st_exec = _with_compute_channel(st_cfg)
+            t_ms = time.time()
+            _, source = engines.animate_shot_i2v(
+                src_img, seg_payloads[0]["prompt"], ep["aspect"], total_dur, st_exec, ms_abs,
+                preset=proj.get("preset") or "chinese_viral_skit",
+                has_bgm=has_bgm,
+                upscale=False,
+                ref_image_paths=cast_ref_paths,
+                ref_image_labels=cast_ref_labels,
+                scene_ref_path=scene_ref_abs,
+                multi_shot_segments=seg_payloads,
+                shot_scale=first.get("shot_scale") or "",
+            )
+            ff = vid.find_ffmpeg(None)
+            fp = vid.find_ffprobe(ff)
+            slice_rels = [
+                f"assets/{proj['slug']}_{ep['slug']}/shot_{seg['sort_order']:02d}_ms_{uuid.uuid4().hex[:6]}.mp4"
+                for seg in group
+            ]
+            slice_abs = [(srv.root / r).resolve() for r in slice_rels]
+            try:
+                vid.split_multishot_clip(
+                    ff, ms_abs, [x["duration"] for x in seg_payloads], slice_abs, ffprobe=fp,
+                )
+            finally:
+                ms_abs.unlink(missing_ok=True)
+            results: list[tuple[dict[str, Any], Path, str]] = []
+            src_tagged = f"{source}+ms{len(group)}"
+            per_ms_ms = int(((time.time() - t_ms) * 1000) / max(1, len(group)))
+            for seg, rel_p, abs_p in zip(group, slice_rels, slice_abs):
+                studio.add_shot_candidate(seg["id"], path=rel_p, kind="clip", source=src_tagged)
+                studio.record_usage(
+                    action="shot_i2v", engine=source.split(":")[0], model=src_tagged, target_id=seg["id"],
+                    project_id=proj["id"], episode_id=eid,
+                    duration_ms=per_ms_ms, status="ok", est_cost_usd=0.06,
+                    detail=f"multishot #{seg['sort_order']}",
+                )
+                results.append((seg, abs_p, src_tagged))
+            return results
+
+        use_cloud_multishot = (
+            i2v_engine == "openai_compat"
+            and bool(st_cfg.get("multi_shot_enabled", True))
+            and len(targets) >= 2
+        )
+
         def _runner():
             raw_outputs: list[tuple[dict[str, Any], Path, str]] = []
             raw_lock = threading.Lock()
             try:
-                if use_dual_comfy_h3:
+                if use_cloud_multishot:
+                    from filmkit.serve.engine_adapters.volc_ark import group_shots_for_multishot
+
+                    m_low = str(st_cfg.get("video_api_model") or "").strip().lower()
+                    ms_max_dur = 30.0 if ("2-5" in m_low or "2.5" in m_low) else 15.0
+                    ms_max_cuts = 6 if "kling" in m_low else 4
+                    groups = group_shots_for_multishot(targets, max_duration=ms_max_dur, max_cuts=ms_max_cuts)
+                    for grp in groups:
+                        if len(grp) >= 2:
+                            with batch_lock:
+                                state["current_shot"] = grp[0]["sort_order"]
+                                state["updated_at"] = time.time()
+                            try:
+                                grp_out = _anim_multishot_group(grp)
+                                raw_outputs.extend(grp_out)
+                                with batch_lock:
+                                    state["succeeded"] += len(grp_out)
+                                    state["done"] += len(grp_out)
+                                    state["updated_at"] = time.time()
+                                    _persist_batch("episode", eid, state)
+                                continue
+                            except Exception:
+                                # 多镜打包偶发受网关限制时无缝降级逐镜单出，绝不阻塞全集渲染
+                                pass
+                        for s in grp:
+                            with batch_lock:
+                                state["current_shot"] = s["sort_order"]
+                                state["updated_at"] = time.time()
+                            try:
+                                _, out_abs, src_tag = _anim_one(s)
+                                raw_outputs.append((s, out_abs, src_tag))
+                                with batch_lock:
+                                    state["succeeded"] += 1
+                            except Exception as e:
+                                with batch_lock:
+                                    state["failed"] += 1
+                                    state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+                            finally:
+                                with batch_lock:
+                                    state["done"] += 1
+                                    state["updated_at"] = time.time()
+                                    _persist_batch("episode", eid, state)
+                elif use_dual_comfy_h3:
                     # 提速档 A：同集非首尾帧串联场景下，把分镜分发到多路 ComfyUI Worker（8188 + 8189）并发跑 H3，OOM 时 W2 自动退回 W1
                     import queue as _q
                     active_hosts = comfy_workers[:max(1, len(targets))]
@@ -2008,6 +2190,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             scene_ref_path=scene_ref_abs,
                             last_frame_path=last_frame_abs,
                             comfy_host=host_url or None,
+                            shot_scale=fresh.get("shot_scale") or "",
                         )
                         with chars_lock:
                             chars_latest = {c["name"]: c for c in studio.list_characters(proj["id"])}

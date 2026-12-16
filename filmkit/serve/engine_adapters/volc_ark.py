@@ -233,6 +233,7 @@ def animate_via_volc_ark(
     ref_image_paths: list[Path] | None = None,
     ref_image_labels: list[str] | None = None,
     multi_shot_segments: list[dict[str, Any]] | None = None,
+    shot_scale: str = "",
 ) -> tuple[Path, str]:
     """火山方舟 Ark (Seedance 2.0 / 2.5) 异步视频任务协议:
     - 创建: POST {base_url}/contents/generations/tasks
@@ -410,7 +411,9 @@ def animate_via_volc_ark(
             for i, rp in enumerate(ref_image_paths)
             if Path(rp).is_file()
         ]
-        applied, _ = face_lock_mod.apply_shot_face_lock(out_path, char_items, settings)
+        applied, _ = face_lock_mod.apply_shot_face_lock(
+            out_path, char_items, settings, shot_scale=shot_scale,
+        )
         if applied:
             fl_suffix = "+fl"
 

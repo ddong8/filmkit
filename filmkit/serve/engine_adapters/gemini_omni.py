@@ -191,6 +191,7 @@ def animate_via_gemini_omni(
     last_frame_path: Path | None = None,
     scene_ref_path: Path | None = None,
     vlm_qc: bool | None = None,
+    shot_scale: str = "",
 ) -> tuple[Path, str]:
     """官方 Google Gemini Omni (Interactions API `POST /v1beta/interactions`) 原照多图锁脸视频引擎。"""
     from filmkit.pipeline import audio_sync as audio_sync_mod, face_lock as face_lock_mod, vlm_qc as vlm_qc_mod
@@ -421,6 +422,7 @@ def animate_via_gemini_omni(
                     vlm_qc_mod.evaluate_shot_clip(
                         cand_file,
                         first_frame_path=qc_ref_img,
+                        ref_face_path=char_items[0][0] if char_items else None,
                         prompt_context=prompt,
                         settings=settings,
                     )
@@ -466,7 +468,9 @@ def animate_via_gemini_omni(
 
         fl_suffix = ""
         if char_items and raw_best.is_file():
-            applied, _ = face_lock_mod.apply_shot_face_lock(raw_best, char_items, settings)
+            applied, _ = face_lock_mod.apply_shot_face_lock(
+                raw_best, char_items, settings, shot_scale=shot_scale,
+            )
             if applied:
                 fl_suffix = "+fl"
 

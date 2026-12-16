@@ -120,9 +120,43 @@ async def synth_preview_tts(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     st = settings or {}
+    from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
+    strict_cn = bool(st.get("mandarin_strict_clone", True))
+    clean = sanitize_mandarin_dialogue_text(clean, strict_mandarin=strict_cn) or clean
+
     tts_engine = (st.get("tts_engine") or "edge_tts").strip()
     if tts_engine in ("native_h3", "native", "none"):
         tts_engine = (st.get("tts_fallback_engine") or "edge_tts").strip() or "edge_tts"
+    if tts_engine == "omnivoice" and not (st.get("tts_base_url") or "").strip():
+        from filmkit import video as vid
+        from filmkit.pipeline.dialogue import _resolve_omnivoice_python
+
+        py_bin = _resolve_omnivoice_python(st)
+        if py_bin is not None:
+            def _run_ov():
+                import subprocess
+                tmp_wav = out_path.with_suffix(".ov.wav")
+                runner = (
+                    "import sys, torch, torchaudio\n"
+                    "from omnivoice import OmniVoice\n"
+                    "dev = 'cuda' if torch.cuda.is_available() else ('mps' if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available() else 'cpu')\n"
+                    "m = OmniVoice.from_pretrained('k2-fsa/OmniVoice', device_map=dev)\n"
+                    "kw = {'text': sys.argv[1], 'language': 'zh'}\n"
+                    "if sys.argv[2]: kw['ref_audio'] = sys.argv[2]\n"
+                    "w = m.generate(**kw)\n"
+                    "if isinstance(w, (list, tuple)): w = w[0]\n"
+                    "if w.dim() == 1: w = w.unsqueeze(0)\n"
+                    "torchaudio.save(sys.argv[3], w.detach().cpu(), 24000)\n"
+                )
+                ref_s = str(voice_ref_path) if (voice_ref_path and voice_ref_path.is_file()) else ""
+                r = subprocess.run([str(py_bin), "-c", runner, clean, ref_s, str(tmp_wav)], capture_output=True, text=True)
+                if r.returncode != 0 or not tmp_wav.is_file():
+                    raise RuntimeError(f"OmniVoice 试听失败: {((r.stderr or '') + (r.stdout or ''))[-240:]}")
+                ff = vid.find_ffmpeg(None)
+                vid.run([ff, "-y", "-v", "error", "-i", str(tmp_wav), "-af", "highpass=f=70,afade=t=in:st=0:d=0.02", "-c:a", "libmp3lame", "-b:a", "192k", str(out_path)])
+                tmp_wav.unlink(missing_ok=True)
+            await asyncio.to_thread(_run_ov)
+            return out_path, "omnivoice:mandarin"
     if tts_engine == "gemini_tts":
         from filmkit import video as vid
         from filmkit.pipeline.dialogue import _resolve_gemini_api_key, _resolve_gemini_voice
@@ -168,13 +202,14 @@ async def synth_preview_tts(
         raw_wav.unlink(missing_ok=True)
         return out_path, f"gemini_tts:{model}:{g_voice}"
 
-    if tts_engine in ("indextts", "cosyvoice3", "fish_speech", "openai_tts") and (st.get("tts_base_url") or "").strip():
+    if tts_engine in ("indextts", "cosyvoice3", "fish_speech", "openai_tts", "omnivoice") and (st.get("tts_base_url") or "").strip():
         base_url = st["tts_base_url"].strip().rstrip("/")
         api_key = (st.get("tts_api_key") or "").strip()
         default_model = (
             "indextts-2.5" if tts_engine == "indextts"
             else "cosyvoice-3.0" if tts_engine == "cosyvoice3"
             else "fish-speech-s1" if tts_engine == "fish_speech"
+            else "omnivoice" if tts_engine == "omnivoice"
             else "tts-1"
         )
         model = (st.get("tts_model") or default_model).strip()
@@ -186,6 +221,7 @@ async def synth_preview_tts(
             "model": model,
             "input": clean,
             "voice": voice or "alloy",
+            "language": "zh",
             "response_format": "mp3",
         }
         if emotion:
@@ -930,6 +966,7 @@ def _animate_via_comfy_h3(
     scene_ref_path: Path | None = None,
     vlm_qc: bool | None = None,
     comfy_host: str | None = None,
+    shot_scale: str = "",
 ) -> tuple[Path, str]:
     from filmkit.comfy import ComfyClient
     from filmkit import graphs
@@ -1117,6 +1154,7 @@ def _animate_via_comfy_h3(
                 vlm_qc_mod.evaluate_shot_clip(
                     cand_file,
                     first_frame_path=image_path,
+                    ref_face_path=char_ref_items[0][0] if char_ref_items else None,
                     prompt_context=prompt,
                     settings=settings,
                 )
@@ -1162,7 +1200,9 @@ def _animate_via_comfy_h3(
 
     fl_suffix = ""
     if char_ref_items and raw_best.is_file():
-        applied, _ = face_lock_mod.apply_shot_face_lock(raw_best, char_ref_items, settings)
+        applied, _ = face_lock_mod.apply_shot_face_lock(
+            raw_best, char_ref_items, settings, shot_scale=shot_scale,
+        )
         if applied:
             fl_suffix = "+fl"
 
@@ -1233,6 +1273,7 @@ def _animate_via_volc_ark(
     ref_image_paths: list[Path] | None = None,
     ref_image_labels: list[str] | None = None,
     multi_shot_segments: list[dict[str, Any]] | None = None,
+    shot_scale: str = "",
 ) -> tuple[Path, str]:
     from filmkit.serve.engine_adapters.volc_ark import animate_via_volc_ark
     return animate_via_volc_ark(
@@ -1241,7 +1282,7 @@ def _animate_via_volc_ark(
         sfx=sfx, motion=motion, preset=preset, has_bgm=has_bgm,
         last_frame_path=last_frame_path, scene_ref_path=scene_ref_path,
         ref_image_paths=ref_image_paths, ref_image_labels=ref_image_labels,
-        multi_shot_segments=multi_shot_segments,
+        multi_shot_segments=multi_shot_segments, shot_scale=shot_scale,
     )
 
 
@@ -1472,6 +1513,7 @@ def _animate_via_gemini_omni(
     last_frame_path: Path | None = None,
     scene_ref_path: Path | None = None,
     vlm_qc: bool | None = None,
+    shot_scale: str = "",
 ) -> tuple[Path, str]:
     from filmkit.serve.engine_adapters.gemini_omni import animate_via_gemini_omni
     return animate_via_gemini_omni(
@@ -1482,7 +1524,7 @@ def _animate_via_gemini_omni(
         preset=preset, motion=motion, has_bgm=has_bgm, upscale=upscale,
         ref_image_paths=ref_image_paths, ref_image_labels=ref_image_labels,
         last_frame_path=last_frame_path, scene_ref_path=scene_ref_path,
-        vlm_qc=vlm_qc,
+        vlm_qc=vlm_qc, shot_scale=shot_scale,
     )
 
 def animate_shot_i2v(
@@ -1511,6 +1553,7 @@ def animate_shot_i2v(
     vlm_qc: bool | None = None,
     comfy_host: str | None = None,
     multi_shot_segments: list[dict[str, Any]] | None = None,
+    shot_scale: str = "",
 ) -> tuple[Path, str]:
     """将单镜转为动态视频候选：
     - `comfy_h3`: ComfyUI MiniMax-H3 原生音画 / ref2va 声纹与原照锁脸 + VLM 质检 + 可选超分
@@ -1536,6 +1579,7 @@ def animate_shot_i2v(
             last_frame_path=last_frame_path,
             scene_ref_path=scene_ref_path,
             vlm_qc=vlm_qc,
+            shot_scale=shot_scale,
         )
     if engine == "openai_compat" and is_volc_ark_video_settings(settings):
         return _animate_via_volc_ark(
@@ -1553,6 +1597,7 @@ def animate_shot_i2v(
             ref_image_paths=ref_image_paths,
             ref_image_labels=ref_image_labels,
             multi_shot_segments=multi_shot_segments if settings.get("multi_shot_enabled", True) else None,
+            shot_scale=shot_scale,
         )
     if engine == "openai_compat":
         ms_segs = multi_shot_segments if settings.get("multi_shot_enabled", True) else None
@@ -1583,6 +1628,7 @@ def animate_shot_i2v(
         scene_ref_path=scene_ref_path,
         vlm_qc=vlm_qc,
         comfy_host=comfy_host,
+        shot_scale=shot_scale,
     )
 
 

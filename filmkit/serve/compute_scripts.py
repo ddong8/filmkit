@@ -396,6 +396,8 @@ def _build_setup_code(
     items_json = json.dumps(items, ensure_ascii=False)
     need_wan_nodes = any(k in ("infinitetalk", "wan22_i2v") for k in model_keys)
     need_flashvsr_nodes = any(k == "flashvsr" for k in model_keys)
+    need_latentsync_nodes = any(k == "latentsync" for k in model_keys)
+    need_musetalk_nodes = any(k == "musetalk" for k in model_keys)
     need_h3_safe_sage = bool(enable_h3_safe_sage) and any(
         k in ("h3", "h3_ref2va", "h3_bf16", "h3_ref2va_bf16") for k in model_keys
     )
@@ -512,6 +514,50 @@ if {bool(need_flashvsr_nodes)!r}:
                 Path(tmp).write_text("\\n".join(lines) + "\\n")
                 subprocess.run(f"pip install -q -r {{tmp}}", shell=True)
         patches_applied.append("comfyui_flashvsr_installed")
+
+if {bool(need_latentsync_nodes)!r}:
+    cn = comfy_dir / "custom_nodes"
+    for name, url in [
+        ("ComfyUI-VideoHelperSuite", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"),
+        ("ComfyUI-LatentSyncWrapper", "https://github.com/ShmuelRonen/ComfyUI-LatentSyncWrapper.git"),
+    ]:
+        d = cn / name
+        if not d.exists():
+            sh(f"git clone --depth 1 {{url}} {{d}}")
+            req = d / "requirements.txt"
+            if req.exists():
+                lines = [
+                    l for l in req.read_text().splitlines()
+                    if l.strip() and not l.strip().startswith("#")
+                    and not any(l.strip().lower().startswith(p) for p in ("torch", "triton", "sageattention"))
+                ]
+                if lines:
+                    tmp = f"/tmp/req_{{name}}.txt"
+                    Path(tmp).write_text("\\n".join(lines) + "\\n")
+                    subprocess.run(f"pip install -q -r {{tmp}}", shell=True)
+    patches_applied.append("comfyui_latentsync_installed")
+
+if {bool(need_musetalk_nodes)!r}:
+    cn = comfy_dir / "custom_nodes"
+    for name, url in [
+        ("ComfyUI-VideoHelperSuite", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"),
+        ("ComfyUI-MuseTalk", "https://github.com/TMElyralab/ComfyUI-MuseTalk.git"),
+    ]:
+        d = cn / name
+        if not d.exists():
+            subprocess.run(f"git clone --depth 1 {{url}} {{d}}", shell=True, check=False)
+            req = d / "requirements.txt"
+            if req.exists():
+                lines = [
+                    l for l in req.read_text().splitlines()
+                    if l.strip() and not l.strip().startswith("#")
+                    and not any(l.strip().lower().startswith(p) for p in ("torch", "triton", "sageattention"))
+                ]
+                if lines:
+                    tmp = f"/tmp/req_{{name}}.txt"
+                    Path(tmp).write_text("\\n".join(lines) + "\\n")
+                    subprocess.run(f"pip install -q -r {{tmp}}", shell=True)
+    patches_applied.append("comfyui_musetalk_installed")
 
 if {bool(need_h3_safe_sage)!r}:
     cn = comfy_dir / "custom_nodes"
@@ -890,9 +936,18 @@ def _run_remote_facelock(payload):
     pixel_boost = str(payload.get("pixel_boost") or "512x512").strip()
     enhancer = str(payload.get("enhancer_model") or "gpen_bfr_512").strip()
     use_enh = bool(enhancer and enhancer.lower() not in ("none", "off", "false"))
-    blend = max(0, min(100, int(payload.get("enhancer_blend", 65))))
+    base_blend = max(0, min(100, int(payload.get("enhancer_blend", 35))))
+    angle_adaptive = bool(payload.get("angle_adaptive", True))
+    shot_scale = str(payload.get("shot_scale") or "").strip().lower()
+    if angle_adaptive and shot_scale in ("wide", "long", "establishing"):
+        blend = min(base_blend, 22)
+    elif angle_adaptive and shot_scale in ("medium", "medium_wide", "ots"):
+        blend = min(base_blend, 30)
+    else:
+        blend = base_blend
     occluder = str(payload.get("occluder_model") or "xseg_3").strip()
-    mask_blur = float(payload.get("mask_blur", 0.35))
+    raw_blur = float(payload.get("mask_blur", 0.35))
+    mask_blur = max(raw_blur, 0.40) if angle_adaptive else raw_blur
     threads = max(1, min(16, int(payload.get("threads", 4))))
     vq = max(50, min(100, int(payload.get("video_quality", 92))))
     providers = ["cuda"] if shutil.which("nvidia-smi") else ["cpu"]
@@ -912,6 +967,15 @@ def _run_remote_facelock(payload):
             step_out = td / f"pass_{{idx:02d}}.mp4"
             procs = ["face_swapper", "face_enhancer"] if use_enh else ["face_swapper"]
             mode = str(tgt.get("mode") or ("one" if len(targets) == 1 else "reference")).strip().lower()
+            mask_args = (
+                [
+                    "--face-mask-types", "box", "occlusion", "region",
+                    "--face-mask-regions", "skin", "left-eyebrow", "right-eyebrow",
+                    "left-eye", "right-eye", "nose", "mouth", "upper-lip", "lower-lip",
+                ]
+                if angle_adaptive
+                else ["--face-mask-types", "box", "occlusion"]
+            )
             cmd = [
                 str(py_bin), str(ff_dir / "facefusion.py"), "headless-run",
                 "-s", str(src_img), "-t", str(cur_in), "-o", str(step_out),
@@ -920,7 +984,7 @@ def _run_remote_facelock(payload):
                 "--face-swapper-pixel-boost", pixel_boost,
                 "--face-selector-mode", mode if mode in ("one", "many", "reference") else "one",
                 "--face-selector-order", str(tgt.get("order") or "left-right"),
-                "--face-mask-types", "box", "occlusion",
+                *mask_args,
                 "--face-occluder-model", occluder,
                 "--face-mask-blur", f"{{max(0.0, min(1.0, round(mask_blur / 0.05) * 0.05)):.2f}}",
                 "--output-video-encoder", "libx264",

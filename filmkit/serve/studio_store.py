@@ -214,6 +214,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "audio_jcut_sec": 0.25,                  # 电影级 J-Cut 声画前导时长（秒，0=关闭；正面口型镜零漂移保护）
     "audio_lcut_sec": 0.30,                  # 电影级 L-Cut 声音延尾时长（秒，0=关闭；自然衔接下一镜画面）
     "bgm_emotion_curve": True,               # 动态三幕/逐镜 BGM 情绪音量包络（铺垫/留白/反转自动起伏）
+    "bgm_vocal_pocket": True,                # BGM 人声 2.2kHz 频段雕刻让位 + 短乐无缝自动循环
+    "scene_color_match": True,               # 同场景跨镜曝光与白平衡自动对齐（消除冷暖跳变）
+    "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
+    "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
+    "face_id_qc_enabled": True,              # 生物特征人脸余弦相似度门禁（装有 InsightFace 时严格拦截变脸）
+    "face_id_min_sim": 0.55,                 # 人脸向量余弦相似度最低阈值（0.35~0.85）
     "multi_shot_enabled": True,              # 商业多镜通道（Seedance 2.0/2.5 & Kling 3.0）自动将同场景分镜编组生成
     "lip_redrive_mode": "auto",              # 后期配音像素级口型重驱动后端：auto | latentsync | musetalk | infinitetalk | off
     "compute_with_indextts": False,          # H3 原生音画模式默认不装 IndexTTS-2（省 2 分钟冷启）；切 InfiniteTalk/IndexTTS 时可勾选
@@ -1404,6 +1410,12 @@ class StudioStore:
             "audio_jcut_sec": float(st.get("audio_jcut_sec", 0.25) or 0.0),
             "audio_lcut_sec": float(st.get("audio_lcut_sec", 0.30) or 0.0),
             "bgm_emotion_curve": bool(st.get("bgm_emotion_curve", True)),
+            "bgm_vocal_pocket": bool(st.get("bgm_vocal_pocket", True)),
+            "scene_color_match": bool(st.get("scene_color_match", True)),
+            "true_lcut_enabled": bool(st.get("true_lcut_enabled", True)),
+            "mandarin_strict_clone": bool(st.get("mandarin_strict_clone", True)),
+            "face_id_qc_enabled": bool(st.get("face_id_qc_enabled", True)),
+            "face_id_min_sim": float(st.get("face_id_min_sim", 0.55) or 0.55),
             "multi_shot_enabled": bool(st.get("multi_shot_enabled", True)),
             "lip_redrive_mode": str(st.get("lip_redrive_mode") or "auto").strip().lower(),
             "keep_native_audio": True,
@@ -1469,6 +1481,12 @@ class StudioStore:
                 else "cosyvoice-3.0" if effective_tts == "cosyvoice3"
                 else "fish-speech-s1"
             )
+        elif effective_tts == "omnivoice":
+            cfg["tts"] = "omnivoice"
+            if st.get("tts_base_url"):
+                cfg["tts_base_url"] = st["tts_base_url"]
+            if st.get("tts_api_key"):
+                cfg["tts_api_key"] = st["tts_api_key"]
         elif effective_tts == "cosyvoice":
             cfg["tts"] = "cosyvoice"
         if char_map and engine != "external":

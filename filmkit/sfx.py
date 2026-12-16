@@ -229,6 +229,163 @@ def build_dynamic_horror_bgm(ffmpeg: str, out_path: Path, total_sec: float = 75.
     return out_path
 
 
+_GENRE_BGM_PROFILES: dict[str, tuple[str, str]] = {
+    "suspense_anime": (
+        "suspense_dark",
+        "atmospheric Chinese psychological suspense film score, deep bowed cello drone, sparse distant guqin harmonics, tense subtle sub-pulse, dramatic silence pockets before reveals",
+    ),
+    "guofeng_3d_dark": (
+        "suspense_dark",
+        "dark cinematic Chinese xianxia orchestral score, solo erhu and low taiko heartbeat, brooding strings, restrained noble atmosphere",
+    ),
+    "guofeng_xuanhuan_epic": (
+        "tension_twist",
+        "epic Chinese orchestral cinema score, sweeping cello and dizi flute, subtle pipa ostinato, heroic emotional swell",
+    ),
+    "chinese_viral_skit": (
+        "comedy_skit",
+        "light witty modern Chinese comedy-drama film score, playful pizzicato strings, warm muted acoustic guitar and soft felt piano, crisp comedic pause beat before punchline",
+    ),
+    "urban_romance": (
+        "warm_drama",
+        "intimate modern Chinese cinema drama score, warm felt piano, gentle solo cello and soft acoustic guitar harmonics, tender emotional lift at the climax",
+    ),
+    "live_action_drama": (
+        "warm_drama",
+        "grounded modern Chinese realistic micro-film score, delicate felt piano and warm chamber strings, restrained bittersweet tension building to a heartfelt emotional release",
+    ),
+    "costume_drama": (
+        "warm_drama",
+        "authentic historical Chinese cinema score, restrained guzheng, warm solo cello and soft bamboo flute, dignified emotional depth",
+    ),
+}
+
+
+def resolve_bgm_mood(project_preset: str = "", story_text: str = "", shots: list[dict] | None = None) -> str:
+    """根据剧集题材预设、故事大纲与分镜情绪标签自动选择最匹配的配乐风格档位。"""
+    key = (project_preset or "").strip().lower()
+    if key in _GENRE_BGM_PROFILES:
+        mood = _GENRE_BGM_PROFILES[key][0]
+    else:
+        mood = "warm_drama"
+    txt = f"{story_text or ''} " + " ".join(str(s.get("emotion") or "") for s in (shots or []) if isinstance(s, dict))
+    low = txt.lower()
+    if any(k in low for k in ("惊悚", "恐怖", "午夜", "鬼", "悬疑", "horror", "ghost")):
+        return "suspense_dark"
+    if any(k in low for k in ("反转", "职场", "面试", "打脸", "对质", "twist", "conflict")) and mood == "warm_drama":
+        return "tension_twist"
+    if any(k in low for k in ("爆梗", "搞笑", "段子", "喜剧", "punchline")):
+        return "comedy_skit"
+    return mood
+
+
+def compose_episode_bgm_prompt(
+    project_preset: str = "",
+    story_text: str = "",
+    shots: list[dict] | None = None,
+    *,
+    total_sec: float = 45.0,
+) -> tuple[str, str]:
+    """基于剧集题材与分镜情绪弧线自动编写电影级纯器乐配乐提示词，返回 (prompt, mood)。"""
+    key = (project_preset or "live_action_drama").strip().lower()
+    mood = resolve_bgm_mood(key, story_text, shots)
+    base_desc = _GENRE_BGM_PROFILES.get(key, _GENRE_BGM_PROFILES["live_action_drama"])[1]
+    emotions = [str(s.get("emotion") or "").strip().lower() for s in (shots or []) if isinstance(s, dict) and s.get("emotion")]
+    arc_clause = (
+        f"Emotional progression across {int(round(max(20.0, float(total_sec or 45.0))))} seconds: {' -> '.join(emotions[:8])}."
+        if emotions
+        else f"Three-act cinematic progression over {int(round(max(20.0, float(total_sec or 45.0))))} seconds: restrained opening, building tension, brief breath pause, warm emotional release."
+    )
+    synopsis = (story_text or "").strip().replace("\n", " ")[:180]
+    story_clause = f" Story mood context: {synopsis}." if synopsis else ""
+    prompt = (
+        f"{base_desc}. {arc_clause}{story_clause} "
+        "Purely instrumental film score, zero vocals, zero singing, gentle uncluttered midrange leaving clean vocal space for Mandarin dialogue, realistic acoustic recording."
+    )
+    return prompt, mood
+
+
+def build_cinematic_bgm(ffmpeg: str, out_path: Path, *, mood: str = "warm_drama", total_sec: float = 60.0) -> Path:
+    """纯 FFmpeg 零依赖多风格电影情绪配乐生成器（无 Lyria Key 时的优雅离线兜底，48kHz 真立体声）。
+
+    支持:
+    - warm_drama: 温暖电影柔音钢琴/弦乐和声铺底
+    - tension_twist: 职场/反转轻悬疑低音脉冲 + 紧张弦乐铺垫 + 后段推起
+    - comedy_skit: 轻快俏皮木琴/拨弦节奏铺底（克制不抢台词）
+    - suspense_dark: 中式暗黑悬疑配乐（复用 build_dynamic_horror_bgm）
+    """
+    m = (mood or "warm_drama").strip().lower()
+    if m in ("suspense_dark", "horror", "suspense"):
+        return build_dynamic_horror_bgm(ffmpeg, out_path, total_sec=total_sec)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(20.0, float(total_sec or 60.0))
+    t_out = max(4.0, dur - 2.4)
+
+    if m == "tension_twist":
+        t_lift = dur * 0.58
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"sine=frequency=73.42:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=146.83:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=220.00:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=261.63:duration={dur:.1f}",
+            "-filter_complex",
+            f"[0:a]volume=0.22,tremolo=f=1.6:d=0.55[bass];"
+            f"[1:a][2:a]amerge=inputs=2,volume='if(lt(t,{t_lift:.1f}),0.12,0.22)':eval=frame,tremolo=f=0.35:d=0.40[pad];"
+            f"[3:a]volume='if(lt(t,{t_lift:.1f}),0.03,0.14)':eval=frame,tremolo=f=0.5:d=0.45[high];"
+            f"[bass][pad][high]amix=inputs=3:duration=first:normalize=0,"
+            f"lowpass=f=2400,aecho=0.8:0.6:65|140:0.35|0.20,"
+            f"afade=t=in:st=0:d=1.8,afade=t=out:st={t_out:.1f}:d=2.2,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo[out]",
+            "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "192k", str(out_path),
+        ])
+        return out_path
+
+    if m == "comedy_skit":
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"sine=frequency=261.63:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=329.63:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=392.00:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=130.81:duration={dur:.1f}",
+            "-filter_complex",
+            f"[0:a]volume=0.14,tremolo=f=3.2:d=0.75[n1];"
+            f"[1:a]volume=0.12,tremolo=f=2.4:d=0.70[n2];"
+            f"[2:a]volume=0.10,tremolo=f=1.6:d=0.65[n3];"
+            f"[3:a]volume=0.18,tremolo=f=1.6:d=0.55[bs];"
+            f"[n1][n2][n3][bs]amix=inputs=4:duration=first:normalize=0,"
+            f"lowpass=f=2600,aecho=0.85:0.5:45:0.22,"
+            f"afade=t=in:st=0:d=0.9,afade=t=out:st={t_out:.1f}:d=2.0,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo[out]",
+            "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "192k", str(out_path),
+        ])
+        return out_path
+
+    # 默认 warm_drama：温暖电影感柔音和弦（C 大调暖色铺底 + 柔和立体声微失谐泛音）
+    t_swell = dur * 0.55
+    vid.run([
+        ffmpeg, "-y", "-v", "error",
+        "-f", "lavfi", "-i", f"sine=frequency=130.81:duration={dur:.1f}",
+        "-f", "lavfi", "-i", f"sine=frequency=131.35:duration={dur:.1f}",
+        "-f", "lavfi", "-i", f"sine=frequency=196.00:duration={dur:.1f}",
+        "-f", "lavfi", "-i", f"sine=frequency=329.63:duration={dur:.1f}",
+        "-f", "lavfi", "-i", f"sine=frequency=293.66:duration={dur:.1f}",
+        "-filter_complex",
+        f"[0:a][1:a]amerge=inputs=2,volume=0.20,tremolo=f=0.18:d=0.30[root];"
+        f"[2:a]volume=0.14,tremolo=f=0.25:d=0.35[fifth];"
+        f"[3:a]volume='if(lt(t,{t_swell:.1f}),0.07,0.13)':eval=frame,tremolo=f=0.30:d=0.45[third];"
+        f"[4:a]volume='if(lt(t,{t_swell:.1f}),0.04,0.09)':eval=frame,tremolo=f=0.22:d=0.40[ninth];"
+        f"[root][fifth][third][ninth]amix=inputs=4:duration=first:normalize=0,"
+        f"lowpass=f=2200,aecho=0.82:0.65:80|165:0.35|0.22,"
+        f"afade=t=in:st=0:d=2.0,afade=t=out:st={t_out:.1f}:d=2.2,"
+        f"aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "192k", str(out_path),
+    ])
+    return out_path
+
+
 def generate_lyria_bgm(prompt: str, out_path: Path, *, api_key: str = "",
                        model: str = "lyria-3-pro-preview", timeout: int = 180) -> dict:
     """调用 Google Lyria 3 Pro / Clip 生成真实电影级管弦/民乐纯器乐原声配乐并写入 out_path。"""

@@ -4,10 +4,164 @@ from .. import video as vid
 from pathlib import Path
 import asyncio
 import json
+import os
+import re
 import subprocess
 import time
 import sys
 from .common import log, MIN_BYTES
+
+
+_REGIONAL_TO_MANDARIN_MAP: tuple[tuple[str, str], ...] = (
+    ("干啥呢", "干什么呢"),
+    ("干啥", "干什么"),
+    ("有啥", "有什么"),
+    ("没啥", "没什么"),
+    ("说啥", "说什么"),
+    ("做啥", "做什么"),
+    ("为啥", "为什么"),
+    ("啥事", "什么事"),
+    ("啥时候", "什么时候"),
+    ("啥意思", "什么意思"),
+    ("啥", "什么"),
+    ("咋整", "怎么办"),
+    ("咋办", "怎么办"),
+    ("咋回事", "怎么回事"),
+    ("咋了", "怎么了"),
+    ("咋", "怎么"),
+    ("俺们", "我们"),
+    ("俺", "我"),
+    ("咱俩", "我们俩"),
+    ("咱们", "我们"),
+    ("咱", "我"),
+    ("哪儿", "哪里"),
+    ("这儿", "这里"),
+    ("那儿", "那里"),
+    ("整明白", "弄明白"),
+    ("老鼻子", "很多"),
+    ("唠嗑", "聊天"),
+    ("稀罕", "喜欢"),
+)
+
+
+def sanitize_mandarin_dialogue_text(text: str, *, strict_mandarin: bool = True) -> str:
+    """语音克隆前清洗台词文本，确保仅保留标准普通话书面/口语表达，避免克隆时诱发方言口音或读音磕绊。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\s+", " ", s)
+    # 清除常见舞台括号说明，避免被 TTS 直接念出
+    s = re.sub(r"[（(][^（）()]{1,18}(?:笑|哭|叹气|停顿|低声|压低声音|冷笑|轻声|语气)[^（）()]{0,12}[）)]", "", s)
+    if strict_mandarin:
+        for src, dst in _REGIONAL_TO_MANDARIN_MAP:
+            if src in s:
+                s = s.replace(src, dst)
+        # 去掉口语中易引发北方/东北腔的非必要句末孤立儿化（保留女儿/儿子/儿童/婴儿等词）
+        s = re.sub(r"(?<![女婴孤小男幼育产健])儿(?=[，。！？；、\s]|$)", "", s)
+    return s.strip()
+
+
+def _resolve_omnivoice_python(cfg: dict) -> Path | None:
+    """定位本机 OmniVoice 独立 Python 环境（默认仓库内 .venv_omnivoice 或环境变量 FILMKIT_OMNIVOICE_PYTHON）。"""
+    cands = [
+        str(cfg.get("omnivoice_python") or "").strip(),
+        os.environ.get("FILMKIT_OMNIVOICE_PYTHON", "").strip(),
+        str(Path(__file__).resolve().parent.parent.parent / ".venv_omnivoice" / "bin" / "python"),
+        str(Path(__file__).resolve().parent.parent.parent / ".venv_omnivoice" / "Scripts" / "python.exe"),
+    ]
+    for c in cands:
+        if c and Path(c).expanduser().is_file():
+            return Path(c).expanduser()
+    return None
+
+
+def _synth_omnivoice(cfg, config_path, lines, ddir, ffmpeg):
+    """OmniVoice 零样本纯普通话音色克隆后端：
+    - 强制 language='zh'，结合 sanitize_mandarin_dialogue_text 仅克隆参考人音色、杜绝方言口音；
+    - 支持远程 HTTP 网关（tts_base_url）或本机 .venv_omnivoice 独立子进程批量加载一次合成全部句子；
+    - 自动清理首尾死寂并保留 20ms 柔和起音包络，避免首字被裁切。
+    """
+    if (cfg.get("tts_base_url") or "").strip():
+        return _synth_http_tts(cfg, lines, ddir)
+
+    py_bin = _resolve_omnivoice_python(cfg)
+    if py_bin is None:
+        sys.exit("tts: omnivoice 未找到本机 .venv_omnivoice 或 tts_base_url，请配置 OmniVoice 环境或 HTTP 地址")
+
+    strict_cn = bool(cfg.get("mandarin_strict_clone", True))
+    voices = cfg.get("voices") or {}
+    voice_refs = cfg.get("voice_refs") or {}
+    ref_texts = cfg.get("voice_ref_texts") or {}
+    base = Path(config_path).resolve().parent if config_path else ddir
+    items = []
+    for i, (idx, line, speaker, extra) in enumerate(lines):
+        ref_p = voice_refs.get(speaker) or voices.get(speaker) or voices.get("_default") or ""
+        ref_abs = ""
+        if isinstance(ref_p, str) and ref_p.strip():
+            p = Path(ref_p.strip())
+            if not p.is_absolute():
+                p = (base / p).resolve()
+            if p.is_file():
+                ref_abs = str(p)
+        clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
+        items.append({
+            "id": f"d{i:02d}",
+            "text": clean_line,
+            "ref_audio": ref_abs,
+            "ref_text": sanitize_mandarin_dialogue_text(
+                str(extra.get("ref_text") or ref_texts.get(speaker) or ""),
+                strict_mandarin=strict_cn,
+            ),
+            "duration": float(extra.get("target_duration") or 0.0) or None,
+        })
+
+    batch_json = ddir / "omnivoice_items.json"
+    batch_json.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+    runner = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import torch, torchaudio\n"
+        "from omnivoice import OmniVoice\n"
+        "items = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "out_dir = Path(sys.argv[2])\n"
+        "dev = 'cuda' if torch.cuda.is_available() else ('mps' if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available() else 'cpu')\n"
+        "model = OmniVoice.from_pretrained('k2-fsa/OmniVoice', device_map=dev)\n"
+        "for it in items:\n"
+        "    kw = {'text': it['text'], 'language': 'zh'}\n"
+        "    if it.get('ref_audio'):\n"
+        "        kw['ref_audio'] = it['ref_audio']\n"
+        "        if it.get('ref_text'):\n"
+        "            kw['ref_text'] = it['ref_text']\n"
+        "    if it.get('duration'):\n"
+        "        kw['duration'] = float(it['duration'])\n"
+        "    wav = model.generate(**kw)\n"
+        "    if isinstance(wav, (list, tuple)): wav = wav[0]\n"
+        "    if wav.dim() == 1: wav = wav.unsqueeze(0)\n"
+        "    torchaudio.save(str(out_dir / (it['id'] + '.raw.wav')), wav.detach().cpu(), 24000)\n"
+    )
+    log(f"  OmniVoice 纯普通话音色克隆合成 {len(items)} 句…")
+    r = subprocess.run([str(py_bin), "-c", runner, str(batch_json), str(ddir)], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"OmniVoice 合成失败: {((r.stderr or '') + (r.stdout or ''))[-400:]}")
+
+    out_files = []
+    for i in range(len(items)):
+        raw_w = ddir / f"d{i:02d}.raw.wav"
+        dst_w = ddir / f"d{i:02d}.wav"
+        try:
+            vid.run([
+                ffmpeg, "-y", "-v", "error", "-i", str(raw_w),
+                "-af",
+                "highpass=f=70,silenceremove=start_periods=1:start_duration=0.03:start_threshold=-45dB,"
+                "areverse,silenceremove=start_periods=1:start_duration=0.05:start_threshold=-45dB,"
+                "areverse,afade=t=in:st=0:d=0.020,aresample=48000",
+                "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1", str(dst_w),
+            ])
+            raw_w.unlink(missing_ok=True)
+        except Exception:
+            raw_w.replace(dst_w)
+        out_files.append(dst_w)
+    return out_files
 
 def _default_voice(speaker):
     # 旁白/未指定角色用沉稳男声;指定了角色但没配 voices 时给女声。
@@ -179,21 +333,28 @@ def _synth_http_tts(cfg, lines, ddir):
         url = f"{base_url}/v1/audio/speech"
     voices = cfg.get("voices") or {}
     voice_refs = cfg.get("voice_refs") or {}
+    strict_cn = bool(cfg.get("mandarin_strict_clone", True))
     files = []
     for i, (idx, line, speaker, extra) in enumerate(lines):
         mp3 = ddir / f"d{i:02d}.mp3"
         voice = voices.get(speaker) or voices.get("_default") or "alloy"
+        clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
         payload = {
             "model": model,
-            "input": line,
+            "input": clean_line,
             "voice": voice,
+            "language": "zh",
             "response_format": "mp3",
         }
         emo = (extra.get("emotion") or extra.get("acting") or extra.get("instruct") or "").strip()
         if emo:
             payload["emotion"] = emo
-        if extra.get("instruct") or extra.get("acting"):
-            payload["instructions"] = (extra.get("instruct") or extra.get("acting")).strip()
+        base_instr = (extra.get("instruct") or extra.get("acting") or "").strip()
+        if strict_cn and voice_refs.get(speaker):
+            cn_guard = "使用标准普通话清晰吐字，仅克隆参考人音色，不带地方口音"
+            payload["instructions"] = f"{cn_guard}；{base_instr}" if base_instr else cn_guard
+        elif base_instr:
+            payload["instructions"] = base_instr
         if extra.get("target_duration"):
             payload["target_duration"] = float(extra["target_duration"])
         ref_file = voice_refs.get(speaker)
@@ -442,6 +603,8 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
 
     if tts_mode == "cosyvoice":
         files = _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg)
+    elif tts_mode == "omnivoice":
+        files = _synth_omnivoice(cfg, config_path, lines, ddir, ffmpeg)
     elif tts_mode == "gemini_tts":
         files = _synth_gemini_tts(cfg, lines, ddir, ffmpeg)
     elif tts_mode in ("openai_tts", "indextts", "cosyvoice3", "fish_speech"):
