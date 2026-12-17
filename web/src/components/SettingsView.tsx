@@ -699,18 +699,18 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                   max={100}
                   step={5}
                   disabled={!form.face_lock_enabled}
-                  value={form.face_lock_enhancer_blend ?? 35}
+                  value={form.face_lock_enhancer_blend ?? 65}
                   onChange={(e) =>
                     setForm({
                       ...form,
-                      face_lock_enhancer_blend: Math.max(0, Math.min(100, Number(e.target.value) || 35)),
+                      face_lock_enhancer_blend: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
                     })
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
                 />
               </div>
             </div>
-            <div className="grid grid-cols-1 gap-2 border-t border-slate-800/80 pt-2 [&>*]:min-w-0 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 border-t border-slate-800/80 pt-2 [&>*]:min-w-0 sm:grid-cols-4">
               <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
                 <input
                   type="checkbox"
@@ -732,18 +732,36 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 <span className="min-w-0">侧脸/远近景自适应掩码与权重</span>
               </label>
               <div>
-                <label className="mb-1 block text-[11px] text-slate-400">时序抗闪烁强度 (0~0.5)</label>
+                <label className="mb-1 block text-[11px] text-slate-400">时序抗闪烁强度 (默认 0 防糊)</label>
                 <input
                   type="number"
                   min={0}
                   max={0.5}
                   step={0.05}
                   disabled={!form.face_lock_enabled}
-                  value={form.face_lock_temporal_blend ?? 0.15}
+                  value={form.face_lock_temporal_blend ?? 0}
                   onChange={(e) =>
                     setForm({
                       ...form,
                       face_lock_temporal_blend: Math.max(0, Math.min(0.5, Number(e.target.value) || 0)),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">原生达标自动跳过换脸阈值 (0=强制)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={0.95}
+                  step={0.05}
+                  disabled={!form.face_lock_enabled}
+                  value={form.face_lock_skip_if_sim_ge ?? 0.75}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      face_lock_skip_if_sim_ge: Math.max(0, Math.min(0.95, Number(e.target.value) || 0)),
                     })
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"

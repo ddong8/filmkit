@@ -248,6 +248,7 @@ export interface StudioSettings {
   face_lock_color_match?: boolean;
   face_lock_temporal_blend?: number;
   face_lock_angle_adaptive?: boolean;
+  face_lock_skip_if_sim_ge?: number;
   face_lock_facefusion_dir?: string;
   audio_jcut_sec?: number;
   audio_lcut_sec?: number;

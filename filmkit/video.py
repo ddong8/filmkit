@@ -1038,14 +1038,14 @@ def build_film_mastering_filter(mode="cinema_35mm"):
     if m in ("", "none", "off", "false", "0"):
         return None
     if m in ("luminous_portrait", "luminous", "beauty", "porcelain"):
-        # 高通透清亮商业人像母带：柔抬中亮部肤色通透度、保留清澈眼神光与水润唇泽，零暗角、零压灰、零噪点污染
+        # 高通透清亮商业人像母带（v1.9.3 防过曝柔化版）：对已顺光拍透的 BF16 画面仅做极轻通透修饰与眼神光微锐化，绝不把额头/脸颊推爆
         return (
-            "curves=master='0/0 0.14/0.125 0.48/0.56 0.76/0.83 0.92/0.955 1/1'"
-            ":r='0/0 0.50/0.518 1/1'"
-            ":g='0/0 0.50/0.502 1/1'"
-            ":b='0/0 0.50/0.510 1/1',"
-            "eq=saturation=1.04:contrast=1.02,"
-            "unsharp=3:3:0.28:3:3:0.0"
+            "curves=master='0/0 0.14/0.13 0.48/0.515 0.76/0.785 0.92/0.945 1/1'"
+            ":r='0/0 0.50/0.508 1/1'"
+            ":g='0/0 0.50/0.501 1/1'"
+            ":b='0/0 0.50/0.504 1/1',"
+            "eq=saturation=1.02:contrast=1.01,"
+            "unsharp=3:3:0.20:3:3:0.0"
         )
     if m in ("cinema_35mm", "35mm", "film_35mm", "arri"):
         return (
@@ -1249,11 +1249,11 @@ def blend_upscale_matte(
     out_path,
     *,
     ffprobe=None,
-    detail_strength: float = 0.85,
-    highlight_threshold: int = 85,
-    highlight_floor: float = 0.10,
-    chroma_strength: float = 0.65,
-    grain: float = 1.5,
+    detail_strength: float = 0.88,
+    highlight_threshold: int = 145,
+    highlight_floor: float = 0.25,
+    chroma_strength: float = 0.70,
+    grain: float = 0.9,
     crf: int = 16,
     preset: str = "medium",
     threads: int = 4,
@@ -1261,9 +1261,9 @@ def blend_upscale_matte(
     """超分防油光高光抑制融合：保留 1080p 超分的织物/发丝/眉眼/皱纹锐度，同时压制 SeedVR2/FlashVSR 在皮肤亮区捏造的白色镜面油光。
 
     原理：将原片 src_clip 用 Lanczos 缩放到与 sr_clip 同尺寸（精确兼容任意画幅如 1080x1890 / 1080x1920）：
-    - 暗部、中间调及暗纹（A <= B 或 B <= highlight_threshold）：按 detail_strength（默认 0.85）充分保留超分细节；
-    - 亮区正向尖峰（A > B 且 B > highlight_threshold，即额头/鼻梁/颧骨镜面反光过冲）：随亮度平滑衰减至 highlight_floor（0.10），
-      将“打油反光”拉回原片自然哑光肤质，同时保持整体曝光与色温几乎零偏移。
+    - 暗部、中间调、正常白皙肤色（A <= B 或 B <= highlight_threshold，默认 145）：按 detail_strength（0.88）充分保留超分细节；
+    - 亮区正向尖峰（A > B 且 B > highlight_threshold，即额头/鼻梁/颧骨镜面反光过冲）：随亮度平滑衰减至 highlight_floor（0.25），
+      将“打油反光”拉回原片自然肤质，同时保护顺光白皙肤色与眼神光绝不发灰、整体曝光与色温几乎零偏移。
     """
     src_clip = Path(src_clip)
     sr_clip = Path(sr_clip)
@@ -1276,7 +1276,7 @@ def blend_upscale_matte(
     hf = max(0.0, min(ds, float(highlight_floor)))
     ht = max(50, min(200, int(highlight_threshold)))
     cs = max(0.0, min(1.0, float(chroma_strength)))
-    span = max(30.0, 180.0 - float(ht))
+    span = max(35.0, 215.0 - float(ht))
     y_expr = (
         f"if(gt(A,B)*gt(B,{ht}),"
         f" B + (A-B)*max({hf:.2f}, {ds:.2f} - (B-{ht})/{span:.1f}),"

@@ -239,6 +239,7 @@ class SettingsPatchReq(BaseModel):
     face_lock_color_match: bool | None = None
     face_lock_temporal_blend: float | None = None
     face_lock_angle_adaptive: bool | None = None
+    face_lock_skip_if_sim_ge: float | None = None
     face_lock_facefusion_dir: str | None = None
     audio_jcut_sec: float | None = None
     audio_lcut_sec: float | None = None

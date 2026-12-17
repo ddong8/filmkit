@@ -34,6 +34,7 @@ DEFAULT_FACE_LOCK_MASK_BLUR = 0.32
 DEFAULT_FACE_LOCK_COLOR_MATCH = True
 DEFAULT_FACE_LOCK_TEMPORAL_BLEND = 0.0
 DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE = True
+DEFAULT_FACE_LOCK_SKIP_SIM = 0.75
 
 _FACE_LOCK_REGION_LIST = (
     "skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye",
@@ -489,6 +490,27 @@ def apply_shot_face_lock(
     valid = [(Path(p), lbl) for p, lbl in char_ref_items if p and Path(p).is_file()]
     if not valid:
         return False, {"applied": False, "reason": "no_valid_ref_files"}
+    skip_th = float(st.get("face_lock_skip_if_sim_ge", DEFAULT_FACE_LOCK_SKIP_SIM) or 0.0)
+    if len(valid) == 1 and skip_th > 0.0:
+        try:
+            from filmkit.pipeline import vlm_qc
+            sim_res = vlm_qc.compute_face_identity_similarity(valid[0][0], Path(clip_path), settings=st)
+            method = str(sim_res.get("method") or "")
+            sim_val = float(sim_res.get("similarity") or 0.0)
+            if not sim_res.get("skipped") and method.startswith("arcface") and sim_val >= skip_th:
+                log(
+                    f"[face-lock] 原生 512 维 ArcFace 相似度已达 {sim_val:.3f} (>= {skip_th:.2f})，"
+                    "跳过 256px 换脸保护自然五官与动态表情"
+                )
+                return False, {
+                    "applied": False,
+                    "reason": "native_sim_sufficient",
+                    "similarity": round(sim_val, 4),
+                    "threshold": round(skip_th, 4),
+                    "method": method,
+                }
+        except Exception as exc:
+            log(f"[face-lock] 原生人脸相似度预检异常，继续走锁脸流程: {exc}")
     fl_targets = [
         {"source": p, "label": lbl, "mode": "one" if len(valid) == 1 else "reference", "position": i}
         for i, (p, lbl) in enumerate(valid)

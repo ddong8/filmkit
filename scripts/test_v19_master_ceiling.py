@@ -374,6 +374,87 @@ def test_7_colab_controller_ast_and_remote_audio_routes():
     print("[PASS] Test 7: Colab GPU 控制端 AST 校验 + /generate-bgm & /align-words & /foley 联调闭环")
 
 
+def test_8_v193_smart_facelock_skip_and_portrait_deoil_defaults():
+    import inspect
+    from unittest import mock
+    from filmkit.pipeline import face_lock, vlm_qc
+
+    # 1) 验证柔化版 luminous_portrait 与高通透防油 blend_upscale_matte 默认参数
+    flum = vid.build_film_mastering_filter("luminous_portrait")
+    assert flum and "0.48/0.515" in flum and "0.76/0.785" in flum and "unsharp=3:3:0.20" in flum
+    sig = inspect.signature(vid.blend_upscale_matte)
+    assert sig.parameters["detail_strength"].default == 0.88
+    assert sig.parameters["highlight_threshold"].default == 145
+    assert sig.parameters["highlight_floor"].default == 0.25
+    assert sig.parameters["grain"].default == 0.9
+
+    # 2) 验证原生 512 维 ArcFace 达标 (>=0.75) 自动跳过 256px 换脸防畸变；未达标 (<0.75) 或阈值设为 0 时正常执行锁脸
+    assert face_lock.DEFAULT_FACE_LOCK_SKIP_SIM == 0.75
+    assert DEFAULT_SETTINGS["face_lock_skip_if_sim_ge"] == 0.75
+    assert "face_lock_skip_if_sim_ge" in studio_schemas.SettingsPatchReq.model_fields
+
+    with tempfile.TemporaryDirectory(prefix="fk_v193_fl_") as td:
+        wd = Path(td)
+        ref = wd / "ref.jpg"
+        clip = wd / "clip.mp4"
+        ref.write_bytes(b"\xff\xd8\xff\xd9")
+        clip.write_bytes(b"ftypmp42" + b"\x00" * 512)
+
+        lock_calls = []
+
+        def _fake_lock(vp, op, **kw):
+            lock_calls.append(vp)
+            op.write_bytes(vp.read_bytes())
+            return op, {"applied": True}
+
+        # Case A: ArcFace = 0.79 >= 0.75 -> 自动跳过换脸保护自然五官
+        with mock.patch.object(
+            vlm_qc, "compute_face_identity_similarity",
+            return_value={"skipped": False, "similarity": 0.792, "method": "arcface_facefusion_onnx"},
+        ), mock.patch.object(face_lock, "lock_video_faces", side_effect=_fake_lock):
+            applied, meta = face_lock.apply_shot_face_lock(
+                clip, [(ref, "女主")], {"face_lock_enabled": True},
+            )
+            assert applied is False
+            assert meta["reason"] == "native_sim_sufficient"
+            assert abs(meta["similarity"] - 0.792) < 1e-4
+            assert len(lock_calls) == 0
+
+        # Case B: ArcFace = 0.61 < 0.75 -> 正常触发锁脸修正
+        with mock.patch.object(
+            vlm_qc, "compute_face_identity_similarity",
+            return_value={"skipped": False, "similarity": 0.61, "method": "arcface_facefusion_onnx"},
+        ), mock.patch.object(face_lock, "lock_video_faces", side_effect=_fake_lock):
+            applied, meta = face_lock.apply_shot_face_lock(
+                clip, [(ref, "女主")], {"face_lock_enabled": True},
+            )
+            assert applied is True and len(lock_calls) == 1
+
+        # Case C: 显式设 face_lock_skip_if_sim_ge=0.0 -> 强制执行锁脸不跳过
+        with mock.patch.object(
+            vlm_qc, "compute_face_identity_similarity",
+            return_value={"skipped": False, "similarity": 0.88, "method": "arcface_facefusion_onnx"},
+        ), mock.patch.object(face_lock, "lock_video_faces", side_effect=_fake_lock):
+            applied, meta = face_lock.apply_shot_face_lock(
+                clip, [(ref, "女主")], {"face_lock_enabled": True, "face_lock_skip_if_sim_ge": 0.0},
+            )
+            assert applied is True and len(lock_calls) == 2
+
+        # Case D: StudioStore 编译透传 face_lock_skip_if_sim_ge 与默认 temporal_blend=0.0
+        st = StudioStore(wd / "studio.db")
+        try:
+            st.update_settings({"face_lock_skip_if_sim_ge": 0.78})
+            proj = st.create_project("v193测试")
+            ep = st.create_episode(proj["id"], "EP1", engine="h3")
+            st.add_shot(ep["id"], prompt="close up")
+            cfg, _ = st.compile_episode_config(wd, ep["id"])
+            assert abs(cfg["face_lock_skip_if_sim_ge"] - 0.78) < 1e-6
+            assert abs(cfg["face_lock_temporal_blend"] - 0.0) < 1e-6
+        finally:
+            st.close()
+    print("[PASS] Test 8: v1.9.3 原生达标智能跳过换脸防畸变 + 防过曝柔化人像曲线 + 高通透防油超分默认值")
+
+
 if __name__ == "__main__":
     test_1_acoustic_spaces_and_store_compile()
     test_2_continuous_room_tone_and_finalize()
@@ -382,4 +463,5 @@ if __name__ == "__main__":
     test_5_two_person_localized_lipsync_crop_and_composite()
     test_6_film_mastering_presets()
     test_7_colab_controller_ast_and_remote_audio_routes()
+    test_8_v193_smart_facelock_skip_and_portrait_deoil_defaults()
     print("ALL_V19_TESTS_PASSED")

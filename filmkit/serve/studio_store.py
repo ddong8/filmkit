@@ -210,6 +210,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "face_lock_color_match": True,           # 锁脸后自动对齐原片片场光影色温（仅拦截 B>218 真油斑，绝不压暗白皙肤色与眼神光）
     "face_lock_temporal_blend": 0.0,         # 锁脸后时序降噪强度（默认 0.0 杜绝糊眼糊嘴；仅抖动严重时微调 0.05~0.15）
     "face_lock_angle_adaptive": True,        # 大角度/远近景自适应掩码（box+occlusion+region）与景别权重收敛
+    "face_lock_skip_if_sim_ge": 0.75,        # 原生 512 维 ArcFace 已达该阈值时自动跳过 256px 换脸防五官畸变（0=始终强制换脸）
     "face_lock_facefusion_dir": "",          # FaceFusion 安装目录（留空自动查找 ~/.filmkit/facefusion）
     "audio_jcut_sec": 0.25,                  # 电影级 J-Cut 声画前导时长（秒，0=关闭；正面口型镜零漂移保护）
     "audio_lcut_sec": 0.30,                  # 电影级 L-Cut 声音延尾时长（秒，0=关闭；自然衔接下一镜画面）
@@ -1428,8 +1429,9 @@ class StudioStore:
             "face_lock_enabled": bool(st.get("face_lock_enabled", False)),
             "face_lock_backend": str(st.get("face_lock_backend") or "auto").strip(),
             "face_lock_color_match": bool(st.get("face_lock_color_match", True)),
-            "face_lock_temporal_blend": float(st.get("face_lock_temporal_blend", 0.15) or 0.0),
+            "face_lock_temporal_blend": float(st.get("face_lock_temporal_blend", 0.0) or 0.0),
             "face_lock_angle_adaptive": bool(st.get("face_lock_angle_adaptive", True)),
+            "face_lock_skip_if_sim_ge": float(st.get("face_lock_skip_if_sim_ge", 0.75) if st.get("face_lock_skip_if_sim_ge") is not None else 0.75),
             "audio_jcut_sec": float(st.get("audio_jcut_sec", 0.25) or 0.0),
             "audio_lcut_sec": float(st.get("audio_lcut_sec", 0.30) or 0.0),
             "bgm_emotion_curve": bool(st.get("bgm_emotion_curve", True)),
