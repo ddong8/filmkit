@@ -154,8 +154,9 @@ def _compute_arcface_via_local_facefusion(
             "    sim = float(np.dot(np.asarray(v1, dtype=np.float32), np.asarray(v2, dtype=np.float32)))\n"
             "    print(json.dumps({'ok': True, 'similarity': round(sim, 4)}))\n"
         )
+        # 子进程会 chdir 到 FaceFusion 目录，必须传绝对路径，否则相对路径会静默读图失败返回 None
         r = subprocess.run(
-            [str(py_bin), "-c", probe, str(ff_dir), str(ref_p), str(frame_p)],
+            [str(py_bin), "-c", probe, str(ff_dir), str(Path(ref_p).resolve()), str(Path(frame_p).resolve())],
             cwd=str(ff_dir), capture_output=True, text=True, timeout=30,
         )
         lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
@@ -267,6 +268,125 @@ def compute_face_identity_similarity(
                 "advisory": True,
             }
     return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "fallback_skip"}
+
+_ARCFACE_BATCH_PROBE = (
+    "import json, os, sys, numpy as np\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "os.chdir(sys.argv[1])\n"
+    "from facefusion import state_manager\n"
+    "from facefusion.vision import read_static_image\n"
+    "for k, v in (\n"
+    "    ('execution_providers', ['cpu']), ('execution_device_ids', ['0']), ('execution_thread_count', 4),\n"
+    "    ('download_providers', ['github', 'huggingface']), ('download_scope', 'lite'),\n"
+    "    ('face_detector_model', 'yolo_face'), ('face_detector_size', '640x640'), ('face_detector_score', 0.35),\n"
+    "    ('face_detector_angles', [0]), ('face_detector_margin', [0, 0, 0, 0]),\n"
+    "    ('face_landmarker_model', '2dfan4'), ('face_landmarker_score', 0.35),\n"
+    "):\n"
+    "    state_manager.init_item(k, v)\n"
+    "from facefusion.face_creator import get_many_faces, get_one_face\n"
+    "def emb(p):\n"
+    "    f = get_one_face(get_many_faces([read_static_image(p)]))\n"
+    "    if f is None: return None\n"
+    "    v = getattr(f, 'embedding_norm', None)\n"
+    "    if v is None: v = getattr(f, 'normed_embedding', None)\n"
+    "    return np.asarray(v, dtype=np.float32)\n"
+    "r = emb(sys.argv[2])\n"
+    "out = []\n"
+    "for p in sys.argv[3:]:\n"
+    "    e = emb(p) if r is not None else None\n"
+    "    out.append(None if e is None else round(float(np.dot(r, e)), 4))\n"
+    "print(json.dumps({'ok': r is not None, 'sims': out}))\n"
+)
+
+
+def score_clip_identity(
+    ref_image: Path,
+    clip_path: Path,
+    *,
+    frames: int = 5,
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """多帧 512 维 ArcFace 身份评分（均匀抽 5 帧，一次子进程批量算）：返回 mean/min/per_frame。
+
+    单帧中段评分会被眨眼/张嘴/转头偶然拉高或拉低，多帧均值才能公平比较同镜多个候选（best-of-N 选脸）。
+    未安装 FaceFusion 时返回 skipped=True（fail-open）。
+    """
+    from filmkit.pipeline.face_lock import resolve_facefusion_env
+
+    st = settings or {}
+    ref_p = Path(ref_image).resolve()
+    clip_p = Path(clip_path).resolve()
+    if not ref_p.is_file() or not clip_p.is_file():
+        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": [], "method": "none"}
+    env_pair = resolve_facefusion_env(str(st.get("face_lock_facefusion_dir") or ""))
+    if env_pair is None:
+        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": [], "method": "facefusion_missing"}
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = ffprobe or vid.find_ffprobe(ff)
+    dur = float(vid.probe_duration(clip_p, ff, fp) or 0.0)
+    n = max(1, min(12, int(frames)))
+    fracs = [0.5] if n == 1 else [0.1 + 0.8 * i / (n - 1) for i in range(n)]
+    with tempfile.TemporaryDirectory(prefix="filmkit_faceid_multi_") as td:
+        frame_paths: list[str] = []
+        for i, fr in enumerate(fracs):
+            jpg = Path(td) / f"f{i:02d}.jpg"
+            try:
+                subprocess.run(
+                    [ff, "-y", "-v", "error", "-ss", f"{max(0.05, dur * fr):.3f}", "-i", str(clip_p),
+                     "-vframes", "1", "-q:v", "2", str(jpg)],
+                    check=True, timeout=25,
+                )
+                if jpg.is_file():
+                    frame_paths.append(str(jpg))
+            except Exception:
+                continue
+        if not frame_paths:
+            return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": [], "method": "frame_error"}
+        ff_dir, py_bin = env_pair
+        try:
+            r = subprocess.run(
+                [str(py_bin), "-c", _ARCFACE_BATCH_PROBE, str(ff_dir), str(ref_p), *frame_paths],
+                cwd=str(ff_dir), capture_output=True, text=True, timeout=60 + 10 * len(frame_paths),
+            )
+            lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
+            data = json.loads(lines[-1]) if (r.returncode == 0 and lines) else {}
+        except Exception as exc:
+            return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": [], "method": "error", "reason": str(exc)[:120]}
+    sims = [float(x) for x in (data.get("sims") or []) if x is not None]
+    if not data.get("ok") or not sims:
+        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": data.get("sims") or [], "method": "no_face"}
+    return {
+        "skipped": False,
+        "mean": round(sum(sims) / len(sims), 4),
+        "min": round(min(sims), 4),
+        "max": round(max(sims), 4),
+        "per_frame": data.get("sims") or [],
+        "faces_found": len(sims),
+        "frames": len(frame_paths),
+        "method": "arcface_facefusion_multi",
+    }
+
+
+def pick_best_identity_candidate(
+    ref_image: Path,
+    clips: list[Path],
+    *,
+    frames: int = 5,
+    settings: dict[str, Any] | None = None,
+) -> tuple[Path | None, list[dict[str, Any]]]:
+    """同镜多个候选中选出与原照最像的一条（按多帧 ArcFace 均值，均值相同时取最低帧更高者）。"""
+    scored: list[dict[str, Any]] = []
+    for c in clips:
+        res = score_clip_identity(ref_image, Path(c), frames=frames, settings=settings)
+        scored.append({"clip": str(c), **res})
+    valid = [s for s in scored if not s.get("skipped")]
+    if not valid:
+        return (Path(clips[0]) if clips else None), scored
+    best = max(valid, key=lambda s: (float(s["mean"]), float(s["min"])))
+    return Path(best["clip"]), scored
+
 
 _QC_SYSTEM_PROMPT = (
     "You are a strict film-dailies visual QC director inspecting an AI-generated video clip strip.\n"

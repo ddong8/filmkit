@@ -487,16 +487,20 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
         for fb in ("gemini-2.5-pro-preview-tts", "gemini-2.5-flash-preview-tts"):
             if fb not in fallback_models:
                 fallback_models.append(fb)
-        # 逐级重试策略：
+        # 逐级重试策略（容错级别也保留角色表演指导，绝不退化成与角色无关的通用「悬疑腔」）：
         # 0: 首选模型 + 完整导演表演指导
-        # 1: 首选模型 + 精简短指令（规避偶发 finishReason=OTHER 空音频）
+        # 1: 首选模型 + 精简表演指导（截短到 80 字，规避偶发 finishReason=OTHER 空音频）
         # 2: 切换 gemini-2.5-pro-preview-tts + 完整表演指导
-        # 3: 切换 gemini-2.5-flash-preview-tts + 精简指令
+        # 3: 切换 gemini-2.5-flash-preview-tts + 精简表演指导
+        short_prompt = (
+            f"Speak {acting[:80]}: {line}" if acting
+            else f"Speak in a natural expressive standard Mandarin voice: {line}"
+        )
         attempts = [
             (fallback_models[0], prompt),
-            (fallback_models[0], f"Speak in a dramatic suspenseful Mandarin voice: {line}"),
+            (fallback_models[0], short_prompt),
             (fallback_models[1], prompt),
-            (fallback_models[-1], f"Speak in an expressive Mandarin drama voice: {line}"),
+            (fallback_models[-1], short_prompt),
         ]
         for att_i, (try_model, try_prompt) in enumerate(attempts):
             try_url = f"{api_base}/v1beta/models/{try_model}:generateContent?key={api_key}"

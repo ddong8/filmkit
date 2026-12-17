@@ -455,6 +455,44 @@ def test_8_v193_smart_facelock_skip_and_portrait_deoil_defaults():
     print("[PASS] Test 8: v1.9.3 原生达标智能跳过换脸防畸变 + 防过曝柔化人像曲线 + 高通透防油超分默认值")
 
 
+def test_9_v195_multiframe_identity_picker_and_tts_acting_retry():
+    from unittest import mock
+    from filmkit.pipeline import vlm_qc
+
+    # 1) 验证 pick_best_identity_candidate 按多帧均值 + 最低帧选出最像原照候选
+    with tempfile.TemporaryDirectory(prefix="fk_v195_id_") as td:
+        wd = Path(td)
+        ref = wd / "ref.jpg"
+        c1, c2, c3 = wd / "c1.mp4", wd / "c2.mp4", wd / "c3.mp4"
+        for p in (ref, c1, c2, c3):
+            p.write_bytes(b"stub")
+        scores = {
+            str(c1): {"skipped": False, "mean": 0.77, "min": 0.72, "per_frame": [0.77], "method": "arcface_facefusion_multi"},
+            str(c2): {"skipped": False, "mean": 0.84, "min": 0.79, "per_frame": [0.84], "method": "arcface_facefusion_multi"},
+            str(c3): {"skipped": False, "mean": 0.84, "min": 0.82, "per_frame": [0.84], "method": "arcface_facefusion_multi"},
+        }
+        with mock.patch.object(vlm_qc, "score_clip_identity", side_effect=lambda r, c, **kw: scores[str(c)]):
+            best, all_sc = vlm_qc.pick_best_identity_candidate(ref, [c1, c2, c3])
+            assert best == c3 and len(all_sc) == 3
+
+        # 验证 _compute_arcface_via_local_facefusion 传给子进程的是绝对路径（防止 chdir 到 FaceFusion 目录后相对路径失败）
+        seen_args = []
+        def _fake_run(cmd, **kw):
+            seen_args.extend(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true, "similarity": 0.85}\n', stderr="")
+        with mock.patch("filmkit.pipeline.face_lock.resolve_facefusion_env", return_value=(Path("/tmp/ff"), Path("/tmp/py"))), \
+             mock.patch("subprocess.run", side_effect=_fake_run):
+            res = vlm_qc._compute_arcface_via_local_facefusion(Path("rel_ref.jpg"), Path("rel_frame.jpg"), min_sim=0.55)
+            assert res and res["similarity"] == 0.85
+            assert Path(seen_args[-2]).is_absolute() and Path(seen_args[-1]).is_absolute()
+
+    # 2) 验证 dialogue._synth_gemini_tts 容错重试路径保留角色 acting 表演指导，不再硬编码退化为「suspenseful」
+    d_src = (ROOT / "filmkit/pipeline/dialogue.py").read_text(encoding="utf-8")
+    assert "dramatic suspenseful Mandarin voice" not in d_src
+    assert "short_prompt =" in d_src and "acting[:80]" in d_src
+    print("[PASS] Test 9: v1.9.5 多帧 ArcFace 候选选脸 + 子进程绝对路径修复 + Gemini TTS 重试保留角色表演指导")
+
+
 if __name__ == "__main__":
     test_1_acoustic_spaces_and_store_compile()
     test_2_continuous_room_tone_and_finalize()
@@ -464,4 +502,5 @@ if __name__ == "__main__":
     test_6_film_mastering_presets()
     test_7_colab_controller_ast_and_remote_audio_routes()
     test_8_v193_smart_facelock_skip_and_portrait_deoil_defaults()
+    test_9_v195_multiframe_identity_picker_and_tts_acting_retry()
     print("ALL_V19_TESTS_PASSED")
