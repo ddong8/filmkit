@@ -79,7 +79,27 @@ def test_vlm_qc_strip_scoring_and_fail_open() -> None:
         p1 = vlm_qc.build_reroll_prompt("Close-up portrait", bad["fix_hint"])
         assert "Strictly lock camera framing" in p1 and "locked tripod camera" in p1
         assert vlm_qc.build_reroll_prompt(p1, bad["fix_hint"]) == p1
-    print("[PASS] VLM QC 4-panel strip, subscore meltdown gate, fail-open & reroll prompt verified")
+
+        # 4) 表情呆滞（只动嘴、全程同一僵硬头位）即使其余四项高分也必须熔断重抽
+        def _frozen_vision(strip_jpg: Path, ctx: str) -> str:
+            return json.dumps({
+                "identity_score": 9.5, "style_score": 9.0, "framing_score": 9.0, "artifact_score": 9.0,
+                "performance_score": 4.0,
+                "issues": ["frozen blank face, only the mouth moves"],
+                "fix_hint": "natural blinking, shifting gaze, expressive brows and head turns",
+            })
+
+        frozen = vlm_qc.evaluate_shot_clip(mp4, first_frame_path=img, min_score=7.0, vision_caller=_frozen_vision)
+        assert frozen["passed"] is False and frozen["scores"]["performance"] == 4.0
+        assert "QC correction: natural blinking" in vlm_qc.build_reroll_prompt("Portrait", frozen["fix_hint"])
+        assert "performance_score" in vlm_qc._QC_SYSTEM_PROMPT and "table tennis racket" in vlm_qc._QC_SYSTEM_PROMPT
+
+        # 5) 旧回包没有 performance_score 时按 8.0 兼容，不误判
+        legacy = vlm_qc._score_dict_to_result(
+            {"identity_score": 9.0, "style_score": 9.0, "framing_score": 9.0, "artifact_score": 9.0}, 7.0,
+        )
+        assert legacy["passed"] is True and legacy["scores"]["performance"] == 8.0
+    print("[PASS] VLM QC strip, subscore meltdown gate, frozen-performance gate, fail-open & reroll prompt verified")
 
 
 def test_h3_dual_frame_teacache_and_shots_hot_reroll() -> None:

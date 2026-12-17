@@ -155,8 +155,65 @@ def test_download_retries_through_503():
     print("[PASS] download waits through 503 and resumes from the break point")
 
 
+def test_comfy_client_survives_cloudflare_530():
+    """Cloudflare Tunnel 瞬断返回 HTTP 530/522 时，ComfyClient.wait() 应归类为 ComfyUnreachable 原地重试而非直接判失败。"""
+    import json as _json
+    from filmkit.comfy import ComfyClient, ComfyUnreachable
+
+    hits = {"history": 0}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/history/"):
+                hits["history"] += 1
+                if hits["history"] == 1:
+                    self.send_response(530)
+                    self.end_headers()
+                    self.wfile.write(b"Error 1033 Cloudflare Tunnel error")
+                    return
+                if hits["history"] == 2:
+                    self.send_response(522)
+                    self.end_headers()
+                    self.wfile.write(b"Connection timed out")
+                    return
+                body = _json.dumps({
+                    "pid-1": {
+                        "status": {"completed": True, "status_str": "success"},
+                        "outputs": {"9": {"videos": [{"filename": "ok.mp4", "subfolder": "", "type": "output"}]}},
+                    }
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        c = ComfyClient(f"http://127.0.0.1:{httpd.server_address[1]}", timeout=5)
+        try:
+            c.history("pid-1")
+            raise AssertionError("expected ComfyUnreachable on HTTP 530")
+        except ComfyUnreachable as exc:
+            assert "530" in str(exc), exc
+        entry = c.wait("pid-1", timeout=10, poll=0.02)
+        assert entry["status"]["completed"] is True
+        assert hits["history"] == 3, hits
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    print("[PASS] ComfyClient treats Cloudflare 530/522 as ComfyUnreachable and retries cleanly in wait()")
+
+
 if __name__ == "__main__":
     test_batch_marked_interrupted_when_compute_offline()
     test_batch_auto_resumes_when_compute_ready()
     test_download_retries_through_503()
+    test_comfy_client_survives_cloudflare_530()
     print("ALL_V9_RESTART_RESILIENCE_TESTS_PASSED")

@@ -5,7 +5,8 @@
   - identity_score: 人物脸型、发型、服饰是否与首帧一致
   - style_score:    背景场景、色温、美术材质是否中途突变（防止空镜/手部镜背景画风跑偏）
   - framing_score:  主体是否稳妥留在画面内（防止近景镜人物走神移出画面露出空背景）
-  - artifact_score: 是否出现双武器、多手畸形、严重崩坏闪烁
+  - artifact_score: 是否出现双武器、多手畸形、严重崩坏闪烁、道具画错（如拍卖号牌画成乒乓球拍）
+  - performance_score: 表演是否像真人（眨眼、眼神流转、眉眼与头肩随台词变化），呆滞/只动嘴/全程同一僵硬头位重罚
 
 设计原则：
   1) 严格 fail-open：无 Key / 网络波动 / 限流时自动降级跳过并返回 passed=True，绝不拖垮昂贵的 GPU 渲染；
@@ -397,9 +398,14 @@ _QC_SYSTEM_PROMPT = (
     "1. identity_score (0-10): Face, hairstyle, outfit, and props stay consistent across all panels (if a character appears).\n"
     "2. style_score (0-10): Background environment, color palette, lighting, and art style remain consistent without sudden warm/cool or style shifts.\n"
     "3. framing_score (0-10): Primary subject stays properly framed; penalize heavily (<5) if the character walks out of frame or camera cuts away to an empty room/chair unexpectedly.\n"
-    "4. artifact_score (0-10): Free of double weapons/bows, mangled extra hands/fingers, severe melting, or black/corrupted frames.\n\n"
+    "4. artifact_score (0-10): Free of double weapons/bows, mangled extra hands/fingers, severe melting, black/corrupted frames, "
+    "or props rendered as the wrong object versus the intended action (e.g. an auction paddle turning into a table tennis racket).\n"
+    "5. performance_score (0-10): Acting looks like a real live-action human performance — natural blinking, shifting eye gaze, "
+    "responsive eyebrows/cheeks, head and shoulder movement consistent with the line and emotion. Penalize heavily (<6) a frozen, "
+    "blank, dazed or mannequin-like face where only the mouth moves, or the same rigid head pose and expression across all panels. "
+    "Give 10 if no human face is visible.\n\n"
     "Return ONLY valid compact JSON (no markdown fences):\n"
-    '{"identity_score": 9.0, "style_score": 8.5, "framing_score": 9.0, "artifact_score": 9.0, '
+    '{"identity_score": 9.0, "style_score": 8.5, "framing_score": 9.0, "artifact_score": 9.0, "performance_score": 8.5, '
     '"issues": ["short issue if any"], '
     '"fix_hint": "concise English camera/continuity lock instruction if any score < 7, else empty string"}'
 )
@@ -589,8 +595,10 @@ def _score_dict_to_result(data: dict[str, Any], min_score: float) -> dict[str, A
     st_s = _num("style_score")
     fr_s = _num("framing_score")
     ar_s = _num("artifact_score")
-    sub_min = min(id_s, st_s, fr_s, ar_s)
-    overall = round((id_s + st_s + fr_s + ar_s) / 4.0, 2)
+    # 表演自然度：旧模型/旧回包没有该字段时按 8.0 计，兼容历史调用
+    pf_s = _num("performance_score")
+    sub_min = min(id_s, st_s, fr_s, ar_s, pf_s)
+    overall = round((id_s + st_s + fr_s + ar_s + pf_s) / 5.0, 2)
     # 任一单项严重崩坏（低于 min_score - 1.5）也直接判不合格，避免平均分掩盖单点穿帮
     passed = (overall >= float(min_score)) and (sub_min >= max(0.0, float(min_score) - 1.5))
     raw_issues = data.get("issues")
@@ -606,6 +614,7 @@ def _score_dict_to_result(data: dict[str, Any], min_score: float) -> dict[str, A
             "style": st_s,
             "framing": fr_s,
             "artifact": ar_s,
+            "performance": pf_s,
         },
         "issues": issues,
         "fix_hint": fix_hint,

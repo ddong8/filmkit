@@ -48,8 +48,8 @@ class ComfyClient:
                 body = resp.read()
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")
-            if e.code in (502, 503, 504):
-                raise ComfyUnreachable(f"{method or 'GET'} {path} -> HTTP {e.code} (网关瞬断)") from None
+            if e.code in (502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530):
+                raise ComfyUnreachable(f"{method or 'GET'} {path} -> HTTP {e.code} (网关/隧道瞬断)") from None
             raise ComfyError(f"{method or 'GET'} {path} -> HTTP {e.code}\n{detail[:4000]}") from None
         except (urllib.error.URLError, OSError) as e:
             raise ComfyUnreachable(f"{method or 'GET'} {path} 连接失败: {e}") from None
