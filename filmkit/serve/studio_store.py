@@ -205,10 +205,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "face_lock_enabled": False,              # 真人生物特征逐帧锁脸（FaceFusion HyperSwap 256 + GPEN-BFR-512，真人微电影推荐开启）
     "face_lock_backend": "auto",             # auto（有远端 GPU 控制通道优先 CUDA 秒级锁脸，否则降级本机）| remote_gpu | local
     "face_lock_model": "hyperswap_1b_256",   # 真人锁脸模型（hyperswap_1b_256 保留皱纹与多角度）
-    "face_lock_enhancer": "gpen_bfr_512",    # 真人皮肤纹理还原器（gpen_bfr_512 保留毛孔皱纹不磨皮，none 关闭）
-    "face_lock_enhancer_blend": 35,          # 纹理融合权重（0~100，25~40 防过锐与后续超分叠加出油光）
-    "face_lock_color_match": True,           # 锁脸后自动对齐原片片场光影色温并保护亮部哑光质感
-    "face_lock_temporal_blend": 0.15,        # 锁脸后温和时序抗微闪强度（0.0~0.5，零重影）
+    "face_lock_enhancer": "gpen_bfr_512",    # 真人皮肤纹理还原器（gpen_bfr_512 保留五官清晰与眼神光，none 关闭）
+    "face_lock_enhancer_blend": 65,          # 纹理融合权重（0~100，60~70 还原清晰眼神光与五官锐度；超分阶段另由 matte blend 防油）
+    "face_lock_color_match": True,           # 锁脸后自动对齐原片片场光影色温（仅拦截 B>218 真油斑，绝不压暗白皙肤色与眼神光）
+    "face_lock_temporal_blend": 0.0,         # 锁脸后时序降噪强度（默认 0.0 杜绝糊眼糊嘴；仅抖动严重时微调 0.05~0.15）
     "face_lock_angle_adaptive": True,        # 大角度/远近景自适应掩码（box+occlusion+region）与景别权重收敛
     "face_lock_facefusion_dir": "",          # FaceFusion 安装目录（留空自动查找 ~/.filmkit/facefusion）
     "audio_jcut_sec": 0.25,                  # 电影级 J-Cut 声画前导时长（秒，0=关闭；正面口型镜零漂移保护）
@@ -219,7 +219,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
     "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
-    "film_mastering": "cinema_35mm",         # 整片电影胶片母带封装：cinema_35mm | natural_doc | clean_digital | none
+    "film_mastering": "cinema_35mm",         # 整片电影胶片母带封装：luminous_portrait | cinema_35mm | natural_doc | clean_digital | none
     "room_tone": "auto",                     # 同场景连续底噪：auto | warm_indoor | office_ac | street_distant | night_quiet | rain_window | hall_air | none
     "room_tone_volume": 0.06,                # 连续底噪音量（0.0~0.25，极轻隐形黏合切镜）
     "subtitle_karaoke": True,                # 词级卡点渐亮字幕（纯净电影模式自动克制，短剧竖屏自动开启）

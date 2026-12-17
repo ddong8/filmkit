@@ -28,11 +28,11 @@ from filmkit import video as vid
 DEFAULT_FACE_LOCK_MODEL = "hyperswap_1b_256"
 DEFAULT_FACE_LOCK_PIXEL_BOOST = "512x512"
 DEFAULT_FACE_LOCK_ENHANCER = "gpen_bfr_512"
-DEFAULT_FACE_LOCK_ENHANCER_BLEND = 35
+DEFAULT_FACE_LOCK_ENHANCER_BLEND = 65
 DEFAULT_FACE_LOCK_OCCLUDER = "xseg_3"
-DEFAULT_FACE_LOCK_MASK_BLUR = 0.35
+DEFAULT_FACE_LOCK_MASK_BLUR = 0.32
 DEFAULT_FACE_LOCK_COLOR_MATCH = True
-DEFAULT_FACE_LOCK_TEMPORAL_BLEND = 0.15
+DEFAULT_FACE_LOCK_TEMPORAL_BLEND = 0.0
 DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE = True
 
 _FACE_LOCK_REGION_LIST = (
@@ -42,15 +42,15 @@ _FACE_LOCK_REGION_LIST = (
 
 
 def resolve_adaptive_enhancer_blend(base_blend: int, shot_scale: str = "", *, angle_adaptive: bool = True) -> int:
-    """按景别自动衰减面部增强权重：特写保留纹理，中/远景收敛权重避免“浮脸”过锐和反光。"""
+    """按景别适度收敛面部增强权重：特写保留高清晰五官与眼神光，中/远景温和收敛防过锐但不发糊。"""
     blend = max(0, min(100, int(base_blend)))
     if not angle_adaptive:
         return blend
     sc = (shot_scale or "").strip().lower()
     if sc in ("wide", "long", "establishing"):
-        return min(blend, 22)
+        return min(blend, 45)
     if sc in ("medium", "medium_wide", "ots"):
-        return min(blend, 30)
+        return min(blend, 58)
     return blend
 
 

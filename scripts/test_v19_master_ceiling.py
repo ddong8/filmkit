@@ -294,6 +294,8 @@ def test_6_film_mastering_presets():
     ff = vid.find_ffmpeg(None)
     f35 = vid.build_film_mastering_filter("cinema_35mm")
     assert f35 and "noise=c0s=2.2" in f35 and "vignette=" in f35 and "curves=" in f35
+    flum = vid.build_film_mastering_filter("luminous_portrait")
+    assert flum and "curves=" in flum and "vignette=" not in flum and "noise=" not in flum
     assert vid.build_film_mastering_filter("natural_doc") and "vignette=" not in vid.build_film_mastering_filter("natural_doc")
     assert vid.build_film_mastering_filter("clean_digital") and "noise=" not in vid.build_film_mastering_filter("clean_digital")
     assert vid.build_film_mastering_filter("none") is None

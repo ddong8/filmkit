@@ -1037,6 +1037,16 @@ def build_film_mastering_filter(mode="cinema_35mm"):
     m = str(mode).strip().lower()
     if m in ("", "none", "off", "false", "0"):
         return None
+    if m in ("luminous_portrait", "luminous", "beauty", "porcelain"):
+        # 高通透清亮商业人像母带：柔抬中亮部肤色通透度、保留清澈眼神光与水润唇泽，零暗角、零压灰、零噪点污染
+        return (
+            "curves=master='0/0 0.14/0.125 0.48/0.56 0.76/0.83 0.92/0.955 1/1'"
+            ":r='0/0 0.50/0.518 1/1'"
+            ":g='0/0 0.50/0.502 1/1'"
+            ":b='0/0 0.50/0.510 1/1',"
+            "eq=saturation=1.04:contrast=1.02,"
+            "unsharp=3:3:0.28:3:3:0.0"
+        )
     if m in ("cinema_35mm", "35mm", "film_35mm", "arri"):
         return (
             "curves=master='0/0.012 0.12/0.125 0.56/0.56 0.80/0.775 0.93/0.885 1/0.955',"
@@ -1408,7 +1418,8 @@ def match_face_lock_color_and_stabilize(
     cw = max(0.0, min(0.55, float(chroma_orig_weight))) if color_match else 0.0
     aw = 1.0 - cw
     if matte_protect:
-        y_expr = "if(gt(A,B)*gt(B,110), B + (A-B)*max(0.25, 0.94 - (B-110)/120.0), A)"
+        # 仅拦截真正过曝油斑高光尖峰（B > 218），绝不误伤 145–205 的健康白皙肤色与明亮眼神光
+        y_expr = "if(gt(A,B)*gt(B,218), B + (A-B)*max(0.35, 0.92 - (B-218)/32.0), A)"
     else:
         y_expr = "A"
     c_expr = f"A*{aw:.2f} + B*{cw:.2f}" if cw > 0.0 else "A"

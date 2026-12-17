@@ -257,7 +257,7 @@ export interface StudioSettings {
   true_lcut_enabled?: boolean;
   mandarin_strict_clone?: boolean;
   shot_loudness_match?: boolean;
-  film_mastering?: "cinema_35mm" | "natural_doc" | "clean_digital" | "none" | string;
+  film_mastering?: "luminous_portrait" | "cinema_35mm" | "natural_doc" | "clean_digital" | "none" | string;
   room_tone?: "auto" | "warm_indoor" | "office_ac" | "street_distant" | "night_quiet" | "rain_window" | "hall_air" | "none" | string;
   room_tone_volume?: number;
   subtitle_karaoke?: boolean;

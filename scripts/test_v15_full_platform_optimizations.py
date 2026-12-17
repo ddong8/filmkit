@@ -479,8 +479,8 @@ def test_upscale_matte_blend_deoil_and_defaults(tmp: Path, ff: str):
     from filmkit.pipeline import face_lock
     from filmkit.serve.studio_store import DEFAULT_SETTINGS, StudioStore
 
-    assert face_lock.DEFAULT_FACE_LOCK_ENHANCER_BLEND == 35
-    assert DEFAULT_SETTINGS["face_lock_enhancer_blend"] == 35
+    assert face_lock.DEFAULT_FACE_LOCK_ENHANCER_BLEND == 65
+    assert DEFAULT_SETTINGS["face_lock_enhancer_blend"] == 65
     assert DEFAULT_SETTINGS["upscale_color_correction"] == "wavelet"
     assert DEFAULT_SETTINGS["upscale_matte_blend"] is True
 

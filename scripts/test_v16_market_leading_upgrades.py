@@ -191,7 +191,7 @@ def test_ai_director_breakdown_prompt_upgrade():
             "h3", "vertical", {"llm_provider": "openai_compat"}, preset="live_action_drama",
         )
     p = captured["prompt"]
-    for kw in ("emotion", "audio_bridge", "jcut", "lcut", "soft_whoosh", "180-degree", "dry matte natural human skin"):
+    for kw in ("emotion", "audio_bridge", "jcut", "lcut", "soft_whoosh", "180-degree", "eye catchlights"):
         assert kw in p, f"AI 导演拆镜提示词缺少关键规则: {kw}"
     print("PASS: AI director breakdown prompt upgrade")
 
@@ -251,10 +251,10 @@ def test_lip_redrive_engines_and_dubbed_mux():
 
 
 def test_face_lock_angle_adaptive_and_color_stabilize():
-    assert face_lock.resolve_adaptive_enhancer_blend(35, "wide", angle_adaptive=True) == 22
-    assert face_lock.resolve_adaptive_enhancer_blend(35, "medium", angle_adaptive=True) == 30
-    assert face_lock.resolve_adaptive_enhancer_blend(35, "closeup", angle_adaptive=True) == 35
-    assert face_lock.resolve_adaptive_enhancer_blend(35, "wide", angle_adaptive=False) == 35
+    assert face_lock.resolve_adaptive_enhancer_blend(65, "wide", angle_adaptive=True) == 45
+    assert face_lock.resolve_adaptive_enhancer_blend(65, "medium", angle_adaptive=True) == 58
+    assert face_lock.resolve_adaptive_enhancer_blend(65, "closeup", angle_adaptive=True) == 65
+    assert face_lock.resolve_adaptive_enhancer_blend(65, "wide", angle_adaptive=False) == 65
 
     cmd = face_lock.build_facefusion_cmd(
         Path("/tmp/ff"), Path("/usr/bin/python3"),
@@ -263,7 +263,7 @@ def test_face_lock_angle_adaptive_and_color_stabilize():
     )
     assert "region" in cmd and "--face-mask-regions" in cmd
     idx_blend = cmd.index("--face-enhancer-blend")
-    assert cmd[idx_blend + 1] == "22"
+    assert cmd[idx_blend + 1] == "45"
     idx_blur = cmd.index("--face-mask-blur")
     assert float(cmd[idx_blur + 1]) >= 0.40
 
