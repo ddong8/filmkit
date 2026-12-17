@@ -145,6 +145,30 @@ CREATE TABLE IF NOT EXISTS publish_jobs (
 CREATE INDEX IF NOT EXISTS idx_pub_ep ON publish_jobs(episode_id, created_at DESC);
 """
 
+
+QC_FAIL_POLICIES = ("block_render", "warn", "block")
+_QC_FAILED_TAG = re.compile(r"\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|asr\d+(?:\.\d+)?)!")
+
+
+def normalize_qc_fail_policy(value: Any) -> str:
+    v = str(value or "").strip().lower()
+    return v if v in QC_FAIL_POLICIES else "block_render"
+
+
+def is_qc_failed_source(source: Any) -> bool:
+    """候选来源标签里带 `+qc6.4r1!` / `+asr0.70!` 表示重抽用完仍未通过质检。"""
+    return bool(_QC_FAILED_TAG.search(str(source or "")))
+
+
+def qc_failed_shot_numbers(shots: list[dict[str, Any]]) -> list[int]:
+    """返回当前选用候选未通过质检的镜号（从 1 开始，按分镜顺序）。"""
+    out: list[int] = []
+    for i, s in enumerate(shots or [], 1):
+        act = s.get("active_candidate") or {}
+        if act and is_qc_failed_source(act.get("source")):
+            out.append(i)
+    return out
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "llm_provider": "gemini",                # gemini | openai_compat
     "llm_base_url": "",
@@ -196,6 +220,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "vlm_qc_model": "gemini-2.5-flash",      # 在线视觉质检模型（无 Key 时自动安全跳过，绝不阻塞渲染）
     "vlm_qc_min_score": 7.0,                 # 在线质检最低及格分（0~10）
     "vlm_qc_max_retries": 1,                 # 单镜热卡自动重抽上限（0~2）
+    "qc_fail_policy": "block_render",        # 重抽用完仍未过质检：block_render（保留素材标红，合成成片/批量超分前拦截，默认）| warn（只提示）| block（生成时直接丢弃）
     "asr_qc_enabled": True,                  # 热卡原生对白 ASR 听写质检：校验标准普通话清晰度与台词完整性，不达标自动重抽
     "asr_qc_min_ratio": 0.85,                # ASR 逐字覆盖率最低门槛（0.50~1.00）
     "h3_precision": "bf16",                  # bf16（高精无量化 40GB + Qwen3-VL INT8，80G/96G 推荐）| int8（21GB 轻量速出，24G 适用）
@@ -1421,6 +1446,7 @@ class StudioStore:
             "vlm_qc_model": str(st.get("vlm_qc_model") or "gemini-2.5-flash").strip(),
             "vlm_qc_min_score": float(st.get("vlm_qc_min_score") or 7.0),
             "vlm_qc_max_retries": max(0, min(2, int(st.get("vlm_qc_max_retries", 1)))),
+            "qc_fail_policy": normalize_qc_fail_policy(st.get("qc_fail_policy")),
             "asr_qc_enabled": bool(st.get("asr_qc_enabled", True)),
             "asr_qc_min_ratio": float(st.get("asr_qc_min_ratio") or 0.85),
             "upscale_segment_frames": int(st.get("upscale_segment_frames", 121) or 121),

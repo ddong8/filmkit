@@ -612,6 +612,18 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
                 />
               </div>
+              <div className="sm:col-span-3">
+                <label className="mb-1 block text-[11px] text-slate-400">质检不合格处理（重抽用完仍未通过时）</label>
+                <select
+                  value={form.qc_fail_policy ?? "block_render"}
+                  onChange={(e) => setForm({ ...form, qc_fail_policy: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="block_render">保留画面并标红，合成成片与批量超分前拦截（推荐）</option>
+                  <option value="warn">只提示，不拦截</option>
+                  <option value="block">生成时直接丢弃，不保留画面</option>
+                </select>
+              </div>
             </div>
             <div className="grid grid-cols-1 gap-2 border-t border-slate-800/80 pt-2.5 [&>*]:min-w-0 sm:grid-cols-3">
               <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-200 sm:col-span-2">

@@ -140,20 +140,22 @@ def _compute_arcface_via_local_facefusion(
             "try:\n"
             "    from facefusion.face_creator import get_many_faces, get_one_face\n"
             "    f1 = get_one_face(get_many_faces([read_static_image(sys.argv[2])]))\n"
-            "    f2 = get_one_face(get_many_faces([read_static_image(sys.argv[3])]))\n"
+            "    f2s = list(get_many_faces([read_static_image(sys.argv[3])]) or [])\n"
             "except ImportError:\n"
-            "    from facefusion.face_analyser import get_one_face\n"
+            "    from facefusion.face_analyser import get_one_face, get_many_faces\n"
             "    f1 = get_one_face(read_static_image(sys.argv[2]))\n"
-            "    f2 = get_one_face(read_static_image(sys.argv[3]))\n"
-            "if f1 is None or f2 is None:\n"
+            "    f2s = list(get_many_faces(read_static_image(sys.argv[3])) or [])\n"
+            "def _v(f):\n"
+            "    v = getattr(f, 'embedding_norm', None)\n"
+            "    if v is None: v = getattr(f, 'normed_embedding', None)\n"
+            "    return np.asarray(v, dtype=np.float32)\n"
+            "if f1 is None or not f2s:\n"
             "    print(json.dumps({'ok': False}))\n"
             "else:\n"
-            "    v1 = getattr(f1, 'embedding_norm', None)\n"
-            "    if v1 is None: v1 = getattr(f1, 'normed_embedding', None)\n"
-            "    v2 = getattr(f2, 'embedding_norm', None)\n"
-            "    if v2 is None: v2 = getattr(f2, 'normed_embedding', None)\n"
-            "    sim = float(np.dot(np.asarray(v1, dtype=np.float32), np.asarray(v2, dtype=np.float32)))\n"
-            "    print(json.dumps({'ok': True, 'similarity': round(sim, 4)}))\n"
+            "    r = _v(f1)\n"
+            "    # 多人同框时取画面内与参考照最像的那张脸，避免 get_one_face 随机取到另一个角色导致误判\n"
+            "    sim = max(float(np.dot(r, _v(f))) for f in f2s)\n"
+            "    print(json.dumps({'ok': True, 'similarity': round(sim, 4), 'faces': len(f2s)}))\n"
         )
         # 子进程会 chdir 到 FaceFusion 目录，必须传绝对路径，否则相对路径会静默读图失败返回 None
         r = subprocess.run(
@@ -242,8 +244,8 @@ def compute_face_identity_similarity(
                 f_mid = app.get(img_mid)
                 if f_ref and f_mid:
                     e1 = max(f_ref, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])).normed_embedding
-                    e2 = max(f_mid, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])).normed_embedding
-                    sim = float(np.dot(e1, e2))
+                    # 多人同框取与参考照最像的脸，不取最大的脸（最大的可能是另一个角色）
+                    sim = max(float(np.dot(e1, f.normed_embedding)) for f in f_mid)
                     return {
                         "passed": sim >= float(min_sim),
                         "skipped": False,
@@ -284,24 +286,35 @@ _ARCFACE_BATCH_PROBE = (
     "    ('face_landmarker_model', '2dfan4'), ('face_landmarker_score', 0.35),\n"
     "):\n"
     "    state_manager.init_item(k, v)\n"
-    "from facefusion.face_creator import get_many_faces, get_one_face\n"
-    "def emb(p):\n"
-    "    f = get_one_face(get_many_faces([read_static_image(p)]))\n"
-    "    if f is None: return None\n"
+    "from facefusion.face_creator import get_many_faces\n"
+    "def _v(f):\n"
     "    v = getattr(f, 'embedding_norm', None)\n"
     "    if v is None: v = getattr(f, 'normed_embedding', None)\n"
     "    return np.asarray(v, dtype=np.float32)\n"
-    "r = emb(sys.argv[2])\n"
-    "out = []\n"
-    "for p in sys.argv[3:]:\n"
-    "    e = emb(p) if r is not None else None\n"
-    "    out.append(None if e is None else round(float(np.dot(r, e)), 4))\n"
-    "print(json.dumps({'ok': r is not None, 'sims': out}))\n"
+    "def all_embs(p):\n"
+    "    return [_v(f) for f in (get_many_faces([read_static_image(p)]) or [])]\n"
+    "def ref_emb(p):\n"
+    "    fs = list(get_many_faces([read_static_image(p)]) or [])\n"
+    "    if not fs: return None\n"
+    "    f = max(fs, key=lambda x: float((x.bounding_box[2] - x.bounding_box[0]) * (x.bounding_box[3] - x.bounding_box[1])))\n"
+    "    return _v(f)\n"
+    "refs = [ref_emb(p) for p in sys.argv[2].split('|')]\n"
+    "frames = [all_embs(p) for p in sys.argv[3:]]\n"
+    "sims = []\n"
+    "for r in refs:\n"
+    "    row = []\n"
+    "    for fe in frames:\n"
+    "        row.append(None if (r is None or not fe) else round(max(float(np.dot(r, e)) for e in fe), 4))\n"
+    "    sims.append(row)\n"
+    "print(json.dumps({'ok': [r is not None for r in refs], 'sims': sims, 'faces': [len(fe) for fe in frames]}))\n"
 )
 
+# 某角色在某帧里的最高相似度低于该值，视为这一帧里没有出现该角色（被挤出画面 / 换成别人）
+PRESENCE_MIN_SIM = 0.35
 
-def score_clip_identity(
-    ref_image: Path,
+
+def score_clip_identity_multi(
+    ref_images: list[Path],
     clip_path: Path,
     *,
     frames: int = 5,
@@ -309,21 +322,23 @@ def score_clip_identity(
     ffprobe: str | None = None,
     settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """多帧 512 维 ArcFace 身份评分（均匀抽 5 帧，一次子进程批量算）：返回 mean/min/per_frame。
+    """多角色多帧 512 维 ArcFace 身份评分：每个参考角色在每帧里取与之最像的那张脸。
 
-    单帧中段评分会被眨眼/张嘴/转头偶然拉高或拉低，多帧均值才能公平比较同镜多个候选（best-of-N 选脸）。
-    未安装 FaceFusion 时返回 skipped=True（fail-open）。
+    解决两个问题：
+      1) 双人同框时旧逻辑只取一张脸（可能是另一个角色），把本来很像的镜头误判为不像；
+      2) 只查第一个角色，同框的第二个角色像不像、有没有被挤出画面没人管。
+    返回 per_ref（每个角色的 mean/min/presence）与 worst_mean / worst_presence 汇总。未装 FaceFusion 时 skipped=True。
     """
     from filmkit.pipeline.face_lock import resolve_facefusion_env
 
     st = settings or {}
-    ref_p = Path(ref_image).resolve()
+    refs = [Path(r).resolve() for r in (ref_images or []) if r and Path(r).is_file()]
     clip_p = Path(clip_path).resolve()
-    if not ref_p.is_file() or not clip_p.is_file():
-        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": [], "method": "none"}
+    if not refs or not clip_p.is_file():
+        return {"skipped": True, "per_ref": [], "worst_mean": 0.0, "worst_presence": 0.0, "method": "none"}
     env_pair = resolve_facefusion_env(str(st.get("face_lock_facefusion_dir") or ""))
     if env_pair is None:
-        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": [], "method": "facefusion_missing"}
+        return {"skipped": True, "per_ref": [], "worst_mean": 0.0, "worst_presence": 0.0, "method": "facefusion_missing"}
     ff = ffmpeg or vid.find_ffmpeg(None)
     fp = ffprobe or vid.find_ffprobe(ff)
     dur = float(vid.probe_duration(clip_p, ff, fp) or 0.0)
@@ -344,28 +359,81 @@ def score_clip_identity(
             except Exception:
                 continue
         if not frame_paths:
-            return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": [], "method": "frame_error"}
+            return {"skipped": True, "per_ref": [], "worst_mean": 0.0, "worst_presence": 0.0, "method": "frame_error"}
         ff_dir, py_bin = env_pair
         try:
             r = subprocess.run(
-                [str(py_bin), "-c", _ARCFACE_BATCH_PROBE, str(ff_dir), str(ref_p), *frame_paths],
-                cwd=str(ff_dir), capture_output=True, text=True, timeout=60 + 10 * len(frame_paths),
+                [str(py_bin), "-c", _ARCFACE_BATCH_PROBE, str(ff_dir), "|".join(str(x) for x in refs), *frame_paths],
+                cwd=str(ff_dir), capture_output=True, text=True, timeout=60 + 10 * len(frame_paths) * len(refs),
             )
             lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
             data = json.loads(lines[-1]) if (r.returncode == 0 and lines) else {}
         except Exception as exc:
-            return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": [], "method": "error", "reason": str(exc)[:120]}
-    sims = [float(x) for x in (data.get("sims") or []) if x is not None]
-    if not data.get("ok") or not sims:
-        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": data.get("sims") or [], "method": "no_face"}
+            return {"skipped": True, "per_ref": [], "worst_mean": 0.0, "worst_presence": 0.0, "method": "error", "reason": str(exc)[:120]}
+    oks = data.get("ok") or []
+    rows = data.get("sims") or []
+    per_ref: list[dict[str, Any]] = []
+    for i, ref in enumerate(refs):
+        row = rows[i] if i < len(rows) else []
+        sims = [float(x) for x in row if x is not None]
+        if not (i < len(oks) and oks[i]) or not sims:
+            per_ref.append({"ref": str(ref), "skipped": True, "mean": 0.0, "min": 0.0, "max": 0.0, "presence": 0.0, "per_frame": row})
+            continue
+        present = sum(1 for x in row if x is not None and float(x) >= PRESENCE_MIN_SIM)
+        per_ref.append({
+            "ref": str(ref),
+            "skipped": False,
+            "mean": round(sum(sims) / len(sims), 4),
+            "min": round(min(sims), 4),
+            "max": round(max(sims), 4),
+            "presence": round(present / max(1, len(frame_paths)), 3),
+            "per_frame": row,
+        })
+    valid = [p for p in per_ref if not p["skipped"]]
+    if not valid:
+        return {"skipped": True, "per_ref": per_ref, "worst_mean": 0.0, "worst_presence": 0.0,
+                "faces_per_frame": data.get("faces") or [], "method": "no_face"}
     return {
         "skipped": False,
-        "mean": round(sum(sims) / len(sims), 4),
-        "min": round(min(sims), 4),
-        "max": round(max(sims), 4),
-        "per_frame": data.get("sims") or [],
-        "faces_found": len(sims),
+        "per_ref": per_ref,
+        "worst_mean": round(min(p["mean"] for p in valid), 4),
+        "worst_presence": round(min(p["presence"] for p in valid), 3),
+        "faces_per_frame": data.get("faces") or [],
         "frames": len(frame_paths),
+        "method": "arcface_facefusion_multi_ref",
+    }
+
+
+def score_clip_identity(
+    ref_image: Path,
+    clip_path: Path,
+    *,
+    frames: int = 5,
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """单角色多帧 512 维 ArcFace 身份评分（均匀抽帧，每帧取与参考照最像的那张脸）：返回 mean/min/per_frame。
+
+    单帧中段评分会被眨眼/张嘴/转头偶然拉高或拉低，多帧均值才能公平比较同镜多个候选（best-of-N 选脸）。
+    未安装 FaceFusion 时返回 skipped=True（fail-open）。
+    """
+    res = score_clip_identity_multi([Path(ref_image)], Path(clip_path), frames=frames, ffmpeg=ffmpeg, ffprobe=ffprobe, settings=settings)
+    if res.get("skipped") or not res.get("per_ref"):
+        pr = (res.get("per_ref") or [{}])[0]
+        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": pr.get("per_frame") or [], "method": res.get("method")}
+    pr = res["per_ref"][0]
+    if pr.get("skipped"):
+        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": pr.get("per_frame") or [], "method": "no_face"}
+    return {
+        "skipped": False,
+        "mean": pr["mean"],
+        "min": pr["min"],
+        "max": pr["max"],
+        "presence": pr["presence"],
+        "per_frame": pr["per_frame"],
+        "faces_found": sum(1 for x in pr["per_frame"] if x is not None),
+        "frames": res.get("frames"),
         "method": "arcface_facefusion_multi",
     }
 
@@ -621,11 +689,23 @@ def _score_dict_to_result(data: dict[str, Any], min_score: float) -> dict[str, A
     }
 
 
+def _face_issue_text(face_id_res: dict[str, Any]) -> str:
+    """人脸门禁不通过时的问题描述；多角色同框时点名是哪个角色不像。"""
+    bad = [x for x in (face_id_res.get("per_ref") or []) if not x.get("passed", True)]
+    if bad:
+        return "；".join(
+            f"人脸余弦相似度偏低[{Path(str(x.get('ref') or '')).stem}]({float(x.get('similarity', 0)):.2f}<{float(x.get('min_sim', 0)):.2f})"
+            for x in bad
+        )
+    return f"人脸余弦相似度偏低({face_id_res['similarity']:.2f}<{face_id_res['min_sim']:.2f})"
+
+
 def evaluate_shot_clip(
     clip_path: Path,
     *,
     first_frame_path: Path | None = None,
     ref_face_path: Path | None = None,
+    ref_face_paths: list[Path] | None = None,
     prompt_context: str = "",
     settings: dict[str, Any] | None = None,
     min_score: float | None = None,
@@ -634,14 +714,27 @@ def evaluate_shot_clip(
     vision_caller: Callable[[Path, str], str] | None = None,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """对刚生成的单镜 mp4 做热卡在线 VLM 视觉一致性打分 + 可选生物特征人脸余弦相似度门禁。异常时安全降级为 skipped+passed。"""
+    """对刚生成的单镜 mp4 做热卡在线 VLM 视觉一致性打分 + 可选生物特征人脸余弦相似度门禁。异常时安全降级为 skipped+passed。
+
+    ref_face_paths 传入同框的全部角色参考照时，每个角色都要单独达标（任一角色不像或被挤出画面即不通过）。
+    """
     st = settings or {}
     face_id_res = None
-    if ref_face_path and Path(ref_face_path).is_file() and bool(st.get("face_id_qc_enabled", True)):
+    refs: list[Path] = []
+    for rp in ([ref_face_path] if ref_face_path else []) + list(ref_face_paths or []):
+        if rp and Path(rp).is_file() and Path(rp).resolve() not in [r.resolve() for r in refs]:
+            refs.append(Path(rp))
+    if refs and bool(st.get("face_id_qc_enabled", True)):
         fid_min = float(st.get("face_id_min_sim", DEFAULT_FACE_ID_MIN_SIM) or DEFAULT_FACE_ID_MIN_SIM)
-        face_id_res = compute_face_identity_similarity(
-            Path(ref_face_path), Path(clip_path), ffmpeg=ffmpeg, ffprobe=ffprobe, min_sim=fid_min, settings=st,
-        )
+        per_ref = [
+            {**compute_face_identity_similarity(r, Path(clip_path), ffmpeg=ffmpeg, ffprobe=ffprobe, min_sim=fid_min, settings=st), "ref": str(r)}
+            for r in refs
+        ]
+        worst = min(per_ref, key=lambda x: float(x.get("similarity", 1.0)))
+        face_id_res = dict(worst)
+        face_id_res["passed"] = all(bool(x.get("passed", True)) for x in per_ref)
+        if len(per_ref) > 1:
+            face_id_res["per_ref"] = per_ref
 
     if not st.get("vlm_qc_enabled", True):
         passed_flag = True if (not face_id_res or face_id_res.get("passed", True)) else False
@@ -650,7 +743,7 @@ def evaluate_shot_clip(
             out["face_id"] = face_id_res
             if not passed_flag:
                 out["skipped"] = False
-                out["issues"] = [f"人脸余弦相似度偏低({face_id_res['similarity']:.2f}<{face_id_res['min_sim']:.2f})"]
+                out["issues"] = [_face_issue_text(face_id_res)]
                 out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
         return out
     threshold = float(min_score if min_score is not None else st.get("vlm_qc_min_score", DEFAULT_VLM_QC_MIN_SCORE))
@@ -663,7 +756,7 @@ def evaluate_shot_clip(
         if face_id_res:
             out["face_id"] = face_id_res
             if not passed_flag:
-                out["issues"] = [f"人脸余弦相似度偏低({face_id_res['similarity']:.2f}<{face_id_res['min_sim']:.2f})"]
+                out["issues"] = [_face_issue_text(face_id_res)]
                 out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
         return out
 
@@ -687,7 +780,7 @@ def evaluate_shot_clip(
                 res["face_id"] = face_id_res
                 if not face_id_res.get("passed", True):
                     res["passed"] = False
-                    res["issues"].append(f"人脸余弦相似度偏低({face_id_res['similarity']:.2f}<{face_id_res['min_sim']:.2f})")
+                    res["issues"].append(_face_issue_text(face_id_res))
                     if not res["fix_hint"]:
                         res["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
             return res

@@ -1499,6 +1499,13 @@ class ColabComputeManager:
         else:
             self._missed_health += 1
             if self._missed_health >= 3:
+                with self._lock:
+                    prov = self._state.get("provider", "")
+                    cli_sess = (self._state.get("cli_session") or "").strip()
+                if prov == "colab_cli" and cli_sess and self._driver is None:
+                    if self._try_heal_colab_tunnels(cli_sess):
+                        self._missed_health = 0
+                        return
                 self._append_log("云端实例连续 3 次心跳不可达，判定已离线并同步状态", "warn")
                 with self._lock:
                     old_tts = self._state.get("tts_url", "")
@@ -1586,3 +1593,39 @@ class ColabComputeManager:
             self._append_log(f"Colab 保活线程异常: {e}", "warn")
         finally:
             self._keepalive_inflight.clear()
+
+    def _try_heal_colab_tunnels(self, cli_session: str) -> bool:
+        """心跳连续 3 次失联时，在判离线前先核查 Colab 会话是否仍活；若仅免费隧道断开则原地重建隧道。"""
+        try:
+            from filmkit.colab_session import restart_tunnels_on_session
+            from filmkit.serve.colab_cli import ColabCli
+
+            st_cfg = self.studio.get_settings() if self.studio else {}
+            cli = ColabCli(st_cfg.get("compute_colab_cli_bin", ""), log=lambda m: self._append_log(m, "warn"))
+            self._append_log(f"隧道连续失联，尝试通过 Colab 会话 {cli_session} 原地重建 cloudflared…", "warn")
+            healed = restart_tunnels_on_session(cli_session, cli=cli, log=lambda m: self._append_log(m))
+            if not healed or not healed.get("comfy_url"):
+                return False
+            new_comfy = healed["comfy_url"]
+            new_workers = healed.get("comfy_worker_urls") or [new_comfy]
+            new_ctrl = healed.get("control_url") or ""
+            new_tts = healed.get("tts_url") or ""
+            self._wait_tunnel_ready(new_comfy, timeout=35.0)
+            now = time.time()
+            with self._lock:
+                self._state["comfy_url"] = new_comfy
+                self._state["comfy_worker_urls"] = new_workers
+                if new_ctrl:
+                    self._state["control_url"] = new_ctrl
+                if new_tts:
+                    self._state["tts_url"] = new_tts
+                self._state["last_health_at"] = now
+            self._apply_comfy_host(new_comfy, new_workers)
+            if new_tts:
+                self._apply_colab_tts(new_tts)
+            self._save_persisted()
+            self._append_log(f"Cloudflare 隧道已自动重建自愈 -> {new_comfy}（未中断 GPU 与队列）")
+            return True
+        except Exception as e:
+            self._append_log(f"尝试重建隧道未成功: {e}", "warn")
+            return False

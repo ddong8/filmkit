@@ -132,16 +132,19 @@ const AUDIO_BRIDGE_OPTIONS = [
   ["none", "干净硬切无桥接"],
 ] as const;
 
-function parseQcBadge(source?: string): { score: number; retries: number } | null {
+function parseQcBadge(source?: string): { score: number; retries: number; failed: boolean } | null {
   if (!source) return null;
   const m = source.match(/\+qc(\d+(?:\.\d+)?)(?:r(\d+))?/i);
   if (!m) return null;
   const score = Number(m[1]);
   if (Number.isNaN(score)) return null;
-  return { score, retries: m[2] ? Number(m[2]) : 0 };
+  // 标签末尾带 ! 表示重抽用完仍未通过质检（含人脸不像、表情呆滞、ASR 吞字）
+  const failed = /\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|asr\d+(?:\.\d+)?)!/i.test(source);
+  return { score, retries: m[2] ? Number(m[2]) : 0, failed };
 }
 
-function qcBadgeTone(score: number): string {
+function qcBadgeTone(score: number, failed = false): string {
+  if (failed) return "border-red-700/80 bg-red-950/60 text-red-300";
   if (score >= 8.0) return "border-emerald-700/80 bg-emerald-950/60 text-emerald-300";
   if (score >= 7.0) return "border-amber-700/80 bg-amber-950/50 text-amber-300";
   return "border-red-700/80 bg-red-950/60 text-red-300";
@@ -1448,12 +1451,13 @@ export function StoryboardStudio({
                 {activeQc && (
                   <span
                     className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium tabular-nums ${qcBadgeTone(
-                      activeQc.score
+                      activeQc.score,
+                      activeQc.failed
                     )}`}
                   >
                     QC {activeQc.score.toFixed(1)}
                     {activeQc.retries > 0 ? ` · 重抽${activeQc.retries}次` : ""}
-                    {activeQc.score < 7.0 ? " · 建议重抽" : ""}
+                    {activeQc.failed ? " · 质检未过，成片前需重拍" : activeQc.score < 7.0 ? " · 建议重抽" : ""}
                   </span>
                 )}
 
@@ -1540,8 +1544,9 @@ export function StoryboardStudio({
                                 {(() => {
                                   const cq = parseQcBadge(cand.source);
                                   return cq ? (
-                                    <span className={cq.score >= 8 ? "text-emerald-300" : cq.score >= 7 ? "text-amber-300" : "text-red-300"}>
+                                    <span className={cq.failed ? "text-red-300" : cq.score >= 8 ? "text-emerald-300" : cq.score >= 7 ? "text-amber-300" : "text-red-300"}>
                                       {cq.score.toFixed(1)}
+                                      {cq.failed ? " 未过" : ""}
                                     </span>
                                   ) : null;
                                 })()}

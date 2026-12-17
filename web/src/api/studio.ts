@@ -234,6 +234,7 @@ export interface StudioSettings {
   vlm_qc_model?: string;
   vlm_qc_min_score?: number;
   vlm_qc_max_retries?: number;
+  qc_fail_policy?: "block_render" | "warn" | "block" | string;
   asr_qc_enabled?: boolean;
   asr_qc_min_ratio?: number;
   h3_precision?: "bf16" | "int8" | string;

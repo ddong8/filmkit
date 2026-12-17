@@ -225,6 +225,7 @@ class SettingsPatchReq(BaseModel):
     vlm_qc_model: str | None = None
     vlm_qc_min_score: float | None = None
     vlm_qc_max_retries: int | None = None
+    qc_fail_policy: str | None = None
     asr_qc_enabled: bool | None = None
     asr_qc_min_ratio: float | None = None
     h3_precision: str | None = None

@@ -150,7 +150,7 @@ def load_reference_images(cfg, config_path):
 
 # ---- 各阶段已拆到 filmkit/pipeline/,这里 re-import 保持 main 编排不变 ----
 from filmkit.pipeline.preflight import banner, preflight, preflight_external  # noqa: E402
-from filmkit.pipeline.shots import (run_graph, generate_shot,             # noqa: E402
+from filmkit.pipeline.shots import (run_graph, generate_shot, collect_qc_failures,             # noqa: E402
                                     upscale_shot, refresh_link_frame,
                                     is_external_shot, prepare_external_shot,
                                     resolve_shot_asset)
@@ -696,6 +696,20 @@ def main():
     else:
         _run_phase(None)
 
+    # 成片前汇总：重抽用完仍没过质检的镜头点名列出（block：生成时已按失败跳过；block_render：保留素材但不进成片；warn：只提示）
+    qc_failed = collect_qc_failures(
+        [workdir / "video" / f"{cfg['title']}_shot{i:02d}_gen.mp4" for i in range(1, len(shots) + 1)]
+    )
+    if qc_failed:
+        log("⚠ 以下镜头重抽后仍未通过质检，建议单独重拍后再出成片：")
+        for it in qc_failed:
+            iss = list((it.get("vlm") or {}).get("issues") or []) + list((it.get("asr") or {}).get("issues") or [])
+            log(f"   - shot{int(it.get('shot') or 0):02d} 得分 {float(it.get('score') or 0):.1f}：{'; '.join(map(str, iss))[:160]}")
+    qc_policy = str(cfg.get("qc_fail_policy") or "warn").strip().lower()
+    qc_excluded = {int(it.get("shot") or 0) for it in qc_failed} if qc_policy == "block_render" else set()
+    if qc_excluded:
+        log(f"  qc_fail_policy=block_render：以上 {len(qc_excluded)} 镜不进成片")
+
     segments, kept_durations, kept_shot_indices, subtitles, subtitle_shot_indices, clock = [], [], [], [], [], 0.0
     shot_starts = {}
     trim_dead_air = bool(cfg.get("trim_dead_air", False)) and not dial_lines
@@ -706,7 +720,7 @@ def main():
         up = workdir / "up" / f"{cfg['title']}_shot{index:02d}_up.mp4"
         lip = is_lip(shot)
         path = up if (do_upscale and ready(up)) else (lips if (lip and ready(lips)) else gen)
-        if not ready(path):
+        if not ready(path) or index in qc_excluded:
             continue
         sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
         if trim_dead_air and sub and vid.has_audio(path, ffmpeg, ffprobe):

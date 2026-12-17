@@ -444,17 +444,137 @@ def stop_detached_keepalive(session: str = "", *, log: Callable[[str], None] = p
     return stopped
 
 
+_TUNNEL_HEAL_CODE = r'''
+import json, re, shutil, socket, subprocess, time
+from pathlib import Path
+
+def _port_open(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.5):
+            return True
+    except Exception:
+        return False
+
+def _start_tunnel(port, log_file):
+    lp = Path(log_file)
+    if not shutil.which("cloudflared"):
+        subprocess.run(
+            "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared",
+            shell=True, check=True,
+        )
+    last_log = ""
+    for attempt, proto in enumerate(("http2", "auto", "http2"), 1):
+        cmd = ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"]
+        if proto != "auto":
+            cmd.extend(["--protocol", proto])
+        fh = open(lp, "w")
+        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+        for _ in range(40):
+            txt = lp.read_text(errors="ignore")
+            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", txt)
+            if m:
+                time.sleep(1.2)
+                if proc.poll() is None:
+                    return m.group(0)
+            if proc.poll() is not None:
+                break
+            time.sleep(1)
+        last_log = lp.read_text(errors="ignore")[-400:]
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        fh.close()
+        time.sleep(2 * attempt)
+    raise RuntimeError(f"tunnel port {port} failed: {last_log}")
+
+subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+time.sleep(1.0)
+res = {"comfy_url": "", "comfy_url_2": "", "control_url": "", "tts_url": ""}
+if _port_open(8188):
+    res["comfy_url"] = _start_tunnel(8188, "/tmp/cloudflared_comfy.log")
+if _port_open(8189):
+    res["comfy_url_2"] = _start_tunnel(8189, "/tmp/cloudflared_comfy2.log")
+if _port_open(8199):
+    res["control_url"] = _start_tunnel(8199, "/tmp/cloudflared_ctrl.log")
+if _port_open(8766):
+    res["tts_url"] = _start_tunnel(8766, "/tmp/cloudflared_tts.log")
+print("FILMKIT_TUNNELS:" + json.dumps(res), flush=True)
+'''
+
+
+def restart_tunnels_on_session(
+    session: str,
+    *,
+    session_file: str | Path | None = None,
+    cli: ColabCli | None = None,
+    timeout: float = 120.0,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any] | None:
+    """仅重建云端 cloudflared 隧道，不重启 ComfyUI、不卸显存、不中断进行中任务。
+
+    当免费 trycloudflare.com 隧道过期或持续 530 而 Colab GPU 仍存活时调用。
+    成功返回 {comfy_url, comfy_worker_urls, control_url, tts_url} 并同步更新 session_file；
+    若 Colab 会话本身已失联或 8188 未监听，返回 None。
+    """
+    sess = (session or "").strip()
+    if not sess:
+        return None
+    runner = cli or ColabCli(log=log)
+    try:
+        out = runner.exec_code(sess, _TUNNEL_HEAL_CODE, idle_timeout=timeout, overall_timeout=timeout + 30.0)
+    except Exception as exc:
+        log(f"[colab] 隧道重建失败（会话 {sess} 可能已离线）: {str(exc)[-200:]}")
+        return None
+    parsed: dict[str, Any] | None = None
+    for line in reversed((out or "").splitlines()):
+        if "FILMKIT_TUNNELS:" in line:
+            try:
+                parsed = json.loads(line.split("FILMKIT_TUNNELS:", 1)[1].strip())
+                break
+            except Exception:
+                continue
+    if not parsed or not parsed.get("comfy_url"):
+        log(f"[colab] 隧道重建未获得有效 comfy_url（ComfyUI 8188 未监听）: {parsed}")
+        return None
+    workers = [u for u in (parsed.get("comfy_url"), parsed.get("comfy_url_2")) if u]
+    result = {
+        "comfy_url": str(parsed["comfy_url"]).rstrip("/"),
+        "comfy_worker_urls": [str(u).rstrip("/") for u in workers],
+        "control_url": str(parsed.get("control_url") or "").rstrip("/"),
+        "tts_url": str(parsed.get("tts_url") or "").rstrip("/"),
+    }
+    if session_file:
+        sf = Path(session_file)
+        try:
+            cur = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+            cur.update(result)
+            tmp = sf.with_suffix(sf.suffix + ".tmp")
+            tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, sf)
+        except Exception as exc:
+            log(f"[colab] 回写会话文件 {sf} 失败: {exc}")
+    log(f"[colab] 隧道已原地重建自愈 -> comfy={result['comfy_url']} (共 {len(workers)} 路)")
+    return result
+
+
 def start_detached_keepalive(
     session: str,
     *,
     interval_sec: float = DEFAULT_KEEPALIVE_INTERVAL_SEC,
-    max_hours: float = 6.0,
+    max_hours: float = 12.0,
+    session_file: str | Path | None = None,
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """启动脱离当前脚本生命周期的独立后台持久保活进程（用于 FILMKIT_KEEP_GPU=1 保卡场景）。
 
     脚本退出后持续按 interval_sec 发送内核 + 极轻 GPU 脉冲心跳，彻底杜绝看图等待期间被 Colab 闲置回收；
-    若连续 3 次会话失联或达到 max_hours 安全上限，自动退出避免僵尸进程；release_colab 停表时会自动先停掉它。
+    默认最长保活 12 小时（传 max_hours=0 表示不设上限，仅在显式停表或连续 3 次会话失联时退出）；
+    传入 session_file 时同步巡检 comfy_url 隧道健康，隧道连续 2 次失联而 GPU 仍活时自动重建隧道并回写新地址。
     """
     import subprocess
     import sys
@@ -468,26 +588,46 @@ def start_detached_keepalive(
     log_p = state_p.with_suffix(".log")
     repo_root = str(Path(__file__).resolve().parents[1])
     iv = max(30.0, float(interval_sec or DEFAULT_KEEPALIVE_INTERVAL_SEC))
-    max_sec = max(600.0, float(max_hours or 6.0) * 3600.0)
+    max_h = float(max_hours) if max_hours is not None else 12.0
+    max_sec = 0.0 if max_h <= 0 else max(600.0, max_h * 3600.0)
+    sf_str = str(Path(session_file).resolve()) if session_file else ""
     daemon_code = (
-        "import json, os, sys, time\n"
+        "import json, os, sys, time, urllib.request\n"
         "from pathlib import Path\n"
         f"sys.path.insert(0, {repo_root!r})\n"
         "from filmkit.serve.colab_cli import ColabCli\n"
+        "from filmkit.colab_session import restart_tunnels_on_session\n"
         f"sess = {sess!r}\n"
         f"iv = {iv!r}\n"
-        f"deadline = time.time() + {max_sec!r}\n"
+        f"max_sec = {max_sec!r}\n"
+        "deadline = (time.time() + max_sec) if max_sec > 0 else 0.0\n"
         f"state_p = Path({str(state_p)!r})\n"
+        f"sf_path = Path({sf_str!r}) if {bool(sf_str)!r} else None\n"
         "cli = ColabCli(log=lambda m: print(time.strftime('%H:%M:%S'), m, flush=True))\n"
-        "print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] started session={sess} interval={iv:.0f}s', flush=True)\n"
+        "print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] started session={sess} interval={iv:.0f}s max_h={max_sec/3600:.1f}', flush=True)\n"
         "consec_fail = 0\n"
+        "tunnel_miss = 0\n"
         "ok_cnt = 0\n"
-        "while time.time() < deadline:\n"
+        "while (deadline <= 0) or (time.time() < deadline):\n"
         "    ok = cli.keepalive(sess, timeout=45.0, gpu_touch=True)\n"
         "    if ok:\n"
         "        ok_cnt += 1\n"
         "        consec_fail = 0\n"
         "        print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] ok #{ok_cnt} session={sess}', flush=True)\n"
+        "        if sf_path and sf_path.is_file():\n"
+        "            try:\n"
+        "                cu = str(json.loads(sf_path.read_text(encoding='utf-8')).get('comfy_url') or '').rstrip('/')\n"
+        "                if cu:\n"
+        "                    with urllib.request.urlopen(cu + '/system_stats', timeout=8) as _r:\n"
+        "                        _ = _r.read(64)\n"
+        "                    tunnel_miss = 0\n"
+        "            except Exception:\n"
+        "                tunnel_miss += 1\n"
+        "                print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] tunnel miss #{tunnel_miss}', flush=True)\n"
+        "                if tunnel_miss >= 2:\n"
+        "                    healed = restart_tunnels_on_session(sess, session_file=sf_path, cli=cli, log=lambda m: print(time.strftime('%H:%M:%S'), m, flush=True))\n"
+        "                    if healed:\n"
+        "                        tunnel_miss = 0\n"
         "    else:\n"
         "        consec_fail += 1\n"
         "        print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] fail #{consec_fail} session={sess}', flush=True)\n"
@@ -514,12 +654,14 @@ def start_detached_keepalive(
         "session": sess,
         "pid": proc.pid,
         "interval_sec": iv,
-        "max_hours": max_hours,
+        "max_hours": max_h,
+        "session_file": sf_str,
         "log_path": str(log_p),
         "started_at": time.time(),
     }
     state_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    log(f"[colab] 已启动独立后台持久保活守护（session={sess}, pid={proc.pid}, 每 {iv:.0f}s 续期 token + 轻触 GPU）")
+    lim_txt = "不限时长" if max_h <= 0 else f"上限 {max_h:g}h"
+    log(f"[colab] 已启动独立后台持久保活守护（session={sess}, pid={proc.pid}, 每 {iv:.0f}s 续期 + 隧道自愈, {lim_txt}）")
     return meta
 
 

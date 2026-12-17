@@ -4,6 +4,7 @@ from .. import graphs
 from .. import video as vid
 from ..comfy import ComfyClient, ComfyError, ComfyUnreachable
 from pathlib import Path
+import json
 import copy
 import time
 from .common import log, MIN_BYTES
@@ -169,6 +170,41 @@ def prepare_external_shot(cfg, config_path, index, shot, length, dest, ffmpeg, *
     return dest
 
 
+class ShotQCFailed(ComfyError):
+    """重抽次数用完仍未通过质检，且 qc_fail_policy=block 时抛出：按「这一镜失败」处理（沿用 ComfyError 的跳镜逻辑），不进成片。"""
+
+
+def qc_report_path(clip: Path) -> Path:
+    clip = Path(clip)
+    return clip.with_name(clip.stem + ".qc.json")
+
+
+def write_qc_report(clip: Path, report: dict, *, attempts: int = 1) -> Path:
+    """把该镜最终选用候选的质检结论写到旁边的 <名字>.qc.json，供成片前汇总与演播台展示。"""
+    out = qc_report_path(clip)
+    data = dict(report)
+    data["attempts"] = int(attempts)
+    data["qc_failed"] = not bool(report.get("passed", True))
+    out.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    return out
+
+
+def collect_qc_failures(clips) -> list[dict]:
+    """汇总一批镜头里质检未通过的那些（读 .qc.json）；没有报告的镜头视为未做质检，不计入。"""
+    failed: list[dict] = []
+    for c in clips:
+        rp = qc_report_path(Path(c))
+        if not rp.is_file():
+            continue
+        try:
+            data = json.loads(rp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("qc_failed"):
+            failed.append({"clip": str(c), **data})
+    return failed
+
+
 def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None,
                   first_frame=None, ffmpeg=None, ref_audio_names=None,
                   last_frame=None, first_frame_local=None, vlm_qc_caller=None,
@@ -245,6 +281,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
     cur_text = base_text
     best_score = -1.0
     best_file: Path | None = None
+    best_report: dict | None = None
     try:
         for attempt in range(max_qc_retries + 1):
             cur_seed = base_seed + attempt * 7919
@@ -259,7 +296,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                 vlm_qc_mod.evaluate_shot_clip(
                     cand_dest,
                     first_frame_path=Path(first_frame_local) if first_frame_local else None,
-                    ref_face_path=ref_local_items[0][0] if ref_local_items else None,
+                    ref_face_paths=[Path(it[0]) for it in (ref_local_items or []) if it and it[0]],
                     prompt_context=raw_prompt,
                     settings=eff_cfg,
                     ffmpeg=ffmpeg,
@@ -284,13 +321,20 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
             v_score = float(qc.get("overall_score") or (10.0 if qc.get("passed") else 0.0))
             a_score = float(asr.get("match_ratio") or 1.0) * 10.0
             score = v_score if asr.get("skipped") else (a_score if qc.get("skipped") else round(0.6 * v_score + 0.4 * a_score, 2))
-            if score >= best_score:
+            all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True))
+            all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True))
+            # 合格的候选永远优先于不合格的，分数只在同一档里比
+            rank = (1 if all_passed else 0, score)
+            best_rank = (1 if (best_report or {}).get("passed") else 0, best_score)
+            if best_file is None or rank >= best_rank:
                 best_score = score
                 if best_file and best_file != cand_dest and best_file != dest_path:
                     best_file.unlink(missing_ok=True)
                 best_file = cand_dest
-            all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True))
-            all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True))
+                best_report = {
+                    "shot": index, "attempt": attempt, "seed": cur_seed, "passed": all_passed,
+                    "score": score, "vlm": qc, "asr": asr,
+                }
             if all_skipped or all_passed or attempt >= max_qc_retries:
                 if not qc.get("skipped"):
                     log(f"  [vlm-qc] shot{index:02d} 打分 {v_score:.1f}/10 ({'PASS' if qc.get('passed') else 'KEEP_BEST'})"
@@ -310,6 +354,16 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
             cur_text = next_text
         if best_file and best_file != dest_path and best_file.is_file():
             shutil.move(str(best_file), str(dest_path))
+        if best_report is not None:
+            write_qc_report(dest_path, best_report, attempts=attempt + 1)
+            if not best_report.get("passed"):
+                issues = list((best_report.get("vlm") or {}).get("issues") or []) + list((best_report.get("asr") or {}).get("issues") or [])
+                log(f"  [qc] ⚠ shot{index:02d} 重抽 {attempt + 1} 次仍未通过质检，已标记 qc_failed（{'; '.join(map(str, issues))[:200]}）")
+                if str(eff_cfg.get("qc_fail_policy") or "warn").strip().lower() == "block":
+                    # 挪走不合格成片，避免断点续跑把它当成「已完成」直接跳过
+                    if dest_path.is_file():
+                        dest_path.replace(dest_path.with_name(dest_path.stem + ".qcfail" + dest_path.suffix))
+                    raise ShotQCFailed(f"shot{index:02d} 重抽 {attempt + 1} 次仍未通过质检: {'; '.join(map(str, issues))[:300]}")
         if eff_cfg.get("face_lock_enabled") and ref_local_items and dest_path.is_file():
             face_lock_mod.apply_shot_face_lock(
                 dest_path, ref_local_items, eff_cfg,

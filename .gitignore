@@ -5,9 +5,8 @@
 models/
 checkpoints/
 
-# 本地一次性实验脚本与单剧制片脚本（通用编排器放在 scripts/ 下正常入库）
+# 本地一次性实验脚本（单片制片脚本 scripts/productions/ 已纳入版本管理）
 scripts/experiments/
-scripts/productions/
 
 # 产物与运行时素材
 output/

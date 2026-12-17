@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from filmkit.serve import engines
-from filmkit.serve.studio_store import StudioStore, make_slug
+from filmkit.serve.studio_store import StudioStore, make_slug, normalize_qc_fail_policy, qc_failed_shot_numbers
 
 _MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 _SAFE_EXT = re.compile(r"^\.[a-z0-9]{1,6}$")
@@ -308,6 +308,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         for secret_key in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key", "publish_agent_token"):
             if patch.get(secret_key) == "":
                 patch.pop(secret_key, None)
+        if "qc_fail_policy" in patch:
+            patch["qc_fail_policy"] = normalize_qc_fail_policy(patch["qc_fail_policy"])
         studio.update_settings(patch)
         return get_settings()
 
@@ -1284,11 +1286,27 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    def _guard_qc_failed_shots(eid: str, action: str) -> None:
+        """质检不合格不入片：当前选用的候选里有重抽后仍未通过质检的镜头时，拦截合成成片 / 批量超分。"""
+        if normalize_qc_fail_policy(studio.get_settings().get("qc_fail_policy")) == "warn":
+            return
+        bad = qc_failed_shot_numbers(studio.list_shots(eid))
+        if bad:
+            nums = "、".join(str(n) for n in bad)
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"第 {nums} 镜当前选用的画面未通过质检（卡片上标红「质检未过」），已拦截{action}。"
+                    "请重拍或换一个合格候选；确需使用可在「设置 → 质检不合格处理」改为「只提示」。"
+                ),
+            )
+
     @router.post("/episodes/{eid}/render", status_code=201)
     def render_episode(eid: str):
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
+        _guard_qc_failed_shots(eid, "合成成片")
         try:
             cfg, yaml_text = studio.compile_episode_config(srv.root, eid)
         except ValueError as e:
@@ -2281,6 +2299,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 status_code=400,
                 detail="请先确认本集剧情无误后再执行批量 1080P 超分（可在顶栏点击「确认剧情」）",
             )
+        _guard_qc_failed_shots(eid, "批量 1080P 超分")
         st_cfg = studio.get_settings()
         worker_hosts = _resolve_worker_hosts(st_cfg)
         if not worker_hosts:

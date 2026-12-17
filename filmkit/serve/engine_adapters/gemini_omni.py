@@ -409,7 +409,9 @@ def animate_via_gemini_omni(
 
         cur_prompt = base_prompt
         best_score = -1.0
+        best_rank: tuple[int, float] = (-1, -1.0)
         best_tmp: Path | None = None
+        best_issues: list[str] = []
         qc_suffix = ""
         try:
             for attempt in range(max_qc_retries + 1):
@@ -422,7 +424,7 @@ def animate_via_gemini_omni(
                     vlm_qc_mod.evaluate_shot_clip(
                         cand_file,
                         first_frame_path=qc_ref_img,
-                        ref_face_path=char_items[0][0] if char_items else None,
+                        ref_face_paths=[Path(it[0]) for it in (char_items or []) if it and it[0]],
                         prompt_context=prompt,
                         settings=settings,
                     )
@@ -437,20 +439,23 @@ def animate_via_gemini_omni(
                 v_score = float(qc.get("overall_score") or (10.0 if qc.get("passed") else 0.0))
                 a_score = float(asr.get("match_ratio") or 1.0) * 10.0
                 score = v_score if asr.get("skipped") else (a_score if qc.get("skipped") else round(0.6 * v_score + 0.4 * a_score, 2))
-                if score >= best_score:
+                all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True))
+                all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True))
+                rank = (1 if all_passed else 0, score)
+                if best_tmp is None or rank >= best_rank:
+                    best_rank = rank
                     best_score = score
                     if best_tmp and best_tmp != cand_file and best_tmp != raw_best:
                         best_tmp.unlink(missing_ok=True)
                     best_tmp = cand_file
-                all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True))
-                all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True))
-                if all_passed or all_skipped or attempt >= max_qc_retries:
                     tags: list[str] = []
                     if not qc.get("skipped"):
                         tags.append(f"+qc{v_score:.1f}" + (f"r{attempt}" if attempt > 0 else ""))
                     if not asr.get("skipped"):
                         tags.append(f"+asr{float(asr.get('match_ratio') or 0):.2f}")
-                    qc_suffix = "".join(tags)
+                    qc_suffix = "".join(tags) + ("" if (all_passed or all_skipped) else "!")
+                    best_issues = list(qc.get("issues") or []) + list(asr.get("issues") or [])
+                if all_passed or all_skipped or attempt >= max_qc_retries:
                     break
                 next_prompt = base_prompt
                 if not qc.get("passed") and not qc.get("skipped"):
@@ -460,6 +465,12 @@ def animate_via_gemini_omni(
                 cur_prompt = next_prompt
             if best_tmp and best_tmp != raw_best and best_tmp.is_file():
                 shutil.move(str(best_tmp), str(raw_best))
+            if qc_suffix.endswith("!") and str(settings.get("qc_fail_policy") or "warn").strip().lower() == "block":
+                raw_best.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"该镜重抽 {max_qc_retries + 1} 次仍未通过质检（{'; '.join(map(str, best_issues))[:240]}），"
+                    "已按「质检不合格不入片」策略丢弃，请调整描述后重拍"
+                )
         finally:
             for attempt in range(1, max_qc_retries + 1):
                 leftover = out_path.with_suffix(f".omni_qcr{attempt}.mp4")
