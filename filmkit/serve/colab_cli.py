@@ -269,12 +269,23 @@ class ColabCli:
             raise ColabCliError(f"云端执行失败（退出码 {rc}）：{out.strip()[-500:]}")
         return out
 
-    def keepalive(self, name: str, *, timeout: float = 45.0) -> bool:
-        """向 Colab 运行时发送轻量内核保活：自动续期 1 小时 proxy token 并触发一次内核执行，防止 90 分钟闲置回收。"""
+    def keepalive(self, name: str, *, timeout: float = 45.0, gpu_touch: bool = True) -> bool:
+        """向 Colab 运行时发送轻量内核 + 极轻 GPU 活性保活：续期 1 小时 proxy token 并重置内核与 GPU 闲置回收计时。"""
         sess = (name or "").strip()
         if not sess or not self.installed:
             return False
-        code = "import time\nprint('FILMKIT_KEEPALIVE:' + str(int(time.time())), flush=True)\n"
+        gpu_snip = (
+            "try:\n"
+            "    import torch\n"
+            "    if torch.cuda.is_available():\n"
+            "        _t = torch.zeros((16, 16), device='cuda')\n"
+            "        _ = float((_t + 1.0).sum().item())\n"
+            "        del _t\n"
+            "except Exception:\n"
+            "    pass\n"
+            if gpu_touch else ""
+        )
+        code = f"import time\n{gpu_snip}print('FILMKIT_KEEPALIVE:' + str(int(time.time())), flush=True)\n"
         try:
             out = self.exec_code(sess, code, idle_timeout=timeout, overall_timeout=timeout + 20.0)
         except Exception as e:

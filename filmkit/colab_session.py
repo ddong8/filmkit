@@ -28,7 +28,8 @@ from filmkit.serve.colab_cli import ColabCli
 
 SESSION_MARKER = Path(os.environ.get("FILMKIT_COLAB_SESSION_FILE") or (Path.home() / ".filmkit" / "colab_cli_session"))
 BIG_GPU_ORDER = "G4,A100,H100"
-DEFAULT_KEEPALIVE_INTERVAL_SEC = 360.0
+DEFAULT_KEEPALIVE_INTERVAL_SEC = 180.0
+KEEPALIVE_DIR = Path.home() / ".filmkit"
 
 
 def _record(name: str) -> None:
@@ -405,6 +406,121 @@ def keepalive(
     ping_timeout: float = 45.0,
 ) -> ColabKeepalive:
     return ColabKeepalive(session, interval_sec=interval_sec, log=log, cli=cli, ping_timeout=ping_timeout)
+
+
+def _keepalive_state_path(session: str) -> Path:
+    safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in (session or "default").strip()) or "default"
+    return KEEPALIVE_DIR / f"keepalive_{safe}.json"
+
+
+def stop_detached_keepalive(session: str = "", *, log: Callable[[str], None] = print) -> int:
+    """停止指定（或全部）脱离主进程的 Colab 持久保活守护进程，供 release_colab 停机前清理。"""
+    import signal
+
+    KEEPALIVE_DIR.mkdir(parents=True, exist_ok=True)
+    targets = [_keepalive_state_path(session)] if (session or "").strip() else list(KEEPALIVE_DIR.glob("keepalive_*.json"))
+    stopped = 0
+    for p in targets:
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            pid = int(data.get("pid") or 0)
+            if pid > 1:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    stopped += 1
+                    log(f"[colab] 已停止后台持久保活守护进程 (session={data.get('session')}, pid={pid})")
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return stopped
+
+
+def start_detached_keepalive(
+    session: str,
+    *,
+    interval_sec: float = DEFAULT_KEEPALIVE_INTERVAL_SEC,
+    max_hours: float = 6.0,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """启动脱离当前脚本生命周期的独立后台持久保活进程（用于 FILMKIT_KEEP_GPU=1 保卡场景）。
+
+    脚本退出后持续按 interval_sec 发送内核 + 极轻 GPU 脉冲心跳，彻底杜绝看图等待期间被 Colab 闲置回收；
+    若连续 3 次会话失联或达到 max_hours 安全上限，自动退出避免僵尸进程；release_colab 停表时会自动先停掉它。
+    """
+    import subprocess
+    import sys
+
+    sess = (session or "").strip()
+    if not sess:
+        return {"started": False, "reason": "empty_session"}
+    stop_detached_keepalive(sess, log=lambda _m: None)
+    KEEPALIVE_DIR.mkdir(parents=True, exist_ok=True)
+    state_p = _keepalive_state_path(sess)
+    log_p = state_p.with_suffix(".log")
+    repo_root = str(Path(__file__).resolve().parents[1])
+    iv = max(30.0, float(interval_sec or DEFAULT_KEEPALIVE_INTERVAL_SEC))
+    max_sec = max(600.0, float(max_hours or 6.0) * 3600.0)
+    daemon_code = (
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {repo_root!r})\n"
+        "from filmkit.serve.colab_cli import ColabCli\n"
+        f"sess = {sess!r}\n"
+        f"iv = {iv!r}\n"
+        f"deadline = time.time() + {max_sec!r}\n"
+        f"state_p = Path({str(state_p)!r})\n"
+        "cli = ColabCli(log=lambda m: print(time.strftime('%H:%M:%S'), m, flush=True))\n"
+        "print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] started session={sess} interval={iv:.0f}s', flush=True)\n"
+        "consec_fail = 0\n"
+        "ok_cnt = 0\n"
+        "while time.time() < deadline:\n"
+        "    ok = cli.keepalive(sess, timeout=45.0, gpu_touch=True)\n"
+        "    if ok:\n"
+        "        ok_cnt += 1\n"
+        "        consec_fail = 0\n"
+        "        print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] ok #{ok_cnt} session={sess}', flush=True)\n"
+        "    else:\n"
+        "        consec_fail += 1\n"
+        "        print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] fail #{consec_fail} session={sess}', flush=True)\n"
+        "        if consec_fail >= 3:\n"
+        "            print(f'{time.strftime(\"%H:%M:%S\")} [daemon-ka] 3 consecutive failures, exiting', flush=True)\n"
+        "            break\n"
+        "    time.sleep(iv)\n"
+        "state_p.unlink(missing_ok=True)\n"
+    )
+    lf = open(log_p, "a", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", daemon_code],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        lf.close()
+    meta = {
+        "started": True,
+        "session": sess,
+        "pid": proc.pid,
+        "interval_sec": iv,
+        "max_hours": max_hours,
+        "log_path": str(log_p),
+        "started_at": time.time(),
+    }
+    state_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"[colab] 已启动独立后台持久保活守护（session={sess}, pid={proc.pid}, 每 {iv:.0f}s 续期 token + 轻触 GPU）")
+    return meta
 
 
 def open_gpu_session(**kw: Any) -> GpuSession:

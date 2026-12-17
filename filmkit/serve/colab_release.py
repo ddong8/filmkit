@@ -53,8 +53,11 @@ def release_colab(
 
     如果这台机器是用官方 Colab 命令行申请的（显式传入 cli_session/cli_endpoint 或本机记录了会话名），
     先用 `colab stop` 释放并在会话列表里核实，这比控制通道更可靠；核实不了再走控制通道。"""
-    from filmkit.colab_session import SESSION_MARKER, release_recorded_cli_session
+    from filmkit.colab_session import SESSION_MARKER, release_recorded_cli_session, stop_detached_keepalive
     from filmkit.serve.colab_cli import ColabCli
+
+    # 停表释放前先关闭所有独立后台保活守护进程，杜绝一边停表一边续命冲突
+    stop_detached_keepalive(cli_session, log=log)
 
     if cli_session or cli_endpoint:
         cli = ColabCli(log=log)
