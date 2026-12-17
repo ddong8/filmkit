@@ -249,7 +249,7 @@ class ComfyClient:
 
     @staticmethod
     def outputs(entry, kinds=("videos", "images", "gifs", "audio")):
-        """把 history 记录里所有产物文件引用摊平成一个列表，优先返回 type=='output'（避免 LoadVideo 的 type=='input' 预览排在 SaveVideo 前面）。"""
+        """把 history 记录里所有产物文件引用摊平成一个列表，存在 type=='output' 时仅返回真实输出（避免 LoadVideo 的 type=='input' 预览混入导致 outs[-1] 下回未超分原片）。"""
         primary, fallback = [], []
         for node_output in (entry.get("outputs") or {}).values():
             for kind in kinds:
@@ -258,7 +258,7 @@ class ComfyClient:
                         primary.append(ref)
                     else:
                         fallback.append(ref)
-        return primary + fallback
+        return primary if primary else fallback
 
     # ---------- 显存 ----------
     def busy(self):

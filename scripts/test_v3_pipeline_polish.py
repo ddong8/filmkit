@@ -262,7 +262,9 @@ def test_compute_and_comfy_reliability():
         }
     }
     outs = ComfyClient("http://127.0.0.1:8188").outputs(entry)
+    assert len(outs) == 1
     assert outs[0]["filename"] == "sr_1080p.mp4" and outs[0]["type"] == "output"
+    assert outs[-1]["filename"] == "sr_1080p.mp4" and outs[-1]["type"] == "output"
 
 
 if __name__ == "__main__":
