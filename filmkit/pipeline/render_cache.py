@@ -54,6 +54,21 @@ def lock_output(workdir):
     return handle
 
 
+def _resolve_character_ref(ref, config_path, ext_base=None):
+    p = Path(ref)
+    if p.is_absolute():
+        return p
+    if config_path:
+        cand = (Path(config_path).resolve().parent / p).resolve()
+        if cand.is_file():
+            return cand
+    if ext_base is not None:
+        cand = (ext_base / p).resolve()
+        if cand.is_file():
+            return cand
+    return resolve_shot_asset(str(ref), config_path)
+
+
 def story_version(cfg, config_path):
     """与画质、算力地址无关的剧情及本地素材快照。"""
     fields = ("title", "engine", "shots", "width", "height", "fps", "length", "steps",
@@ -67,12 +82,43 @@ def story_version(cfg, config_path):
                     "voice_ref", "product_overlay", "driving_video", "inpaint_mask"):
             values = shot.get(key) or []
             for value in values if isinstance(values, list) else [values]:
-                if isinstance(value, str) and value not in assets:
-                    assets[value] = file_digest(resolve_shot_asset(value, config_path))
-    for value in [cfg.get("characters_file"), *(cfg.get("voice_refs") or {}).values(),
-                  *(cfg.get("reference_images") or [])]:
-        if isinstance(value, str) and value:
-            assets[value] = file_digest(resolve_shot_asset(value, config_path))
+                if isinstance(value, (str, Path)) and str(value) and str(value) not in assets:
+                    assets[str(value)] = file_digest(resolve_shot_asset(str(value), config_path))
+    for value in (cfg.get("voice_refs") or {}).values():
+        if isinstance(value, (str, Path)) and str(value):
+            assets[str(value)] = file_digest(resolve_shot_asset(str(value), config_path))
+    for ref_item in (cfg.get("reference_images") or []):
+        raw_path = ref_item.get("path") if isinstance(ref_item, dict) else ref_item
+        if isinstance(raw_path, (str, Path)) and str(raw_path).strip():
+            sval = str(raw_path)
+            assets[f"reference_image:{sval}"] = file_digest(resolve_shot_asset(sval, config_path))
+    merged_chars = {}
+    ext_base = None
+    char_file = cfg.get("characters_file")
+    if isinstance(char_file, (str, Path)) and str(char_file).strip():
+        cf_str = str(char_file)
+        cf_path = resolve_shot_asset(cf_str, config_path)
+        assets[cf_str] = file_digest(cf_path)
+        if cf_path.is_file():
+            try:
+                import yaml
+                data = yaml.safe_load(cf_path.read_text(encoding="utf-8")) or {}
+                if isinstance(data, dict):
+                    ext_chars = data.get("characters", data)
+                    if isinstance(ext_chars, dict):
+                        merged_chars.update(ext_chars)
+                        ext_base = cf_path.parent
+            except Exception:
+                pass
+    if isinstance(cfg.get("characters"), dict):
+        merged_chars.update(cfg["characters"])
+    for cname, cspec in merged_chars.items():
+        if not isinstance(cspec, dict):
+            continue
+        ref_val = cspec.get("reference")
+        if isinstance(ref_val, (str, Path)) and str(ref_val).strip():
+            ref_path = _resolve_character_ref(ref_val, config_path, ext_base=ext_base)
+            assets[f"character_ref:{cname}:{ref_val}"] = file_digest(ref_path)
     return digest(([cfg.get(k) for k in fields], assets))
 
 

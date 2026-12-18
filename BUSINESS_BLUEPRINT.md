@@ -275,7 +275,7 @@
 | `R-NATIVE-AUDIO-SUBTITLE-SYNC` | 原生有声视频必须标准普通话发声且字幕与真实语音起止毫秒对齐 | 6/6 | 3/3 | 3/3 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
-| `S-UPSCALE-SWITCH` | 是否超分 | 12/12 | 2/2 | — | ✅ |
+| `S-UPSCALE-SWITCH` | 是否超分 | 7/7 | 2/2 | — | ✅ |
 | `S-STORY-CONFIRMED` | 剧情已确认标记 | 6/6 | 1/1 | — | ✅ |
 | `S-RENDER-TASK` | 渲染任务状态 | 7/7 | 1/1 | — | ✅ |
 | `S-FINAL-FILM` | 成片文件 | 3/3 | — | — | ✅ |

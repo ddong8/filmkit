@@ -479,6 +479,23 @@ def comfy_worker_urls_for(spec: FilmSpec, comfy_url: str | None = None) -> list[
     return out
 
 
+def _resolve_shot_first_frame(spec: FilmSpec, s: dict[str, Any]) -> Path | None:
+    """解析单镜实际使用的首帧图路径，不修改 spec.shots 原始字典。"""
+    ff_local = Path(s["first_frame"]) if s.get("first_frame") else None
+    if ff_local is not None and ff_local.is_file():
+        return ff_local
+    if spec.auto_first_frame or bool(s.get("auto_first_frame")):
+        auto_ff = spec.film_dir / "keyframes" / f"shot_{int(s['idx']):02d}_ff.jpg"
+        if auto_ff.is_file() and auto_ff.stat().st_size > 10_000:
+            return auto_ff
+    return None
+
+
+def _shot_cache_spec(s: dict[str, Any]) -> dict[str, Any]:
+    """生成用于渲染缓存键的规范化分镜字典（首帧文件内容由 sources 摘要追踪，避免路径字段抖动）。"""
+    return {k: v for k, v in s.items() if k != "first_frame"}
+
+
 def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | None = None) -> list[dict[str, Any]]:
     from filmkit.pipeline import audio_sync, vlm_qc
 
@@ -540,6 +557,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         out_raw = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
         meta_file = spec.raw_dir / f"shot_{idx:02d}_meta.json"
         if only is not None and idx not in only:
+            if out_raw.is_file() and vid.mp4_valid(out_raw, ff, fp):
+                _extract_anchor(s, out_raw)
             if meta_file.is_file():
                 results.append(read_record(meta_file))
             continue
@@ -551,11 +570,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         ref_names = [uploaded[k] for k in shot_ref_keys if k in uploaded]
         # 支持首帧与尾帧双锚定（shot["first_frame"] 或 AUTO_FIRST_FRAME 预生成首帧 -> H3 MiniMaxH3AddGuide 锁死机位与武器构图）
         ff_remote = None
-        ff_local = Path(s["first_frame"]) if s.get("first_frame") else None
-        if (ff_local is None or not ff_local.is_file()) and (spec.auto_first_frame or bool(s.get("auto_first_frame"))):
-            auto_ff = spec.film_dir / "keyframes" / f"shot_{idx:02d}_ff.jpg"
-            if auto_ff.is_file() and auto_ff.stat().st_size > 10_000:
-                ff_local = auto_ff
+        ff_local = _resolve_shot_first_frame(spec, s)
         if ff_local and ff_local.is_file():
             ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}")
         lf_remote = None
@@ -568,7 +583,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         prompt = spec.h3_prompt(s, has_voice_anchor=bool(anc_name))
         refs = [spec.ref_files.get(k) or spec.prop_bible[k]["path"] for k in shot_ref_keys if k in uploaded]
         sources = [*refs, ff_local, s.get("last_frame"), anchors_local.get(anc_key) if anc_name else None]
-        key = digest((cfg, models, prompt, s, [file_digest(p) if p else None for p in sources]))
+        key = digest((cfg, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
             m = read_record(meta_file)
@@ -1257,10 +1272,11 @@ def preflight(spec: FilmSpec) -> None:
             (spec.auto_first_frame or bool(s.get("auto_first_frame")))
             and (sc in ("wide", "medium_wide", "ots", "extreme_closeup") or bool(s.get("weapon_action")) or bool(s.get("prop_refs")) or bool(s.get("first_frame_prompt")))
         )
-        if want_ff and not s.get("first_frame"):
+        ff_p = Path(s["first_frame"]) if s.get("first_frame") else (
+            (keyframes_dir / f"shot_{idx:02d}_ff.jpg") if want_ff else None
+        )
+        if ff_p and not s.get("first_frame"):
             keyframes_dir.mkdir(parents=True, exist_ok=True)
-            s["first_frame"] = keyframes_dir / f"shot_{idx:02d}_ff.jpg"
-        ff_p = Path(s["first_frame"]) if s.get("first_frame") else None
         if ff_p and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
             scene_hint = str(s.get("first_frame_prompt") or s.get("location") or s.get("action") or "").strip()
             ref_ps: list[Path] = []
@@ -1343,7 +1359,7 @@ def preflight(spec: FilmSpec) -> None:
             cfg, dummy, spec.h3_prompt(s, has_voice_anchor=bool(s.get("use_anchor"))), s["seed"], int(s.get("length", 141)),
             [f"{k}.jpg" for k in all_ref_keys], f"{spec.slug}_s{s['idx']:02d}",
             ref_audio_names=(["anchor.wav"] if s.get("use_anchor") else None),
-            first_frame=("ff.jpg" if s.get("first_frame") else None),
+            first_frame=("ff.jpg" if (_resolve_shot_first_frame(spec, s) or s.get("first_frame")) else None),
         )
         assert "5" in g
     log(f"  [OK] {len(spec.ref_files)} 张参考照、{len(spec.shots)} 镜 H3 图校验通过")

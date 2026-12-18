@@ -558,6 +558,21 @@ class StudioStore:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {spec}")
+        # 存量已确认剧集迁移回填：升级新增 episode_reviews 表时保留原有已确认状态，不误退回「复核新画面」
+        missing_reviews = self._conn.execute(
+            "SELECT e.id FROM episodes e "
+            "LEFT JOIN episode_reviews r ON r.episode_id = e.id "
+            "WHERE e.story_confirmed = 1 AND r.episode_id IS NULL"
+        ).fetchall()
+        for r in missing_reviews:
+            eid = r["id"]
+            selection = self._selection(eid, with_hash=True)
+            for item in selection.values():
+                item["files"] = [item.pop("sha256")]
+            self._conn.execute(
+                "INSERT OR IGNORE INTO episode_reviews(episode_id, selection_json) VALUES (?, ?)",
+                (eid, json.dumps(selection)),
+            )
 
     def close(self):
         with self._lock:
@@ -992,20 +1007,88 @@ class StudioStore:
         return out
 
     # ---------- Episodes ----------
-    def _selection(self, eid, *, with_hash=False):
-        from filmkit.pipeline.render_cache import file_digest
+    def _data_root(self) -> Path:
         root = self.db_path.parent
-        if root.name == ".filmkit_serve":
-            root = root.parent
-        selection = {}
-        for shot in self.list_shots(eid):
-            active = shot.get("active_candidate") or {}
-            path = root / str(active.get("path") or "").lstrip("/")
-            item = {"origin": active.get("origin_id") or active.get("id", "")}
-            if with_hash:
+        return root.parent if root.name == ".filmkit_serve" else root
+
+    @staticmethod
+    def _active_candidate_from_row(active_candidate_id: str, candidates_json: str) -> dict[str, Any]:
+        cands = json.loads(candidates_json or "[]")
+        active = next((c for c in cands if c.get("id") == active_candidate_id), None)
+        if active is None and cands:
+            active = cands[-1]
+        return active or {}
+
+    def _selection_from_rows(self, rows: list[sqlite3.Row], *, with_hash: bool = False) -> dict[str, dict[str, Any]]:
+        from filmkit.pipeline.render_cache import file_digest
+        root = self._data_root() if with_hash else None
+        selection: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            active = self._active_candidate_from_row(row["active_candidate_id"], row["candidates_json"])
+            item: dict[str, Any] = {"origin": active.get("origin_id") or active.get("id", "")}
+            if with_hash and root is not None:
+                path = root / str(active.get("path") or "").lstrip("/")
                 item["sha256"] = file_digest(path)
-            selection[shot["id"]] = item
+            selection[row["id"]] = item
         return selection
+
+    def _selection(self, eid, *, with_hash=False):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, active_candidate_id, candidates_json FROM shots WHERE episode_id=? ORDER BY sort_order ASC, id ASC",
+                (eid,),
+            ).fetchall()
+        return self._selection_from_rows(rows, with_hash=with_hash)
+
+    @staticmethod
+    def _selection_matches(reviewed: dict[str, Any], current: dict[str, Any], *, verify_files: bool = False) -> bool:
+        return current.keys() == reviewed.keys() and all(
+            item["origin"] == reviewed[sid]["origin"] and
+            (not verify_files or item["sha256"] in reviewed[sid]["files"])
+            for sid, item in current.items()
+        )
+
+    def _batch_media_reviewed_locked(self, episode_ids: list[str]) -> dict[str, bool]:
+        """批量核对多集选用素材与已确认快照是否一致，避免 list_episodes 的 N+1 查询。"""
+        eids = list(dict.fromkeys(eid for eid in episode_ids if eid))
+        if not eids:
+            return {}
+        reviews: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(eids), 400):
+            chunk = eids[i:i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT episode_id, selection_json FROM episode_reviews WHERE episode_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                try:
+                    reviews[r["episode_id"]] = json.loads(r["selection_json"])
+                except Exception:
+                    pass
+        if not reviews:
+            return {eid: False for eid in eids}
+        shots_by_eid: dict[str, list[sqlite3.Row]] = {eid: [] for eid in reviews}
+        rev_eids = list(reviews.keys())
+        for i in range(0, len(rev_eids), 400):
+            chunk = rev_eids[i:i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT id, episode_id, active_candidate_id, candidates_json FROM shots "
+                f"WHERE episode_id IN ({placeholders}) ORDER BY episode_id ASC, sort_order ASC, id ASC",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                shots_by_eid[r["episode_id"]].append(r)
+        out: dict[str, bool] = {}
+        for eid in eids:
+            rev = reviews.get(eid)
+            if rev is None:
+                out[eid] = False
+            else:
+                current = self._selection_from_rows(shots_by_eid.get(eid, []), with_hash=False)
+                out[eid] = self._selection_matches(rev, current, verify_files=False)
+        return out
 
     def media_reviewed(self, eid, *, verify_files=False):
         with self._lock:
@@ -1016,17 +1099,16 @@ class StudioStore:
                 return False
             reviewed = json.loads(row[0])
             current = self._selection(eid, with_hash=verify_files)
-            return current.keys() == reviewed.keys() and all(
-                item["origin"] == reviewed[sid]["origin"] and
-                (not verify_files or item["sha256"] in reviewed[sid]["files"])
-                for sid, item in current.items()
-            )
+            return self._selection_matches(reviewed, current, verify_files=verify_files)
 
-    def _hydrate_episode(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _hydrate_episode(self, row: sqlite3.Row, *, media_confirmed: bool | None = None) -> dict[str, Any]:
         d = dict(row)
         d["duck_bgm"] = bool(d.get("duck_bgm", 1))
         d["story_confirmed"] = bool(d.get("story_confirmed", 0))
-        d["media_confirmed"] = d["story_confirmed"] and self.media_reviewed(d["id"])
+        if media_confirmed is None:
+            d["media_confirmed"] = d["story_confirmed"] and self.media_reviewed(d["id"])
+        else:
+            d["media_confirmed"] = d["story_confirmed"] and bool(media_confirmed)
         d["story_confirmed_at"] = float(d.get("story_confirmed_at") or 0.0)
         d["export_profile"] = (d.get("export_profile") or "standard").strip() or "standard"
         d["bpm"] = max(0.0, float(d.get("bpm") or 0.0))
@@ -1037,7 +1119,9 @@ class StudioStore:
             rows = self._conn.execute(
                 "SELECT * FROM episodes WHERE project_id=? ORDER BY created_at DESC", (project_id,)
             ).fetchall()
-            return [self._hydrate_episode(r) for r in rows]
+            confirmed_ids = [r["id"] for r in rows if r["story_confirmed"]]
+            reviewed_map = self._batch_media_reviewed_locked(confirmed_ids)
+            return [self._hydrate_episode(r, media_confirmed=reviewed_map.get(r["id"], False)) for r in rows]
 
     def get_episode(self, eid: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1427,6 +1511,11 @@ class StudioStore:
             ep = self.create_episode(proj["id"], title=title or episode_slug, slug=episode_slug, aspect=aspect,
                                      engine="external", subtitle_preset="cinema_sub")
         self.update_episode(ep["id"], title=title or ep["title"], last_task_id="")
+        is_1080p_master = (
+            "1080p" in (title or "").lower()
+            or "1080p" in (note or "").lower()
+            or (bool(shots_meta) and all("1080p" in str(s.get("source") or "").lower() for s in shots_meta))
+        )
 
         if shots_meta:
             rows_in = []
@@ -1451,6 +1540,8 @@ class StudioStore:
                 clip_rel = str(s_meta.get("clip_rel_path") or rel_path).lstrip("/")
                 src_tag = str(s_meta.get("source") or note or "external_shot")
                 self.add_shot_candidate(shot_row["id"], path=clip_rel, kind="clip", source=src_tag)
+            if is_1080p_master:
+                self.confirm_episode_story(ep["id"], confirmed=True)
             return {
                 "project": self.get_project(proj["id"]),
                 "episode": self.get_episode(ep["id"]),
@@ -1474,6 +1565,8 @@ class StudioStore:
                 self._conn.commit()
         else:
             self.add_shot_candidate(shot["id"], path=rel_path, kind="clip", source=note or "external_film")
+        if is_1080p_master:
+            self.confirm_episode_story(ep["id"], confirmed=True)
         return {"project": self.get_project(proj["id"]), "episode": self.get_episode(ep["id"]), "created": created, "shot_count": len(shots)}
 
     # ---------- Multi-Platform Publish Jobs ----------

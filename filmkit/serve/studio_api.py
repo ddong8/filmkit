@@ -1711,7 +1711,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if guard is None:
             raise HTTPException(status_code=409, detail="其他演播台实例正在处理该批次")
         batch_guards[scope] = guard
-        _persist_batch(kind, key, state)
+        try:
+            _persist_batch(kind, key, state)
+        except BaseException:
+            g = batch_guards.pop(scope, None)
+            if g:
+                g.close()
+            raise
 
     def _persist_batch(kind: str, key: str, st_obj: dict[str, Any]) -> None:
         scope = f"{kind}:{key}"
@@ -1724,6 +1730,32 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 guard = batch_guards.pop(scope, None)
                 if guard:
                     guard.close()
+
+    def _fail_batch_startup(kind: str, key: str, state: dict[str, Any], exc: BaseException) -> None:
+        """拿锁后、后台线程启动前发生异常时，立刻回落 running=False 并释放文件锁，防止永久 409 死锁。"""
+        with batch_lock:
+            if state.get("running"):
+                state["running"] = False
+                state["updated_at"] = time.time()
+                errs = list(state.get("errors") or [])
+                errs.append(f"启动失败: {str(exc)[:120]}")
+                state["errors"] = errs[-50:]
+                _persist_batch(kind, key, state)
+
+    def _start_batch_thread(
+        kind: str,
+        key: str,
+        state: dict[str, Any],
+        fn_name: str,
+        body: Any,
+        target: Any,
+    ) -> None:
+        try:
+            _track_resume(state, fn_name, body)
+            threading.Thread(target=target, daemon=True).start()
+        except BaseException as exc:
+            _fail_batch_startup(kind, key, state, exc)
+            raise
 
     batch_jobs: dict[str, dict[str, Any]] = _load_persisted_batches("episode")
     batch_lock = threading.Lock()
@@ -1880,16 +1912,22 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             _begin_batch("episode", eid, state)
             batch_jobs[eid] = state
 
-        if not targets:
-            with batch_lock:
-                batch_jobs[eid]["running"] = False
-                _persist_batch("episode", eid, batch_jobs[eid])
-            return {"batch": batch_jobs[eid]}
+        try:
+            if not targets:
+                with batch_lock:
+                    batch_jobs[eid]["running"] = False
+                    _persist_batch("episode", eid, batch_jobs[eid])
+                return {"batch": batch_jobs[eid]}
 
-        proj = studio.get_project(ep["project_id"])
-        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
-        st_cfg = studio.get_settings()
-        workers = max(1, min(4, int(body.max_workers or 3)))
+            proj = studio.get_project(ep["project_id"])
+            if not proj:
+                raise HTTPException(status_code=404, detail="项目不存在")
+            chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+            st_cfg = studio.get_settings()
+            workers = max(1, min(4, int(body.max_workers or 3)))
+        except BaseException as exc:
+            _fail_batch_startup("episode", eid, state, exc)
+            raise
 
         def _gen_one(s: dict[str, Any]):
             scene_ref_abs, _ = _resolve_shot_scene_and_last_frame(s, proj)
@@ -1938,8 +1976,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["updated_at"] = time.time()
                     _persist_batch("episode", eid, state)
 
-        _track_resume(state, "batch_generate_episode", body)
-        threading.Thread(target=_runner, daemon=True).start()
+        _start_batch_thread("episode", eid, state, "batch_generate_episode", body, _runner)
         return {"batch": dict(state)}
 
     @router.post("/episodes/{eid}/batch-animate")
@@ -1973,51 +2010,63 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             _begin_batch("episode", eid, state)
             batch_jobs[eid] = state
 
-        if not targets:
-            with batch_lock:
-                batch_jobs[eid]["running"] = False
-                _persist_batch("episode", eid, batch_jobs[eid])
-            return {"batch": batch_jobs[eid]}
+        try:
+            if not targets:
+                with batch_lock:
+                    batch_jobs[eid]["running"] = False
+                    _persist_batch("episode", eid, batch_jobs[eid])
+                return {"batch": batch_jobs[eid]}
 
-        proj = studio.get_project(ep["project_id"])
-        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
-        bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
-        has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
-        st_cfg = studio.get_settings()
-        i2v_engine = (st_cfg.get("video_i2v_engine") or "comfy_h3").strip()
-        comfy_ready_cache: list[bool | None] = [None]
-        resolved_engines: dict[str, str] = {}
-        for _s in targets:
-            _dial = (_s.get("dialogue") or "").strip()
-            _spk, _ = engines._split_dialogue_speaker(_dial)
-            _crefs, _ = _resolve_shot_cast_refs(_s, chars, _spk)
-            resolved_engines[_s["id"]] = _resolve_shot_engine_for(
-                _s, proj, st_cfg,
-                has_cast_refs=bool(_crefs),
-                has_dialogue=bool(_dial),
-                comfy_ready_cache=comfy_ready_cache,
+            proj = studio.get_project(ep["project_id"])
+            if not proj:
+                raise HTTPException(status_code=404, detail="项目不存在")
+            chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+            bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
+            has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
+            st_cfg = studio.get_settings()
+            i2v_engine = (st_cfg.get("video_i2v_engine") or "comfy_h3").strip()
+            comfy_ready_cache: list[bool | None] = [None]
+            resolved_engines: dict[str, str] = {}
+            for _s in targets:
+                _dial = (_s.get("dialogue") or "").strip()
+                _spk, _ = engines._split_dialogue_speaker(_dial)
+                _crefs, _ = _resolve_shot_cast_refs(_s, chars, _spk)
+                resolved_engines[_s["id"]] = _resolve_shot_engine_for(
+                    _s, proj, st_cfg,
+                    has_cast_refs=bool(_crefs),
+                    has_dialogue=bool(_dial),
+                    comfy_ready_cache=comfy_ready_cache,
+                )
+            all_cloud = bool(targets) and all(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
+            any_cloud = any(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
+            any_comfy = any(e in ("comfy_h3", "comfy_wan22") for e in resolved_engines.values())
+            is_cloud_api = all_cloud
+            # Gemini Omni / 火山方舟等云端 API 仅在存在显式 link_prev 时才串行衔接上一镜尾帧，否则启用并发提速
+            has_explicit_link = any(bool(s.get("link_prev")) for s in targets)
+            use_chain = (
+                (has_explicit_link and (st_cfg.get("gemini_omni_task") or "auto") == "image_to_video")
+                if all(e == "gemini_omni" for e in resolved_engines.values())
+                else (bool(body.chain_frames) and has_explicit_link)
             )
-        all_cloud = bool(targets) and all(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
-        any_cloud = any(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
-        any_comfy = any(e in ("comfy_h3", "comfy_wan22") for e in resolved_engines.values())
-        is_cloud_api = all_cloud
-        # Gemini Omni / 火山方舟等云端 API 仅在存在显式 link_prev 时才串行衔接上一镜尾帧，否则启用并发提速
-        has_explicit_link = any(bool(s.get("link_prev")) for s in targets)
-        use_chain = (
-            (has_explicit_link and (st_cfg.get("gemini_omni_task") or "auto") == "image_to_video")
-            if all(e == "gemini_omni" for e in resolved_engines.values())
-            else (bool(body.chain_frames) and has_explicit_link)
-        )
-        comfy_workers = _resolve_h3_worker_hosts(st_cfg) if any_comfy else []
-        use_dual_comfy_h3 = any_comfy and (not any_cloud) and (not use_chain) and len(comfy_workers) >= 2
-        use_mixed_parallel = any_comfy and any_cloud and (not use_chain)
-        omni_conc = max(1, min(4, int(st_cfg.get("gemini_omni_concurrency") or body.max_workers or 3)))
-        cloud_workers = omni_conc if any(e == "gemini_omni" for e in resolved_engines.values()) else max(1, min(3, int(body.max_workers or 3)))
-        workers = (
-            len(comfy_workers)
-            if use_dual_comfy_h3
-            else (1 if (use_chain or not is_cloud_api) else cloud_workers)
-        )
+            comfy_workers = _resolve_h3_worker_hosts(st_cfg) if any_comfy else []
+            use_dual_comfy_h3 = any_comfy and (not any_cloud) and (not use_chain) and len(comfy_workers) >= 2
+            use_mixed_parallel = any_comfy and any_cloud and (not use_chain)
+            omni_conc = max(1, min(4, int(st_cfg.get("gemini_omni_concurrency") or body.max_workers or 3)))
+            cloud_workers = omni_conc if any(e == "gemini_omni" for e in resolved_engines.values()) else max(1, min(3, int(body.max_workers or 3)))
+            workers = (
+                len(comfy_workers)
+                if use_dual_comfy_h3
+                else (1 if (use_chain or not is_cloud_api) else cloud_workers)
+            )
+            use_cloud_multishot = (
+                bool(targets)
+                and all(e == "openai_compat" for e in resolved_engines.values())
+                and bool(st_cfg.get("multi_shot_enabled", True))
+                and len(targets) >= 2
+            )
+        except BaseException as exc:
+            _fail_batch_startup("episode", eid, state, exc)
+            raise
 
         def _anim_one(s: dict[str, Any], host_override: str | None = None) -> tuple[str, Path, str]:
             fresh = studio.get_shot(s["id"]) or s
@@ -2176,13 +2225,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 )
                 results.append((seg, abs_p, src_tagged))
             return results
-
-        use_cloud_multishot = (
-            bool(targets)
-            and all(e == "openai_compat" for e in resolved_engines.values())
-            and bool(st_cfg.get("multi_shot_enabled", True))
-            and len(targets) >= 2
-        )
 
         def _runner():
             try:
@@ -2367,8 +2409,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["updated_at"] = time.time()
                     _persist_batch("episode", eid, state)
 
-        _track_resume(state, "batch_animate_episode", body)
-        threading.Thread(target=_runner, daemon=True).start()
+        _start_batch_thread("episode", eid, state, "batch_animate_episode", body, _runner)
         return {"batch": dict(state)}
 
     project_batch_jobs: dict[str, dict[str, Any]] = _load_persisted_batches("project")
@@ -2464,12 +2505,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not ep_plans:
             return {"batch": dict(state)}
 
-        ep_q: _q.Queue[tuple[dict[str, Any], list[dict[str, Any]]]] = _q.Queue()
-        for plan in ep_plans:
-            ep_q.put(plan)
-        w2_disabled = threading.Event()
-        ep_done_ev = threading.Event()
-        chars_lock = threading.Lock()
+        try:
+            ep_q: _q.Queue[tuple[dict[str, Any], list[dict[str, Any]]]] = _q.Queue()
+            for plan in ep_plans:
+                ep_q.put(plan)
+            w2_disabled = threading.Event()
+            ep_done_ev = threading.Event()
+            chars_lock = threading.Lock()
+        except BaseException as exc:
+            _fail_batch_startup("project", pid, state, exc)
+            raise
 
         def _ep_worker(wi: int, host_url: str):
             if wi > 0:
@@ -2604,8 +2649,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["updated_at"] = time.time()
                     _persist_batch("project", pid, state)
 
-        _track_resume(state, "batch_animate_project_episodes", body)
-        threading.Thread(target=_proj_runner, daemon=True).start()
+        _start_batch_thread("project", pid, state, "batch_animate_project_episodes", body, _proj_runner)
         return {"batch": dict(state)}
 
     @router.post("/episodes/{eid}/batch-upscale")
@@ -2685,13 +2729,19 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             _begin_batch("episode", eid, state)
             batch_jobs[eid] = state
 
-        if not items:
-            with batch_lock:
-                batch_jobs[eid]["running"] = False
-                _persist_batch("episode", eid, batch_jobs[eid])
-            return {"batch": dict(batch_jobs[eid])}
+        try:
+            if not items:
+                with batch_lock:
+                    batch_jobs[eid]["running"] = False
+                    _persist_batch("episode", eid, batch_jobs[eid])
+                return {"batch": dict(batch_jobs[eid])}
 
-        proj = studio.get_project(ep["project_id"])
+            proj = studio.get_project(ep["project_id"])
+            if not proj:
+                raise HTTPException(status_code=404, detail="项目不存在")
+        except BaseException as exc:
+            _fail_batch_startup("episode", eid, state, exc)
+            raise
 
         def _runner():
             try:
@@ -2768,8 +2818,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     state["updated_at"] = time.time()
                     _persist_batch("episode", eid, state)
 
-        _track_resume(state, "batch_upscale_episode", body)
-        threading.Thread(target=_runner, daemon=True).start()
+        _start_batch_thread("episode", eid, state, "batch_upscale_episode", body, _runner)
         return {"batch": dict(state)}
 
     # ---------- Multi-Platform Video Publish Center (一期差异化包装 + 二期本机 Mac 分发代理桥接) ----------
@@ -3330,7 +3379,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             try:
                 cur = _running_resume_entries()
                 persisted = studio.list_batch_jobs()
-                foreign_running = any(v.get("running") and k not in batch_guards for k, v in persisted.items())
+                with batch_lock:
+                    owned_guards = set(batch_guards.keys())
+                foreign_running = any(v.get("running") and k not in owned_guards for k, v in persisted.items())
                 if foreign_running and studio.recover_abandoned_batches():
                     abandoned = {k: v for k, v in studio.list_batch_jobs().items()
                                  if v.get("interrupted") and persisted.get(k, {}).get("running")}

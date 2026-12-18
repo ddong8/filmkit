@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from filmkit.serve import SERVE_BASE
-from filmkit.serve.worker import Worker
+from filmkit.serve.worker import NonRetryableTaskError, Worker
 from filmkit.pipeline import budget as _budget
 
 # 找备用解释器时优先试这些常见位置(按序)
@@ -302,13 +302,16 @@ class Scheduler:
         def execute():
             try:
                 result = worker.run()
+            except NonRetryableTaskError as e:
+                result = {"status": "failed", "exit_code": -1, "final_output": None,
+                          "error": str(e), "retryable": False}
             except Exception as e:
                 result = {"status": "failed", "exit_code": -1, "final_output": None,
                           "error": f"worker 崩溃: {e}"}
             if result["status"] == "failed" and self._stop.is_set():
                 self.store.requeue(tid, error="演播台停止，等待续跑", attempt=attempt)
                 return
-            if result["status"] == "failed":
+            if result["status"] == "failed" and result.get("retryable", True):
                 attempts = (self.store.get(tid) or {}).get("attempts", 1) or 1
                 if attempts < self.max_attempts:
                     # 瞬态故障(0xC0000005 拼接崩 / 缺 moov / 服务抖动)重跑即愈,自动再派一次

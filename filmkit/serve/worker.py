@@ -16,6 +16,19 @@ from pathlib import Path
 from filmkit import comfy
 
 
+class NonRetryableTaskError(RuntimeError):
+    """终态校验/业务前置条件失败，调度器不得自动重试。"""
+
+
+_NON_RETRYABLE_PATTERNS = (
+    "排队期间剧情确认已改变",
+    "尚未确认当前剧情",
+    "请重新出剧情版并确认",
+    "请先使用 --no-upscale",
+    "请重新提交渲染",
+)
+
+
 def _child_env():
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
@@ -113,7 +126,7 @@ class Worker:
                     "SELECT id, active_candidate_id FROM shots WHERE episode_id=? ORDER BY sort_order, id",
                     (cfg["studio_episode"],)).fetchall()
                 if not current or [list(row) for row in selection] != cfg.get("studio_selection"):
-                    raise RuntimeError("排队期间剧情确认已改变，请重新提交渲染")
+                    raise NonRetryableTaskError("排队期间剧情确认已改变，请重新提交渲染")
             finally:
                 conn.close()
         config_path = self.log_path.parent / f"{task['id']}.config.yaml"
@@ -173,5 +186,6 @@ class Worker:
             return {"status": "succeeded", "exit_code": 0,
                     "final_output": _extract_final_output(list(self._tail)), "error": None}
         err = "\n".join(list(self._tail)[-8:]).strip() or f"make_film 退出码 {code}"
+        retryable = not any(pat in err for pat in _NON_RETRYABLE_PATTERNS)
         return {"status": "failed", "exit_code": code, "final_output": None,
-                "error": err[:2000]}
+                "error": err[:2000], "retryable": retryable}
