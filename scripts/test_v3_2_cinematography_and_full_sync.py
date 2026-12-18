@@ -94,8 +94,9 @@ def test_cross_episode_anti_repetition_and_wardrobe_decoupling() -> None:
         out_ref = td_p / "lead_rain_trench.jpg"
         captured = {}
 
-        def fake_gen(prompt, ref_paths, settings, out_path):
+        def fake_gen(prompt, ref_paths, settings, out_path, aspect="vertical"):
             captured["prompt"] = prompt
+            captured["aspect"] = aspect
             captured["refs"] = [Path(p).name for p in ref_paths]
             Path(out_path).write_bytes(b"\xff\xd8\xff" + b"1" * 1024)
             return Path(out_path)
@@ -213,8 +214,130 @@ def test_full_shot_studio_sync_and_storyboard_audit_api() -> None:
     print("[PASS] 3) 演播台全分镜同步 + 电影分镜多样性审计 API + 一键电影化排景 API 全通")
 
 
+def test_v321_edge_cases_wordless_ots_wide_multiscene_and_aspect() -> None:
+    import types
+    from scripts import gen_storyboard as gs
+
+    # 1) 横屏 16:9 / 竖屏 9:16 / 方屏 1:1 分辨率动态解析 + 无脸道具镜 face_refs_for 不崩 KeyError
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        ff = vid.find_ffmpeg(None)
+        lead_img = td_p / "lead.jpg"
+        lu_img = td_p / "lu.jpg"
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0xdcb49a:s=260x340:d=0.1", "-frames:v", "1", str(lead_img)])
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x8899aa:s=260x340:d=0.1", "-frames:v", "1", str(lu_img)])
+        mod = types.SimpleNamespace(
+            FILM_SLUG="cinema_demo",
+            FILM_TITLE="横屏电影演示",
+            ASPECT="landscape",
+            SHOTS=[
+                {"idx": 1, "shot_scale": "extreme_closeup", "no_face": True, "refs": [], "arcface_ref": "", "seed": 1, "line": ""},
+                {"idx": 2, "shot_scale": "ots", "refs": ["lead", "lu"], "arcface_ref": "lead", "ots_foreground_refs": ["lu"], "seed": 2, "line": "雨夜截车可是违法的。"},
+                {"idx": 3, "shot_scale": "wide", "refs": ["lu"], "arcface_ref": "lu", "seed": 3, "line": "站住！"},
+            ],
+            REF_FILES={"lead": lead_img, "lu": lu_img},
+            h3_prompt=lambda s, has_voice_anchor=False: cine.build_cinema_h3_prompt(s, has_voice_anchor=has_voice_anchor),
+            FILM_DIR=td_p,
+        )
+        spec = prod.FilmSpec.from_module(mod)
+        assert spec.aspect == "landscape"
+        assert spec.resolution_768p() == (1344, 768)
+        assert spec.resolution_1080p() == (1920, 1080)
+
+        # 无脸道具特写：face_refs_for 返回 [] 且 judge_candidate 跳过人脸校验直接放行
+        assert spec.face_refs_for(spec.shots[0]) == []
+        j_prop = prod.judge_candidate(spec.shots[0], {"skipped": True, "per_ref": []}, [], vlm_ok=True, asr_ok=True)
+        assert j_prop["passed"] is True, j_prop
+
+        # OTS 过肩镜：自动跳过前景背影 lu，且 3/4 侧脸主讲人 0.64 放行
+        assert spec.face_refs_for(spec.shots[1]) == ["lead"]
+        j_ots = prod.judge_candidate(
+            spec.shots[1],
+            {"skipped": False, "per_ref": [{"mean": 0.64, "max": 0.70, "presence": 0.8}]},
+            ["lead"], vlm_ok=True, asr_ok=True,
+        )
+        assert j_ots["passed"] is True, j_ots
+
+        # 广角全景 wide：远景小脸 0.54、在画 60% 放行（不再被 0.72 误杀）
+        j_wide = prod.judge_candidate(
+            spec.shots[2],
+            {"skipped": False, "per_ref": [{"mean": 0.54, "max": 0.60, "presence": 0.6}]},
+            ["lu"], vlm_ok=True, asr_ok=True,
+        )
+        assert j_wide["passed"] is True, j_wide
+
+        # 2) 无台词提示词严格不含 <d>[Chinese] 防止 H3 乱念胡话；有台词镜正确包含
+        p_silent = cine.build_cinema_h3_prompt(spec.shots[0])
+        assert "<d>" not in p_silent and "ZERO speech" in p_silent, p_silent
+        p_spoken = cine.build_cinema_h3_prompt(spec.shots[1], has_voice_anchor=True)
+        assert "<d>[Chinese] 雨夜截车可是违法的。 </d>" in p_spoken and "<Audio 1>" in p_spoken
+
+        # 3) 多场景 _assemble 实跑：无台词镜不跑 ASR、不插空字幕，且按 scene_id 分组校色不跨昼夜
+        ff = vid.find_ffmpeg(None)
+        raw_clips = []
+        multi_shots = [
+            {"idx": 1, "scene_id": "day_cafe", "shot_scale": "wide", "line": "阳光咖啡厅第一镜", "speaker": "lead", "seed": 1, "refs": ["lead"], "arcface_ref": "lead"},
+            {"idx": 2, "scene_id": "day_cafe", "shot_scale": "ots", "line": "阳光咖啡厅第二镜", "speaker": "lu", "seed": 2, "refs": ["lu"], "arcface_ref": "lu"},
+            {"idx": 3, "scene_id": "rainy_garage", "shot_scale": "extreme_closeup", "no_face": True, "line": "", "speaker": "", "seed": 3, "refs": [], "arcface_ref": ""},
+            {"idx": 4, "scene_id": "rainy_garage", "shot_scale": "closeup", "line": "雨夜车库对峙", "speaker": "lead", "seed": 4, "refs": ["lead"], "arcface_ref": "lead"},
+        ]
+        spec.shots = multi_shots
+        spec.color_anchor_shot = 1
+        spec.bgm_prompt = ""
+        for i in range(1, 5):
+            c = td_p / f"s{i}.mp4"
+            vid.run([
+                ff, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(c),
+            ])
+            raw_clips.append(c)
+
+        color_pairs: list[tuple[str, str]] = []
+
+        def fake_match_color(ff_bin, ref_p, tgt_p, dst_p, **kw):
+            color_pairs.append((Path(ref_p).name, Path(tgt_p).name))
+            Path(dst_p).write_bytes(Path(tgt_p).read_bytes())
+            return Path(dst_p), True
+
+        asr_lines: list[str] = []
+
+        def fake_asr(ff_bin, seg_p, line_txt, **kw):
+            asr_lines.append(line_txt)
+            return {"match_ratio": 1.0, "accent_issues": "无", "segments": []}
+
+        with mock.patch.object(prod, "load_gemini_credentials", return_value=("", "", "")), \
+             mock.patch.object(vid, "match_scene_color_anchor", side_effect=fake_match_color), \
+             mock.patch("filmkit.pipeline.audio_sync.asr_audit_clip", side_effect=fake_asr), \
+             mock.patch("filmkit.pipeline.verify.verify", return_value=(True, [], [])):
+            out_mp4, _ = prod._assemble(spec, raw_clips, w_out=640, h_out=360, work=td_p / "wk", out_name="out.mp4", crf=23, sub_outline=8)
+        assert out_mp4.is_file()
+        # 校验：仅 3 条有台词镜进了 ASR，第 3 镜无台词空镜未跑 ASR
+        assert len(asr_lines) == 3 and "" not in asr_lines, asr_lines
+        # 校验：按场景分组校色 — 镜2 只对齐镜1（day_cafe），镜4 只对齐镜3（rainy_garage），绝不跨昼夜对齐！
+        assert ("seg_01.mp4", "seg_02.mp4") in color_pairs, color_pairs
+        assert ("seg_03.mp4", "seg_04.mp4") in color_pairs, color_pairs
+        assert ("seg_01.mp4", "seg_03.mp4") not in color_pairs and ("seg_01.mp4", "seg_04.mp4") not in color_pairs, color_pairs
+
+        # 校验 build_sheets 遇到无脸空镜（arcface_ref=""）不崩 KeyError
+        spec.raw_dir.mkdir(parents=True, exist_ok=True)
+        for i, rc in enumerate(raw_clips, 1):
+            (spec.raw_dir / f"shot_{i:02d}_raw.mp4").write_bytes(rc.read_bytes())
+        spec.artifact_dir = td_p
+        prod.build_sheets(spec, out_mp4)
+        assert (td_p / f"{spec.slug}_cast_vs_shots.jpg").is_file()
+
+    # 4) 动态 api_root() 实时响应环境变量变化
+    import os
+    with mock.patch.dict(os.environ, {"GEMINI_API_BASE": "https://custom-gw.example.com/"}):
+        assert gs.api_root() == "https://custom-gw.example.com/v1beta"
+    print("[PASS] 4) v3.2.1 全场景极限边界（无脸/无台词镜、OTS/wide 景别门禁、多场景分组校色、横屏 16:9、动态生图网关）全通")
+
+
 if __name__ == "__main__":
     test_audit_catches_talking_head_and_passes_cinema()
     test_cross_episode_anti_repetition_and_wardrobe_decoupling()
     test_full_shot_studio_sync_and_storyboard_audit_api()
+    test_v321_edge_cases_wordless_ots_wide_multiscene_and_aspect()
     print("=== ALL v3.2 CINEMATOGRAPHY & FULL SYNC TESTS PASSED ===")

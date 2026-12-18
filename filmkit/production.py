@@ -124,6 +124,7 @@ class FilmSpec:
     project_name: str = ""
     episode_slug: str = "ep01"
     episode_num: int = 1
+    aspect: str = "vertical"
     film_dir: Path = Path()
     session_file: Path = Path()
     artifact_dir: Path = Path()
@@ -187,6 +188,7 @@ class FilmSpec:
             project_name=str(g("PROJECT_NAME") or g("FILM_TITLE")),
             episode_slug=str(g("EPISODE_SLUG") or "ep01"),
             episode_num=int(g("EPISODE_NUM", 1)),
+            aspect=str(g("ASPECT") or "vertical").strip().lower(),
             film_dir=film_dir,
             session_file=Path(g("SESSION_FILE") or f"/tmp/colab_{slug}_session.json"),
             artifact_dir=Path(g("ARTIFACT_DIR") or film_dir),
@@ -211,12 +213,25 @@ class FilmSpec:
     def person(self, ref_key: str) -> str:
         return self.person_of.get(ref_key, ref_key)
 
+    def resolution_768p(self) -> tuple[int, int]:
+        return {"landscape": (1344, 768), "square": (1024, 1024)}.get(self.aspect, (768, 1344))
+
+    def resolution_1080p(self) -> tuple[int, int]:
+        return {"landscape": (1920, 1080), "square": (1080, 1080)}.get(self.aspect, (1080, 1920))
+
     def face_refs_for(self, shot: dict[str, Any]) -> list[str]:
-        """该镜要查脸的参考照 key：主角色在前，同一个人只取一张。"""
-        keys = [shot["arcface_ref"]] + [k for k in shot.get("refs") or [] if k != shot["arcface_ref"]]
+        """该镜要查脸的参考照 key：主角色在前，同一个人只取一张；无脸空镜/道具大特写返回空列表（绝不 KeyError）。"""
+        if shot.get("no_face"):
+            return []
+        primary_k = str(shot.get("arcface_ref") or "").strip()
+        raw_refs = [str(k).strip() for k in (shot.get("refs") or []) if str(k).strip()]
+        keys = ([primary_k] if primary_k else []) + [k for k in raw_refs if k != primary_k]
+        fg_skip = {str(k).strip() for k in (shot.get("ots_foreground_refs") or []) if str(k).strip()}
         out: list[str] = []
         seen: set[str] = set()
         for k in keys:
+            if k in fg_skip:
+                continue
             p = self.person(k)
             if p in seen or k not in self.ref_files:
                 continue
@@ -250,19 +265,37 @@ def judge_candidate(
 ) -> dict[str, Any]:
     """判一条候选是否合格：ASR、画面质检都过，主角色像本人，同框配角也像且在画合理。
 
-    双人同框智能区分：
-    - 若镜头未显式设置 lock_two_shot=True 且允许电影感推近（默认 True），
-      当主讲人全程稳健在画（presence>=0.80 且相似度达标）且同框副角色在开场建立镜头中清晰入画（前两帧峰值 >= costar_min_id），
-      则认定后半段自然推近主讲人特写为「电影感推近」而不误判为穿帮切脸，避免无效重拍。
+    景别自适应与双人同框智能区分（v3.2.1）：
+    - 无脸道具大特写（extreme_closeup / no_face / face_keys 为空）：跳过人脸相似度校验，避免误杀插入特写；
+    - 广角全景/中远景（wide / medium_wide）：小脸自动放宽至 min(min_id, 0.52) 与 presence >= 0.40；
+    - 过肩正反打（ots）：忽略 ots_foreground_refs 前景背影，3/4 侧脸主讲人门禁放宽至 min(min_id, 0.62)；
+    - 双人顺滑推近：未设置 lock_two_shot=True 时，开场副角色清晰入画且主讲人稳健在画，则视为电影感推近放行。
     """
+    from filmkit import cinematography as cine
+
+    scale = cine.infer_shot_scale(shot)
     per_ref = identity.get("per_ref") or []
     by_key = {face_keys[i]: per_ref[i] for i in range(min(len(face_keys), len(per_ref)))}
     reasons: list[str] = []
     primary = by_key.get(face_keys[0]) if face_keys else None
     primary_mean = float((primary or {}).get("mean") or 0.0)
     primary_pres = float((primary or {}).get("presence") or 0.0)
-    id_skipped = bool(identity.get("skipped"))
-    min_id = float(shot.get("min_id", 0.72))
+    skip_face_for_scale = bool(shot.get("no_face")) or (scale == "extreme_closeup" and not shot.get("arcface_ref")) or (not face_keys)
+    id_skipped = bool(identity.get("skipped")) or skip_face_for_scale
+    base_min_id = float(shot.get("min_id", 0.72))
+    if scale in ("wide", "medium_wide"):
+        min_id = min(base_min_id, 0.52)
+        eff_presence_min = min(presence_min, 0.40)
+        eff_costar_min = min(costar_min_id, 0.42)
+    elif scale == "ots":
+        min_id = min(base_min_id, 0.62)
+        eff_presence_min = min(presence_min, 0.55)
+        eff_costar_min = min(costar_min_id, 0.45)
+    else:
+        min_id = base_min_id
+        eff_presence_min = presence_min
+        eff_costar_min = costar_min_id
+
     lock_two_shot = bool(shot.get("lock_two_shot", False))
     if allow_cinematic_push_in is None:
         allow_cinematic_push_in = (not lock_two_shot) and bool(shot.get("allow_push_in", True))
@@ -290,21 +323,22 @@ def judge_candidate(
                     allow_cinematic_push_in
                     and primary_mean >= min_id
                     and primary_pres >= 0.80
-                    and opening_peak >= costar_min_id
+                    and opening_peak >= eff_costar_min
                     and pres_v >= 0.20
                 )
                 if is_push_in:
                     cinematic_push_in = True
                     continue
-                if mean_v < costar_min_id:
-                    reasons.append(f"同框角色[{k}]相似度 {mean_v:.3f} < {costar_min_id:.2f}")
-            if pres_v < presence_min:
+                if mean_v < eff_costar_min:
+                    reasons.append(f"同框角色[{k}]相似度 {mean_v:.3f} < {eff_costar_min:.2f}")
+            if pres_v < eff_presence_min:
                 reasons.append(f"角色[{k}]只在 {pres_v * 100:.0f}% 的抽帧里出现（被挤出画面）")
     return {
         "passed": not reasons,
         "reasons": reasons,
         "primary_mean": round(primary_mean, 4),
         "cinematic_push_in": cinematic_push_in,
+        "shot_scale": scale,
     }
 
 
@@ -471,7 +505,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             anchors_remote[spk] = _upload(spec, client, ap, f"{spec.slug}_anchor_{spk}.wav")
             anchors_local[spk] = ap
 
-    cfg = dict(DEFAULT_H3_CFG, **spec.h3_cfg)
+    w_gen, h_gen = spec.resolution_768p()
+    cfg = dict(DEFAULT_H3_CFG, width=w_gen, height=h_gen, **spec.h3_cfg)
     cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
     qc = {
         "gemini_api_key": api_key, "asr_api_key": api_key, "vlm_qc_enabled": True, "vlm_qc_min_score": 7.0,
@@ -502,15 +537,20 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             continue
 
         anc_key = s.get("use_anchor")
-        anc_name = anchors_remote.get(anc_key) if anc_key else None
-        ref_names = [uploaded[k] for k in s["refs"]]
-        # 支持双人同框首帧定构图锁定（shot["first_frame"] 可指定本地首帧图路径，走 H3 fl2va/ref2va 首帧锚定）
+        line_text = str(s.get("line") or s.get("dialogue") or "").strip()
+        anc_name = (anchors_remote.get(anc_key) if (anc_key and line_text) else None)
+        ref_names = [uploaded[k] for k in (s.get("refs") or []) if k in uploaded]
+        # 支持首帧与尾帧双锚定（shot["first_frame"] / shot["last_frame"] 走 H3 MiniMaxH3AddGuide 锁死机位构图）
         ff_remote = None
-        ff_path_val = s.get("first_frame")
-        if ff_path_val:
-            ff_p = Path(ff_path_val)
+        if s.get("first_frame"):
+            ff_p = Path(s["first_frame"])
             if ff_p.is_file():
                 ff_remote = _upload(spec, client, ff_p, f"{spec.slug}_s{idx:02d}_ff{ff_p.suffix}")
+        lf_remote = None
+        if s.get("last_frame"):
+            lf_p = Path(s["last_frame"])
+            if lf_p.is_file():
+                lf_remote = _upload(spec, client, lf_p, f"{spec.slug}_s{idx:02d}_lf{lf_p.suffix}")
         face_keys = spec.face_refs_for(s)
         face_paths = [spec.ref_files[k] for k in face_keys]
         prompt = spec.h3_prompt(s, has_voice_anchor=bool(anc_name))
@@ -526,11 +566,11 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if not (cand.is_file() and vid.mp4_valid(cand, ff, fp)):
                 g = graphs.h3_reference_graph(
                     cfg, models, prompt, seed, int(s.get("length", 141)), ref_names, f"{spec.slug}_s{idx:02d}_t{attempt}",
-                    ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote,
+                    ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote, last_frame=lf_remote,
                 )
                 t0 = time.time()
                 pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                log(f"[s{idx:02d}] SUBMIT try{attempt} spk={s['speaker']} refs={s['refs']} anchor={bool(anc_name)} seed={seed} pid={pid}")
+                log(f"[s{idx:02d}] SUBMIT try{attempt} spk={s.get('speaker','')} refs={s.get('refs',[])} anchor={bool(anc_name)} ff={bool(ff_remote)} seed={seed} pid={pid}")
                 entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=1800)
                 outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
                 assert outs, "ComfyUI 没有产出"
@@ -538,20 +578,27 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 assert vid.mp4_valid(cand, ff, fp), "下载的 mp4 无效"
                 log(f"[s{idx:02d}] DONE try{attempt} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
 
-            ident = vlm_qc.score_clip_identity_multi(face_paths, cand, frames=5, ffmpeg=ff, ffprobe=fp)
+            if face_paths:
+                ident = vlm_qc.score_clip_identity_multi(face_paths, cand, frames=5, ffmpeg=ff, ffprobe=fp)
+            else:
+                ident = {"skipped": True, "per_ref": []}
             vlm_res = vlm_qc.evaluate_shot_clip(
-                cand, first_frame_path=None, prompt_context=str(s.get("action") or ""),
+                cand, first_frame_path=(Path(s["first_frame"]) if s.get("first_frame") and Path(s["first_frame"]).is_file() else None),
+                prompt_context=str(s.get("action") or s.get("prompt") or ""),
                 preset=str(getattr(spec, "preset", "") or "live_action_drama"),
                 settings=qc, ffmpeg=ff, ffprobe=fp,
             )
-            anc_local = anchors_local.get(anc_key) if anc_key else None
-            asr_res = audio_sync.evaluate_shot_audio(cand, s["line"], settings=qc, ffmpeg=ff, voice_anchor_path=anc_local)
+            anc_local = anchors_local.get(anc_key) if (anc_key and line_text) else None
+            if line_text:
+                asr_res = audio_sync.evaluate_shot_audio(cand, line_text, settings=qc, ffmpeg=ff, voice_anchor_path=anc_local)
+            else:
+                asr_res = {"passed": True, "skipped": True, "match_ratio": 1.0, "accent_issues": "无"}
             asr_ok = bool(asr_res.get("passed", True))
             vlm_ok = bool(vlm_res.get("passed", True))
             judge = judge_candidate(s, ident, face_keys, vlm_ok=vlm_ok, asr_ok=asr_ok,
                                     costar_min_id=spec.costar_min_id, presence_min=spec.presence_min)
             rec = {
-                "shot": idx, "speaker": s["speaker"], "attempt": attempt, "seed": seed, "clip": str(cand),
+                "shot": idx, "speaker": s.get("speaker", ""), "attempt": attempt, "seed": seed, "clip": str(cand),
                 "face_keys": face_keys, "identity": ident, "vlm": vlm_res, "asr": asr_res,
                 "asr_ok": asr_ok, "vlm_ok": vlm_ok, "judge": judge,
             }
@@ -625,6 +672,7 @@ def _assemble(
     work.mkdir(parents=True, exist_ok=True)
     segments: list[str] = []
     durations: list[float] = []
+    lip_flags: list[bool] = []
     subs: list[tuple[float, float, str]] = []
     overlays: list[tuple[float, float, str]] = []
     outro = None
@@ -634,14 +682,19 @@ def _assemble(
         seg = work / f"seg_{idx:02d}.mp4"
         vid.normalize_clip(ff, src, seg, w_out, h_out, 30, crf=crf, preset="medium", threads=6)
         dur = float(vid.probe_duration(seg, ff, fp) or 5.88)
-        asr_res = audio_sync.asr_audit_clip(ff, seg, s["line"], api_key=api_key, api_base=api_base, proxy_secret=proxy_secret, model="gemini-flash-latest")
-        log(f"[ASR s{idx:02d} ({s['speaker']})] ratio={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')}")
-        aligned = audio_sync.align_clauses_to_audio(ff, seg, dur, expected_line=s["line"], asr_result=asr_res, offset=cur_t)
-        if aligned:
-            subs.extend([(a, b, t.strip().rstrip("，,。.")) for a, b, t in aligned])
+        line_text = str(s.get("line") or s.get("dialogue") or "").strip()
+        lip_flags.append(bool(line_text))
+        if line_text:
+            asr_res = audio_sync.asr_audit_clip(ff, seg, line_text, api_key=api_key, api_base=api_base, proxy_secret=proxy_secret, model="gemini-flash-latest")
+            log(f"[ASR s{idx:02d} ({s.get('speaker','')})] ratio={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')}")
+            aligned = audio_sync.align_clauses_to_audio(ff, seg, dur, expected_line=line_text, asr_result=asr_res, offset=cur_t)
+            if aligned:
+                subs.extend([(a, b, t.strip().rstrip("，,。.")) for a, b, t in aligned])
+            else:
+                st0, en0, _ = audio_sync.detect_speech_window(ff, seg, dur)
+                subs.append((round(cur_t + st0, 3), round(cur_t + en0, 3), line_text.rstrip("，,。.")))
         else:
-            st0, en0, _ = audio_sync.detect_speech_window(ff, seg, dur)
-            subs.append((round(cur_t + st0, 3), round(cur_t + en0, 3), s["line"].rstrip("，,。.")))
+            log(f"[VISUAL s{idx:02d}] 无台词视觉/反应/道具镜 ({dur:.2f}s)，跳过 ASR 字幕")
         if s.get("overlay"):
             overlays.append((round(cur_t + 0.25, 3), round(cur_t + dur - 0.2, 3), s["overlay"]))
         if s.get("outro"):
@@ -668,7 +721,36 @@ def _assemble(
     )
     ass_path.write_text(ass_txt, encoding="utf-8")
 
-    if spec.color_anchor_shot and 1 <= int(spec.color_anchor_shot) <= len(segments):
+    # 按场景分组校色：若剧集跨多个场景（如日光外景 + 雨夜车库），仅在同场景内统一曝光与色温，绝不抹平昼夜反差
+    scene_keys = [str(s.get("scene_id") or s.get("location") or "").strip().lower() for s in spec.shots]
+    distinct_scenes = {k for k in scene_keys if k}
+    if len(distinct_scenes) >= 2:
+        groups: dict[str, list[int]] = {}
+        for si, sk in enumerate(scene_keys):
+            if sk:
+                groups.setdefault(sk, []).append(si)
+        matched = 0
+        for sk, idxs in groups.items():
+            if len(idxs) < 2:
+                continue
+            ref_i = idxs[0]
+            if spec.color_anchor_shot and (int(spec.color_anchor_shot) - 1) in idxs:
+                ref_i = int(spec.color_anchor_shot) - 1
+            ref_clip = work / segments[ref_i]
+            for si in idxs:
+                if si == ref_i:
+                    continue
+                dst = work / f"cm_{segments[si]}"
+                try:
+                    _, applied = vid.match_scene_color_anchor(ff, ref_clip, work / segments[si], dst, ffprobe=fp, strength=0.45, crf=crf, preset="medium", threads=6)
+                except Exception as exc:
+                    log(f"[WARN] 镜{si + 1} 场景({sk})光色对齐跳过: {exc}")
+                    continue
+                if applied and dst.is_file():
+                    segments[si] = dst.name
+                    matched += 1
+        log(f"[COLOR ANCHOR] 多场景分组校色完成（{len(groups)} 个独立场景，保留昼夜反差，同场对齐 {matched} 镜）")
+    elif spec.color_anchor_shot and 1 <= int(spec.color_anchor_shot) <= len(segments):
         ref_i = int(spec.color_anchor_shot) - 1
         ref_clip = work / segments[ref_i]
         matched = 0
@@ -689,7 +771,7 @@ def _assemble(
     vid.concat_video(ff, work, segments, "_cat.mp4")
     native_audio = vid.concat_audio(
         ff, work, segments, durations, "_cat_audio.m4a", fp,
-        room_tone=True, jcut_sec=0.10, lcut_sec=0.14, lip_sync_flags=[True] * len(segments), normalize_shots=True,
+        room_tone=True, jcut_sec=0.10, lcut_sec=0.14, lip_sync_flags=lip_flags, normalize_shots=True,
     )
     rt_path = work / "_room_tone.m4a"
     sfx_mod.build_continuous_room_tone(ff, rt_path, tone=spec.room_tone, total_sec=total + 2.0)
@@ -754,7 +836,7 @@ def _publish(spec: FilmSpec, final_local: Path, label: str) -> None:
         shots_payload = _build_studio_shots_payload(spec, prefer_1080p=prefer_1080p)
         reg = push_film_to_studio(
             final_local, project_slug=spec.project_slug, episode_slug=spec.episode_slug,
-            title=f"第{spec.episode_num}集：{spec.title}（{label}）", project_name=spec.project_name, aspect="vertical",
+            title=f"第{spec.episode_num}集：{spec.title}（{label}）", project_name=spec.project_name, aspect=spec.aspect,
             shots=shots_payload,
             characters=spec.characters_meta or None,
         )
@@ -773,7 +855,8 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     if missing:
         raise SystemExit(f"还有镜头没拍完: {missing}")
     out_name = f"{spec.slug}_h3_768p_30fps_story.mp4"
-    out_mp4, total = _assemble(spec, sources, w_out=768, h_out=1344, work=spec.work_dir("768p"), out_name=out_name, crf=16, sub_outline=10)
+    w_768, h_768 = spec.resolution_768p()
+    out_mp4, total = _assemble(spec, sources, w_out=w_768, h_out=h_768, work=spec.work_dir("768p"), out_name=out_name, crf=16, sub_outline=10)
     final_local = spec.film_dir / out_name
     shutil.copy2(out_mp4, final_local)
     spec.artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -924,7 +1007,8 @@ def upscale(
     sources = [up_matte / f"shot_{int(s['idx']):02d}_sr1080_matte.mp4" for s in spec.shots]
     out_name = f"{spec.slug}_h3_1080p_30fps_final.mp4"
     work = spec.work_dir("1080p")
-    out_mp4, total = _assemble(spec, sources, w_out=1080, h_out=1920, work=work, out_name=out_name, crf=15, sub_outline=12)
+    w_1080, h_1080 = spec.resolution_1080p()
+    out_mp4, total = _assemble(spec, sources, w_out=w_1080, h_out=h_1080, work=work, out_name=out_name, crf=15, sub_outline=12)
     final_local = spec.film_dir / out_name
     shutil.copy2(out_mp4, final_local)
     if spec.artifact_dir.resolve() != spec.film_dir.resolve():
@@ -984,7 +1068,13 @@ def build_sheets(spec: FilmSpec, final_mp4: Path) -> None:
         raw = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
         d = float(vid.probe_duration(raw, ff, fp) or 5.8)
         ref_im = tmp / f"ref_{idx}.jpg"
-        vid.run([ff, "-y", "-v", "error", "-i", str(spec.ref_files[s["arcface_ref"]]), "-vf", cell, "-q:v", "2", str(ref_im)])
+        arc_k = str(s.get("arcface_ref") or "").strip()
+        ref_src = spec.ref_files.get(arc_k) if arc_k else None
+        if ref_src and ref_src.is_file():
+            vid.run([ff, "-y", "-v", "error", "-i", str(ref_src), "-vf", cell, "-q:v", "2", str(ref_im)])
+        else:
+            # 无脸道具大特写或纯空镜：用镜头首帧作为对照列，绝不因缺 arcface_ref 崩溃
+            vid.run([ff, "-y", "-v", "error", "-ss", "0.10", "-i", str(raw), "-frames:v", "1", "-vf", cell, "-q:v", "2", str(ref_im)])
         imgs = [ref_im]
         for k, fr in enumerate((0.25, 0.55, 0.85)):
             im = tmp / f"s{idx}_{k}.jpg"
@@ -998,16 +1088,17 @@ def build_sheets(spec: FilmSpec, final_mp4: Path) -> None:
     total = float(vid.probe_duration(final_mp4, ff, fp) or 50.0)
     fin = _final_sheet(spec, final_mp4, total, f"{spec.slug}_final_check.jpg", tmp)
     sheets = [cast_sheet, fin]
-    spk = spec.motion_strip_speaker or (spec.shots[0]["speaker"] if spec.shots else "")
-    m_shots = [s for s in spec.shots if s["speaker"] == spk]
+    spk = spec.motion_strip_speaker or next((str(s.get("speaker") or "") for s in spec.shots if str(s.get("speaker") or "")), "")
+    m_shots = [s for s in spec.shots if str(s.get("speaker") or "") == spk] if spk else []
     if m_shots:
         m_rows = []
         for s in m_shots:
             idx = int(s["idx"])
             raw = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
-            d = float(vid.probe_duration(raw, ff, fp) or 5.8)
+            d = max(0.4, float(vid.probe_duration(raw, ff, fp) or 5.8))
             ims = []
-            for k, ts in enumerate((0.5, 1.5, 2.5, 3.8, min(5.0, max(4.2, d - 0.5)))):
+            for k, fr in enumerate((0.10, 0.28, 0.50, 0.72, 0.90)):
+                ts = max(0.05, min(d - 0.08, d * fr))
                 im = tmp / f"lm_{idx}_{k}.jpg"
                 vid.run([ff, "-y", "-v", "error", "-ss", f"{ts:.2f}", "-i", str(raw), "-frames:v", "1", "-vf", cell, "-q:v", "2", str(im)])
                 ims.append(im)
@@ -1039,13 +1130,17 @@ def _deoil_compare_sheet(spec: FilmSpec, up_raw: Path, up_matte: Path, work: Pat
         sr = up_raw / f"shot_{idx:02d}_sr1080_raw.mp4"
         mt = up_matte / f"shot_{idx:02d}_sr1080_matte.mp4"
         w1, h1 = vid.probe_resolution(mt, ff, fp)
-        cw = min(720, w1)
+        d_mt = max(0.4, float(vid.probe_duration(mt, ff, fp) or 4.0))
+        seek_s = max(0.08, min(d_mt * 0.5, d_mt - 0.12))
+        cw = min(720, w1, h1)
         cx, cy = max(0, (w1 - cw) // 2), max(0, int(h1 * 0.08))
+        if cy + cw > h1:
+            cy = max(0, (h1 - cw) // 2)
         crop = f"crop={cw}:{cw}:{cx}:{cy},scale=340:340"
         ims = []
         for tag, p, vf in (("768", src, f"scale={w1}:{h1}:flags=lanczos,{crop}"), ("sr", sr, crop), ("mt", mt, crop)):
             im = tmp / f"s{idx}_{tag}.jpg"
-            vid.run([ff, "-y", "-v", "error", "-ss", "2.8", "-i", str(p), "-frames:v", "1", "-vf", vf, "-q:v", "2", str(im)])
+            vid.run([ff, "-y", "-v", "error", "-ss", f"{seek_s:.2f}", "-i", str(p), "-frames:v", "1", "-vf", vf, "-q:v", "2", str(im)])
             ims.append(im)
         row = tmp / f"row_{idx}.jpg"
         vid.run([ff, "-y", "-v", "error", *[x for p in ims for x in ("-i", str(p))], "-filter_complex", "hstack=inputs=3", "-q:v", "2", str(row)])
@@ -1067,28 +1162,34 @@ def preflight(spec: FilmSpec) -> None:
     _, _, api_key = load_gemini_credentials()
     assert api_key, "缺少 GEMINI_API_KEY"
 
-    # 1) 若声明了跨集换装计划 WARDROBE_PLAN 且目标新造型图尚未生成，先用纯面部参考照解耦生成新装定妆照
+    # 1) 若声明了跨集换装计划 WARDROBE_PLAN 且目标新造型图尚未生成，先用纯面部参考照解耦生成新装定妆照（支持自动肤色对齐）
     for ref_key, plan in (spec.wardrobe_plan or {}).items():
         dst = spec.ref_files.get(ref_key)
         if dst and (not dst.is_file() or dst.stat().st_size <= 10_000):
             face_src = Path(plan["face_crop"])
-            log(f"  [WARDROBE] 基于纯面部照 {face_src.name} 生成跨集新造型 -> {dst.name}")
+            harm_anc = plan.get("harmonize_anchor")
+            if harm_anc and str(harm_anc) in spec.ref_files:
+                harm_anc = spec.ref_files[str(harm_anc)]
+            log(f"  [WARDROBE] 基于纯面部照 {face_src.name} 生成跨集新造型 ({spec.aspect}) -> {dst.name}")
             cine.generate_wardrobe_identity_ref(
                 face_src, dst,
                 character_desc=str(plan.get("character_desc") or ref_key),
                 outfit_desc=str(plan["outfit_desc"]),
                 scene_lighting=str(plan.get("scene_lighting") or "clean neutral 5200K diffused natural daylight"),
+                aspect=spec.aspect,
+                harmonize_anchor=harm_anc,
+                harmonize_strength=float(plan.get("harmonize_strength", 0.50)),
             )
 
-    # 2) 若单镜声明了 first_frame + first_frame_prompt 且首帧尚未生成，自动预生多机位/全景/OTS 首帧锚定图
+    # 2) 若单镜声明了 first_frame + first_frame_prompt 且首帧尚未生成，自动预生多机位/全景/OTS 精准画幅首帧锚定图
     for s in spec.shots:
         ff_p = Path(s["first_frame"]) if s.get("first_frame") else None
         if ff_p and s.get("first_frame_prompt") and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
             ref_ps = [spec.ref_files[k] for k in (s.get("refs") or []) if k in spec.ref_files and spec.ref_files[k].is_file()]
             if ref_ps:
-                log(f"  [KEYFRAME s{int(s['idx']):02d}] 生成电影机位首帧 -> {ff_p.name}")
+                log(f"  [KEYFRAME s{int(s['idx']):02d}] 生成电影机位首帧 ({spec.aspect}) -> {ff_p.name}")
                 cine.generate_scene_first_frame(
-                    ref_ps, ff_p, shot=s, scene_desc=str(s["first_frame_prompt"]),
+                    ref_ps, ff_p, shot=s, scene_desc=str(s["first_frame_prompt"]), aspect=spec.aspect,
                 )
 
     for k, p in spec.ref_files.items():

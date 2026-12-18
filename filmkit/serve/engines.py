@@ -699,9 +699,21 @@ def _aspect_to_size(aspect: str) -> str:
     }.get(aspect, "1024x1536")
 
 
-def _generate_via_gemini_image(prompt: str, ref_paths: list[Path], settings: dict[str, Any], out_path: Path) -> Path:
+def _aspect_to_gemini_ratio(aspect: str) -> str:
+    return {"vertical": "9:16", "landscape": "16:9", "square": "1:1"}.get(str(aspect or "vertical").strip().lower(), "9:16")
+
+
+def _generate_via_gemini_image(
+    prompt: str,
+    ref_paths: list[Path],
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    aspect: str = "vertical",
+) -> Path:
     key = gs._api_key()
-    model = (settings.get("gemini_image_model") or "gemini-nano-banana-pro").removeprefix("models/")
+    explicit = (settings.get("gemini_image_model") or "").strip()
+    candidates = gs.rank_gemini_image_models(key, explicit=explicit)
     parts: list[dict[str, Any]] = []
     for rp in ref_paths[:3]:
         if rp.is_file():
@@ -713,28 +725,44 @@ def _generate_via_gemini_image(prompt: str, ref_paths: list[Path], settings: dic
                 }
             })
     parts.append({"text": prompt})
-    url = f"{gs.API_ROOT}/models/{model}:generateContent"
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {"responseModalities": ["IMAGE"]},
-    }
-    try:
-        resp = gs._request_json(url, key, payload=payload, timeout=120)
-    except RuntimeError as e:
-        if getattr(e, "status_code", None) == 429:
-            raise RuntimeError(
-                f"Gemini 生图模型 ({model}) 当前返回 429 配额不足：请在 Google AI Studio 为当前项目绑定结算/启用 Pro 开发者额度，"
-                f"或在「系统设置」切换为 OpenAI 兼容生图网关（Seedream 4.5 / FLUX.2），或复制 Prompt 去 Google Flow 生成后上传。"
-            ) from e
-        raise
+    ratio = _aspect_to_gemini_ratio(aspect)
+    base = gs.api_root()
+    last_err: Exception | None = None
 
-    for cand in resp.get("candidates", []):
-        for p in cand.get("content", {}).get("parts", []):
-            inline = p.get("inlineData") or p.get("inline_data")
-            if inline and inline.get("data"):
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_bytes(base64.b64decode(inline["data"]))
-                return out_path
+    for model in candidates[:4]:
+        url = f"{base}/models/{model}:generateContent"
+        payloads = [
+            {"contents": [{"parts": parts}], "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": ratio}}},
+            {"contents": [{"parts": parts}], "generationConfig": {"responseModalities": ["IMAGE"]}},
+        ]
+        for p_idx, payload in enumerate(payloads):
+            try:
+                resp = gs._request_json(url, key, payload=payload, timeout=120)
+            except RuntimeError as e:
+                code = getattr(e, "status_code", None)
+                last_err = e
+                # 部分旧 preview 模型不认 imageConfig 时回退不带 imageConfig；404/429/5xx 切下一个在线模型
+                if code == 400 and p_idx == 0 and "imageConfig" in str(e):
+                    continue
+                if code in (404, 429, 500, 502, 503, 504):
+                    break
+                raise
+            for cand in resp.get("candidates", []):
+                for p in cand.get("content", {}).get("parts", []):
+                    inline = p.get("inlineData") or p.get("inline_data")
+                    if inline and inline.get("data"):
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_bytes(base64.b64decode(inline["data"]))
+                        return out_path
+            break
+
+    if last_err is not None and getattr(last_err, "status_code", None) == 429:
+        raise RuntimeError(
+            f"Gemini 生图模型 ({', '.join(candidates[:3])}) 当前均返回 429 配额不足：请在 Google AI Studio 为当前项目绑定结算/启用 Pro 开发者额度，"
+            f"或在「系统设置」切换为 OpenAI 兼容生图网关（Seedream 4.5 / FLUX.2），或复制 Prompt 去 Google Flow 生成后上传。"
+        ) from last_err
+    if last_err is not None:
+        raise last_err
     raise RuntimeError("Gemini 生图未返回图片数据，请检查提示词或模型配置。")
 
 
@@ -845,8 +873,8 @@ def generate_image_asset(
     if engine == "openai_compat":
         model = (settings.get("openai_image_model") or "seedream-4.5").strip()
         return _generate_via_openai_compat(prompt, aspect, ref_paths, settings, out_path), f"openai:{model}"
-    model = (settings.get("gemini_image_model") or "gemini-nano-banana-pro").strip()
-    return _generate_via_gemini_image(prompt, ref_paths, settings, out_path), f"gemini:{model}"
+    model = (settings.get("gemini_image_model") or "auto").strip()
+    return _generate_via_gemini_image(prompt, ref_paths, settings, out_path, aspect=aspect), f"gemini:{model}"
 
 
 def release_remote_tts_vram(settings: dict[str, Any] | None) -> bool:

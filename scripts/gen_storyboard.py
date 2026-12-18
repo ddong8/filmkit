@@ -18,7 +18,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-API_ROOT = (os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/") + "/v1beta"
+def api_root() -> str:
+    """动态读取当前环境变量 GEMINI_API_BASE，避免先 import 后加载凭据时拿不到代理地址。"""
+    return (os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/") + "/v1beta"
+
+
+API_ROOT = api_root()
 MOTIONS = ("zoom_in", "zoom_out", "pan_left", "pan_right")
 SECRET_FILE = Path.home() / ".secrets" / "gemini_api_key"
 EXCLUDED_MODEL_TOKENS = (
@@ -74,7 +79,7 @@ def rank_gemini_models(key, explicit=None):
     if env_model:
         return [env_model.removeprefix("models/")]
 
-    data = _request_json(f"{API_ROOT}/models?pageSize=100", key, timeout=30)
+    data = _request_json(f"{api_root()}/models?pageSize=100", key, timeout=30)
     candidates = []
     for m in data.get("models", []):
         methods = m.get("supportedGenerationMethods") or []
@@ -93,6 +98,57 @@ def rank_gemini_models(key, explicit=None):
         raise RuntimeError("未从 /v1beta/models 查到支持 generateContent 的 Gemini 模型,请用 --model 显式指定。")
     candidates.sort(reverse=True)
     return [c[-1] for c in candidates]
+
+
+_IMAGE_MODEL_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def rank_gemini_image_models(key, explicit=None):
+    """动态从当前网关 /v1beta/models 发现并排序可用的 Gemini 生图模型（绝不死卡过时或不存在的模型名）。"""
+    import time as _t
+
+    out: list[str] = []
+    exp = (explicit or os.getenv("GEMINI_IMAGE_MODEL") or "").strip().removeprefix("models/")
+    # 过滤历史旧硬编码别名（仅当实测不可用时自动无缝回退到真实在线列表）
+    if exp and exp not in ("auto", "default"):
+        out.append(exp)
+
+    base = api_root()
+    cached = _IMAGE_MODEL_CACHE.get(base)
+    discovered: list[str] = []
+    if cached and (_t.time() - cached[0] < 600):
+        discovered = list(cached[1])
+    else:
+        try:
+            data = _request_json(f"{base}/models?pageSize=100", key, timeout=20)
+            scored = []
+            for m in data.get("models", []):
+                name = (m.get("name") or "").removeprefix("models/")
+                low = name.lower()
+                if not any(tok in low for tok in ("image", "banana")):
+                    continue
+                if any(bad in low for bad in ("imagen-", "embedding", "veo", "lyria", "lite")):
+                    continue
+                # 优先高画质 pro-image / nano-banana-pro，再回退 flash-image
+                tier = 3 if ("3-pro-image" in low or "nano-banana-pro" in low or "nano-banana-3" in low) else (
+                    2 if ("3.1-flash-image" in low or "nano-banana-2" in low) else 1
+                )
+                is_stable = 0 if "preview" in low else 1
+                scored.append((tier, is_stable, name))
+            scored.sort(reverse=True)
+            discovered = [x[-1] for x in scored]
+            if discovered:
+                _IMAGE_MODEL_CACHE[base] = (_t.time(), discovered)
+        except Exception:
+            discovered = []
+
+    for m in discovered:
+        if m not in out:
+            out.append(m)
+    for fallback in ("gemini-3-pro-image", "nano-banana-pro-preview", "gemini-3.1-flash-image", "gemini-2.5-flash-image"):
+        if fallback not in out:
+            out.append(fallback)
+    return out
 
 
 def pick_gemini_model(key, explicit=None):

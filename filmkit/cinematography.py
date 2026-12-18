@@ -381,6 +381,55 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
     return out
 
 
+def build_cinema_h3_prompt(
+    shot: dict[str, Any],
+    *,
+    style_base: str = "",
+    voice_spec: str = "",
+    has_voice_anchor: bool = False,
+    ref_desc: str = "",
+) -> str:
+    """标准电影级 MiniMax-H3 多模态提示词构造器：
+    - 自动注入 28mm/35mm/50mm OTS/85mm/100mm 电影景别、机位角度、运镜与 180 度非正脸视线；
+    - 正确区分「有对白镜」与「无台词空镜/反应镜/道具大特写」（无台词时彻底省略 <d>...</d> 并禁说胡话）。
+    """
+    cinema = compile_shot_cinematography(shot)
+    refs = (ref_desc or str(shot.get("ref_desc") or "")).strip()
+    line = str(shot.get("line") or shot.get("dialogue") or "").strip()
+    if line and has_voice_anchor:
+        refs = (refs + " The exact standard Mainland Mandarin voice timbre of <Audio 1> is strictly matched for (S1).").strip()
+
+    action = str(shot.get("action") or shot.get("prompt") or "").strip()
+    sound = str(shot.get("sound") or "Authentic realistic on-location ambient room tone and natural foley.").strip()
+    style_part = f"{style_base.strip()}. " if style_base.strip() else ""
+
+    if line:
+        tone = str(shot.get("tone") or shot.get("acting") or "natural expressive live-action cadence").strip()
+        vspec = (voice_spec or "natural mainland Chinese voice speaking crisp standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
+        speech_block = (
+            f"Starting smoothly around 0.35 seconds and finishing every single Chinese character cleanly before the clip ends, "
+            f"speaking in a {vspec}, {tone}, (S1) says: <d>[Chinese] {line} </d>"
+        )
+    else:
+        speech_block = (
+            "Pure wordless visual cinema beat and authentic on-location foley sound only — "
+            "strictly ZERO speech, ZERO dialogue, ZERO mumbling, ZERO voiceover."
+        )
+
+    body = (
+        f"integrated_multimodal_description: [Shot 1] {style_part}{cinema}. {action} "
+        "Keep facial textures realistic and natural with zero plastic smoothing and zero oily forehead glare "
+        "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
+        f"{speech_block}\n"
+    )
+    prefix = f"{refs}\n\n" if refs else ""
+    return (
+        f"{prefix}{body}"
+        f"overall_soundscape: {sound}\n"
+        "non_diegetic_music: None. Pure authentic on-location foley sound only, zero background music."
+    )
+
+
 def generate_wardrobe_identity_ref(
     face_crop_path: str | Path,
     out_path: str | Path,
@@ -388,12 +437,17 @@ def generate_wardrobe_identity_ref(
     character_desc: str,
     outfit_desc: str,
     scene_lighting: str = "clean neutral 5200K diffused natural daylight",
+    aspect: str = "vertical",
+    harmonize_anchor: str | Path | None = None,
+    harmonize_strength: float = 0.50,
     settings: dict[str, Any] | None = None,
 ) -> Path:
     """身份与服装解耦换装生图：仅输入纯脸部特写（只锁五官）+ 新服装/新光影描述，生成跨集新造型定妆照。
 
-    复用于 Nano Banana / Gemini Image 通道，确保跨集人脸 100% 锁死的同时彻底换装、换发型质感与换环境光影。
+    支持按 aspect（vertical/landscape/square）输出精准画幅，并在传入 harmonize_anchor（同场景女主定妆照）时
+    自动做肤色与色温对齐，杜绝配角与女主跨场肤色割裂。
     """
+    from filmkit import video as vid
     from filmkit.serve import engines as srv_engines
 
     face_p = Path(face_crop_path).resolve()
@@ -409,7 +463,12 @@ def generate_wardrobe_identity_ref(
         "shot on ARRI Alexa 35 50mm lens, authentic lived-in cinema film grain, zero text or watermark."
     )
     st = dict(settings or {})
-    return srv_engines._generate_via_gemini_image(prompt, [face_p], st, out_p)
+    res = srv_engines._generate_via_gemini_image(prompt, [face_p], st, out_p, aspect=aspect)
+    if harmonize_anchor:
+        anc_p = Path(harmonize_anchor).resolve()
+        if anc_p.is_file() and anc_p != out_p:
+            vid.harmonize_portrait_to_anchor(res, anc_p, res, strength=float(harmonize_strength))
+    return res
 
 
 def generate_scene_first_frame(
@@ -418,9 +477,10 @@ def generate_scene_first_frame(
     *,
     shot: dict[str, Any],
     scene_desc: str,
+    aspect: str = "vertical",
     settings: dict[str, Any] | None = None,
 ) -> Path:
-    """为全景 / 过肩（OTS）/ 多人站位镜头生成锁定机位与服装的电影首帧图（供 H3 first_frame 或 Wan I2V 锚定）。"""
+    """为全景 / 过肩（OTS）/ 多人站位镜头生成锁定画幅、机位与服装的电影首帧图（供 H3 first_frame 或 Wan I2V 锚定）。"""
     from filmkit.serve import engines as srv_engines
 
     refs = [Path(p).resolve() for p in ref_paths if Path(p).is_file()]
@@ -438,4 +498,4 @@ def generate_scene_first_frame(
         "strictly NO on-screen text, subtitles, or watermarks)."
     )
     st = dict(settings or {})
-    return srv_engines._generate_via_gemini_image(prompt, refs, st, out_p)
+    return srv_engines._generate_via_gemini_image(prompt, refs, st, out_p, aspect=aspect)
