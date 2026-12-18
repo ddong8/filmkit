@@ -1313,6 +1313,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                   onChange={(e) => setForm({ ...form, film_mastering: e.target.value })}
                   className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                 >
+                  <option value="auto">按题材自动选母带（广告纯净 / 纪录片自然 / 大片35mm）</option>
                   <option value="luminous_portrait">高通透商业人像（亮泽白皙+保眼神光+零暗角）</option>
                   <option value="cinema_35mm">35mm 电影胶片（柔高光+微颗粒+轻暗角）</option>
                   <option value="natural_doc">自然纪实去油（无暗角）</option>

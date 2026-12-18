@@ -3,8 +3,11 @@
 """
 from __future__ import annotations
 
+import json
+import os
 import re
-from typing import Any
+import urllib.request
+from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException
 
@@ -135,6 +138,135 @@ def extract_episode_continuity_state(
     }
 
 
+def _extract_continuity_via_llm(
+    ep: dict[str, Any],
+    shots: list[dict[str, Any]],
+    characters: list[dict[str, Any]],
+    settings: dict[str, Any] | None,
+    *,
+    llm_caller: Callable[[str, dict[str, Any]], str] | None = None,
+) -> dict[str, Any] | None:
+    """有 LLM Key 时优先通过语义结构化提炼本集结尾连续性（精准识别换装、道具转交、情绪与伏笔）；无 Key 或异常时安全返回 None 回落确定性规则。"""
+    st = settings or {}
+    from filmkit.serve import engines as _eng
+
+    char_lines = [f"- {c.get('name', '')}: {c.get('look', '')}" for c in characters if c.get("name")]
+    shot_lines = []
+    for i, s in enumerate(shots, 1):
+        shot_lines.append(
+            f"Shot {i}: cast={s.get('cast') or []} | prompt={str(s.get('prompt') or '')[:180]} | "
+            f"acting={str(s.get('acting') or '')[:80]} | dialogue={str(s.get('dialogue') or '')[:100]}"
+        )
+    prompt = (
+        "You are a film continuity supervisor. Extract the EXACT ENDING continuity state at the close of this episode "
+        "as strict valid JSON with keys:\n"
+        '{"wardrobe": {"CharacterName": "ending outfit"}, "props": {"CharacterName": "held/carried prop"}, '
+        '"injuries": {"CharacterName": "visible injury or physical state"}, '
+        '"time_of_day": "白天/黄昏/夜晚/清晨/午后", "weather": "晴/雨/暴雨/雪/雾/大风 or empty", '
+        '"plot_threads": ["unresolved cliffhanger or next-episode hook"], "notes": "concise Chinese summary"}\n'
+        "Return JSON only, in Simplified Chinese.\n"
+        f"Episode Title: {ep.get('title', '')}\n"
+        f"Characters:\n{chr(10).join(char_lines) or '(none)'}\n"
+        f"Shots:\n{chr(10).join(shot_lines) or '(none)'}\n"
+    )
+
+    raw_text = ""
+    if llm_caller is not None:
+        try:
+            raw_text = llm_caller(prompt, st) or ""
+        except Exception:
+            return None
+    else:
+        provider = (st.get("llm_provider") or "gemini").strip().lower()
+        llm_key = (st.get("llm_api_key") or "").strip()
+        llm_base = (st.get("llm_base_url") or "").strip()
+        if provider == "openai_compat" and llm_base and llm_key:
+            url = _eng._resolve_endpoint(llm_base, "/chat/completions")
+            model = (st.get("llm_model") or "gpt-4o-mini").strip()
+            payload = {
+                "model": model,
+                "temperature": 0.2,
+                "messages": [
+                    {"role": "system", "content": "Return strict valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {llm_key}"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=18) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    raw_text = str((((body.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
+            except Exception:
+                return None
+        else:
+            g_key = llm_key or os.environ.get("GEMINI_API_KEY", "").strip()
+            if not g_key:
+                return None
+            model = (st.get("gemini_model") or "gemini-2.5-flash").strip()
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={g_key}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=18) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    parts = (((body.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                    raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+            except Exception:
+                return None
+
+    if not raw_text.strip():
+        return None
+    try:
+        parsed = _eng._extract_json_block(raw_text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def extract_episode_continuity_smart(
+    ep: dict[str, Any],
+    shots: list[dict[str, Any]],
+    characters: list[dict[str, Any]],
+    settings: dict[str, Any] | None = None,
+    *,
+    use_llm: bool = True,
+    llm_caller: Callable[[str, dict[str, Any]], str] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """智能跨集连续性提炼：先跑毫秒级确定性规则基线，有 LLM 时用语义结果叠加增强，返回 (state, method)。"""
+    base = extract_episode_continuity_state(ep, shots, characters)
+    if not use_llm:
+        return base, "rules"
+    llm_data = _extract_continuity_via_llm(ep, shots, characters, settings, llm_caller=llm_caller)
+    if not llm_data:
+        return base, "rules"
+    merged = {
+        "wardrobe": {**base["wardrobe"], **(llm_data.get("wardrobe") if isinstance(llm_data.get("wardrobe"), dict) else {})},
+        "props": {**base["props"], **(llm_data.get("props") if isinstance(llm_data.get("props"), dict) else {})},
+        "injuries": {**base["injuries"], **(llm_data.get("injuries") if isinstance(llm_data.get("injuries"), dict) else {})},
+        "time_of_day": str(llm_data.get("time_of_day") or base["time_of_day"] or "").strip(),
+        "weather": str(llm_data.get("weather") or base["weather"] or "").strip(),
+        "plot_threads": list(dict.fromkeys(
+            [str(x).strip() for x in (llm_data.get("plot_threads") or []) if str(x or "").strip()]
+            + base["plot_threads"]
+        ))[:20],
+        "notes": str(llm_data.get("notes") or base["notes"] or "").strip(),
+    }
+    return merged, "llm+rules"
+
+
 def register_continuity_routes(router: APIRouter, studio: Any) -> None:
     """将项目跨集连续性圣经接口挂到 Studio API router。"""
 
@@ -160,7 +292,7 @@ def register_continuity_routes(router: APIRouter, studio: Any) -> None:
         }
 
     @router.post("/episodes/{eid}/extract-continuity")
-    def extract_episode_continuity(eid: str):
+    def extract_episode_continuity(eid: str, use_llm: bool = True):
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
@@ -169,11 +301,13 @@ def register_continuity_routes(router: APIRouter, studio: Any) -> None:
             raise HTTPException(status_code=404, detail="项目不存在")
         shots = studio.list_shots(eid)
         chars = studio.list_characters(proj["id"])
-        extracted = extract_episode_continuity_state(ep, shots, chars)
+        st = studio.get_settings() if hasattr(studio, "get_settings") else {}
+        extracted, method = extract_episode_continuity_smart(ep, shots, chars, st, use_llm=bool(use_llm))
         merged = studio.update_project_continuity(proj["id"], extracted, merge=True)
         return {
             "project_id": proj["id"],
             "episode_id": eid,
+            "method": method,
             "extracted": extracted,
             "continuity": merged,
             "prompt_summary": studio.format_continuity_prompt(proj["id"]),

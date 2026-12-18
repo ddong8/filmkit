@@ -154,6 +154,11 @@ def build_gemini_omni_prompt(
     elif not has_bgm:
         parts.append("Only realistic live on-set ambient sound matching the environment.")
 
+    from filmkit.serve import engines as _eng
+    genre_rule = (_eng.GENRE_DIRECTING_RULES.get((preset or "").strip(), {}) or {}).get("shot")
+    if genre_rule:
+        parts.append(genre_rule)
+
     is_stylized = (preset or "").strip().lower() in ("guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime")
     if is_stylized:
         parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")

@@ -87,6 +87,10 @@ def build_volc_ark_prompt(
             parts.append(f"{', '.join(listeners)} listen silently without speaking.")
     if (sfx or "").strip():
         parts.append(f"Ambient foley sound: {sfx.strip()}.")
+    from filmkit.serve import engines as _eng
+    genre_rule = (_eng.GENRE_DIRECTING_RULES.get((preset or "").strip(), {}) or {}).get("shot")
+    if genre_rule:
+        parts.append(genre_rule)
     is_stylized = (preset or "").strip().lower() in ("guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime")
     if is_stylized:
         parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")
@@ -198,6 +202,10 @@ def build_volc_ark_multishot_prompt(
             seg_bits.append(f"Foley: {sfx}.")
         parts.append(" ".join(seg_bits))
 
+    from filmkit.serve import engines as _eng
+    genre_rule = (_eng.GENRE_DIRECTING_RULES.get((preset or "").strip(), {}) or {}).get("shot")
+    if genre_rule:
+        parts.append(genre_rule)
     is_stylized = (preset or "").strip().lower() in ("guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime")
     if is_stylized:
         parts.append("Consistent art direction across all cuts, no text, no subtitles, no watermark.")

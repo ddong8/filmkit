@@ -118,10 +118,11 @@ export function ContinuityBiblePanel({ projectId, episodeId, onUnauthorized }: P
     setExtracting(true);
     setStatusMsg(null);
     try {
-      const res = await studioApi.extractEpisodeContinuity(episodeId);
+      const res = await studioApi.extractEpisodeContinuity(episodeId, true);
       applyData(res.continuity);
       setOpen(true);
-      setStatusMsg({ text: "已从本集分镜提炼并合并到跨集连续性圣经", ok: true });
+      const modeTag = res.method === "llm+rules" ? "AI 语义 + 规则" : "离线规则";
+      setStatusMsg({ text: `已通过${modeTag}从本集分镜提炼并合并到跨集连续性圣经`, ok: true });
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
       setStatusMsg({ text: err instanceof Error ? err.message : "自动提炼失败", ok: false });

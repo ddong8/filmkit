@@ -750,6 +750,21 @@ def main():
                 if did_ov:
                     log(f"  [产品叠加] shot{index:02d} 已像素级合成 {ov_p.name} ({shot.get('product_overlay_pos') or 'bottom_right'})")
                     path = ov_done
+        ep_bpm = max(0.0, float(cfg.get("bpm") or 0.0))
+        if ep_bpm > 0.0:
+            cur_d = float(actual_dur[index - 1] or vid.probe_duration(path, ffmpeg, ffprobe) or 0.0)
+            snap_d = vid.snap_duration_to_bpm(cur_d, ep_bpm, trim_only=True)
+            if cur_d > 0.5 and snap_d < cur_d - 0.08:
+                bpm_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_bpm.mp4"
+                bpm_p, bpm_dur, did_bpm = vid.trim_clip_bounds(
+                    ffmpeg, path, bpm_path, trim_start=0.0, trim_end=max(0.0, cur_d - snap_d), ffprobe=ffprobe,
+                    crf=int(cfg.get("crf", 18)), preset=str(cfg.get("preset", "medium")),
+                    threads=int(cfg.get("encode_threads", 1)),
+                )
+                if did_bpm:
+                    log(f"  [BPM踩点] shot{index:02d} 按 {ep_bpm:.0f} BPM 对齐 {cur_d:.2f}s -> {bpm_dur:.2f}s")
+                    path = bpm_p
+                    actual_dur[index - 1] = bpm_dur
         sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
         if trim_dead_air and sub and vid.has_audio(path, ffmpeg, ffprobe):
             trim_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_trim.mp4"

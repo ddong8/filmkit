@@ -177,8 +177,28 @@ SFX_RECIPES: dict[str, list[str]] = {
 }
 
 
+_SFX_ALIASES: dict[str, str] = {
+    "whoosh": "soft_whoosh",
+    "swoosh": "soft_whoosh",
+    "whip": "soft_whoosh",
+    "impact": "sub_impact",
+    "hit": "sub_impact",
+    "punch": "sub_impact",
+    "boom": "horror_boom",
+    "braam": "end_slam",
+    "slam": "end_slam",
+    "riser": "riser_cut",
+    "shutter": "camera_shutter",
+    "chime": "warm_chime",
+    "bell": "midnight_bell",
+    "knock": "knock_3",
+    "door": "door_open",
+    "paper": "paper_rustle",
+}
+
+
 def ensure_sfx(ffmpeg: str, name: str, sfx_dir: Path) -> Path | None:
-    """获取指定名称的 SFX 音频路径；优先用户放入的自定义 wav/mp3，否则用 FFmpeg 自动合成缓存。"""
+    """获取指定名称的 SFX 音频路径；优先用户放入的自定义 wav/mp3，否则用 FFmpeg 自动合成缓存（支持常见别名）。"""
     key = (name or "").strip()
     if not key:
         return None
@@ -190,9 +210,16 @@ def ensure_sfx(ffmpeg: str, name: str, sfx_dir: Path) -> Path | None:
         cand = sfx_dir / f"{key}{ext}"
         if cand.is_file() and cand.stat().st_size > 1024:
             return cand
-    recipe = SFX_RECIPES.get(key)
+    canon = _SFX_ALIASES.get(key.lower(), key)
+    if canon != key:
+        for ext in (".wav", ".mp3", ".m4a"):
+            cand = sfx_dir / f"{canon}{ext}"
+            if cand.is_file() and cand.stat().st_size > 1024:
+                return cand
+    recipe = SFX_RECIPES.get(canon)
     if not recipe:
         return None
+    key = canon
     out = sfx_dir / f"{key}.wav"
     vid.run([ffmpeg, "-y", "-v", "error", *recipe, "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", str(out)])
     return out
@@ -258,6 +285,26 @@ _GENRE_BGM_PROFILES: dict[str, tuple[str, str]] = {
         "warm_drama",
         "authentic historical Chinese cinema score, restrained guzheng, warm solo cello and soft bamboo flute, dignified emotional depth",
     ),
+    "action_scifi_blockbuster": (
+        "action_epic",
+        "high-impact sci-fi action blockbuster score, driving hybrid taiko percussion pulse, dark sub-bass ostinato, urgent staccato cinema strings and crisp kinetic hits",
+    ),
+    "product_commercial": (
+        "commercial_groove",
+        "sleek modern luxury commercial lifestyle score, crisp warm electric piano chords, subtle clean rhythmic synth pluck and polished upbeat groove leaving transparent product sound space",
+    ),
+    "cinematic_documentary": (
+        "documentary_calm",
+        "award-winning Chinese theatrical documentary score, understated acoustic felt piano, warm breathing solo cello harmonics, unhurried observational elegance and organic air",
+    ),
+    "music_video_rhythm": (
+        "mv_electronic",
+        "contemporary cinematic synth-pop and electronic music video instrumental track, driving punchy 120 BPM rhythmic beat pulse, luminous wide atmospheric pads and soaring dynamic chorus lift",
+    ),
+    "feature_film_trailer": (
+        "trailer_epic",
+        "theatrical widescreen feature film trailer score, deep atmospheric sub-drone, rising ticking tension pulse, dramatic silence drop before massive brass braam and heroic string climax",
+    ),
 }
 
 
@@ -298,10 +345,11 @@ def compose_episode_bgm_prompt(
     )
     synopsis = (story_text or "").strip().replace("\n", " ")[:180]
     story_clause = f" Story mood context: {synopsis}." if synopsis else ""
-    prompt = (
-        f"{base_desc}. {arc_clause}{story_clause} "
-        "Purely instrumental film score, zero vocals, zero singing, gentle uncluttered midrange leaving clean vocal space for Mandarin dialogue, realistic acoustic recording."
-    )
+    if key == "music_video_rhythm":
+        tail_clause = "Purely instrumental music video master track, punchy clean beat grid, zero vocals, rich wide stereo image, modern broadcast master quality."
+    else:
+        tail_clause = "Purely instrumental film score, zero vocals, zero singing, gentle uncluttered midrange leaving clean vocal space for Mandarin dialogue, realistic acoustic recording."
+    prompt = f"{base_desc}. {arc_clause}{story_clause} {tail_clause}"
     return prompt, mood
 
 
@@ -313,6 +361,9 @@ def build_cinematic_bgm(ffmpeg: str, out_path: Path, *, mood: str = "warm_drama"
     - tension_twist: 职场/反转轻悬疑低音脉冲 + 紧张弦乐铺垫 + 后段推起
     - comedy_skit: 轻快俏皮木琴/拨弦节奏铺底（克制不抢台词）
     - suspense_dark: 中式暗黑悬疑配乐（复用 build_dynamic_horror_bgm）
+    - action_epic / trailer_epic: 动作科幻大片与院线预告片脉冲低音 + 史诗渐强推起
+    - commercial_groove / mv_electronic: 商业广告轻快律动与 120 BPM 卡点节奏合成
+    - documentary_calm: 人文纪录片纯净自然暖音铺底
     """
     m = (mood or "warm_drama").strip().lower()
     if m in ("suspense_dark", "horror", "suspense"):
@@ -358,6 +409,66 @@ def build_cinematic_bgm(ffmpeg: str, out_path: Path, *, mood: str = "warm_drama"
             f"[n1][n2][n3][bs]amix=inputs=4:duration=first:normalize=0,"
             f"lowpass=f=2600,aecho=0.85:0.5:45:0.22,"
             f"afade=t=in:st=0:d=0.9,afade=t=out:st={t_out:.1f}:d=2.0,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo[out]",
+            "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "192k", str(out_path),
+        ])
+        return out_path
+
+    if m in ("action_epic", "trailer_epic"):
+        t_drop = dur * 0.62
+        t_boom = dur * 0.68
+        pulse_hz = 2.0 if m == "action_epic" else 1.5
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"sine=frequency=55.0:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=110.0:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=164.81:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"anoisesrc=color=brown:duration={dur:.1f}:amplitude=0.07",
+            "-filter_complex",
+            f"[0:a]volume='if(between(t,{t_drop:.1f},{t_boom:.1f}),0.03,if(lt(t,{t_boom:.1f}),0.24,0.34))':eval=frame,tremolo=f={pulse_hz}:d=0.65[sub];"
+            f"[1:a][2:a]amerge=inputs=2,volume='if(between(t,{t_drop:.1f},{t_boom:.1f}),0.02,if(lt(t,{t_boom:.1f}),0.14,0.28))':eval=frame,tremolo=f={pulse_hz*2:.1f}:d=0.55[ost];"
+            f"[3:a]lowpass=f=480,highpass=f=60,tremolo=f={pulse_hz}:d=0.80,aformat=sample_rates=48000:channel_layouts=stereo[perc];"
+            f"[sub][ost][perc]amix=inputs=3:duration=first:normalize=0,"
+            f"lowpass=f=3200,aecho=0.8:0.6:55|120:0.35|0.22,"
+            f"afade=t=in:st=0:d=1.2,afade=t=out:st={t_out:.1f}:d=2.0,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo[out]",
+            "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "192k", str(out_path),
+        ])
+        return out_path
+
+    if m in ("commercial_groove", "mv_electronic"):
+        # 120 BPM（2.0 Hz 节拍脉冲）现代商业/MV 律动铺底
+        beat_hz = 2.0
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"sine=frequency=110.0:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=220.0:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=329.63:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=440.0:duration={dur:.1f}",
+            "-filter_complex",
+            f"[0:a]volume=0.26,tremolo=f={beat_hz}:d=0.82[kick];"
+            f"[1:a][2:a]amerge=inputs=2,volume=0.18,tremolo=f={beat_hz*2}:d=0.65[chord];"
+            f"[3:a]volume='if(lt(t,{dur*0.35:.1f}),0.06,0.15)':eval=frame,tremolo=f={beat_hz*4}:d=0.50[arp];"
+            f"[kick][chord][arp]amix=inputs=3:duration=first:normalize=0,"
+            f"lowpass=f=3600,aecho=0.85:0.5:60:0.25,"
+            f"afade=t=in:st=0:d=0.8,afade=t=out:st={t_out:.1f}:d=1.8,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo[out]",
+            "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "192k", str(out_path),
+        ])
+        return out_path
+
+    if m == "documentary_calm":
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"sine=frequency=146.83:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=220.00:duration={dur:.1f}",
+            "-f", "lavfi", "-i", f"sine=frequency=293.66:duration={dur:.1f}",
+            "-filter_complex",
+            f"[0:a]volume=0.16,tremolo=f=0.14:d=0.25[r];"
+            f"[1:a][2:a]amerge=inputs=2,volume=0.11,tremolo=f=0.20:d=0.30[p];"
+            f"[r][p]amix=inputs=2:duration=first:normalize=0,"
+            f"lowpass=f=1800,aecho=0.82:0.68:95|190:0.35|0.20,"
+            f"afade=t=in:st=0:d=2.4,afade=t=out:st={t_out:.1f}:d=2.4,"
             f"aformat=sample_rates=48000:channel_layouts=stereo[out]",
             "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "192k", str(out_path),
         ])

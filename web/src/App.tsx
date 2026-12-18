@@ -384,7 +384,12 @@ export function App() {
             />
             <select
               value={newProjPreset}
-              onChange={(e) => setNewProjPreset(e.target.value)}
+              onChange={(e) => {
+                const key = e.target.value;
+                setNewProjPreset(key);
+                const recAspect = presets[key]?.default_aspect;
+                setNewProjAspect(recAspect || "vertical");
+              }}
               className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 sm:col-span-4"
             >
               {Object.keys(presets).length > 0 ? (

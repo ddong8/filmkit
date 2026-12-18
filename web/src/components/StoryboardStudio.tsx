@@ -865,6 +865,8 @@ export function StoryboardStudio({
                   res.color_matched_segments ? `光色对齐 ${res.color_matched_segments} 镜` : "",
                   res.overlays_applied ? `产品叠加 ${res.overlays_applied} 镜` : "",
                   res.bpm_snapped ? `BPM 踩点 ${res.bpm_snapped} 镜` : "",
+                  res.sfx_applied ? `SFX ${res.sfx_applied} 处` : "",
+                  res.film_mastering && res.film_mastering !== "none" ? `母带 ${res.film_mastering}` : "",
                 ].filter(Boolean);
                 setNotice({
                   text: `秒级快封完成（${res.elapsed_sec}s，复用 ${res.reused_segments} 镜缓存 / 编码 ${res.encoded_segments} 镜，${res.resolution}${extras.length ? " · " + extras.join(" · ") : ""}）`,
@@ -1089,6 +1091,33 @@ export function StoryboardStudio({
                   className="w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[11px] text-slate-100 outline-none focus:border-blue-500"
                 />
               </label>
+              {(episode.bgm_path || project.bgm_path) && (
+                <button
+                  type="button"
+                  disabled={busyShotId === "detect-bpm"}
+                  onClick={async () => {
+                    setBusyShotId("detect-bpm");
+                    setNotice(null);
+                    try {
+                      const r = await studioApi.detectEpisodeBpm(episode.id, true);
+                      setNotice({
+                        text: `已从配乐自动测出拍速 ${r.bpm} BPM（置信度 ${(r.confidence * 100).toFixed(0)}%）并写入本集`,
+                        ok: true,
+                      });
+                      await onRefreshAll();
+                    } catch (err) {
+                      if (err instanceof UnauthorizedError) return onUnauthorized();
+                      setNotice({ text: err instanceof Error ? err.message : "BPM 自动测速失败", ok: false });
+                    } finally {
+                      setBusyShotId(null);
+                    }
+                  }}
+                  className="inline-flex shrink-0 items-center rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-amber-300 hover:border-amber-500 disabled:opacity-45"
+                  title="自动分析已绑定的 BGM 节拍能量并回填拍速 BPM"
+                >
+                  {busyShotId === "detect-bpm" ? "测速…" : "测速"}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={Boolean(serverBatch?.running) || missingShots.length === 0}

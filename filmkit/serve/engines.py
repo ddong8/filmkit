@@ -314,7 +314,7 @@ CHINESE_LOCALIZATION_PROMPT = (
     "zero Westernized marble mansion or sterile European interior"
 )
 
-PROJECT_PRESETS: dict[str, dict[str, str]] = {
+PROJECT_PRESETS: dict[str, dict[str, Any]] = {
     "chinese_viral_skit": {
         "label": "中国化爆梗短视频（1-2分钟高完播推荐）",
         "style": (
@@ -404,6 +404,10 @@ PROJECT_PRESETS: dict[str, dict[str, str]] = {
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "cloud_or_h3",
         "default_mastering": "cinema_35mm",
+        "default_aspect": "landscape",
+        "default_transition": "cut",
+        "default_bgm_volume": 0.36,
+        "default_export_profile": "clean_film",
     },
     "product_commercial": {
         "label": "品牌广告 / 产品实拍带货（商业质感）",
@@ -416,6 +420,10 @@ PROJECT_PRESETS: dict[str, dict[str, str]] = {
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "cloud_or_h3",
         "default_mastering": "clean_digital",
+        "default_aspect": "vertical",
+        "default_transition": "cut",
+        "default_bgm_volume": 0.34,
+        "default_export_profile": "clean_film",
     },
     "cinematic_documentary": {
         "label": "人文纪录片 / 科普解说（自然实景纪实）",
@@ -427,6 +435,10 @@ PROJECT_PRESETS: dict[str, dict[str, str]] = {
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "h3",
         "default_mastering": "natural_doc",
+        "default_aspect": "landscape",
+        "default_transition": "dissolve",
+        "default_bgm_volume": 0.24,
+        "default_export_profile": "clean_film",
     },
     "music_video_rhythm": {
         "label": "音乐 MV / 节奏视觉大片（卡点视听）",
@@ -438,6 +450,12 @@ PROJECT_PRESETS: dict[str, dict[str, str]] = {
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "cloud_or_h3",
         "default_mastering": "cinema_35mm",
+        "default_aspect": "landscape",
+        "default_transition": "cut",
+        "default_duck_bgm": False,
+        "default_bgm_volume": 0.82,
+        "default_bpm": 120.0,
+        "default_export_profile": "clean_film",
     },
     "feature_film_trailer": {
         "label": "院线电影预告片 / 章节式长微电影（宽银幕史诗）",
@@ -449,6 +467,10 @@ PROJECT_PRESETS: dict[str, dict[str, str]] = {
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "auto",
         "default_mastering": "cinema_35mm",
+        "default_aspect": "landscape",
+        "default_transition": "dip_black",
+        "default_bgm_volume": 0.42,
+        "default_export_profile": "clean_film",
     },
 }
 

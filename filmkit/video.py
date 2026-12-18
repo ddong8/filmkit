@@ -1631,6 +1631,105 @@ def snap_duration_to_bpm(
     return round(snapped, 3)
 
 
+def detect_audio_bpm(
+    ffmpeg,
+    audio_path,
+    *,
+    min_bpm: float = 65.0,
+    max_bpm: float = 175.0,
+    max_sec: float = 45.0,
+) -> tuple[float, float]:
+    """纯标准库 + FFmpeg 音频拍速 (BPM) 自动探测：低频能量包络差分 + 归一化自相关（零 numpy/librosa 依赖）。
+
+    返回 (estimated_bpm, confidence[0~1])；静音或无明显节拍返回 (0.0, 0.0)。
+    """
+    import array
+    import math
+
+    src = Path(audio_path)
+    if not src.is_file():
+        return 0.0, 0.0
+    sr = 8000
+    cmd = [
+        str(ffmpeg), "-v", "error", "-i", str(src),
+        "-t", f"{max(4.0, float(max_sec)):.1f}",
+        "-vn", "-ac", "1", "-ar", str(sr),
+        "-af", "lowpass=f=420",
+        "-f", "s16le", "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=20)
+    except Exception:
+        return 0.0, 0.0
+    raw = proc.stdout or b""
+    if len(raw) < sr * 2 * 3:  # 至少 3 秒有效音频
+        return 0.0, 0.0
+
+    samples = array.array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    # 10ms 帧步进（100 Hz 包络采样率，lag 分辨率高，120 BPM = 50 帧）
+    hop = sr // 100
+    n_frames = len(samples) // hop
+    if n_frames < 250:
+        return 0.0, 0.0
+
+    env: list[float] = []
+    for i in range(n_frames):
+        chunk = samples[i * hop : (i + 1) * hop]
+        acc = 0.0
+        for v in chunk:
+            acc += v * v
+        env.append(math.sqrt(acc / hop))
+
+    peak_env = max(env) if env else 0.0
+    if peak_env < 80.0:
+        return 0.0, 0.0
+
+    # 半波整流起始能量差分（突出鼓点/重拍起音）
+    onset = [0.0] * n_frames
+    for i in range(1, n_frames):
+        d = env[i] - env[i - 1]
+        onset[i] = d if d > 0.0 else 0.0
+    mean_o = sum(onset) / n_frames
+    centered = [x - mean_o for x in onset]
+    energy0 = sum(x * x for x in centered)
+    if energy0 <= 1e-6:
+        return 0.0, 0.0
+
+    lo_bpm = max(45.0, float(min_bpm))
+    hi_bpm = min(220.0, float(max_bpm))
+    min_lag = max(10, int(round(100.0 * 60.0 / hi_bpm)))
+    max_lag = min(n_frames // 2, int(round(100.0 * 60.0 / lo_bpm)))
+    if max_lag <= min_lag:
+        return 0.0, 0.0
+
+    best_score = -1.0
+    best_corr = 0.0
+    best_lag = 0
+    for lag in range(min_lag, max_lag + 1):
+        dot = 0.0
+        limit = n_frames - lag
+        for i in range(limit):
+            dot += centered[i] * centered[i + lag]
+        corr = dot / (energy0 * (limit / n_frames))
+        if corr <= 0.0:
+            continue
+        # 加入音乐常见拍速中心温和先验（118 BPM 附近），避免倍频/半频误判
+        cand_bpm = 6000.0 / lag
+        prior = math.exp(-0.5 * ((math.log2(cand_bpm / 118.0)) / 0.55) ** 2)
+        score = corr * (0.78 + 0.22 * prior)
+        if score > best_score:
+            best_score = score
+            best_corr = corr
+            best_lag = lag
+
+    if best_lag <= 0 or best_corr < 0.08:
+        return 0.0, 0.0
+    est_bpm = round(6000.0 / best_lag, 1)
+    conf = round(max(0.0, min(1.0, best_corr)), 3)
+    return est_bpm, conf
+
+
 def apply_product_overlay(
     ffmpeg,
     src_clip,

@@ -5,6 +5,14 @@ export interface PresetInfo {
   style: string;
   subtitle_preset?: string;
   breakdown_rules?: string;
+  preferred_engine?: string;
+  default_mastering?: string;
+  default_aspect?: string;
+  default_transition?: string;
+  default_duck_bgm?: boolean;
+  default_bgm_volume?: number;
+  default_bpm?: number;
+  default_export_profile?: string;
 }
 
 export interface Project {
@@ -274,7 +282,7 @@ export interface StudioSettings {
   true_lcut_enabled?: boolean;
   mandarin_strict_clone?: boolean;
   shot_loudness_match?: boolean;
-  film_mastering?: "luminous_portrait" | "cinema_35mm" | "natural_doc" | "clean_digital" | "none" | string;
+  film_mastering?: "auto" | "luminous_portrait" | "cinema_35mm" | "natural_doc" | "clean_digital" | "none" | string;
   room_tone?: "auto" | "warm_indoor" | "office_ac" | "street_distant" | "night_quiet" | "rain_window" | "hall_air" | "none" | string;
   room_tone_volume?: number;
   subtitle_karaoke?: boolean;
@@ -549,6 +557,9 @@ export interface FastRepackResult {
   color_matched_segments?: number;
   overlays_applied?: number;
   bpm_snapped?: number;
+  sfx_applied?: number;
+  film_mastering?: string;
+  transition?: string;
   elapsed_sec: number;
   warnings?: string[];
 }
@@ -905,14 +916,20 @@ export const studioApi = {
       `/api/studio/projects/${pid}/continuity`,
       jsonInit("PUT", patch)
     ),
-  extractEpisodeContinuity: (eid: string) =>
+  extractEpisodeContinuity: (eid: string, use_llm = true) =>
     req<{
       project_id: string;
       episode_id: string;
+      method?: string;
       extracted: ProjectContinuity;
       continuity: ProjectContinuity;
       prompt_summary: string;
-    }>(`/api/studio/episodes/${eid}/extract-continuity`, { method: "POST" }),
+    }>(`/api/studio/episodes/${eid}/extract-continuity?use_llm=${use_llm ? "true" : "false"}`, { method: "POST" }),
+  detectEpisodeBpm: (eid: string, apply = true) =>
+    req<{ ok: boolean; bpm: number; applied_bpm: number; confidence: number; episode: Episode }>(
+      `/api/studio/episodes/${eid}/detect-bpm?apply=${apply ? "true" : "false"}`,
+      { method: "POST" }
+    ),
   fastRepackEpisode: (eid: string) =>
     req<FastRepackResult>(`/api/studio/episodes/${eid}/fast-repack`, { method: "POST" }),
   renderEpisode: (eid: string) =>

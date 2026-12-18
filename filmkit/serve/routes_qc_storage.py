@@ -119,6 +119,32 @@ def register_qc_storage_routes(
         updated = studio.update_shot(sid, product_overlay_path=rel, product_overlay_pos=position)
         return {"shot": updated, "path": rel, "url": f"/api/assets?path={rel}"}
 
+    @router.post("/episodes/{eid}/detect-bpm")
+    def detect_episode_bpm(eid: str, apply: bool = True):
+        """对当前剧集（或项目）绑定的 BGM 音频自动探测拍速 BPM（纯标准库包络自相关，毫秒级可用）并可一键写回剧集。"""
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        bgm_rel = (ep.get("bgm_path") or (proj.get("bgm_path") if proj else "") or "").strip()
+        if not bgm_rel:
+            raise HTTPException(status_code=400, detail="当前剧集尚未绑定背景音乐 BGM，请先上传或 AI 生成配乐")
+        bgm_abs = (srv.root / bgm_rel.lstrip("/")).resolve()
+        if not bgm_abs.is_file():
+            raise HTTPException(status_code=404, detail="绑定的 BGM 音频文件不存在")
+        ff = vid.find_ffmpeg(None)
+        bpm, conf = vid.detect_audio_bpm(ff, bgm_abs)
+        if bpm <= 0.0:
+            raise HTTPException(status_code=400, detail="未从该音频中检测到清晰稳定节拍（可能为纯氛围铺底或静音），请手动填写 BPM")
+        updated_ep = studio.update_episode(eid, bpm=round(bpm)) if apply else ep
+        return {
+            "ok": True,
+            "bpm": round(bpm, 1),
+            "applied_bpm": round(bpm) if apply else float(ep.get("bpm") or 0.0),
+            "confidence": conf,
+            "episode": updated_ep,
+        }
+
     @router.post("/episodes/{eid}/fast-repack")
     def fast_repack_episode(eid: str):
         """改字幕/换配乐/调光色秒级快封：按源文件指纹缓存已标准化的分镜段，跳过未改动分镜重编码；支持词句级对齐字幕、跨镜色彩锚点对齐、BPM 踩点裁切与透明产品叠加。"""
@@ -303,16 +329,90 @@ def register_qc_storage_routes(
             cur_t += dur
 
         total = sum(durations)
+        shot_transitions = [str(s.get("transition") or "").strip().lower() or None for s in shots]
+        has_custom_tr = any(shot_transitions)
+        default_tr = str(ep.get("transition") or "cut").strip().lower()
+        tr_dur = max(0.1, min(1.5, float(ep.get("transition_duration") or 0.30)))
+        use_xfade = (
+            len(segments) >= 2
+            and (
+                default_tr in vid.XFADE_TRANSITIONS
+                or any((t or "") in vid.XFADE_TRANSITIONS for t in shot_transitions)
+            )
+        )
         cat_sig = hashlib.sha256(",".join(segments).encode("utf-8")).hexdigest()[:16]
-        cat_name = f"_cat_{cat_sig}.mp4"
-        if not (cache_dir / cat_name).is_file():
-            vid.concat_video(ff, cache_dir, segments, cat_name)
+        transition_filter = None
+        transition_mode = default_tr
+        if use_xfade:
+            tr_sig = hashlib.sha256(f"{default_tr}:{tr_dur:.2f}:{shot_transitions}".encode("utf-8")).hexdigest()[:10]
+            cat_name = f"_cat_xf_{cat_sig}_{tr_sig}.mp4"
+            meta_p = cache_dir / f"_cat_xf_{cat_sig}_{tr_sig}.json"
+            if (cache_dir / cat_name).is_file() and meta_p.is_file():
+                xf_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                adjusted_durs = [float(x) for x in xf_meta["durations"]]
+                xfade_overlaps = [float(x) for x in xf_meta["overlaps"]]
+            else:
+                _, adjusted_durs, xfade_overlaps = vid.concat_video_xfade(
+                    ff, cache_dir, segments, durations, cat_name,
+                    shot_transitions=shot_transitions if has_custom_tr else None,
+                    default_transition=default_tr if default_tr in vid.XFADE_TRANSITIONS else "dissolve",
+                    xfade_dur=tr_dur, crf=16, preset="fast", threads=4,
+                )
+                meta_p.write_text(json.dumps({"durations": adjusted_durs, "overlaps": xfade_overlaps}), encoding="utf-8")
+            old_starts = []
+            c0 = 0.0
+            for d_old in durations:
+                old_starts.append(c0)
+                c0 += float(d_old)
+            cum_shift = 0.0
+            shift_by_shot = []
+            for ov in xfade_overlaps:
+                cum_shift += float(ov)
+                shift_by_shot.append(cum_shift)
+            if subs and cum_shift > 0.01:
+                shifted_subs = []
+                for st_s, ed_s, txt_s in subs:
+                    idx_s = 0
+                    for j, o_st in enumerate(old_starts):
+                        if st_s >= o_st - 0.05:
+                            idx_s = j
+                    sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
+                    shifted_subs.append((max(0.0, st_s - sh), max(0.1, ed_s - sh), txt_s))
+                subs = shifted_subs
+            durations = adjusted_durs
+            total = sum(durations)
+            transition_mode = f"xfade:{default_tr}"
+        else:
+            cat_name = f"_cat_{cat_sig}.mp4"
+            if not (cache_dir / cat_name).is_file():
+                vid.concat_video(ff, cache_dir, segments, cat_name)
+            transition_filter = vid.build_transition_filter(
+                durations, default_tr, tr_dur,
+                shot_transitions=shot_transitions if has_custom_tr else None,
+            )
+
         native_audio = vid.concat_audio(
             ff, cache_dir, segments, durations, f"_aud_{cat_sig}.m4a", fp,
             room_tone=True, jcut_sec=float(st.get("audio_jcut_sec", 0.10) or 0.0),
             lcut_sec=float(st.get("audio_lcut_sec", 0.14) or 0.0),
             lip_sync_flags=[True] * len(segments), normalize_shots=True,
         )
+
+        # 点状 SFX 音效排轨（对齐完整渲染管线）
+        sfx_track = None
+        sfx_items: list[tuple[float, Path, float]] = []
+        sfx_dir = (srv.root / "assets" / "_sfx").resolve()
+        sfx_clock = 0.0
+        for s_item, d_item in zip(shots, durations):
+            raw_sfx = str(s_item.get("sfx") or "").strip()
+            if raw_sfx:
+                for nm in [x.strip() for x in raw_sfx.split(",") if x.strip()]:
+                    p_sfx = sfx_mod.ensure_sfx(ff, nm, sfx_dir)
+                    if p_sfx:
+                        sfx_items.append((sfx_clock, p_sfx, 0.85))
+            sfx_clock += float(d_item)
+        if sfx_items:
+            sfx_track = vid.make_sfx_track(ff, cache_dir, sfx_items, f"_sfx_{cat_sig}.m4a", total=total)
 
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
         ass_name = f"{slug}_fast_{int(time.time())}.ass"
@@ -343,11 +443,18 @@ def register_qc_storage_routes(
             if rt_p.is_file():
                 rt_str = str(rt_p)
 
+        from filmkit.serve import engines as _eng
+        eff_mastering = str(st.get("film_mastering") or "cinema_35mm").strip()
+        if eff_mastering == "auto":
+            eff_mastering = str((_eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or "cinema_35mm")
+
         out_name = f"{slug}_final.mp4"
         out_mp4 = vid.finalize(
             ff, cache_dir, cat_name, out_name,
             subtitle_filter=vid.build_ass_filter(ass_name),
+            transition_filter=transition_filter,
             native_audio=native_audio,
+            sfx_audio=sfx_track,
             bgm=bgm_str, bgm_volume=bgm_vol, native_volume=(0.35 if is_mv_no_speech and bgm_str else 1.0),
             duck_bgm=eff_duck_bgm,
             bgm_emotion_filter=bgm_flt if (bgm_str and not is_mv_no_speech) else None,
@@ -355,7 +462,7 @@ def register_qc_storage_routes(
             room_tone_audio=rt_str, room_tone_volume=0.04,
             fade_out=1.0, video_fade_out=0.5, total=total,
             crf=16, preset="fast", threads=4, loudnorm=True, target_lufs=-15.0,
-            film_finish=False, film_mastering="none", output_fps=30, strip_metadata=True,
+            film_finish=False, film_mastering=eff_mastering, output_fps=30, strip_metadata=True,
         )
         ok, errs, warns = verify_film(out_mp4, ff, fp)
         if not ok:
@@ -376,6 +483,9 @@ def register_qc_storage_routes(
             "color_matched_segments": color_matched_segments,
             "overlays_applied": overlays_applied,
             "bpm_snapped": bpm_snapped,
+            "sfx_applied": len(sfx_items),
+            "film_mastering": eff_mastering,
+            "transition": transition_mode,
             "elapsed_sec": elapsed,
             "warnings": warns,
         }

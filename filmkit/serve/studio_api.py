@@ -302,6 +302,51 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 out_cfg.setdefault("_compute_control_token", ct)
         return out_cfg
 
+    def _is_comfy_ready(st_cfg: dict[str, Any], host_override: str | None = None) -> bool:
+        """真实判定 ComfyUI 算力是否在线：优先读算力管理器状态，其次极速探测 /system_stats（避免默认占位 localhost:8188 误判在线）。"""
+        c_state = srv.compute.get_status() if hasattr(srv, "compute") else {}
+        if c_state.get("status") == "ready" and (host_override or c_state.get("comfy_url") or st_cfg.get("comfy_host")):
+            return True
+        host = (host_override or st_cfg.get("comfy_host") or "").strip().rstrip("/")
+        if not host:
+            return False
+        import urllib.request as _ur
+        try:
+            with _ur.urlopen(f"{host}/system_stats", timeout=1.2) as r:
+                return 200 <= int(getattr(r, "status", 0) or 0) < 300
+        except Exception:
+            return False
+
+    def _resolve_shot_engine_for(
+        shot: dict[str, Any],
+        proj: dict[str, Any] | None,
+        st_cfg: dict[str, Any],
+        *,
+        has_cast_refs: bool = False,
+        has_dialogue: bool = False,
+        host_override: str | None = None,
+        comfy_ready_cache: list[bool | None] | None = None,
+    ) -> str:
+        """解析单镜目标视频引擎；仅在 auto 混排路径才按需执行一次真实 ComfyUI 探活（零额外开销）。"""
+        raw_ov = str((shot or {}).get("engine_override") or "").strip().lower()
+        global_eng = (st_cfg.get("video_i2v_engine") or "comfy_h3").strip().lower()
+        need_probe = raw_ov == "auto" or (raw_ov == "" and global_eng == "auto")
+        if need_probe:
+            if comfy_ready_cache is not None and comfy_ready_cache[0] is not None:
+                c_ready = bool(comfy_ready_cache[0])
+            else:
+                c_ready = _is_comfy_ready(st_cfg, host_override=host_override)
+                if comfy_ready_cache is not None:
+                    comfy_ready_cache[0] = c_ready
+        else:
+            c_ready = True
+        return engines.resolve_shot_video_engine(
+            shot, proj, st_cfg,
+            has_cast_refs=has_cast_refs,
+            has_dialogue=has_dialogue,
+            comfy_ready=c_ready,
+        )
+
     @router.get("/storage/backup")
     def download_studio_db_backup():
         """基于 SQLite Online Backup API 导出零停机一致性热备份文件。"""
@@ -468,8 +513,19 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             slug="ep01",
             aspect=body.aspect,
             engine=body.default_engine,
-            subtitle_preset=preset_meta.get("subtitle_preset", ""),
+            subtitle_preset=str(preset_meta.get("subtitle_preset") or ""),
+            export_profile=str(preset_meta.get("default_export_profile") or ""),
+            bpm=float(preset_meta.get("default_bpm") or 0.0),
         )
+        ep_patch: dict[str, Any] = {}
+        if preset_meta.get("default_transition"):
+            ep_patch["transition"] = str(preset_meta["default_transition"])
+        if "default_duck_bgm" in preset_meta:
+            ep_patch["duck_bgm"] = bool(preset_meta["default_duck_bgm"])
+        if preset_meta.get("default_bgm_volume") is not None:
+            ep_patch["bgm_volume"] = float(preset_meta["default_bgm_volume"])
+        if ep_patch:
+            ep = studio.update_episode(ep["id"], **ep_patch) or ep
         return {"project": proj, "default_episode": ep}
 
     @router.patch("/projects/{pid}")
@@ -1211,12 +1267,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(shot, proj)
         cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(shot, chars, spk_name)
         st_exec = _with_compute_channel(st)
-        comfy_ready = bool((st_exec.get("comfy_host") or "").strip())
-        i2v_engine = engines.resolve_shot_video_engine(
+        i2v_engine = _resolve_shot_engine_for(
             shot, proj, st_exec,
             has_cast_refs=bool(cast_ref_paths),
             has_dialogue=bool(dial),
-            comfy_ready=comfy_ready,
         )
         st_exec["video_i2v_engine"] = i2v_engine
 
@@ -1759,24 +1813,40 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
         st_cfg = studio.get_settings()
         i2v_engine = (st_cfg.get("video_i2v_engine") or "comfy_h3").strip()
-        is_cloud_api = i2v_engine in ("openai_compat", "gemini_omni")
+        comfy_ready_cache: list[bool | None] = [None]
+        resolved_engines: dict[str, str] = {}
+        for _s in targets:
+            _dial = (_s.get("dialogue") or "").strip()
+            _spk, _ = engines._split_dialogue_speaker(_dial)
+            _crefs, _ = _resolve_shot_cast_refs(_s, chars, _spk)
+            resolved_engines[_s["id"]] = _resolve_shot_engine_for(
+                _s, proj, st_cfg,
+                has_cast_refs=bool(_crefs),
+                has_dialogue=bool(_dial),
+                comfy_ready_cache=comfy_ready_cache,
+            )
+        all_cloud = bool(targets) and all(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
+        any_cloud = any(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
+        any_comfy = any(e == "comfy_h3" for e in resolved_engines.values())
+        is_cloud_api = all_cloud
         # Gemini Omni / 火山方舟等云端 API 仅在存在显式 link_prev 时才串行衔接上一镜尾帧，否则启用并发提速
         has_explicit_link = any(bool(s.get("link_prev")) for s in targets)
         use_chain = (
             (has_explicit_link and (st_cfg.get("gemini_omni_task") or "auto") == "image_to_video")
-            if i2v_engine == "gemini_omni"
+            if all(e == "gemini_omni" for e in resolved_engines.values())
             else (bool(body.chain_frames) and has_explicit_link)
         )
-        # R-STORY-BEFORE-UPSCALE：仅当本集「剧情已确认」且开启超分开关时，批量动效才会自动衔接阶段二超分
+        # R-STORY-BEFORE-UPSCALE：仅当本集「剧情已确认」且开启超分开关且存在本地 H3 镜头时，才自动衔接阶段二超分
         do_stage2_upscale = (
-            (not is_cloud_api)
+            any_comfy
             and bool(ep.get("story_confirmed"))
             and bool(st_cfg.get("upscale_enabled", False))
         )
-        comfy_workers = _resolve_h3_worker_hosts(st_cfg) if not is_cloud_api else []
-        use_dual_comfy_h3 = (not is_cloud_api) and (not use_chain) and len(comfy_workers) >= 2
+        comfy_workers = _resolve_h3_worker_hosts(st_cfg) if any_comfy else []
+        use_dual_comfy_h3 = any_comfy and (not any_cloud) and (not use_chain) and len(comfy_workers) >= 2
+        use_mixed_parallel = any_comfy and any_cloud and (not use_chain)
         omni_conc = max(1, min(4, int(st_cfg.get("gemini_omni_concurrency") or body.max_workers or 3)))
-        cloud_workers = omni_conc if i2v_engine == "gemini_omni" else max(1, min(3, int(body.max_workers or 3)))
+        cloud_workers = omni_conc if any(e == "gemini_omni" for e in resolved_engines.values()) else max(1, min(3, int(body.max_workers or 3)))
         workers = (
             len(comfy_workers)
             if use_dual_comfy_h3
@@ -1804,12 +1874,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
             )
             st_exec = _with_compute_channel(st_cfg)
-            comfy_ready = bool((host_override or st_exec.get("comfy_host") or "").strip())
-            shot_eng = engines.resolve_shot_video_engine(
+            shot_eng = _resolve_shot_engine_for(
                 fresh, proj, st_exec,
                 has_cast_refs=bool(cast_ref_paths),
                 has_dialogue=bool(dial),
-                comfy_ready=comfy_ready,
+                host_override=host_override,
+                comfy_ready_cache=comfy_ready_cache,
             )
             st_exec["video_i2v_engine"] = shot_eng
             src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
@@ -1994,7 +2064,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             return results
 
         use_cloud_multishot = (
-            i2v_engine == "openai_compat"
+            bool(targets)
+            and all(e == "openai_compat" for e in resolved_engines.values())
             and bool(st_cfg.get("multi_shot_enabled", True))
             and len(targets) >= 2
         )
@@ -2045,6 +2116,58 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                     state["done"] += 1
                                     state["updated_at"] = time.time()
                                     _persist_batch("episode", eid, state)
+                elif use_mixed_parallel:
+                    # 混排模式：云端镜头并发池与本地 H3 队列同时并行，互不阻塞
+                    cloud_targets = [s for s in targets if resolved_engines.get(s["id"]) != "comfy_h3"]
+                    comfy_targets = [s for s in targets if resolved_engines.get(s["id"]) == "comfy_h3"]
+                    with batch_lock:
+                        state["workers"] = min(len(cloud_targets), cloud_workers) + max(1, len(comfy_workers))
+
+                    def _run_cloud_one(s: dict[str, Any]):
+                        try:
+                            _, out_abs, src_tag = _anim_one(s)
+                            with raw_lock:
+                                raw_outputs.append((s, out_abs, src_tag))
+                            with batch_lock:
+                                state["succeeded"] += 1
+                        except Exception as e:
+                            with batch_lock:
+                                state["failed"] += 1
+                                state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+                        finally:
+                            with batch_lock:
+                                state["done"] += 1
+                                state["updated_at"] = time.time()
+                                _persist_batch("episode", eid, state)
+
+                    def _run_comfy_seq():
+                        host_use = comfy_workers[0] if comfy_workers else None
+                        for s in comfy_targets:
+                            with batch_lock:
+                                state["current_shot"] = s["sort_order"]
+                                state["updated_at"] = time.time()
+                            try:
+                                _, out_abs, src_tag = _anim_one(s, host_override=host_use)
+                                with raw_lock:
+                                    raw_outputs.append((s, out_abs, src_tag))
+                                with batch_lock:
+                                    state["succeeded"] += 1
+                            except Exception as e:
+                                with batch_lock:
+                                    state["failed"] += 1
+                                    state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+                            finally:
+                                with batch_lock:
+                                    state["done"] += 1
+                                    state["updated_at"] = time.time()
+                                    _persist_batch("episode", eid, state)
+
+                    with ThreadPoolExecutor(max_workers=max(1, cloud_workers) + 1) as mix_pool:
+                        futs = [mix_pool.submit(_run_cloud_one, s) for s in cloud_targets]
+                        if comfy_targets:
+                            futs.append(mix_pool.submit(_run_comfy_seq))
+                        for fut in as_completed(futs):
+                            fut.result()
                 elif use_dual_comfy_h3:
                     # 提速档 A：同集非首尾帧串联场景下，把分镜分发到多路 ComfyUI Worker（8188 + 8189）并发跑 H3，OOM 时 W2 自动退回 W1
                     import queue as _q
@@ -2186,15 +2309,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         chain_frames = bool(body and body.chain_frames)
         st_cfg = studio.get_settings()
         i2v_engine = (st_cfg.get("video_i2v_engine") or "comfy_h3").strip()
-        is_cloud_api = i2v_engine in ("openai_compat", "gemini_omni")
-        omni_conc = max(1, min(4, int(st_cfg.get("gemini_omni_concurrency") or 3)))
-        worker_hosts = _resolve_h3_worker_hosts(st_cfg) if not is_cloud_api else ([""] * (omni_conc if i2v_engine == "gemini_omni" else 2))
-        if not worker_hosts:
-            raise HTTPException(status_code=400, detail="尚未配置或启动 ComfyUI 云算力")
-        active_hosts = worker_hosts[:max(1, len(target_eps))]
+        chars_init = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        comfy_ready_cache: list[bool | None] = [None]
 
         ep_plans: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
         total_shots = 0
+        planned_engines: list[str] = []
         for ep in target_eps:
             shots = studio.list_shots(ep["id"])
             todo = [
@@ -2204,6 +2324,28 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             if todo:
                 ep_plans.append((ep, todo))
                 total_shots += len(todo)
+                for _s in todo:
+                    _d = (_s.get("dialogue") or "").strip()
+                    _sp, _ = engines._split_dialogue_speaker(_d)
+                    _cr, _ = _resolve_shot_cast_refs(_s, chars_init, _sp)
+                    planned_engines.append(_resolve_shot_engine_for(
+                        _s, proj, st_cfg,
+                        has_cast_refs=bool(_cr),
+                        has_dialogue=bool(_d),
+                        comfy_ready_cache=comfy_ready_cache,
+                    ))
+
+        all_cloud = bool(planned_engines) and all(e in ("openai_compat", "gemini_omni") for e in planned_engines)
+        is_cloud_api = all_cloud or i2v_engine in ("openai_compat", "gemini_omni")
+        omni_conc = max(1, min(4, int(st_cfg.get("gemini_omni_concurrency") or 3)))
+        worker_hosts = (
+            [""] * (omni_conc if (i2v_engine == "gemini_omni" or any(e == "gemini_omni" for e in planned_engines)) else 2)
+            if is_cloud_api
+            else _resolve_h3_worker_hosts(st_cfg)
+        )
+        if not worker_hosts and ep_plans:
+            raise HTTPException(status_code=400, detail="尚未配置或启动 ComfyUI 云算力")
+        active_hosts = (worker_hosts or [""])[:max(1, len(target_eps))]
 
         with batch_lock:
             cur = project_batch_jobs.get(pid)
@@ -2276,12 +2418,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
                         )
                         st_exec = _with_compute_channel(st_cfg)
-                        comfy_ready = bool((host_url or st_exec.get("comfy_host") or "").strip())
-                        shot_eng = engines.resolve_shot_video_engine(
+                        shot_eng = _resolve_shot_engine_for(
                             fresh, proj, st_exec,
                             has_cast_refs=bool(cast_ref_paths),
                             has_dialogue=bool(dial),
-                            comfy_ready=comfy_ready,
+                            host_override=host_url or None,
+                            comfy_ready_cache=comfy_ready_cache,
                         )
                         st_exec["video_i2v_engine"] = shot_eng
                         src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
