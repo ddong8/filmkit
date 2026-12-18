@@ -393,7 +393,162 @@ PROJECT_PRESETS: dict[str, dict[str, str]] = {
         "style": "dark Chinese supernatural anime comic style, moody volumetric lighting, crisp ink linework, cinematic suspense framing, rich shadows, masterpiece",
         "subtitle_preset": "manga_gold",
     },
+    "action_scifi_blockbuster": {
+        "label": "动作武打 / 科幻视效大片（快切电影级）",
+        "style": (
+            "Hollywood and prestige Chinese sci-fi action blockbuster shot on ARRI Alexa 65 anamorphic prime lenses, "
+            "crisp high-shutter kinetic motion photography, dramatic rim lighting and volumetric atmospheric dust/rain, "
+            "grounded tactile metal, carbon fiber, and weathered tactical gear textures, zero plastic CGI gloss, "
+            "explosive dynamic blocking designed for crisp 3 to 4 second impact cuts, authentic theatrical cinema color grading"
+        ),
+        "subtitle_preset": "cinema_sub",
+        "preferred_engine": "cloud_or_h3",
+        "default_mastering": "cinema_35mm",
+    },
+    "product_commercial": {
+        "label": "品牌广告 / 产品实拍带货（商业质感）",
+        "style": (
+            "luxury commercial tabletop and lifestyle product film shot on RED V-Raptor 8K with 50mm and 100mm macro cinema lenses, "
+            "clean neutral 5200K controlled commercial softbox lighting with crisp specular material reflections on glass, brushed metal, ceramic, and matte packaging, "
+            "authentic real-world mainland Chinese modern home/cafe lifestyle setting, zero distorted random AI lettering on products, "
+            "smooth stabilized dolly and turntable motion, ultra-clean commercial color fidelity"
+        ),
+        "subtitle_preset": "cinema_sub",
+        "preferred_engine": "cloud_or_h3",
+        "default_mastering": "clean_digital",
+    },
+    "cinematic_documentary": {
+        "label": "人文纪录片 / 科普解说（自然实景纪实）",
+        "style": (
+            "award-winning Chinese theatrical documentary cinematography (A Bite of China / BBC Earth observational aesthetic) shot on Sony FX9 with 35mm and 85mm cinema primes, "
+            "authentic available daylight and practical location lighting, honest unposed everyday mainland Chinese faces with natural skin micro-texture and pores, "
+            "unhurried observational camera movement with foreground depth, rich authentic textures of craft, nature, and daily life, subtle 16mm/35mm organic grain"
+        ),
+        "subtitle_preset": "cinema_sub",
+        "preferred_engine": "h3",
+        "default_mastering": "natural_doc",
+    },
+    "music_video_rhythm": {
+        "label": "音乐 MV / 节奏视觉大片（卡点视听）",
+        "style": (
+            "high-fashion contemporary music video cinematography shot on ARRI Alexa Mini LF with vintage anamorphic lenses, "
+            "bold sculptural directional lighting, rich expressive atmosphere (neon city rain, backlit haze, golden hour silhouettes), "
+            "fluid rhythmic camera pushes, whip pans, and match-cut motion synchronized to musical beats, vibrant expressive human performance energy, filmic contrast"
+        ),
+        "subtitle_preset": "cinema_sub",
+        "preferred_engine": "cloud_or_h3",
+        "default_mastering": "cinema_35mm",
+    },
+    "feature_film_trailer": {
+        "label": "院线电影预告片 / 章节式长微电影（宽银幕史诗）",
+        "style": (
+            "theatrical feature film cinematography shot on ARRI Alexa 65 with Panavision anamorphic lenses, "
+            "sweeping wide establishing geography paired with intimate character close-ups, authentic realistic skin texture and restrained prestige acting, "
+            "motivated chiaroscuro lighting with rich shadow detail and atmospheric depth, 3-act escalating dramatic visual storytelling, 35mm theatrical film texture"
+        ),
+        "subtitle_preset": "cinema_sub",
+        "preferred_engine": "auto",
+        "default_mastering": "cinema_35mm",
+    },
 }
+
+# 各题材专属导演与防穿帮规则（自动注入 AI 拆镜与 H3/商业引擎提示词）
+GENRE_DIRECTING_RULES: dict[str, dict[str, str]] = {
+    "action_scifi_blockbuster": {
+        "breakdown": (
+            "[Action & Sci-Fi Blockbuster Choreography Rules]\n"
+            "- Keep EVERY action/combat/chase shot brisk (2.5–4.0 seconds) using clean impact cuts (anticipation -> strike/dodge -> reaction/environment impact) instead of long tangled melee takes.\n"
+            "- Prefer wide/medium kinetic framing and crisp silhouettes; avoid slow prolonged finger/weapon-grip close-ups.\n"
+            "- Recommend `engine_override: \"auto\"` so wide VFX/chase shots automatically route to commercial cloud engines while close-up dialogue stays locked on H3 Ref2VA.\n"
+        ),
+        "shot": "Crisp high-shutter action choreography with clear physical momentum, consistent single-piece weapons/vehicles, and zero limb tangling.",
+    },
+    "product_commercial": {
+        "breakdown": (
+            "[Commercial Product & Brand Film Rules]\n"
+            "- Open with a clean 2–3s visual hook showing the hero product in real lifestyle context, followed by macro material texture shot, human benefit reaction, and crisp closing packshot.\n"
+            "- Keep AI-rendered product surfaces free of tiny garbled text; exact logos/prices are composited cleanly via product overlay layer.\n"
+        ),
+        "shot": "Commercial tabletop & lifestyle precision: clean controlled reflections, steady product geometry, zero distorted random text or warped logos on packaging.",
+    },
+    "cinematic_documentary": {
+        "breakdown": (
+            "[Documentary & Knowledge Essay Directing Rules]\n"
+            "- Mix authentic observational B-roll (hands working, environment wide, candid portraits with `lip_sync: false`) and natural on-camera interview beats.\n"
+            "- Prioritize unhurried observational voiceover cadence (4.5–6.5s) and authentic ambient location soundscape.\n"
+        ),
+        "shot": "Observational documentary authenticity: natural available light, unposed candid posture, honest lived-in texture with zero staged theatrical exaggeration.",
+    },
+    "music_video_rhythm": {
+        "breakdown": (
+            "[Music Video Beat-Synced Directing Rules]\n"
+            "- Design visually distinct rhythmic cuts (2.0–4.0s aligned to musical phrasing), alternating sweeping performance medium shots, atmospheric wide silhouettes, and stylized visual match-cuts.\n"
+            "- Keep most shots `lip_sync: false` unless explicit vocal close-up is needed, letting the music track drive the emotional arc.\n"
+        ),
+        "shot": "Stylized music-video visual rhythm: expressive body/camera momentum synced to musical pulse, cohesive palette, and bold atmospheric lighting.",
+    },
+    "feature_film_trailer": {
+        "breakdown": (
+            "[Theatrical Trailer & Episodic Feature Chapter Rules]\n"
+            "- Structure in classic 3-act escalating rhythm: Act 1 world & stakes (4–5.5s wide/medium) -> Act 2 rising conflict & quickening cuts (3–4s) -> brief 1.5s silence drop -> Act 3 rapid 2–3s montage climax & resonant closing line.\n"
+            "- Preserve exact cast outfits, injuries, props, and time-of-day continuity across every chapter.\n"
+        ),
+        "shot": "Theatrical widescreen feature gravitas: deep layered foreground/background geography, motivated dramatic key light, and high-stakes cinema pacing.",
+    },
+}
+
+
+def resolve_shot_video_engine(
+    shot: dict[str, Any],
+    proj: dict[str, Any] | None,
+    settings: dict[str, Any],
+    *,
+    has_cast_refs: bool = False,
+    has_dialogue: bool = False,
+    comfy_ready: bool = True,
+) -> str:
+    """单镜级多引擎智能路由：支持单镜显式覆盖（comfy_h3 / gemini_omni / openai_compat）与 auto 按题材/镜别混排。
+
+    混排原则：
+    1) 单镜显式指定了 engine_override（非空且非 auto）时，严格使用指定引擎；
+    2) auto 模式下：
+       - 强锁脸/对白特写/中景（有角色参考照或对白）且 ComfyUI 就绪 -> 优先 comfy_h3（Ref2VA 锁脸+原生普通话最强）；
+       - 动作科幻大片、纯画面空镜/大场面/无对白视觉镜/广告产品镜 -> 若已配商业云引擎（火山方舟 Seedance / Gemini Omni），优先路由到商业云引擎，否则回落 comfy_h3；
+    3) 未指定时沿用系统全局 video_i2v_engine。
+    """
+    global_eng = (settings.get("video_i2v_engine") or "comfy_h3").strip().lower()
+    raw_ov = str((shot or {}).get("engine_override") or "").strip().lower()
+    if raw_ov in ("comfy_h3", "gemini_omni", "openai_compat"):
+        return raw_ov
+
+    preset = str((proj or {}).get("preset") or "chinese_viral_skit").strip().lower()
+    use_auto = raw_ov == "auto" or global_eng == "auto"
+    if not use_auto:
+        return global_eng if global_eng in ("comfy_h3", "gemini_omni", "openai_compat") else "comfy_h3"
+
+    has_ark = bool((settings.get("video_api_base_url") or "").strip() and (settings.get("video_api_key") or "").strip())
+    has_omni = bool(
+        (settings.get("gemini_api_key") or "").strip()
+        or ((not has_ark) and (settings.get("video_api_key") or "").strip())
+        or (((settings.get("llm_provider") or "gemini").strip().lower() == "gemini") and (settings.get("llm_api_key") or "").strip())
+        or os.environ.get("GEMINI_API_KEY")
+    )
+    cloud_best = "openai_compat" if has_ark else ("gemini_omni" if has_omni else "")
+
+    scale = str((shot or {}).get("shot_scale") or "").strip().lower()
+    prompt_low = str((shot or {}).get("prompt") or "").lower()
+    is_kinetic_or_wide = (
+        preset in ("action_scifi_blockbuster", "product_commercial", "music_video_rhythm")
+        or scale == "wide"
+        or any(k in prompt_low for k in ("explosion", "chase", "fight", "battle", "crowd", "drone", "aerial", "爆炸", "追车", "打斗", "航拍", "群演"))
+    )
+    if (has_dialogue or has_cast_refs) and scale in ("closeup", "medium", "ots", "") and not is_kinetic_or_wide:
+        if comfy_ready:
+            return "comfy_h3"
+        return cloud_best or "comfy_h3"
+    if is_kinetic_or_wide and cloud_best:
+        return cloud_best
+    return "comfy_h3" if comfy_ready else (cloud_best or "comfy_h3")
 
 _SCALE_PROMPT_MAP = {
     "wide": "wide establishing shot, full environment visible",
@@ -430,6 +585,7 @@ def run_ai_breakdown(
     aspect: str,
     settings: dict[str, Any],
     preset: str = "",
+    continuity_summary: str = "",
 ) -> tuple[str, dict[str, Any]]:
     """调用 Gemini 或 OpenAI 兼容网关（oneapi / Claude / DeepSeek / Qwen）把故事拆成结构化短剧/漫剧分镜 JSON。"""
     char_dict = {c["name"]: {"look": c.get("look", ""), "voice": c.get("voice", "")} for c in characters}
@@ -444,6 +600,11 @@ def run_ai_breakdown(
         "  3) 70–110s Punchline Twist & Crisp Outro: Drop an unexpected-yet-logical reversal punchline (大爆梗反转) and cut cleanly on a funny deadpan reaction or comment-bait zinger — NEVER preach or lecture.\n"
         "- Fast snappy cut rhythm: keep dialogue shots 3.0–5.5 seconds (8–18 sharp colloquial Chinese chars) and reaction/prop beats 2.0–3.5 seconds.\n"
         if preset_key == "chinese_viral_skit"
+        else (GENRE_DIRECTING_RULES.get(preset_key, {}).get("breakdown") or "")
+    )
+    cont_addon = (
+        f"\n[Cross-Episode Continuity State (MUST RESPECT STRICTLY)]\n{continuity_summary.strip()}\n"
+        if (continuity_summary or "").strip()
         else ""
     )
     drama_addon = (
@@ -470,6 +631,7 @@ def run_ai_breakdown(
         "- Every character `look` and shot `prompt` MUST specify genuine everyday native Han Chinese facial features (ordinary relatable non-influencer appearance, soft natural brow ridge and moderate nose bridge, natural monolid or inner-double eyelids, warm natural Chinese skin tone, age-appropriate everyday Chinese hairstyles & clothing) — strictly forbid mixed-race/Eurasian deep-set eyes, Korean plastic-surgery V-chin idol looks, or Western fashion-model styling.\n"
         "- Ground EVERY location in authentic mainland Chinese daily life (Chinese apartment living room with tiled floors/tea table, neighborhood grocery/vegetable market, local diner/tea house, Chinese company pantry/cubicle, community park/square, everyday Chinese props like stainless insulated flasks, ceramic tea cups, Chinese smartphone screens, Chinese street signs) — NEVER generic Western marble mansions or European moldings.\n"
         + skit_addon
+        + cont_addon
         + "[Story-Driven Lighting & Visual Atmosphere]\n"
         "- Choose time of day, lighting key, and color atmosphere strictly according to the specific plot, genre, and scene mood (e.g., bright sunlit daylight for warm/modern daytime conflicts; atmospheric low-key, warm practical lamps, rain, neon, or candlelight for suspense, mystery, or emotional night scenes) — never force a single global bright or dark look.\n"
         "- Whether a scene is high-key or low-key, keep characters' faces clearly legible with well-shaped cinematic key/rim lighting and avoid muddy, flat underexposure.\n"
@@ -708,6 +870,11 @@ _H3_PRESET_MUSIC = {
     "guofeng_xuanhuan_epic": "Epic Chinese xuanhuan guofeng orchestral underscore with deep taiko war drums, crisp guzheng plucks, and sweeping atmospheric strings low beneath clear Mandarin dialogue.",
     "guofeng_3d_dark": "Subtle cold atmospheric guqin notes and hushed low strings with generous quiet breathing space beneath clear Mandarin dialogue.",
     "suspense_anime": "Subtle dark atmospheric suspense drone and low cello tension underscore, low beneath the dialogue.",
+    "action_scifi_blockbuster": "None. Pure cinematic action foley, physical impacts, wind, engines, and crisp location sound effects only; orchestral/electronic score added in final master.",
+    "product_commercial": "None. Crisp clean studio commercial foley only (glass clink, fabric brush, soft click); commercial music track added in final master.",
+    "cinematic_documentary": "None. Authentic natural location ambient soundscape and crisp observational foley only; documentary score added in final master.",
+    "music_video_rhythm": "None. Clean visual performance ambience only; master music track drives the entire video in final assembly.",
+    "feature_film_trailer": "None. Pure cinema dialogue and crisp environmental sound effects only; theatrical trailer score and braams mixed in final master.",
 }
 
 _FEMALE_VOICE_TOKENS = (
@@ -856,6 +1023,9 @@ def build_h3_multimodal_prompt(
     if len(on_screen) >= 2:
         desc_parts.append(MULTI_CAST_FRAMING_CLAUSE)
     desc_parts.append(PROP_HAND_STABILITY_CLAUSE)
+    genre_shot_rule = (GENRE_DIRECTING_RULES.get((preset or "").strip(), {}) or {}).get("shot")
+    if genre_shot_rule:
+        desc_parts.append(genre_shot_rule)
 
     sound_base = _H3_SOUNDSCAPE_HINTS.get((voice_space or "indoor_room").strip(), _H3_SOUNDSCAPE_HINTS["indoor_room"])
     if (sfx or "").strip():

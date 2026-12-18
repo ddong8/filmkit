@@ -33,6 +33,7 @@ from filmkit.serve.studio_schemas import (
     ComputeStartReq,
     ComputeStopSessionReq,
     ConfirmStoryReq,
+    ContinuityPatchReq,
     EpisodeCreateReq,
     EpisodePatchReq,
     EpisodeQcAuditReq,
@@ -80,6 +81,32 @@ async def _read_upload(request: Request) -> tuple[bytes, str]:
 def _safe_suffix(filename: str, default: str = ".png") -> str:
     suf = Path(filename).suffix.lower()
     return suf if _SAFE_EXT.match(suf) else default
+
+
+_LIVE_ACTION_PRESETS = frozenset({
+    "chinese_viral_skit",
+    "live_action_drama",
+    "urban_romance",
+    "costume_drama",
+    "action_scifi_blockbuster",
+    "product_commercial",
+    "cinematic_documentary",
+    "music_video_rhythm",
+    "feature_film_trailer",
+})
+
+
+def _append_continuity_hint(prompt: str, studio: StudioStore, proj_id: str) -> str:
+    """将项目级跨集连续性状态（服装/道具/伤情/时段）精炼注入单镜提示词末尾，防跨集穿帮。"""
+    summary = studio.format_continuity_prompt(proj_id)
+    if not summary:
+        return prompt
+    compact = "; ".join(line.lstrip("- ").strip() for line in summary.splitlines() if line.strip())
+    if not compact:
+        return prompt
+    if len(compact) > 260:
+        compact = compact[:257].rstrip() + "..."
+    return f"{prompt}, continuity lock: {compact}" if prompt else f"continuity lock: {compact}"
 
 
 def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> APIRouter:
@@ -533,9 +560,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=404, detail="角色不存在")
         proj = studio.get_project(c["project_id"])
         st = studio.get_settings()
-        is_live = (proj.get("preset") or "chinese_viral_skit") in (
-            "chinese_viral_skit", "live_action_drama", "urban_romance", "costume_drama"
-        )
+        is_live = (proj.get("preset") or "chinese_viral_skit") in _LIVE_ACTION_PRESETS
         if is_live:
             prompt = (
                 f"{proj['style']}, candid natural mainland Chinese character casting photo, "
@@ -641,9 +666,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=404, detail="场景不存在")
         proj = studio.get_project(sc["project_id"])
         st = studio.get_settings()
-        is_live = (proj.get("preset") or "chinese_viral_skit") in (
-            "chinese_viral_skit", "live_action_drama", "urban_romance", "costume_drama"
-        )
+        is_live = (proj.get("preset") or "chinese_viral_skit") in _LIVE_ACTION_PRESETS
         loc_hint = (
             "authentic everyday mainland Chinese real-life architecture, natural daylight or practical indoor lighting, "
             if is_live else ""
@@ -693,7 +716,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ep = studio.create_episode(
             pid, body.title, body.slug, body.aspect, body.engine, body.story_text,
             subtitle_preset=body.subtitle_preset, title_banner=body.title_banner,
-            export_profile=body.export_profile,
+            export_profile=body.export_profile, bpm=body.bpm,
         )
         return {"episode": ep}
 
@@ -753,11 +776,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         chars = studio.list_characters(proj["id"])
         st = studio.get_settings()
         num_shots = max(2, min(24, int(body.shots)))
+        cont_summary = studio.format_continuity_prompt(proj["id"])
         t0 = time.time()
         try:
             used_model, spec = engines.run_ai_breakdown(
                 body.story_text, num_shots, chars, ep["engine"], ep["aspect"], st,
                 preset=proj.get("preset", ""),
+                continuity_summary=cont_summary,
             )
         except Exception as e:
             studio.record_usage(
@@ -814,6 +839,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "emotion": str(raw.get("emotion") or "").strip(),
                 "audio_bridge": str(raw.get("audio_bridge") or "").strip(),
                 "speaker_side": str(raw.get("speaker_side") or "").strip().lower() if str(raw.get("speaker_side") or "").strip().lower() in ("left", "right", "center") else "",
+                "engine_override": str(raw.get("engine_override") or "").strip().lower(),
                 "sfx": str(raw.get("sfx") or "").strip(),
                 "cast": cast,
                 "dialogue": dial,
@@ -1173,14 +1199,26 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         spk_name, _ = engines._split_dialogue_speaker(dial)
         bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
         has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
-        full_prompt = engines.compose_shot_prompt(
-            proj.get("style", ""), shot.get("prompt", ""),
-            shot.get("shot_scale", ""), shot.get("camera_angle", ""),
+        full_prompt = _append_continuity_hint(
+            engines.compose_shot_prompt(
+                proj.get("style", ""), shot.get("prompt", ""),
+                shot.get("shot_scale", ""), shot.get("camera_angle", ""),
+            ),
+            studio,
+            proj["id"],
         )
         st = studio.get_settings()
-        i2v_engine = (st.get("video_i2v_engine") or "comfy_h3").strip()
         scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(shot, proj)
         cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(shot, chars, spk_name)
+        st_exec = _with_compute_channel(st)
+        comfy_ready = bool((st_exec.get("comfy_host") or "").strip())
+        i2v_engine = engines.resolve_shot_video_engine(
+            shot, proj, st_exec,
+            has_cast_refs=bool(cast_ref_paths),
+            has_dialogue=bool(dial),
+            comfy_ready=comfy_ready,
+        )
+        st_exec["video_i2v_engine"] = i2v_engine
 
         active = shot.get("active_candidate")
         img_cand = active if (active and active.get("kind") == "image") else next(
@@ -1190,7 +1228,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not src_img or not src_img.is_file():
             if not (
                 (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs))
-                or engines.is_volc_ark_video_settings(st)
+                or engines.is_volc_ark_video_settings(st_exec)
             ):
                 raise HTTPException(status_code=400, detail="请先为该分镜生成或上传一张静态首帧图（或在 Gemini Omni / 火山方舟模式下直接转动态），再执行转动态视频")
             src_img = None
@@ -1207,7 +1245,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         dur_val = float(shot.get("duration") or 5.0)
         t0 = time.time()
         try:
-            st_exec = _with_compute_channel(st)
             _, source = engines.animate_shot_i2v(
                 src_img, full_prompt, ep["aspect"], dur_val, st_exec, target,
                 dialogue=dial,
@@ -1248,6 +1285,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {
             "shot": updated,
             "source": source,
+            "resolved_engine": i2v_engine,
             "url": f"/api/assets?path={rel}",
             "voice_anchor_captured": captured_vref,
         }
@@ -1765,23 +1803,35 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             img_cand = active if (active and active.get("kind") == "image") else next(
                 (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
             )
+            st_exec = _with_compute_channel(st_cfg)
+            comfy_ready = bool((host_override or st_exec.get("comfy_host") or "").strip())
+            shot_eng = engines.resolve_shot_video_engine(
+                fresh, proj, st_exec,
+                has_cast_refs=bool(cast_ref_paths),
+                has_dialogue=bool(dial),
+                comfy_ready=comfy_ready,
+            )
+            st_exec["video_i2v_engine"] = shot_eng
             src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
             if not src_img or not src_img.is_file():
                 if not (
-                    (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs))
-                    or engines.is_volc_ark_video_settings(st_cfg)
+                    (shot_eng == "gemini_omni" and (cast_ref_paths or scene_ref_abs))
+                    or engines.is_volc_ark_video_settings(st_exec)
                 ):
                     raise RuntimeError(f"第 {fresh['sort_order']} 镜缺少静态首帧图，请先批量生图（或在 Gemini Omni / 火山方舟模式下直接转动态）")
                 src_img = None
-            full_prompt = engines.compose_shot_prompt(
-                proj.get("style", ""), fresh.get("prompt", ""),
-                fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
+            full_prompt = _append_continuity_hint(
+                engines.compose_shot_prompt(
+                    proj.get("style", ""), fresh.get("prompt", ""),
+                    fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
+                ),
+                studio,
+                proj["id"],
             )
             out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
             out_abs = (srv.root / out_rel).resolve()
             # 阶段一严格只出原分辨率原生音画（不逐镜切换 SeedVR2）；若已确认剧情则阶段二集中多路并发超分
             t_shot = time.time()
-            st_exec = _with_compute_channel(st_cfg)
             dur_s = float(fresh.get("duration") or 4.0)
             _, source = engines.animate_shot_i2v(
                 src_img, full_prompt, ep["aspect"], dur_s, st_exec, out_abs,
@@ -1805,7 +1855,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             )
             _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars, st_cfg)
             studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
-            est_c = round(0.072 * max(3.0, min(15.0, dur_s)), 3) if i2v_engine == "gemini_omni" else (0.08 if "volc_ark" in source else 0.12)
+            est_c = round(0.072 * max(3.0, min(15.0, dur_s)), 3) if shot_eng == "gemini_omni" else (0.08 if "volc_ark" in source else 0.12)
             studio.record_usage(
                 action="shot_i2v", engine=source.split(":")[0], model=source, target_id=fresh["id"],
                 project_id=proj["id"], episode_id=eid,
@@ -2225,22 +2275,34 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                         img_cand = active if (active and active.get("kind") == "image") else next(
                             (c for c in reversed(fresh.get("candidates") or []) if c.get("kind") == "image"), None
                         )
+                        st_exec = _with_compute_channel(st_cfg)
+                        comfy_ready = bool((host_url or st_exec.get("comfy_host") or "").strip())
+                        shot_eng = engines.resolve_shot_video_engine(
+                            fresh, proj, st_exec,
+                            has_cast_refs=bool(cast_ref_paths),
+                            has_dialogue=bool(dial),
+                            comfy_ready=comfy_ready,
+                        )
+                        st_exec["video_i2v_engine"] = shot_eng
                         src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
                         if not src_img or not src_img.is_file():
                             if not (
-                                (i2v_engine == "gemini_omni" and (cast_ref_paths or scene_ref_abs))
-                                or engines.is_volc_ark_video_settings(st_cfg)
+                                (shot_eng == "gemini_omni" and (cast_ref_paths or scene_ref_abs))
+                                or engines.is_volc_ark_video_settings(st_exec)
                             ):
                                 raise RuntimeError(f"{ep['slug']} #{fresh['sort_order']} 缺少静态首帧图")
                             src_img = None
-                        full_prompt = engines.compose_shot_prompt(
-                            proj.get("style", ""), fresh.get("prompt", ""),
-                            fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
+                        full_prompt = _append_continuity_hint(
+                            engines.compose_shot_prompt(
+                                proj.get("style", ""), fresh.get("prompt", ""),
+                                fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
+                            ),
+                            studio,
+                            proj["id"],
                         )
                         out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
                         out_abs = (srv.root / out_rel).resolve()
                         t_ps = time.time()
-                        st_exec = _with_compute_channel(st_cfg)
                         dur_ps = float(fresh.get("duration") or 4.0)
                         _, source = engines.animate_shot_i2v(
                             src_img, full_prompt, ep["aspect"], dur_ps, st_exec, out_abs,
@@ -2266,7 +2328,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             chars_latest = {c["name"]: c for c in studio.list_characters(proj["id"])}
                             _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars_latest, st_cfg)
                         studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
-                        est_pc = round(0.072 * max(3.0, min(15.0, dur_ps)), 3) if i2v_engine == "gemini_omni" else (0.08 if "volc_ark" in source else 0.12)
+                        est_pc = round(0.072 * max(3.0, min(15.0, dur_ps)), 3) if shot_eng == "gemini_omni" else (0.08 if "volc_ark" in source else 0.12)
                         studio.record_usage(
                             action="shot_i2v", engine=source.split(":")[0], model=source, target_id=fresh["id"],
                             project_id=proj["id"], episode_id=ep["id"],
@@ -3068,8 +3130,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ).start()
     threading.Thread(target=_resume_sync_loop, daemon=True).start()
 
+    from filmkit.serve.routes_continuity import register_continuity_routes
     from filmkit.serve.routes_qc_storage import register_qc_storage_routes
 
+    register_continuity_routes(router, studio)
     register_qc_storage_routes(router, srv, studio, _guard_qc_failed_shots)
 
     return router

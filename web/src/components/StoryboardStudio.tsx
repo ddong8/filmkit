@@ -44,13 +44,14 @@ import {
 } from "../api/studio";
 import { EpisodeQcPanel } from "./studio/EpisodeQcPanel";
 import { CandidateCompareModal } from "./studio/CandidateCompareModal";
+import { ContinuityBiblePanel } from "./studio/ContinuityBiblePanel";
 
 interface Props {
   project: Project;
   episodes: Episode[];
   activeEpisodeId: string | null;
   detail: EpisodeDetail | null;
-  videoI2vEngine?: "comfy_h3" | "gemini_omni" | "openai_compat";
+  videoI2vEngine?: "auto" | "comfy_h3" | "gemini_omni" | "openai_compat";
   isVolcArkVideo?: boolean;
   onSelectEpisode: (eid: string) => void;
   onRefreshAll: () => Promise<void>;
@@ -859,8 +860,14 @@ export function StoryboardStudio({
                 const res = await studioApi.fastRepackEpisode(episode.id);
                 setEpisodeVideoSrc(res.video_url);
                 setShowEpisodeVideo(true);
+                const extras = [
+                  res.clause_aligned_subs ? `词句对齐 ${res.clause_aligned_subs} 条` : "",
+                  res.color_matched_segments ? `光色对齐 ${res.color_matched_segments} 镜` : "",
+                  res.overlays_applied ? `产品叠加 ${res.overlays_applied} 镜` : "",
+                  res.bpm_snapped ? `BPM 踩点 ${res.bpm_snapped} 镜` : "",
+                ].filter(Boolean);
                 setNotice({
-                  text: `秒级快封完成（${res.elapsed_sec}s，复用 ${res.reused_segments} 镜缓存 / 编码 ${res.encoded_segments} 镜，${res.resolution}）`,
+                  text: `秒级快封完成（${res.elapsed_sec}s，复用 ${res.reused_segments} 镜缓存 / 编码 ${res.encoded_segments} 镜，${res.resolution}${extras.length ? " · " + extras.join(" · ") : ""}）`,
                   ok: true,
                 });
                 await onRefreshAll();
@@ -1060,6 +1067,28 @@ export function StoryboardStudio({
                 />
                 <span>BGM 闪避</span>
               </label>
+              <label
+                className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] text-slate-400"
+                title="MV / 预告片音乐踩点拍速（0=关闭；填 120 等即按 BPM 拍点网格自动对齐切镜）"
+              >
+                <span>BPM</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={240}
+                  step={1}
+                  defaultValue={episode.bpm || 0}
+                  key={`bpm-${episode.id}-${episode.bpm || 0}`}
+                  onBlur={async (e) => {
+                    const val = Math.max(0, Math.min(240, Number(e.target.value) || 0));
+                    if (val !== (episode.bpm || 0)) {
+                      await studioApi.patchEpisode(episode.id, { bpm: val });
+                      await onRefreshAll();
+                    }
+                  }}
+                  className="w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[11px] text-slate-100 outline-none focus:border-blue-500"
+                />
+              </label>
               <button
                 type="button"
                 disabled={Boolean(serverBatch?.running) || missingShots.length === 0}
@@ -1075,6 +1104,12 @@ export function StoryboardStudio({
             </div>
           </div>
         )}
+
+        <ContinuityBiblePanel
+          projectId={project.id}
+          episodeId={episode?.id || null}
+          onUnauthorized={onUnauthorized}
+        />
 
         {showAiBgm && episode && (
           <div className="mt-2.5 grid grid-cols-1 gap-2 rounded-lg border border-blue-900/50 bg-slate-950/90 p-3 [&>*]:min-w-0 sm:grid-cols-12">
@@ -1673,6 +1708,85 @@ export function StoryboardStudio({
                       </button>
                     </div>
                   )}
+
+                  {/* 单镜引擎路由 & 商业广告透明 PNG 叠加层 */}
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-300">
+                    <span className="shrink-0 text-slate-400">引擎</span>
+                    <select
+                      value={shot.engine_override || ""}
+                      onChange={async (e) => {
+                        await studioApi.patchShot(shot.id, { engine_override: e.target.value });
+                        await onRefreshAll();
+                      }}
+                      className="min-w-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-100 outline-none focus:border-blue-500"
+                    >
+                      <option value="">跟随全局</option>
+                      <option value="auto">智能混排</option>
+                      <option value="comfy_h3">H3 锁脸对白</option>
+                      <option value="openai_compat">火山 Seedance / 商业云</option>
+                      <option value="gemini_omni">Gemini Omni</option>
+                    </select>
+
+                    <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200 hover:border-blue-500">
+                      <Layers className="h-3 w-3 shrink-0 text-amber-400" />
+                      {shot.product_overlay_path ? "更换产品叠加" : "产品/Logo叠加"}
+                      <input
+                        type="file"
+                        accept="image/png,image/webp,image/jpeg"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = "";
+                          if (!f) return;
+                          setBusyShotId(`ov-${shot.id}`);
+                          setNotice(null);
+                          try {
+                            await studioApi.uploadShotProductOverlay(
+                              shot.id,
+                              f,
+                              shot.product_overlay_pos || "bottom_right"
+                            );
+                            setNotice({ text: `镜 #${shot.sort_order} 已绑定像素级产品/Logo 叠加图`, ok: true });
+                            await onRefreshAll();
+                          } catch (err) {
+                            if (err instanceof UnauthorizedError) return onUnauthorized();
+                            setNotice({ text: err instanceof Error ? err.message : "上传叠加图失败", ok: false });
+                          } finally {
+                            setBusyShotId(null);
+                          }
+                        }}
+                      />
+                    </label>
+
+                    {shot.product_overlay_path && (
+                      <>
+                        <select
+                          value={shot.product_overlay_pos || "bottom_right"}
+                          onChange={async (e) => {
+                            await studioApi.patchShot(shot.id, { product_overlay_pos: e.target.value });
+                            await onRefreshAll();
+                          }}
+                          className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-200"
+                        >
+                          <option value="bottom_right">右下角</option>
+                          <option value="bottom_left">左下角</option>
+                          <option value="top_right">右上角</option>
+                          <option value="top_left">左上角</option>
+                          <option value="center">居中</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await studioApi.patchShot(shot.id, { product_overlay_path: "" });
+                            await onRefreshAll();
+                          }}
+                          className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-rose-300 hover:border-rose-500"
+                        >
+                          清除
+                        </button>
+                      </>
+                    )}
+                  </div>
 
                   {/* 画面操作按钮 */}
                   <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap">

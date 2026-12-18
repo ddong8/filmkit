@@ -299,6 +299,47 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+_VALID_ENGINE_OVERRIDES = frozenset({"", "auto", "comfy_h3", "gemini_omni", "openai_compat"})
+_VALID_OVERLAY_POSITIONS = frozenset({"bottom_right", "bottom_left", "top_right", "top_left", "center"})
+
+
+def _normalize_engine_override(val: Any) -> str:
+    s = str(val or "").strip().lower()
+    return s if s in _VALID_ENGINE_OVERRIDES else ""
+
+
+def _normalize_overlay_pos(val: Any) -> str:
+    s = str(val or "").strip().lower()
+    return s if s in _VALID_OVERLAY_POSITIONS else "bottom_right"
+
+
+def _normalize_continuity(data: Any) -> dict[str, Any]:
+    raw = data if isinstance(data, dict) else {}
+
+    def _clean_map(m: Any) -> dict[str, str]:
+        if not isinstance(m, dict):
+            return {}
+        out: dict[str, str] = {}
+        for k, v in m.items():
+            ks = str(k or "").strip()
+            vs = str(v or "").strip()
+            if ks and vs:
+                out[ks] = vs
+        return out
+
+    threads_raw = raw.get("plot_threads")
+    threads = [str(x).strip() for x in (threads_raw or []) if str(x or "").strip()] if isinstance(threads_raw, list) else []
+    return {
+        "wardrobe": _clean_map(raw.get("wardrobe")),
+        "props": _clean_map(raw.get("props")),
+        "injuries": _clean_map(raw.get("injuries")),
+        "time_of_day": str(raw.get("time_of_day") or "").strip(),
+        "weather": str(raw.get("weather") or "").strip(),
+        "plot_threads": threads[:20],
+        "notes": str(raw.get("notes") or "").strip(),
+    }
+
+
 def make_slug(text: str, prefix: str = "item") -> str:
     s = _SLUG_RE.sub("_", (text or "").strip()).strip("_").lower()
     return s or f"{prefix}_{uuid.uuid4().hex[:6]}"
@@ -354,6 +395,7 @@ class StudioStore:
         """对历史库做安全增量迁移，避免旧数据丢失。"""
         migrations = [
             ("projects", "preset", "TEXT NOT NULL DEFAULT 'suspense_anime'"),
+            ("projects", "continuity_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("characters", "rate", "TEXT NOT NULL DEFAULT '+0%'"),
             ("characters", "pitch", "TEXT NOT NULL DEFAULT '+0Hz'"),
             ("characters", "voice_ref_path", "TEXT NOT NULL DEFAULT ''"),
@@ -366,6 +408,7 @@ class StudioStore:
             ("episodes", "story_confirmed", "INTEGER NOT NULL DEFAULT 0"),
             ("episodes", "story_confirmed_at", "REAL NOT NULL DEFAULT 0"),
             ("episodes", "export_profile", "TEXT NOT NULL DEFAULT 'standard'"),
+            ("episodes", "bpm", "REAL NOT NULL DEFAULT 0.0"),
             ("shots", "transition", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "sfx", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "fx", "TEXT NOT NULL DEFAULT ''"),
@@ -383,6 +426,9 @@ class StudioStore:
             ("shots", "speaker_side", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "trim_start", "REAL NOT NULL DEFAULT 0.0"),
             ("shots", "trim_end", "REAL NOT NULL DEFAULT 0.0"),
+            ("shots", "engine_override", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "product_overlay_path", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "product_overlay_pos", "TEXT NOT NULL DEFAULT 'bottom_right'"),
             ("usage_logs", "project_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "episode_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "compute_units", "REAL NOT NULL DEFAULT 0.0"),
@@ -494,6 +540,77 @@ class StudioStore:
             self._conn.execute(f"UPDATE projects SET {sql} WHERE id=?", (*updates.values(), pid))
             self._conn.commit()
         return self.get_project(pid)
+
+    def get_project_continuity(self, pid: str) -> dict[str, Any]:
+        proj = self.get_project(pid)
+        if not proj:
+            return _normalize_continuity({})
+        try:
+            parsed = json.loads(proj.get("continuity_json") or "{}")
+        except Exception:
+            parsed = {}
+        return _normalize_continuity(parsed)
+
+    def update_project_continuity(self, pid: str, data: dict[str, Any], *, merge: bool = False) -> dict[str, Any] | None:
+        if not self.get_project(pid):
+            return None
+        cur = self.get_project_continuity(pid) if merge else _normalize_continuity({})
+        incoming = data if isinstance(data, dict) else {}
+        if merge:
+            for mk in ("wardrobe", "props", "injuries"):
+                if isinstance(incoming.get(mk), dict):
+                    merged_map = dict(cur[mk])
+                    for k, v in incoming[mk].items():
+                        ks, vs = str(k or "").strip(), str(v or "").strip()
+                        if ks and vs:
+                            merged_map[ks] = vs
+                    cur[mk] = merged_map
+            for sk in ("time_of_day", "weather", "notes"):
+                if incoming.get(sk) is not None and str(incoming.get(sk)).strip():
+                    cur[sk] = str(incoming.get(sk)).strip()
+            if isinstance(incoming.get("plot_threads"), list):
+                seen = list(cur["plot_threads"])
+                for item in incoming["plot_threads"]:
+                    s = str(item or "").strip()
+                    if s and s not in seen:
+                        seen.append(s)
+                cur["plot_threads"] = seen[:20]
+            norm = _normalize_continuity(cur)
+        else:
+            merged = dict(self.get_project_continuity(pid))
+            for key in ("wardrobe", "props", "injuries", "time_of_day", "weather", "plot_threads", "notes"):
+                if key in incoming and incoming[key] is not None:
+                    merged[key] = incoming[key]
+            norm = _normalize_continuity(merged)
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE projects SET continuity_json=?, updated_at=? WHERE id=?",
+                (json.dumps(norm, ensure_ascii=False), now, pid),
+            )
+            self._conn.commit()
+        return norm
+
+    def format_continuity_prompt(self, pid: str) -> str:
+        c = self.get_project_continuity(pid)
+        lines: list[str] = []
+        if c["time_of_day"] or c["weather"]:
+            tw = ", ".join(x for x in (c["time_of_day"], c["weather"]) if x)
+            lines.append(f"- Time & Weather: {tw}")
+        if c["wardrobe"]:
+            items = "; ".join(f"{k}: {v}" for k, v in c["wardrobe"].items())
+            lines.append(f"- Character Wardrobe: {items}")
+        if c["props"]:
+            items = "; ".join(f"{k}: {v}" for k, v in c["props"].items())
+            lines.append(f"- Carried Props / Objects: {items}")
+        if c["injuries"]:
+            items = "; ".join(f"{k}: {v}" for k, v in c["injuries"].items())
+            lines.append(f"- Physical State / Injuries / Makeup: {items}")
+        if c["plot_threads"]:
+            lines.append(f"- Active Plot Threads: {' | '.join(c['plot_threads'])}")
+        if c["notes"]:
+            lines.append(f"- Continuity Notes: {c['notes']}")
+        return "\n".join(lines)
 
     def delete_project(self, pid: str) -> bool:
         with self._lock:
@@ -665,6 +782,7 @@ class StudioStore:
         d["story_confirmed"] = bool(d.get("story_confirmed", 0))
         d["story_confirmed_at"] = float(d.get("story_confirmed_at") or 0.0)
         d["export_profile"] = (d.get("export_profile") or "standard").strip() or "standard"
+        d["bpm"] = max(0.0, float(d.get("bpm") or 0.0))
         return d
 
     def list_episodes(self, project_id: str) -> list[dict[str, Any]]:
@@ -682,7 +800,7 @@ class StudioStore:
     def create_episode(self, project_id: str, title: str, slug: str = "", aspect: str = "vertical",
                        engine: str = "external", story_text: str = "",
                        subtitle_preset: str = "", title_banner: str = "",
-                       export_profile: str = "") -> dict[str, Any]:
+                       export_profile: str = "", bpm: float = 0.0) -> dict[str, Any]:
         now = time.time()
         eid = uuid.uuid4().hex[:10]
         ep_slug = make_slug(slug or title, f"ep_{eid[:4]}")
@@ -695,14 +813,15 @@ class StudioStore:
         profile = (export_profile or default_profile).strip() or "clean_film"
         if profile not in ("viral_skit", "clean_film", "standard"):
             profile = "clean_film"
+        bpm_val = max(0.0, min(240.0, float(bpm or 0.0)))
         with self._lock:
             self._conn.execute(
                 "INSERT INTO episodes(id,project_id,title,slug,aspect,engine,transition,transition_duration,"
                 "subtitle_preset,title_banner,duck_bgm,bgm_volume,"
-                "bgm_path,story_text,last_task_id,story_confirmed,story_confirmed_at,export_profile,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "bgm_path,story_text,last_task_id,story_confirmed,story_confirmed_at,export_profile,bpm,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (eid, project_id, title.strip(), ep_slug, aspect, engine, "fade", 0.35,
-                 preset, title_banner.strip(), 1, 0.32, "", story_text, "", 0, 0.0, profile, now, now),
+                 preset, title_banner.strip(), 1, 0.32, "", story_text, "", 0, 0.0, profile, bpm_val, now, now),
             )
             self._conn.commit()
         return self.get_episode(eid)
@@ -711,12 +830,14 @@ class StudioStore:
         allowed = {"title", "slug", "aspect", "engine", "transition", "transition_duration",
                    "subtitle_preset", "title_banner", "end_card", "duck_bgm", "bgm_volume",
                    "bgm_path", "story_text", "last_task_id",
-                   "story_confirmed", "story_confirmed_at", "export_profile"}
+                   "story_confirmed", "story_confirmed_at", "export_profile", "bpm"}
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if not updates:
             return self.get_episode(eid)
         if "duck_bgm" in updates:
             updates["duck_bgm"] = 1 if updates["duck_bgm"] else 0
+        if "bpm" in updates:
+            updates["bpm"] = max(0.0, min(240.0, float(updates["bpm"] or 0.0)))
         if "story_confirmed" in updates:
             flag = bool(updates["story_confirmed"])
             updates["story_confirmed"] = 1 if flag else 0
@@ -760,6 +881,9 @@ class StudioStore:
         d["speaker_side"] = d.get("speaker_side") or ""
         d["trim_start"] = max(0.0, float(d.get("trim_start") or 0.0))
         d["trim_end"] = max(0.0, float(d.get("trim_end") or 0.0))
+        d["engine_override"] = _normalize_engine_override(d.get("engine_override"))
+        d["product_overlay_path"] = str(d.get("product_overlay_path") or "").strip()
+        d["product_overlay_pos"] = _normalize_overlay_pos(d.get("product_overlay_pos"))
         active = next((c for c in d["candidates"] if c["id"] == d["active_candidate_id"]), None)
         if active is None and d["candidates"]:
             active = d["candidates"][-1]
@@ -792,8 +916,8 @@ class StudioStore:
                 self._conn.execute(
                     "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
                     "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,"
-                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,speaker_side,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,speaker_side,engine_override,product_overlay_path,product_overlay_pos,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         sid, episode_id, idx,
                         s.get("shot_type", "image"),
@@ -819,6 +943,9 @@ class StudioStore:
                         s.get("emotion") or "",
                         s.get("audio_bridge") or "",
                         s.get("speaker_side") or "",
+                        _normalize_engine_override(s.get("engine_override")),
+                        str(s.get("product_overlay_path") or "").strip(),
+                        _normalize_overlay_pos(s.get("product_overlay_pos")),
                         now,
                     ),
                 )
@@ -845,8 +972,8 @@ class StudioStore:
             order = int(row["m"]) + 1
             self._conn.execute(
                 "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
-                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,scene_id,last_frame_path,speaker_side,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,scene_id,last_frame_path,speaker_side,engine_override,product_overlay_path,product_overlay_pos,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     sid, episode_id, order,
                     fields.get("shot_type") or "image",
@@ -860,6 +987,9 @@ class StudioStore:
                     fields.get("scene_id") or "",
                     fields.get("last_frame_path") or "",
                     fields.get("speaker_side") or "",
+                    _normalize_engine_override(fields.get("engine_override")),
+                    str(fields.get("product_overlay_path") or "").strip(),
+                    _normalize_overlay_pos(fields.get("product_overlay_pos")),
                     now,
                 ),
             )
@@ -881,10 +1011,16 @@ class StudioStore:
                   "acting", "voice_space", "overlay_text",
                   "shot_scale", "camera_angle", "scene_id", "last_frame_path",
                   "emotion", "audio_bridge", "speaker_side", "trim_start", "trim_end",
+                  "engine_override", "product_overlay_path", "product_overlay_pos",
                   "dialogue", "subtitle", "prompt",
                   "active_candidate_id", "tts_preview_path", "sort_order"):
             if k in fields and fields[k] is not None:
-                updates[k] = fields[k]
+                if k == "engine_override":
+                    updates[k] = _normalize_engine_override(fields[k])
+                elif k == "product_overlay_pos":
+                    updates[k] = _normalize_overlay_pos(fields[k])
+                else:
+                    updates[k] = fields[k]
         for bk in ("lip_sync", "link_prev"):
             if bk in fields and fields[bk] is not None:
                 updates[bk] = 1 if fields[bk] else 0
@@ -1376,6 +1512,10 @@ class StudioStore:
                 item["audio_bridge"] = s["audio_bridge"]
             if s.get("speaker_side"):
                 item["speaker_side"] = s["speaker_side"]
+            ov_rel = (s.get("product_overlay_path") or "").strip()
+            if ov_rel and (root / ov_rel.lstrip("/")).resolve().is_file():
+                item["product_overlay"] = f"../{ov_rel.lstrip('/')}"
+                item["product_overlay_pos"] = _normalize_overlay_pos(s.get("product_overlay_pos"))
             last_rel = (s.get("last_frame_path") or "").strip()
             if last_rel and (root / last_rel.lstrip("/")).resolve().is_file():
                 item["last_frame"] = f"../{last_rel.lstrip('/')}"
@@ -1463,6 +1603,15 @@ class StudioStore:
         is_clean_film = export_profile == "clean_film"
         is_viral_skit = export_profile == "viral_skit"
 
+        is_mv_no_speech = proj_preset == "music_video_rhythm" and spoken_shots_total == 0
+        raw_mastering = str(st.get("film_mastering") or "cinema_35mm").strip()
+        if raw_mastering == "auto":
+            raw_mastering = str((eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or "cinema_35mm")
+        eff_bgm_vol = float(ep.get("bgm_volume") if ep.get("bgm_volume") is not None else 0.32)
+        if is_mv_no_speech:
+            eff_bgm_vol = max(eff_bgm_vol, 0.78)
+        eff_duck_bgm = False if is_mv_no_speech else bool(ep.get("duck_bgm", True))
+
         eff_h3_steps, eff_teacache, eff_teacache_th = resolve_h3_speed_tier(st)
         cfg: dict[str, Any] = {
             "title": f"{proj['slug']}_{ep['slug']}",
@@ -1474,6 +1623,7 @@ class StudioStore:
             "upscale": allow_upscale,
             "story_confirmed": story_confirmed,
             "export_profile": export_profile,
+            "bpm": max(0.0, float(ep.get("bpm") or 0.0)),
             "strip_speaker_prefix": is_clean_film or is_viral_skit,
             "auto_voice_anchor": bool(st.get("auto_voice_anchor", True)),
             "h3_safe_sage_attention": bool(st.get("compute_h3_safe_sage_attention", True)),
@@ -1505,7 +1655,7 @@ class StudioStore:
             "true_lcut_enabled": bool(st.get("true_lcut_enabled", True)),
             "mandarin_strict_clone": bool(st.get("mandarin_strict_clone", True)),
             "shot_loudness_match": bool(st.get("shot_loudness_match", True)),
-            "film_mastering": str(st.get("film_mastering") or "cinema_35mm").strip(),
+            "film_mastering": raw_mastering,
             "room_tone": str(st.get("room_tone") or "auto").strip(),
             "room_tone_volume": float(st.get("room_tone_volume", 0.06) or 0.06),
             "subtitle_karaoke": (False if is_clean_film else bool(st.get("subtitle_karaoke", True))),
@@ -1527,8 +1677,8 @@ class StudioStore:
             "film_finish": film_finish,
             "natural_audio_glue": natural_audio_glue,
             "trim_dead_air": trim_dead_air,
-            "duck_bgm": bool(ep.get("duck_bgm", True)),
-            "bgm_volume": float(ep.get("bgm_volume") or 0.32),
+            "duck_bgm": eff_duck_bgm,
+            "bgm_volume": eff_bgm_vol,
             "native_volume": 1.0 if use_native_dialogue else (0.35 if replacing_native_speech else 0.6),
             "audio_mode": "mix" if has_bgm else ("native" if use_native_dialogue else "mix"),
             "style": proj.get("style") or "",

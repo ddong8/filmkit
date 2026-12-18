@@ -63,6 +63,7 @@ class EpisodeCreateReq(BaseModel):
     subtitle_preset: str = ""
     title_banner: str = ""
     export_profile: str = ""
+    bpm: float = 0.0
 
 
 class EpisodePatchReq(BaseModel):
@@ -80,6 +81,17 @@ class EpisodePatchReq(BaseModel):
     story_text: str | None = None
     story_confirmed: bool | None = None
     export_profile: str | None = None
+    bpm: float | None = None
+
+
+class ContinuityPatchReq(BaseModel):
+    wardrobe: dict[str, str] | None = None
+    props: dict[str, str] | None = None
+    injuries: dict[str, str] | None = None
+    time_of_day: str | None = None
+    weather: str | None = None
+    plot_threads: list[str] | None = None
+    notes: str | None = None
 
 
 class ConfirmStoryReq(BaseModel):
@@ -112,6 +124,9 @@ class ShotCreateReq(BaseModel):
     scene_id: str = ""
     last_frame_path: str = ""
     speaker_side: str = ""
+    engine_override: str = ""
+    product_overlay_path: str = ""
+    product_overlay_pos: str = "bottom_right"
 
 
 class ShotPatchReq(BaseModel):
@@ -135,6 +150,9 @@ class ShotPatchReq(BaseModel):
     speaker_side: str | None = None
     trim_start: float | None = None
     trim_end: float | None = None
+    engine_override: str | None = None
+    product_overlay_path: str | None = None
+    product_overlay_pos: str | None = None
     cast: list[str] | None = None
     dialogue: str | None = None
     subtitle: str | None = None

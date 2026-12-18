@@ -12,10 +12,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from filmkit import sfx as sfx_mod, video as vid
+from filmkit.pipeline import audio_sync
 from filmkit.pipeline.verify import verify as verify_film
 from filmkit.serve import storage_gc, studio_qc
 from filmkit.serve.studio_schemas import ShotTrimReq, StorageCleanupReq
@@ -82,9 +83,45 @@ def register_qc_storage_routes(
         updated = studio.update_shot(sid, trim_start=0.0, trim_end=0.0, duration=round(new_dur, 2))
         return {"shot": updated, "trimmed": True, "duration": round(new_dur, 2), "path": out_rel}
 
+    @router.post("/shots/{sid}/product-overlay")
+    async def upload_shot_product_overlay(sid: str, request: Request, position: str = "bottom_right"):
+        """上传商业广告/带货单镜的透明 PNG 产品/Logo/价格贴片，在合成与快封阶段像素级清晰叠加（零 AI 乱码）。"""
+        shot = studio.get_shot(sid)
+        if not shot:
+            raise HTTPException(status_code=404, detail="分镜不存在")
+        ep = studio.get_episode(shot["episode_id"])
+        proj = studio.get_project(ep["project_id"]) if ep else None
+        slug = f"{proj['slug']}_{ep['slug']}" if (proj and ep) else shot["episode_id"]
+
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "multipart/form-data" in ctype:
+            form = await request.form()
+            up = form.get("file")
+            if up is None or not hasattr(up, "read"):
+                raise HTTPException(status_code=400, detail="缺少上传文件字段 file")
+            data = await up.read()
+            fname = getattr(up, "filename", "") or "overlay.png"
+            pos_form = form.get("position")
+            if isinstance(pos_form, str) and pos_form.strip():
+                position = pos_form.strip()
+        else:
+            data = await request.body()
+            fname = request.query_params.get("filename") or "overlay.png"
+        if not data or len(data) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="叠加图大小须在 1B ~ 20MB 之间")
+        suf = Path(fname).suffix.lower()
+        if suf not in (".png", ".webp", ".jpg", ".jpeg"):
+            suf = ".png"
+        rel = f"assets/{slug}/overlay_{sid}_{uuid.uuid4().hex[:6]}{suf}"
+        target = (srv.root / rel).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        updated = studio.update_shot(sid, product_overlay_path=rel, product_overlay_pos=position)
+        return {"shot": updated, "path": rel, "url": f"/api/assets?path={rel}"}
+
     @router.post("/episodes/{eid}/fast-repack")
     def fast_repack_episode(eid: str):
-        """改字幕/换配乐/调光色秒级快封：按源文件指纹缓存已标准化的分镜段，跳过未改动分镜重编码，仅重混音轨与烧录字幕。"""
+        """改字幕/换配乐/调光色秒级快封：按源文件指纹缓存已标准化的分镜段，跳过未改动分镜重编码；支持词句级对齐字幕、跨镜色彩锚点对齐、BPM 踩点裁切与透明产品叠加。"""
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
@@ -105,8 +142,18 @@ def register_qc_storage_routes(
         cache_dir = film_dir / "_fast_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
 
+        asr_cache: dict[str, Any] = {}
+        asr_cache_file = (srv.root / "assets" / slug / "qc_asr_cache.json").resolve()
+        if asr_cache_file.is_file():
+            try:
+                loaded = json.loads(asr_cache_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    asr_cache = loaded
+            except Exception:
+                asr_cache = {}
+
         # 检测已有动态片段的分辨率（复用 1080p 或 768p，不降质）
-        clip_paths: list[tuple[dict[str, Any], Path]] = []
+        clip_paths: list[tuple[dict[str, Any], Path, str]] = []
         for idx, s in enumerate(shots, 1):
             act = s.get("active_candidate") or {}
             rp = str(act.get("path") or "")
@@ -116,7 +163,7 @@ def register_qc_storage_routes(
                     status_code=400,
                     detail=f"第 {idx} 镜尚未生成动态视频，秒级快封仅适用于全部已出动态片段的剧集",
                 )
-            clip_paths.append((s, ap))
+            clip_paths.append((s, ap, rp))
 
         w0, h0 = vid.probe_resolution(clip_paths[0][1], ff, fp)
         w_out = w0 if w0 >= 320 else (768 if (ep.get("aspect") or "vertical") == "vertical" else 1344)
@@ -124,25 +171,42 @@ def register_qc_storage_routes(
         w_out -= w_out % 2
         h_out -= h_out % 2
 
+        ep_bpm = max(0.0, float(ep.get("bpm") or 0.0))
+        proj_preset = str(proj.get("preset") or "chinese_viral_skit").strip()
+        use_color_match = bool(st.get("scene_color_match", True))
+
         t0 = time.time()
         reused_segs = 0
         encoded_segs = 0
-        segments: list[str] = []
-        durations: list[float] = []
-        subs: list[tuple[float, float, str]] = []
-        overlays: list[tuple[float, float, str]] = []
-        cur_t = 0.0
+        overlays_applied = 0
+        bpm_snapped = 0
+        color_matched_segments = 0
+        clause_aligned_subs = 0
 
-        for idx, (s, ap) in enumerate(clip_paths, 1):
+        # 阶段一：标准化 + 首尾裁帧 + BPM 踩点 + 透明产品叠加（按指纹缓存）
+        norm_entries: list[tuple[dict[str, Any], Path, str, str]] = []
+        for idx, (s, ap, rp) in enumerate(clip_paths, 1):
             ts_cut = max(0.0, float(s.get("trim_start") or 0.0))
             te_cut = max(0.0, float(s.get("trim_end") or 0.0))
+            ov_rel = str(s.get("product_overlay_path") or "").strip()
+            ov_pos = str(s.get("product_overlay_pos") or "bottom_right").strip()
+            ov_abs = (srv.root / ov_rel.lstrip("/")).resolve() if ov_rel else None
+            has_ov = bool(ov_abs and ov_abs.is_file())
+            ov_sig = ""
+            if has_ov and ov_abs is not None:
+                ov_st = ov_abs.stat()
+                ov_sig = f":{ov_abs}:{ov_st.st_size}:{int(ov_st.st_mtime)}:{ov_pos}"
             stat = ap.stat()
             sig = hashlib.sha256(
-                f"{ap}:{stat.st_size}:{int(stat.st_mtime)}:{w_out}x{h_out}:{ts_cut:.2f}:{te_cut:.2f}".encode("utf-8")
+                f"{ap}:{stat.st_size}:{int(stat.st_mtime)}:{w_out}x{h_out}:{ts_cut:.2f}:{te_cut:.2f}:bpm{ep_bpm:.1f}{ov_sig}".encode("utf-8")
             ).hexdigest()[:16]
             seg = cache_dir / f"seg_{idx:02d}_{sig}.mp4"
             if seg.is_file() and seg.stat().st_size > 8192:
                 reused_segs += 1
+                if has_ov:
+                    overlays_applied += 1
+                if ep_bpm > 0.0:
+                    bpm_snapped += 1
             else:
                 src_for_norm = ap
                 if ts_cut > 0.01 or te_cut > 0.01:
@@ -152,20 +216,89 @@ def register_qc_storage_routes(
                     )
                     if did:
                         src_for_norm = cut_p
-                vid.normalize_clip(ff, src_for_norm, seg, w_out, h_out, 30, crf=16, preset="fast", threads=4)
+                if ep_bpm > 0.0:
+                    cur_d = float(vid.probe_duration(src_for_norm, ff, fp) or 0.0)
+                    snap_d = vid.snap_duration_to_bpm(cur_d, ep_bpm, trim_only=True)
+                    if cur_d > 0.5 and snap_d < cur_d - 0.08:
+                        bpm_tmp = cache_dir / f"bpm_{idx:02d}_{sig}.mp4"
+                        bpm_p, _, did_bpm = vid.trim_clip_bounds(
+                            ff, src_for_norm, bpm_tmp, trim_start=0.0, trim_end=max(0.0, cur_d - snap_d),
+                            ffprobe=fp, crf=16, preset="fast", threads=4,
+                        )
+                        if did_bpm:
+                            src_for_norm = bpm_p
+                            bpm_snapped += 1
+                if has_ov and ov_abs is not None:
+                    norm_tmp = cache_dir / f"norm_{idx:02d}_{sig}.mp4"
+                    vid.normalize_clip(ff, src_for_norm, norm_tmp, w_out, h_out, 30, crf=16, preset="fast", threads=4)
+                    _, did_ov = vid.apply_product_overlay(
+                        ff, norm_tmp, ov_abs, seg, position=ov_pos, ffprobe=fp, crf=16, preset="fast", threads=4,
+                    )
+                    if did_ov:
+                        overlays_applied += 1
+                    else:
+                        shutil.copy2(norm_tmp, seg)
+                    norm_tmp.unlink(missing_ok=True)
+                else:
+                    vid.normalize_clip(ff, src_for_norm, seg, w_out, h_out, 30, crf=16, preset="fast", threads=4)
                 encoded_segs += 1
+            norm_entries.append((s, seg, sig, rp))
 
-            dur = float(vid.probe_duration(seg, ff, fp) or 4.0)
+        # 阶段二：同场景跨镜色彩锚点对齐 + 词句级字幕波形对齐
+        segments: list[str] = []
+        durations: list[float] = []
+        subs: list[tuple[float, float, str]] = []
+        overlays: list[tuple[float, float, str]] = []
+        cur_t = 0.0
+        scene_anchors: dict[str, tuple[Path, str]] = {}
+
+        for idx, (s, seg, sig, rp) in enumerate(norm_entries, 1):
+            final_seg = seg
+            if use_color_match:
+                sc_key = str(s.get("scene_id") or "").strip()
+                if sc_key not in scene_anchors:
+                    scene_anchors[sc_key] = (seg, sig)
+                else:
+                    anchor_p, anchor_sig = scene_anchors[sc_key]
+                    cm_seg = cache_dir / f"cm_{idx:02d}_{anchor_sig[:8]}_{sig[:8]}.mp4"
+                    cm_skip = cache_dir / f"cm_{idx:02d}_{anchor_sig[:8]}_{sig[:8]}.skip"
+                    if cm_seg.is_file() and cm_seg.stat().st_size > 8192:
+                        final_seg = cm_seg
+                        color_matched_segments += 1
+                    elif not cm_skip.is_file():
+                        matched_p, did_cm = vid.match_scene_color_anchor(
+                            ff, anchor_p, seg, cm_seg, ffprobe=fp, strength=0.45, crf=16, preset="fast", threads=4,
+                        )
+                        if did_cm and matched_p.is_file():
+                            final_seg = matched_p
+                            color_matched_segments += 1
+                        else:
+                            cm_skip.write_text("ok", encoding="utf-8")
+
+            dur = float(vid.probe_duration(final_seg, ff, fp) or 4.0)
             raw_sub = (s.get("subtitle") or s.get("dialogue") or "").strip()
             if raw_sub:
                 from filmkit.serve import engines
                 _, clean_txt = engines._split_dialogue_speaker(raw_sub)
                 txt = (clean_txt or raw_sub).strip()
                 if txt:
-                    subs.append((round(cur_t + 0.12, 3), round(cur_t + max(0.5, dur - 0.15), 3), txt))
+                    cached_asr = asr_cache.get(f"{s['id']}:{rp}")
+                    if not isinstance(cached_asr, dict):
+                        cached_asr = None
+                    try:
+                        aligned = audio_sync.align_clauses_to_audio(
+                            ff, final_seg, dur, expected_line=txt, asr_result=cached_asr, offset=cur_t,
+                        )
+                    except Exception:
+                        aligned = []
+                    if aligned:
+                        subs.extend(aligned)
+                        clause_aligned_subs += len(aligned)
+                    else:
+                        subs.append((round(cur_t + 0.12, 3), round(cur_t + max(0.5, dur - 0.15), 3), txt))
             if (s.get("overlay_text") or "").strip():
                 overlays.append((round(cur_t + 0.2, 3), round(cur_t + max(0.6, dur - 0.2), 3), str(s["overlay_text"]).strip()))
-            segments.append(seg.name)
+            segments.append(final_seg.name)
             durations.append(dur)
             cur_t += dur
 
@@ -190,15 +323,21 @@ def register_qc_storage_routes(
             strip_speaker=True, karaoke=False, overlays=overlays,
         )
 
+        has_any_speech = any((s.get("dialogue") or "").strip() for s in shots)
+        is_mv_no_speech = proj_preset == "music_video_rhythm" and not has_any_speech
+
         bgm_rel = ep.get("bgm_path") or proj.get("bgm_path") or ""
         bgm_abs = (srv.root / bgm_rel.lstrip("/")).resolve() if bgm_rel else None
         bgm_str = str(bgm_abs) if (bgm_abs and bgm_abs.is_file()) else None
         bgm_vol = float(ep.get("bgm_volume") if ep.get("bgm_volume") is not None else 0.24)
-        bgm_flt = vid.build_emotion_bgm_filter(durations, [s.get("emotion") or "" for s in shots], auto_arc=True)
+        if is_mv_no_speech:
+            bgm_vol = max(bgm_vol, 0.78)
+        eff_duck_bgm = False if is_mv_no_speech else bool(ep.get("duck_bgm", True))
+        bgm_flt = vid.build_emotion_bgm_filter(durations, [s.get("emotion") or "" for s in shots], auto_arc=not is_mv_no_speech)
 
         rt_tone = str(st.get("room_tone") or "warm_indoor").strip()
         rt_str = None
-        if rt_tone and rt_tone != "none":
+        if not is_mv_no_speech and rt_tone and rt_tone != "none":
             rt_p = cache_dir / f"_rt_{rt_tone}.m4a"
             sfx_mod.build_continuous_room_tone(ff, rt_p, tone=("warm_indoor" if rt_tone == "auto" else rt_tone), total_sec=total + 2.0)
             if rt_p.is_file():
@@ -209,10 +348,10 @@ def register_qc_storage_routes(
             ff, cache_dir, cat_name, out_name,
             subtitle_filter=vid.build_ass_filter(ass_name),
             native_audio=native_audio,
-            bgm=bgm_str, bgm_volume=bgm_vol, native_volume=1.0,
-            duck_bgm=bool(ep.get("duck_bgm", True)),
-            bgm_emotion_filter=bgm_flt if bgm_str else None,
-            bgm_vocal_pocket=bool(st.get("bgm_vocal_pocket", True)),
+            bgm=bgm_str, bgm_volume=bgm_vol, native_volume=(0.35 if is_mv_no_speech and bgm_str else 1.0),
+            duck_bgm=eff_duck_bgm,
+            bgm_emotion_filter=bgm_flt if (bgm_str and not is_mv_no_speech) else None,
+            bgm_vocal_pocket=(False if is_mv_no_speech else bool(st.get("bgm_vocal_pocket", True))),
             room_tone_audio=rt_str, room_tone_volume=0.04,
             fade_out=1.0, video_fade_out=0.5, total=total,
             crf=16, preset="fast", threads=4, loudnorm=True, target_lufs=-15.0,
@@ -233,6 +372,10 @@ def register_qc_storage_routes(
             "resolution": f"{w_out}x{h_out}",
             "reused_segments": reused_segs,
             "encoded_segments": encoded_segs,
+            "clause_aligned_subs": clause_aligned_subs,
+            "color_matched_segments": color_matched_segments,
+            "overlays_applied": overlays_applied,
+            "bpm_snapped": bpm_snapped,
             "elapsed_sec": elapsed,
             "warnings": warns,
         }

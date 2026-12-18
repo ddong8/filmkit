@@ -1600,6 +1600,102 @@ def trim_clip_bounds(
     return dst_p, new_dur, True
 
 
+def snap_duration_to_bpm(
+    duration_sec: float,
+    bpm: float,
+    *,
+    min_sec: float = 1.5,
+    max_sec: float = 8.0,
+    trim_only: bool = False,
+) -> float:
+    """将镜头时长吸附到音乐 BPM 拍点网格（优先 2 拍半小节对齐，保证 MV/预告片剪辑严格踩点）。"""
+    dur = float(duration_sec or 0.0)
+    b = float(bpm or 0.0)
+    if b <= 0.0 or dur <= 0.0:
+        return round(max(0.1, dur), 3)
+    beat = 60.0 / max(30.0, min(240.0, b))
+    grid = beat * 2.0 if dur >= beat * 2.5 else beat
+    if trim_only:
+        n = int(dur // grid)
+        snapped = n * grid
+        if snapped < min_sec or (dur - snapped) > beat * 1.1:
+            # 退回 1 拍精度避免截断超过 1 整拍的画面
+            snapped = int(dur // beat) * beat
+        if snapped < min_sec or snapped > dur:
+            return round(dur, 3)
+        return round(min(max_sec, snapped), 3)
+    snapped = round(dur / grid) * grid
+    if snapped < min_sec:
+        snapped = (int(min_sec // beat) + 1) * beat
+    snapped = max(min_sec, min(max_sec, snapped))
+    return round(snapped, 3)
+
+
+def apply_product_overlay(
+    ffmpeg,
+    src_clip,
+    overlay_img,
+    out_path,
+    *,
+    position: str = "bottom_right",
+    scale_ratio: float = 0.26,
+    margin: int = 28,
+    ffprobe=None,
+    crf: int = 16,
+    preset: str = "fast",
+    threads: int = 4,
+):
+    """商业广告像素级产品/品牌透明 PNG 叠加层合成（100% 杜绝 AI 乱码与 Logo 变形，音频流无损直拷）。
+
+    返回 (out_path, applied_bool)。
+    """
+    src_p = Path(src_clip)
+    ov_p = Path(overlay_img)
+    dst_p = Path(out_path)
+    if not src_p.is_file() or not ov_p.is_file():
+        return src_p, False
+    if ffprobe is None:
+        ffprobe = find_ffprobe(ffmpeg)
+    w, _h = probe_resolution(src_p, ffmpeg, ffprobe)
+    w = w if w >= 120 else 720
+    ratio = max(0.08, min(0.65, float(scale_ratio or 0.26)))
+    ow = max(48, int(round(w * ratio)))
+    ow -= ow % 2
+    m = max(8, int(margin))
+    pos_map = {
+        "bottom_right": f"W-w-{m}:H-h-{m}",
+        "bottom_left": f"{m}:H-h-{m}",
+        "top_right": f"W-w-{m}:{m}",
+        "top_left": f"{m}:{m}",
+        "center": "(W-w)/2:(H-h)/2",
+    }
+    pos_expr = pos_map.get(str(position or "bottom_right").strip().lower(), pos_map["bottom_right"])
+
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_p.with_name(f".{dst_p.stem}_ov_tmp{dst_p.suffix}")
+    fc = f"[1:v]format=rgba,scale=w={ow}:h=-2[ov];[0:v][ov]overlay={pos_expr}:format=auto,format=yuv420p[vout]"
+    cmd = [
+        ffmpeg, "-y", "-v", "error",
+        "-i", str(src_p), "-i", str(ov_p),
+        "-filter_complex", fc,
+        "-map", "[vout]",
+        "-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)),
+        "-pix_fmt", "yuv420p", "-threads", str(max(1, int(threads))),
+    ]
+    if has_audio(src_p, ffmpeg, ffprobe):
+        cmd += ["-map", "0:a:0?", "-c:a", "copy"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-movflags", "+faststart", str(tmp)]
+    try:
+        run(cmd)
+        tmp.replace(dst_p)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return dst_p, True
+
+
 def match_scene_color_anchor(
     ffmpeg,
     ref_clip,

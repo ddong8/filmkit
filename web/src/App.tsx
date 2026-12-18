@@ -47,7 +47,7 @@ export function App() {
   const [epDetail, setEpDetail] = useState<EpisodeDetail | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [presets, setPresets] = useState<Record<string, PresetInfo>>({});
-  const [videoI2vEngine, setVideoI2vEngine] = useState<"comfy_h3" | "gemini_omni" | "openai_compat">("comfy_h3");
+  const [videoI2vEngine, setVideoI2vEngine] = useState<"auto" | "comfy_h3" | "gemini_omni" | "openai_compat">("comfy_h3");
   const [isVolcArkVideo, setIsVolcArkVideo] = useState(false);
 
   const [creatingProj, setCreatingProj] = useState(false);

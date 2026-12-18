@@ -90,6 +90,7 @@ export interface Episode {
   story_confirmed?: boolean;
   story_confirmed_at?: number;
   export_profile?: "viral_skit" | "clean_film" | "standard";
+  bpm?: number;
   shot_count?: number;
   ready_count?: number;
   total_duration?: number;
@@ -125,6 +126,9 @@ export interface Shot {
   emotion?: string;
   trim_start?: number;
   trim_end?: number;
+  engine_override?: "" | "auto" | "comfy_h3" | "gemini_omni" | "openai_compat" | string;
+  product_overlay_path?: string;
+  product_overlay_pos?: "bottom_right" | "bottom_left" | "top_right" | "top_left" | "center" | string;
   audio_bridge?: string;
   speaker_side?: "left" | "right" | "center" | "" | string;
   cast: string[];
@@ -207,7 +211,7 @@ export interface StudioSettings {
   upscale_color_correction?: "wavelet" | "lab" | "adain" | "none" | string;
   upscale_matte_blend?: boolean;
   auto_voice_anchor?: boolean;
-  video_i2v_engine?: "comfy_h3" | "gemini_omni" | "openai_compat";
+  video_i2v_engine?: "auto" | "comfy_h3" | "gemini_omni" | "openai_compat";
   gemini_omni_model?: string;
   gemini_omni_task?: "auto" | "reference_to_video" | "image_to_video" | string;
   gemini_omni_face_crop?: boolean;
@@ -541,8 +545,22 @@ export interface FastRepackResult {
   resolution: string;
   reused_segments: number;
   encoded_segments: number;
+  clause_aligned_subs?: number;
+  color_matched_segments?: number;
+  overlays_applied?: number;
+  bpm_snapped?: number;
   elapsed_sec: number;
   warnings?: string[];
+}
+
+export interface ProjectContinuity {
+  wardrobe: Record<string, string>;
+  props: Record<string, string>;
+  injuries: Record<string, string>;
+  time_of_day: string;
+  weather: string;
+  plot_threads: string[];
+  notes: string;
 }
 
 export interface UsageLogItem {
@@ -869,6 +887,32 @@ export const studioApi = {
       `/api/studio/shots/${sid}/trim`,
       jsonInit("POST", { trim_start, trim_end })
     ),
+  uploadShotProductOverlay: (sid: string, file: File, position = "bottom_right") => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    form.append("position", position);
+    return req<{ shot: Shot; path: string; url: string }>(
+      `/api/studio/shots/${sid}/product-overlay?position=${encodeURIComponent(position)}`,
+      { method: "POST", body: form }
+    );
+  },
+  getProjectContinuity: (pid: string) =>
+    req<{ project_id: string; continuity: ProjectContinuity; prompt_summary: string }>(
+      `/api/studio/projects/${pid}/continuity`
+    ),
+  updateProjectContinuity: (pid: string, patch: Partial<ProjectContinuity>) =>
+    req<{ project_id: string; continuity: ProjectContinuity; prompt_summary: string }>(
+      `/api/studio/projects/${pid}/continuity`,
+      jsonInit("PUT", patch)
+    ),
+  extractEpisodeContinuity: (eid: string) =>
+    req<{
+      project_id: string;
+      episode_id: string;
+      extracted: ProjectContinuity;
+      continuity: ProjectContinuity;
+      prompt_summary: string;
+    }>(`/api/studio/episodes/${eid}/extract-continuity`, { method: "POST" }),
   fastRepackEpisode: (eid: string) =>
     req<FastRepackResult>(`/api/studio/episodes/${eid}/fast-repack`, { method: "POST" }),
   renderEpisode: (eid: string) =>

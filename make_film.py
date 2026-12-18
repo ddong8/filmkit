@@ -735,6 +735,21 @@ def main():
                 log(f"  [首尾裁帧] shot{index:02d} 裁头 {ts_cut:.2f}s / 裁尾 {te_cut:.2f}s -> {cut_dur:.2f}s")
                 path = cut_p
                 actual_dur[index - 1] = cut_dur
+        ov_raw = str(shot.get("product_overlay") or "").strip()
+        if ov_raw:
+            ov_p = resolve_shot_asset(ov_raw, args.config)
+            if ov_p and ov_p.is_file():
+                ov_out = workdir / "video" / f"{cfg['title']}_shot{index:02d}_ov.mp4"
+                ov_done, did_ov = vid.apply_product_overlay(
+                    ffmpeg, path, ov_p, ov_out,
+                    position=str(shot.get("product_overlay_pos") or "bottom_right"),
+                    ffprobe=ffprobe,
+                    crf=int(cfg.get("crf", 18)), preset=str(cfg.get("preset", "medium")),
+                    threads=int(cfg.get("encode_threads", 1)),
+                )
+                if did_ov:
+                    log(f"  [产品叠加] shot{index:02d} 已像素级合成 {ov_p.name} ({shot.get('product_overlay_pos') or 'bottom_right'})")
+                    path = ov_done
         sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
         if trim_dead_air and sub and vid.has_audio(path, ffmpeg, ffprobe):
             trim_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_trim.mp4"
