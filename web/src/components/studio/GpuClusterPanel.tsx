@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Activity, Copy, Cpu, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
 import { UnauthorizedError } from "../../api/client";
-import { studioApi, type GpuClusterNode } from "../../api/studio";
+import { studioApi, type GpuClusterNode, type GpuPoolMonitorStatus } from "../../api/studio";
 
 interface Props {
   onUnauthorized: () => void;
@@ -11,6 +11,7 @@ const ALL_CAPS = ["h3", "seedvr2", "omnivoice", "latentsync", "facefusion"];
 
 export function GpuClusterPanel({ onUnauthorized }: Props) {
   const [nodes, setNodes] = useState<GpuClusterNode[]>([]);
+  const [monitor, setMonitor] = useState<GpuPoolMonitorStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [probing, setProbing] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
@@ -28,6 +29,7 @@ export function GpuClusterPanel({ onUnauthorized }: Props) {
     try {
       const r = await studioApi.listGpuNodes();
       setNodes(r.nodes || []);
+      setMonitor(r.monitor ?? null);
     } catch (err) {
       if (err instanceof UnauthorizedError) onUnauthorized();
     } finally {
@@ -85,9 +87,14 @@ export function GpuClusterPanel({ onUnauthorized }: Props) {
   return (
     <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-100">
           <Server className="h-4 w-4 text-emerald-400" />
           常驻独立 GPU 集群池（AutoDL / RunPod / 内网 4090·A100·H100 零等待并发调度）
+          {monitor?.running && (
+            <span className="rounded-full border border-emerald-800/70 bg-emerald-950/50 px-2 py-0.5 text-[11px] font-normal text-emerald-300">
+              后台自动心跳 {Math.round(monitor.interval_sec)}s · 掉线自动摘除
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button

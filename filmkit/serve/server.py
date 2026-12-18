@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from filmkit.serve.compute import ColabComputeManager
+from filmkit.serve.gpu_pool import GpuPoolMonitor
 from filmkit.serve.scheduler import Scheduler
 from filmkit.serve.store import TaskStore
 from filmkit.serve.studio_api import create_studio_router
@@ -240,7 +241,7 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 漫剧工作台", version="2.1.0")
+    app = FastAPI(title="filmkit AI 漫剧工作台", version="2.1.1")
 
     def resolve_request_user(request: Request) -> dict[str, Any] | None:
         """解析当前请求身份：支持 SSO 受信反代头、Bearer 超级口令、多用户签名 Cookie 及兼容旧单口令模式。"""
@@ -682,6 +683,7 @@ class FilmServer:
                                    vram_margin_gb=vram_margin_gb, log=self.log)
         self.scheduler._sse = self.hub.publish
         self.compute = ColabComputeManager(self.root, self.studio, self.scheduler, log=self.log)
+        self.gpu_monitor = GpuPoolMonitor(self.studio)
         self.app = create_app(self)
         self._sock: socket.socket | None = None
         self._server: uvicorn.Server | None = None
@@ -738,6 +740,7 @@ class FilmServer:
     def start(self):
         self.scheduler.start()
         self.compute.start_watchdog()
+        self.gpu_monitor.start()
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("0.0.0.0", self.port))
@@ -760,6 +763,7 @@ class FilmServer:
 
     def stop(self):
         self._stopping = True
+        self.gpu_monitor.stop()
         self.compute.shutdown_local()
         self.scheduler.stop()
         if self._server:

@@ -331,6 +331,15 @@ export interface StudioUser {
   created_at?: number;
 }
 
+export interface GpuPoolMonitorStatus {
+  running: boolean;
+  interval_sec: number;
+  last_tick: number;
+  probe_count: number;
+  online_count: number;
+  total_enabled: number;
+}
+
 export interface GpuClusterNode {
   id: string;
   name: string;
@@ -1131,7 +1140,7 @@ export const studioApi = {
   deleteUser: (uid: string) =>
     req<{ ok: boolean }>(`/api/studio/users/${uid}`, { method: "DELETE" }),
 
-  listGpuNodes: () => req<{ nodes: GpuClusterNode[] }>("/api/studio/gpu-nodes"),
+  listGpuNodes: () => req<{ nodes: GpuClusterNode[]; monitor?: GpuPoolMonitorStatus | null }>("/api/studio/gpu-nodes"),
   createGpuNode: (payload: {
     name: string;
     comfy_url: string;

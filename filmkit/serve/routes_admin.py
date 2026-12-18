@@ -220,7 +220,11 @@ def register_admin_routes(router: APIRouter, srv: Any, studio: Any) -> None:
     # ---------- Permanent GPU Cluster Pool ----------
     @router.get("/gpu-nodes")
     def list_gpu_nodes():
-        return {"nodes": studio.list_gpu_nodes(enabled_only=False, mask_token=True)}
+        mon = getattr(srv, "gpu_monitor", None)
+        return {
+            "nodes": studio.list_gpu_nodes(enabled_only=False, mask_token=True),
+            "monitor": mon.status() if mon else None,
+        }
 
     @router.post("/gpu-nodes", status_code=201)
     def create_gpu_node(request: Request, body: GpuNodeCreateReq):

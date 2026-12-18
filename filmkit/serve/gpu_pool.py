@@ -5,10 +5,22 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _open_url(url: str, timeout: float):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return _DIRECT_OPENER.open(url, timeout=timeout)
+    return urllib.request.urlopen(url, timeout=timeout)
 
 
 def probe_gpu_node(node: dict[str, Any], *, timeout: float = 2.5) -> dict[str, Any]:
@@ -26,7 +38,7 @@ def probe_gpu_node(node: dict[str, Any], *, timeout: float = 2.5) -> dict[str, A
             "last_error": "缺少 ComfyUI 地址",
         }
     try:
-        with urllib.request.urlopen(f"{url}/system_stats", timeout=timeout) as r:
+        with _open_url(f"{url}/system_stats", timeout=timeout) as r:
             stats = json.loads(r.read().decode("utf-8"))
         devs = stats.get("devices") or []
         d0 = devs[0] if devs and isinstance(devs[0], dict) else {}
@@ -36,7 +48,7 @@ def probe_gpu_node(node: dict[str, Any], *, timeout: float = 2.5) -> dict[str, A
 
         q_depth = 0
         try:
-            with urllib.request.urlopen(f"{url}/queue", timeout=timeout) as qr:
+            with _open_url(f"{url}/queue", timeout=timeout) as qr:
                 qdata = json.loads(qr.read().decode("utf-8"))
             q_depth = len(qdata.get("queue_running") or []) + len(qdata.get("queue_pending") or [])
         except Exception:
@@ -63,9 +75,9 @@ def probe_gpu_node(node: dict[str, Any], *, timeout: float = 2.5) -> dict[str, A
         }
 
 
-def probe_all_gpu_nodes(studio: Any, *, timeout: float = 2.5) -> list[dict[str, Any]]:
+def probe_all_gpu_nodes(studio: Any, *, timeout: float = 2.5, enabled_only: bool = False) -> list[dict[str, Any]]:
     """并发探活集群池中所有已登记 GPU 节点，并把最新显存/队列深度回写 SQLite。"""
-    nodes = studio.list_gpu_nodes(enabled_only=False)
+    nodes = studio.list_gpu_nodes(enabled_only=enabled_only)
     if not nodes:
         return []
     results: dict[str, dict[str, Any]] = {}
@@ -89,6 +101,94 @@ def probe_all_gpu_nodes(studio: Any, *, timeout: float = 2.5) -> list[dict[str, 
         n["control_token"] = ""
         out.append(n)
     return out
+
+
+class GpuPoolMonitor:
+    """常驻 GPU 集群池后台定时心跳巡检器：
+    无启用节点时零网络开销；存在已启用节点时按固定周期（默认 30s）并发探活，
+    自动摘除宕机/失联节点并在节点恢复后自动重新纳入负载调度队列。
+    """
+
+    def __init__(self, studio: Any, *, interval_sec: float | None = None, timeout: float = 2.5):
+        self.studio = studio
+        if interval_sec is None:
+            raw = (os.getenv("FILMKIT_GPU_POOL_POLL_SEC") or "30").strip()
+            try:
+                interval_sec = float(raw)
+            except ValueError:
+                interval_sec = 30.0
+        self.interval_sec = max(0.0, float(interval_sec))
+        self.timeout = max(0.5, float(timeout))
+        self._stop_evt = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._last_tick: float = 0.0
+        self._probe_count: int = 0
+        self._online_count: int = 0
+        self._total_enabled: int = 0
+
+    def start(self) -> None:
+        if self.interval_sec <= 0:
+            return
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop_evt.clear()
+            self._thread = threading.Thread(
+                target=self._loop, name="filmkit-gpu-pool-monitor", daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        t = self._thread
+        if t and t.is_alive():
+            t.join(timeout=2.5)
+
+    def probe_once(self) -> list[dict[str, Any]]:
+        try:
+            enabled = self.studio.list_gpu_nodes(enabled_only=True)
+        except Exception:
+            return []
+        if not enabled:
+            with self._lock:
+                self._last_tick = time.time()
+                self._total_enabled = 0
+                self._online_count = 0
+            return []
+        probed = probe_all_gpu_nodes(self.studio, timeout=self.timeout, enabled_only=True)
+        online = sum(1 for n in probed if str(n.get("status") or "") == "online")
+        with self._lock:
+            self._last_tick = time.time()
+            self._probe_count += 1
+            self._total_enabled = len(probed)
+            self._online_count = online
+        return probed
+
+    def _loop(self) -> None:
+        # 首次启动稍作延后，避免阻塞冷启动
+        wait_first = min(self.interval_sec, 3.0)
+        if self._stop_evt.wait(wait_first):
+            return
+        while not self._stop_evt.is_set():
+            try:
+                self.probe_once()
+            except Exception:
+                pass
+            if self._stop_evt.wait(self.interval_sec):
+                break
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            alive = bool(self._thread and self._thread.is_alive())
+            return {
+                "running": alive,
+                "interval_sec": self.interval_sec,
+                "last_tick": self._last_tick,
+                "probe_count": self._probe_count,
+                "online_count": self._online_count,
+                "total_enabled": self._total_enabled,
+            }
 
 
 def select_cluster_worker_urls(

@@ -23,6 +23,7 @@ import {
   type EpisodeTimelineData,
   type TimelineClip,
 } from "../../api/studio";
+import { AdaptiveVideo } from "./AdaptiveVideo";
 
 interface Props {
   episodeId: string;
@@ -112,6 +113,13 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
     }
     return "";
   }, [data, selectedClip, videoBust]);
+
+  const previewHlsUrl = useMemo(() => {
+    if (data?.has_video && data.hls_url) {
+      return `${data.hls_url}?t=${videoBust}`;
+    }
+    return undefined;
+  }, [data, videoBust]);
 
   const seekTo = useCallback(
     (t: number) => {
@@ -275,10 +283,11 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
         <div className="flex flex-col justify-between rounded-lg border border-slate-800 bg-slate-950 p-2.5 lg:col-span-5">
           <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded bg-black">
             {previewSrc ? (
-              <video
+              <AdaptiveVideo
                 ref={videoRef}
-                key={previewSrc}
-                src={previewSrc}
+                key={`${previewHlsUrl || ""}|${previewSrc}`}
+                hlsUrl={previewHlsUrl}
+                fallbackSrc={previewSrc}
                 playsInline
                 onTimeUpdate={(e) => {
                   if (data?.has_video) setPlayhead(e.currentTarget.currentTime);

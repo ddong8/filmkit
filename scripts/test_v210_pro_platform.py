@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -102,11 +103,17 @@ def _start_mock_s3():
 
 
 def _start_mock_comfy(gpu_name: str, vram_total_gb: float, vram_free_gb: float, queue_running: int):
+    state = {"down": False}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
 
         def do_GET(self):
+            if state["down"]:
+                self.send_response(503)
+                self.end_headers()
+                return
             if self.path == "/system_stats":
                 payload = {
                     "devices": [{
@@ -134,7 +141,7 @@ def _start_mock_comfy(gpu_name: str, vram_total_gb: float, vram_free_gb: float, 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}", state
 
 
 def test_cdn_backup_redline():
@@ -151,8 +158,8 @@ def test_cdn_backup_redline():
 def test_full_pro_platform():
     ff = vid.find_ffmpeg(None)
     s3_srv, s3_url, s3_store, s3_auths = _start_mock_s3()
-    gpu_busy_srv, gpu_busy_url = _start_mock_comfy("NVIDIA RTX 4090 (Busy)", 24.0, 12.0, queue_running=2)
-    gpu_idle_srv, gpu_idle_url = _start_mock_comfy("NVIDIA RTX 4090 (Idle)", 24.0, 21.5, queue_running=0)
+    gpu_busy_srv, gpu_busy_url, _gpu_busy_state = _start_mock_comfy("NVIDIA RTX 4090 (Busy)", 24.0, 12.0, queue_running=2)
+    gpu_idle_srv, gpu_idle_url, gpu_idle_state = _start_mock_comfy("NVIDIA RTX 4090 (Idle)", 24.0, 21.5, queue_running=0)
 
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -370,7 +377,26 @@ def test_full_pro_platform():
                 assert code == 200 and chk.get("cdn_synced") is True and chk.get("hls_url", "").endswith("/hls/master.m3u8")
                 print("  [PASS] 自适应 2 秒 HLS、AWS SigV4 对象存储同步、密钥脱敏与 302 CDN 分发全部通过")
 
-                # 4. 常驻独立 GPU 集群池探活、负载感知路由与安装脚本
+                # 3.5 全子路由 IDOR 跨租户与私有项目越权封口 + 管理员专属备份/配置/清理校验
+                for method, bad_path, body in [
+                    ("GET", f"/api/studio/episodes/{eid_team}/timeline", None),
+                    ("GET", f"/api/studio/shots/{s1['id']}/filmstrip", None),
+                    ("GET", f"/api/studio/episodes/{eid_team}/hls/master.m3u8", None),
+                    ("GET", f"/api/studio/episodes/{eid_team}/cdn-status", None),
+                    ("GET", f"/api/studio/projects/{pid_team}/continuity", None),
+                    ("PATCH", f"/api/studio/shots/{s1['id']}", {"subtitle": "跨租户越权篡改"}),
+                    ("GET", "/api/studio/storage/backup", None),
+                    ("PUT", "/api/studio/settings", {"cdn_s3_bucket": "hijack"}),
+                    ("POST", "/api/studio/storage/cleanup", {"retention_days": 7, "dry_run": True}),
+                ]:
+                    c_idor, _, _ = _req(ed_b_op, base, method, bad_path, body)
+                    assert c_idor == 403, f"跨租户/非管理员访问 {method} {bad_path} 应当 403，实际 {c_idor}"
+                # 同租户 viewer_a 也不得直查 editor_a 的 private 项目连续性
+                c_priv, _, _ = _req(vw_a_op, base, "GET", f"/api/studio/projects/{pid_priv}/continuity")
+                assert c_priv == 403, f"同租户 viewer 直查他人 private 项目应当 403，实际 {c_priv}"
+                print("  [PASS] 全子路由多租户 IDOR 越权拦截（时间轴/缩略图/HLS/CDN/连续性/分镜/备份/配置）全部通过")
+
+                # 4. 常驻独立 GPU 集群池探活、后台自动心跳故障摘除与恢复、负载感知路由与安装脚本
                 code, n1, _ = _req(admin_op, base, "POST", "/api/studio/gpu-nodes", {
                     "name": "autodl-4090-busy", "comfy_url": gpu_busy_url, "priority": 10, "capabilities": ["h3", "seedvr2"],
                 })
@@ -380,14 +406,43 @@ def test_full_pro_platform():
                 })
                 assert code == 201
 
+                code, g_list, _ = _req(admin_op, base, "GET", "/api/studio/gpu-nodes")
+                assert code == 200 and g_list.get("monitor", {}).get("running") is True
+
                 code, probed, _ = _req(admin_op, base, "POST", "/api/studio/gpu-nodes/probe")
                 assert code == 200 and probed["online_count"] == 2 and probed["total_count"] == 2
                 ranked = gpu_pool.select_cluster_worker_urls(srv.studio, capability="h3", max_nodes=4)
                 assert ranked == [gpu_idle_url, gpu_busy_url], f"空闲节点应优先于忙碌节点: {ranked}"
 
+                # 模拟后台自动心跳巡检：节点故障自动摘除 -> 节点恢复自动回归调度队列
+                fast_mon = gpu_pool.GpuPoolMonitor(srv.studio, interval_sec=0.25, timeout=1.0)
+                fast_mon.start()
+                try:
+                    gpu_idle_state["down"] = True
+                    deadline = time.time() + 4.0
+                    ejected = False
+                    while time.time() < deadline:
+                        if gpu_pool.select_cluster_worker_urls(srv.studio, capability="h3", max_nodes=4) == [gpu_busy_url]:
+                            ejected = True
+                            break
+                        time.sleep(0.15)
+                    assert ejected, "后台心跳未自动摘除故障 GPU 节点"
+
+                    gpu_idle_state["down"] = False
+                    deadline = time.time() + 4.0
+                    recovered = False
+                    while time.time() < deadline:
+                        if gpu_pool.select_cluster_worker_urls(srv.studio, capability="h3", max_nodes=4) == [gpu_idle_url, gpu_busy_url]:
+                            recovered = True
+                            break
+                        time.sleep(0.15)
+                    assert recovered, "后台心跳未自动恢复重新上线的 GPU 节点"
+                finally:
+                    fast_mon.stop()
+
                 code, script_raw, _ = _req(admin_op, base, "GET", "/api/studio/gpu-nodes/bootstrap-script")
                 assert code == 200 and b"#!/usr/bin/env bash" in script_raw and b"ComfyUI" in script_raw
-                print("  [PASS] 常驻 GPU 集群并发探活、队列深度优先调度与一键安装脚本全部通过")
+                print("  [PASS] 常驻 GPU 集群并发探活、后台心跳自动摘除与自愈恢复、队列优先调度与安装脚本全部通过")
 
             finally:
                 srv.stop()

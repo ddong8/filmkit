@@ -659,8 +659,11 @@ def register_qc_storage_routes(
         return storage_gc.inspect_storage(srv.root, studio, retention_days=retention_days)
 
     @router.post("/storage/cleanup")
-    def run_storage_cleanup(body: StorageCleanupReq):
-        """安全清理临时工作目录与过期预览缓存（默认 dry_run=True 预览，绝不触碰 filmkit-backups/、数据库与成片）。"""
+    def run_storage_cleanup(request: Request, body: StorageCleanupReq):
+        """安全清理临时工作目录与过期预览缓存（仅管理员可执行，默认 dry_run=True 预览，绝不触碰 filmkit-backups/、数据库与成片）。"""
+        user = getattr(request.state, "user", None)
+        if not isinstance(user, dict) or str(user.get("role") or "") != "admin":
+            raise HTTPException(status_code=403, detail="仅管理员可执行服务器存储清理")
         return storage_gc.cleanup_storage(
             srv.root, studio, retention_days=int(body.retention_days), dry_run=bool(body.dry_run),
         )

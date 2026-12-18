@@ -110,7 +110,60 @@ def _append_continuity_hint(prompt: str, studio: StudioStore, proj_id: str) -> s
 
 
 def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> APIRouter:
-    router = APIRouter(prefix="/api/studio", dependencies=[Depends(require_auth)])
+    def _require_admin_user(request: Request) -> dict[str, Any]:
+        user = getattr(request.state, "user", None)
+        if not isinstance(user, dict) or str(user.get("role") or "") != "admin":
+            raise HTTPException(status_code=403, detail="仅管理员可执行该操作")
+        return user
+
+    def _enforce_tenant_isolation(request: Request) -> None:
+        """全路由统一多租户与私有项目越权封口（覆盖主路由与时间轴/HLS/CDN/快封/连续性/分镜/角色/场景/分发子路由）。"""
+        user = getattr(request.state, "user", None)
+        if not isinstance(user, dict) or str(user.get("role") or "admin") == "admin":
+            return
+        params = request.path_params or {}
+        project_id = ""
+        if params.get("pid"):
+            project_id = str(params["pid"])
+        elif params.get("eid"):
+            ep = studio.get_episode(str(params["eid"]))
+            if ep:
+                project_id = str(ep.get("project_id") or "")
+        elif params.get("sid"):
+            shot = studio.get_shot(str(params["sid"]))
+            if shot:
+                ep = studio.get_episode(str(shot.get("episode_id") or ""))
+                if ep:
+                    project_id = str(ep.get("project_id") or "")
+        elif params.get("cid"):
+            ch = studio.get_character(str(params["cid"]))
+            if ch:
+                project_id = str(ch.get("project_id") or "")
+        elif params.get("scid"):
+            sc = studio.get_scene(str(params["scid"]))
+            if sc:
+                project_id = str(sc.get("project_id") or "")
+        elif params.get("jid"):
+            job = studio.get_publish_job(str(params["jid"]))
+            if job:
+                project_id = str(job.get("project_id") or "")
+        if not project_id:
+            return
+        proj = studio.get_project(project_id)
+        if not proj:
+            return
+        uid = str(user.get("id") or "")
+        tid = str(user.get("tenant_id") or "default")
+        p_tid = str(proj.get("tenant_id") or "default")
+        p_vis = str(proj.get("visibility") or "team")
+        p_own = str(proj.get("owner_id") or "")
+        if p_tid != tid or (p_vis == "private" and p_own and p_own != uid):
+            raise HTTPException(status_code=403, detail="无权访问其他租户或私有项目")
+
+    router = APIRouter(
+        prefix="/api/studio",
+        dependencies=[Depends(require_auth), Depends(_enforce_tenant_isolation)],
+    )
 
     # ---------- Voices, BGM, Analytics & Settings ----------
     @router.get("/voices")
@@ -366,10 +419,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         )
 
     @router.get("/storage/backup")
-    def download_studio_db_backup():
-        """基于 SQLite Online Backup API 导出零停机一致性热备份文件。"""
+    def download_studio_db_backup(request: Request):
+        """基于 SQLite Online Backup API 导出零停机一致性热备份文件（仅管理员可用，防止跨租户泄露）。"""
         from fastapi.responses import FileResponse
 
+        _require_admin_user(request)
         bk_dir = srv.root / ".filmkit_serve" / "backups"
         bk_file = bk_dir / f"studio_backup_{time.strftime('%Y%m%d_%H%M%S')}.db"
         studio.backup_to(bk_file)
@@ -395,9 +449,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"settings": safe}
 
     @router.put("/settings")
-    def update_settings(body: SettingsPatchReq):
+    def update_settings(request: Request, body: SettingsPatchReq):
         from filmkit.serve import media_cdn
 
+        _require_admin_user(request)
         patch = {k: v for k, v in body.model_dump().items() if v is not None}
         # 留空表示不覆盖已有密钥
         for secret_key in (

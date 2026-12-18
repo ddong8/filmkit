@@ -332,7 +332,7 @@ def register_timeline_routes(router: APIRouter, srv: Any, studio: Any) -> None:
             "has_video": has_video,
             "video_url": f"/api/studio/episodes/{eid}/video" if has_video else "",
             "hls_ready": hls_master.is_file(),
-            "hls_url": f"/api/studio/episodes/{eid}/hls/master.m3u8" if hls_master.is_file() else "",
+            "hls_url": f"/api/studio/episodes/{eid}/hls/master.m3u8" if has_video else "",
             "clips": clips,
             "subtitles": subtitles,
             "sfx_markers": sfx_markers,

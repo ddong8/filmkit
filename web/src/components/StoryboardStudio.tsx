@@ -46,6 +46,7 @@ import { EpisodeQcPanel } from "./studio/EpisodeQcPanel";
 import { CandidateCompareModal } from "./studio/CandidateCompareModal";
 import { ContinuityBiblePanel } from "./studio/ContinuityBiblePanel";
 import { MultiTrackTimeline } from "./studio/MultiTrackTimeline";
+import { AdaptiveVideo } from "./studio/AdaptiveVideo";
 
 interface Props {
   project: Project;
@@ -1412,11 +1413,12 @@ export function StoryboardStudio({
           </div>
           {showEpisodeVideo && episodeVideoSrc && (
             <div className="border-t border-slate-800 p-3">
-              <video
-                key={episodeVideoSrc}
+              <AdaptiveVideo
+                key={`${episode.id}:${episodeVideoSrc}`}
                 controls
                 playsInline
-                src={episodeVideoSrc}
+                hlsUrl={`/api/studio/episodes/${episode.id}/hls/master.m3u8`}
+                fallbackSrc={episodeVideoSrc}
                 onError={() => {
                   const fallback = `/api/studio/episodes/${episode.id}/video?t=${Date.now()}`;
                   if (!episodeVideoSrc.includes("/video")) {
