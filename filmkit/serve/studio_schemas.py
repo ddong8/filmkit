@@ -374,6 +374,8 @@ class RegisterFilmReq(BaseModel):
     aspect: str = "vertical"
     project_name: str = ""
     note: str = ""
+    shots: list[dict[str, Any]] = Field(default_factory=list)
+    characters: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class PublishAgentHeartbeatReq(BaseModel):

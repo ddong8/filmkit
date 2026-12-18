@@ -1402,4 +1402,37 @@ export const studioApi = {
       started: boolean;
       batch?: EpisodeBatchStatus;
     }>(`/api/studio/episodes/${eid}/confirm-and-upscale`, jsonInit("POST", payload || {})),
+
+  getStoryboardAudit: (eid: string) =>
+    req<{
+      episode_id: string;
+      audit: {
+        passed: boolean;
+        score: number;
+        issues: string[];
+        metrics: {
+          shot_count: number;
+          distinct_scales: string[];
+          distinct_angles: string[];
+          max_consecutive_same: number;
+          duration_spread_sec: number;
+          to_camera_ratio: number;
+        };
+      };
+      cross_episode: {
+        passed: boolean;
+        issues: string[];
+        prev_episode_id?: string;
+        prev_episode_title?: string;
+      };
+    }>(`/api/studio/episodes/${eid}/storyboard-audit`),
+
+  diversifyStoryboard: (eid: string) =>
+    req<{
+      episode_id: string;
+      changed_shots: number;
+      before: { score: number; issues: string[] };
+      after: { score: number; issues: string[] };
+      shots: Shot[];
+    }>(`/api/studio/episodes/${eid}/diversify-storyboard`, { method: "POST" }),
 };

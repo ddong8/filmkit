@@ -491,3 +491,59 @@ def register_series_workflow_routes(
             "started": True,
             **(res if isinstance(res, dict) else {"result": res}),
         }
+
+    @router.get("/episodes/{eid}/storyboard-audit")
+    def audit_episode_storyboard(eid: str):
+        """审计本集分镜的电影语言多样性（景别/机位/时长节奏/防站桩）并与同项目上一集做跨集防复刻比对。"""
+        from filmkit import cinematography as cine
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        shots = studio.list_shots(eid)
+        audit = cine.audit_storyboard_diversity(shots)
+
+        eps = sorted(studio.list_episodes(ep["project_id"]), key=_episode_sort_key)
+        idx = next((i for i, e in enumerate(eps) if e["id"] == eid), -1)
+        cross: dict[str, Any] = {"passed": True, "issues": [], "prev_episode_id": ""}
+        if idx > 0:
+            prev_ep = eps[idx - 1]
+            prev_shots = studio.list_shots(prev_ep["id"])
+            if prev_shots:
+                cmp_res = cine.compare_episode_blueprints(prev_shots, shots)
+                cross = {**cmp_res, "prev_episode_id": prev_ep["id"], "prev_episode_title": prev_ep["title"]}
+        return {"episode_id": eid, "audit": audit, "cross_episode": cross}
+
+    @router.post("/episodes/{eid}/diversify-storyboard")
+    def diversify_episode_storyboard(eid: str):
+        """一键将站桩重复分镜升级为多景别（wide/ots/closeup/extreme_closeup）、多机位角度与长短镜电影节奏（不丢失已渲染候选）。"""
+        from filmkit import cinematography as cine
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        shots = studio.list_shots(eid)
+        if not shots:
+            raise HTTPException(status_code=400, detail="当前剧集暂无分镜")
+        before = cine.audit_storyboard_diversity(shots)
+        upgraded = cine.enforce_storyboard_diversity(shots)
+        changed = 0
+        for orig, nxt in zip(shots, upgraded):
+            patch: dict[str, Any] = {}
+            for k in ("shot_scale", "camera_angle", "duration"):
+                if nxt.get(k) != orig.get(k) and nxt.get(k) not in (None, ""):
+                    patch[k] = nxt[k]
+            if nxt.get("camera_move") and nxt["camera_move"] != orig.get("motion"):
+                patch["motion"] = nxt["camera_move"]
+            if patch:
+                studio.update_shot(orig["id"], **patch)
+                changed += 1
+        fresh = studio.list_shots(eid)
+        after = cine.audit_storyboard_diversity(fresh)
+        return {
+            "episode_id": eid,
+            "changed_shots": changed,
+            "before": before,
+            "after": after,
+            "shots": fresh,
+        }

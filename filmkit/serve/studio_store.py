@@ -1234,19 +1234,78 @@ class StudioStore:
         aspect: str = "vertical",
         project_name: str = "",
         note: str = "",
+        shots_meta: list[dict[str, Any]] | None = None,
+        characters_meta: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """把已放到 films/<项目>_<剧集>/ 下的成片登记成演播台剧集（已存在就更新）：
-        没有项目就建项目，没有剧集就建剧集，剧集只有一个整片镜头并选中它；清掉 last_task_id，
-        让播放走这份成片而不是旧的渲染任务。多次登记同一剧集只更新，不会重复建。"""
+        - 若传入 shots_meta，自动拆分成全部真实分镜卡片（含每镜台词、景别、机位、动作提示词与单镜视频候选）；
+        - 若传入 characters_meta，自动补全项目角色圣经（姓名、外貌、声纹锚点），方便后续一键续拍；
+        - 若未传 shots_meta，保持向后兼容登记 1 条整片镜头；清掉 last_task_id 让整片播放直出最新母带。
+        """
         proj = next((p for p in self.list_projects() if p["slug"] == project_slug), None)
         if not proj:
             proj = self.create_project(project_name or project_slug, slug=project_slug, aspect=aspect)
+
+        if characters_meta:
+            existing_chars = {c["name"]: c for c in self.list_characters(proj["id"])}
+            for cm in characters_meta:
+                cname = str(cm.get("name") or "").strip()
+                if not cname:
+                    continue
+                if cname not in existing_chars:
+                    ch = self.create_character(
+                        proj["id"],
+                        name=cname,
+                        look=str(cm.get("look") or ""),
+                        voice=str(cm.get("voice") or ""),
+                    )
+                    if cm.get("voice_anchor") or cm.get("portrait_path"):
+                        self.update_character(
+                            ch["id"],
+                            **{k: str(cm[k]) for k in ("voice_anchor", "portrait_path") if cm.get(k)},
+                        )
+                    existing_chars[cname] = ch
+
         ep = next((e for e in self.list_episodes(proj["id"]) if e["slug"] == episode_slug), None)
         created = ep is None
+        prev_confirmed = bool(ep.get("story_confirmed")) if ep else False
         if created:
             ep = self.create_episode(proj["id"], title=title or episode_slug, slug=episode_slug, aspect=aspect,
                                      engine="external", subtitle_preset="cinema_sub")
         self.update_episode(ep["id"], title=title or ep["title"], last_task_id="")
+
+        if shots_meta:
+            rows_in = []
+            for s in shots_meta:
+                rows_in.append({
+                    "shot_type": "clip",
+                    "duration": round(float(s.get("duration") or 5.0), 2),
+                    "motion": str(s.get("camera_move") or s.get("motion") or "dolly_in"),
+                    "cast": list(s.get("cast") or ([s["speaker"]] if s.get("speaker") else [])),
+                    "dialogue": str(s.get("dialogue") or s.get("line") or ""),
+                    "subtitle": str(s.get("subtitle") or s.get("dialogue") or s.get("line") or ""),
+                    "prompt": str(s.get("prompt") or s.get("action") or ""),
+                    "acting": str(s.get("acting") or s.get("tone") or ""),
+                    "overlay_text": str(s.get("overlay_text") or s.get("overlay") or ""),
+                    "shot_scale": str(s.get("shot_scale") or ""),
+                    "camera_angle": str(s.get("camera_angle") or ""),
+                    "emotion": str(s.get("emotion") or ""),
+                    "lip_sync": bool(s.get("lip_sync", bool(s.get("dialogue") or s.get("line")))),
+                })
+            created_shots = self.replace_episode_shots(ep["id"], rows_in)
+            for shot_row, s_meta in zip(created_shots, shots_meta):
+                clip_rel = str(s_meta.get("clip_rel_path") or rel_path).lstrip("/")
+                src_tag = str(s_meta.get("source") or note or "external_shot")
+                self.add_shot_candidate(shot_row["id"], path=clip_rel, kind="clip", source=src_tag)
+            if prev_confirmed or ("1080P" in (title or "") or "1080p" in (note or "").lower()):
+                self.confirm_episode_story(ep["id"], confirmed=True)
+            return {
+                "project": self.get_project(proj["id"]),
+                "episode": self.get_episode(ep["id"]),
+                "created": created,
+                "shot_count": len(created_shots),
+            }
+
         shots = self.list_shots(ep["id"])
         if not shots:
             shots = self.replace_episode_shots(ep["id"], [{
@@ -1263,7 +1322,7 @@ class StudioStore:
                 self._conn.commit()
         else:
             self.add_shot_candidate(shot["id"], path=rel_path, kind="clip", source=note or "external_film")
-        return {"project": self.get_project(proj["id"]), "episode": self.get_episode(ep["id"]), "created": created}
+        return {"project": self.get_project(proj["id"]), "episode": self.get_episode(ep["id"]), "created": created, "shot_count": len(shots)}
 
     # ---------- Multi-Platform Publish Jobs ----------
     def _hydrate_publish_job(self, row: sqlite3.Row) -> dict[str, Any]:

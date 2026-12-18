@@ -139,6 +139,10 @@ class FilmSpec:
     presence_min: float = 0.60
     motion_strip_speaker: str = ""
     h3_cfg: dict[str, Any] = field(default_factory=dict)
+    strict_cinematography: bool = False
+    wardrobe_plan: dict[str, dict[str, Any]] = field(default_factory=dict)
+    prev_episode_script: Path | None = None
+    characters_meta: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def raw_dir(self) -> Path:
@@ -198,6 +202,10 @@ class FilmSpec:
             presence_min=float(g("PRESENCE_MIN", 0.60)),
             motion_strip_speaker=str(g("MOTION_STRIP_SPEAKER") or ""),
             h3_cfg=dict(g("H3_CFG") or {}),
+            strict_cinematography=bool(g("STRICT_CINEMATOGRAPHY", False)),
+            wardrobe_plan=dict(g("WARDROBE_PLAN") or {}),
+            prev_episode_script=(Path(g("PREV_EPISODE_SCRIPT")) if g("PREV_EPISODE_SCRIPT") else None),
+            characters_meta=list(g("CHARACTERS_META") or []),
         )
 
     def person(self, ref_key: str) -> str:
@@ -702,6 +710,38 @@ def _assemble(
     return Path(out_mp4), total
 
 
+def _build_studio_shots_payload(spec: FilmSpec, *, prefer_1080p: bool = False) -> list[dict[str, Any]]:
+    """为演播台全分镜同步构建真实分镜列表（含单镜视频路径、台词、景别、机位、情绪与时长）。"""
+    from filmkit import cinematography as cine
+
+    up_matte = spec.film_dir / "clips_1080p_matte"
+    out: list[dict[str, Any]] = []
+    for s in spec.shots:
+        idx = int(s["idx"])
+        clip_1080 = up_matte / f"shot_{idx:02d}_sr1080_matte.mp4"
+        clip_raw = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
+        chosen_clip = clip_1080 if (prefer_1080p and clip_1080.is_file()) else (clip_raw if clip_raw.is_file() else None)
+        out.append({
+            "idx": idx,
+            "speaker": str(s.get("speaker") or ""),
+            "cast": list(s.get("refs") or ([s["speaker"]] if s.get("speaker") else [])),
+            "dialogue": str(s.get("line") or s.get("dialogue") or ""),
+            "subtitle": str(s.get("line") or s.get("dialogue") or ""),
+            "prompt": str(s.get("action") or s.get("prompt") or ""),
+            "acting": str(s.get("tone") or s.get("acting") or ""),
+            "overlay_text": str(s.get("overlay") or ""),
+            "shot_scale": cine.infer_shot_scale(s),
+            "camera_angle": cine.infer_camera_angle(s),
+            "camera_move": str(s.get("camera_move") or s.get("motion") or "dolly_in"),
+            "emotion": str(s.get("emotion") or ""),
+            "duration": cine.infer_duration_sec(s),
+            "lip_sync": bool(str(s.get("line") or s.get("dialogue") or "").strip()),
+            "source": "h3_1080p_matte" if (chosen_clip == clip_1080 and clip_1080.is_file()) else "h3_768p_raw",
+            "local_clip": str(chosen_clip) if chosen_clip else "",
+        })
+    return out
+
+
 def _publish(spec: FilmSpec, final_local: Path, label: str) -> None:
     from filmkit.studio_sync import push_film_to_studio
 
@@ -710,9 +750,13 @@ def _publish(spec: FilmSpec, final_local: Path, label: str) -> None:
     except Exception as exc:
         log(f"[WARN] MinIO 上传失败: {exc}")
     try:
+        prefer_1080p = "1080" in label or "1080p" in final_local.name.lower()
+        shots_payload = _build_studio_shots_payload(spec, prefer_1080p=prefer_1080p)
         reg = push_film_to_studio(
             final_local, project_slug=spec.project_slug, episode_slug=spec.episode_slug,
             title=f"第{spec.episode_num}集：{spec.title}（{label}）", project_name=spec.project_name, aspect="vertical",
+            shots=shots_payload,
+            characters=spec.characters_meta or None,
         )
         log(f"STUDIO_SYNCED: {reg.get('episode', {}).get('id')}")
     except Exception as exc:
@@ -1016,9 +1060,37 @@ def _deoil_compare_sheet(spec: FilmSpec, up_raw: Path, up_matte: Path, work: Pat
 
 # ---------------------------------------------------------------- 预检与重新评分
 def preflight(spec: FilmSpec) -> None:
+    from filmkit import cinematography as cine
     from filmkit.pipeline import face_lock
 
     log(f"=== [{spec.slug} PREFLIGHT 0-GPU] ===")
+    _, _, api_key = load_gemini_credentials()
+    assert api_key, "缺少 GEMINI_API_KEY"
+
+    # 1) 若声明了跨集换装计划 WARDROBE_PLAN 且目标新造型图尚未生成，先用纯面部参考照解耦生成新装定妆照
+    for ref_key, plan in (spec.wardrobe_plan or {}).items():
+        dst = spec.ref_files.get(ref_key)
+        if dst and (not dst.is_file() or dst.stat().st_size <= 10_000):
+            face_src = Path(plan["face_crop"])
+            log(f"  [WARDROBE] 基于纯面部照 {face_src.name} 生成跨集新造型 -> {dst.name}")
+            cine.generate_wardrobe_identity_ref(
+                face_src, dst,
+                character_desc=str(plan.get("character_desc") or ref_key),
+                outfit_desc=str(plan["outfit_desc"]),
+                scene_lighting=str(plan.get("scene_lighting") or "clean neutral 5200K diffused natural daylight"),
+            )
+
+    # 2) 若单镜声明了 first_frame + first_frame_prompt 且首帧尚未生成，自动预生多机位/全景/OTS 首帧锚定图
+    for s in spec.shots:
+        ff_p = Path(s["first_frame"]) if s.get("first_frame") else None
+        if ff_p and s.get("first_frame_prompt") and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
+            ref_ps = [spec.ref_files[k] for k in (s.get("refs") or []) if k in spec.ref_files and spec.ref_files[k].is_file()]
+            if ref_ps:
+                log(f"  [KEYFRAME s{int(s['idx']):02d}] 生成电影机位首帧 -> {ff_p.name}")
+                cine.generate_scene_first_frame(
+                    ref_ps, ff_p, shot=s, scene_desc=str(s["first_frame_prompt"]),
+                )
+
     for k, p in spec.ref_files.items():
         assert p.is_file() and p.stat().st_size > 10_000, f"缺少参考照 {k}: {p}"
     for spk, ap in spec.initial_anchors.items():
@@ -1026,8 +1098,23 @@ def preflight(spec: FilmSpec) -> None:
     ff = vid.find_ffmpeg(None)
     assert vid.has_subtitles_filter(ff), "ffmpeg 不带 libass 字幕滤镜"
     assert face_lock.resolve_facefusion_env() is not None, "本机没有 FaceFusion 环境，无法做多角色查脸"
-    _, _, api_key = load_gemini_credentials()
-    assert api_key, "缺少 GEMINI_API_KEY"
+
+    # 3) 电影分镜多样性与跨集防复刻审计（防 85mm 平视站桩套路）
+    div = cine.audit_storyboard_diversity(spec.shots)
+    log(f"  [CINEMA AUDIT] 分镜多样性评分 {div['score']}/100 | 景别={div['metrics'].get('distinct_scales')} | 角度={div['metrics'].get('distinct_angles')} | 时长极差={div['metrics'].get('duration_spread_sec')}s")
+    for iss in div["issues"]:
+        log(f"  [CINEMA WARN] {iss}")
+    if spec.strict_cinematography and div["score"] < 70:
+        raise SystemExit("严格电影分镜门禁未通过（得分 < 70，疑似站桩报幕模板）：\n  " + "\n  ".join(div["issues"]))
+    if spec.prev_episode_script and Path(spec.prev_episode_script).is_file():
+        prev_spec, _ = load_spec(spec.prev_episode_script)
+        cmp_res = cine.compare_episode_blueprints(prev_spec.shots, spec.shots)
+        if not cmp_res["passed"]:
+            for iss in cmp_res["issues"]:
+                log(f"  [SERIES WARN] {iss}")
+            if spec.strict_cinematography:
+                raise SystemExit("跨集防套路门禁拦截：\n  " + "\n  ".join(cmp_res["issues"]))
+
     dummy = {
         "diffusion": "minimax_h3_ref2va_pruned_bf16.safetensors", "encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
         "video_vae": "minimax_h3_video_vae_fp16.safetensors", "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",

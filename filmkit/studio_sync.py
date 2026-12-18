@@ -70,6 +70,25 @@ print(urllib.request.urlopen(req, timeout=60).read().decode())
 '''
 
 
+def _stream_file_to_pod(pod: str, src: Path, dst: str) -> bool:
+    """使用 stdin 原子流式写入到 Pod（内容 sha256 一致时跳过），彻底避免 kubectl cp 的 CAP_CHOWN 失败。"""
+    local_sha = _sha256(src)
+    remote_sha = _kubectl("exec", pod, "--", "sh", "-c", f"[ -f '{dst}' ] && sha256sum '{dst}' | cut -d' ' -f1 || true")
+    if remote_sha == local_sha:
+        return False
+    with open(src, "rb") as fh:
+        subprocess.run(
+            [
+                "kubectl", "--kubeconfig", str(KUBECONFIG), "-n", NAMESPACE,
+                "exec", "-i", pod, "--",
+                "sh", "-c", f'cat > "{dst}.part" && mv -f "{dst}.part" "{dst}"',
+            ],
+            stdin=fh,
+            check=True,
+        )
+    return True
+
+
 def push_film_to_studio(
     local_mp4: str | Path,
     *,
@@ -79,6 +98,8 @@ def push_film_to_studio(
     project_name: str = "",
     aspect: str = "vertical",
     note: str = "",
+    shots: list[dict] | None = None,
+    characters: list[dict] | None = None,
 ) -> dict:
     src = Path(local_mp4).resolve()
     if not src.is_file() or src.stat().st_size < 20_000:
@@ -87,31 +108,39 @@ def push_film_to_studio(
     rel = f"films/{name}/{name}_final.mp4"
     dst = f"{POD_ROOT}/{rel}"
     pod = filmkit_pod()
-    local_sha = _sha256(src)
     _kubectl("exec", pod, "--", "mkdir", "-p", f"{POD_ROOT}/films/{name}")
-    remote_sha = _kubectl("exec", pod, "--", "sh", "-c", f"[ -f '{dst}' ] && sha256sum '{dst}' | cut -d' ' -f1 || true")
-    if remote_sha != local_sha:
+    if _stream_file_to_pod(pod, src, dst):
         print(f"[studio-sync] 上传 {src.name}（{src.stat().st_size // 1024 // 1024} MB）→ {rel}", flush=True)
-        # 使用 stdin 流式写入替代 kubectl cp：避免 macOS tar 携带 uid/gid 在丢弃 CAP_CHOWN 的加固容器里报错
-        with open(src, "rb") as fh:
-            subprocess.run(
-                [
-                    "kubectl", "--kubeconfig", str(KUBECONFIG), "-n", NAMESPACE,
-                    "exec", "-i", pod, "--",
-                    "sh", "-c", f'cat > "{dst}.part" && mv -f "{dst}.part" "{dst}"',
-                ],
-                stdin=fh,
-                check=True,
-            )
     else:
         print(f"[studio-sync] 线上已是同一份成片，跳过上传：{rel}", flush=True)
+
+    synced_shots: list[dict] = []
+    if shots:
+        _kubectl("exec", pod, "--", "mkdir", "-p", f"{POD_ROOT}/films/{name}/shots")
+        uploaded_cnt = 0
+        for i, sh in enumerate(shots, 1):
+            item = {k: v for k, v in sh.items() if k != "local_clip"}
+            clip_p = Path(sh["local_clip"]).resolve() if sh.get("local_clip") else None
+            if clip_p and clip_p.is_file() and clip_p.stat().st_size > 4_096:
+                shot_rel = f"films/{name}/shots/shot_{int(sh.get('idx') or i):02d}.mp4"
+                if _stream_file_to_pod(pod, clip_p, f"{POD_ROOT}/{shot_rel}"):
+                    uploaded_cnt += 1
+                item["clip_rel_path"] = shot_rel
+                if not item.get("duration"):
+                    item["duration"] = round(_probe_duration(clip_p), 2)
+            synced_shots.append(item)
+        print(f"[studio-sync] 已同步 {len(synced_shots)} 条独立分镜元数据（本次增量上传 {uploaded_cnt} 条分镜片段）", flush=True)
+
     payload = {
         "project_slug": project_slug, "episode_slug": episode_slug, "title": title, "rel_path": rel,
         "duration": _probe_duration(src), "aspect": aspect, "project_name": project_name,
         "note": note or src.name,
+        "shots": synced_shots,
+        "characters": list(characters or []),
     }
     res = json.loads(_kubectl("exec", "-i", pod, "--", "python3", "-c", _REGISTER_PY, input_text=json.dumps(payload)))
     ep = res.get("episode") or {}
+    sc_txt = f"，已拆入 {res.get('shot_count')} 镜" if res.get("shot_count") else ""
     print(f"[studio-sync] 已登记到演播台：{(res.get('project') or {}).get('name')} / {ep.get('title')}"
-          f"（{'新建' if res.get('created') else '更新'}，剧集 {ep.get('id')}），在线观看版后台生成中", flush=True)
+          f"（{'新建' if res.get('created') else '更新'}，剧集 {ep.get('id')}{sc_txt}），在线观看版后台生成中", flush=True)
     return res

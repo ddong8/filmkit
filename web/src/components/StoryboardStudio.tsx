@@ -204,6 +204,13 @@ export function StoryboardStudio({
   const [nextEpBusy, setNextEpBusy] = useState(false);
   const [confirmUpBusy, setConfirmUpBusy] = useState(false);
   const [showCompileModal, setShowCompileModal] = useState(false);
+  const [diversifyBusy, setDiversifyBusy] = useState(false);
+  const [cinemaAudit, setCinemaAudit] = useState<{
+    score: number;
+    passed: boolean;
+    issues: string[];
+    crossIssues: string[];
+  } | null>(null);
 
   const episode = detail?.episode || null;
   const shots = detail?.shots || [];
@@ -221,6 +228,31 @@ export function StoryboardStudio({
     setRenamingEp(false);
     setConfirmDeleteEp(false);
   }, [detail?.episode?.id, detail?.episode?.title_banner, detail?.episode?.title]);
+
+  useEffect(() => {
+    if (!episode?.id || shots.length < 2) {
+      setCinemaAudit(null);
+      return;
+    }
+    let alive = true;
+    studioApi
+      .getStoryboardAudit(episode.id)
+      .then((res) => {
+        if (!alive) return;
+        setCinemaAudit({
+          score: res.audit?.score ?? 100,
+          passed: Boolean(res.audit?.passed),
+          issues: res.audit?.issues || [],
+          crossIssues: res.cross_episode?.issues || [],
+        });
+      })
+      .catch(() => {
+        if (alive) setCinemaAudit(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [episode?.id, shots.length, totalDur]);
 
   useEffect(() => {
     if (!episode?.id) return;
@@ -1583,13 +1615,73 @@ export function StoryboardStudio({
         <EpisodeQcPanel episodeId={episode.id} onUnauthorized={onUnauthorized} />
       )}
 
-      {/* 可视化时间轴概览条 */}
+      {/* 可视化时间轴概览条 + 电影分镜多样性体检 */}
       {shots.length > 0 && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-3">
-          <div className="mb-2 flex items-center justify-between text-xs text-slate-400">
-            <span>分镜时间轴概览（点击跳转）</span>
+        <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-900 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>分镜时间轴概览（点击跳转）</span>
+              {cinemaAudit && shots.length >= 4 && (
+                <span
+                  className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                    cinemaAudit.score >= 85
+                      ? "border-emerald-700/70 bg-emerald-950/60 text-emerald-300"
+                      : cinemaAudit.score >= 65
+                      ? "border-amber-700/70 bg-amber-950/60 text-amber-200"
+                      : "border-rose-700/70 bg-rose-950/60 text-rose-200"
+                  }`}
+                >
+                  电影分镜多样性 {cinemaAudit.score}/100
+                </span>
+              )}
+              {cinemaAudit && cinemaAudit.score < 85 && episode && (
+                <button
+                  type="button"
+                  disabled={diversifyBusy}
+                  onClick={async () => {
+                    setDiversifyBusy(true);
+                    setNotice(null);
+                    try {
+                      const res = await studioApi.diversifyStoryboard(episode.id);
+                      await onRefreshAll();
+                      setCinemaAudit({
+                        score: res.after.score,
+                        passed: res.after.issues.length === 0,
+                        issues: res.after.issues,
+                        crossIssues: [],
+                      });
+                      setNotice({
+                        text: `已按电影多景别语言优化 ${res.changed_shots} 个分镜（多样性 ${res.before.score} → ${res.after.score}/100）`,
+                        ok: true,
+                      });
+                    } catch (err) {
+                      if (err instanceof UnauthorizedError) return onUnauthorized();
+                      setNotice({ text: err instanceof Error ? err.message : "电影化排景失败", ok: false });
+                    } finally {
+                      setDiversifyBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-700 bg-sky-950/60 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-900/60 disabled:opacity-45"
+                >
+                  <Wand2 className="h-3 w-3" />
+                  {diversifyBusy ? "优化排景中…" : "一键电影化排景"}
+                </button>
+              )}
+            </div>
             <span>共 {shots.length} 镜 · {totalDur.toFixed(1)}s</span>
           </div>
+          {cinemaAudit && (cinemaAudit.issues.length > 0 || cinemaAudit.crossIssues.length > 0) && shots.length >= 4 && (
+            <div className="flex flex-wrap gap-1.5 text-[11px]">
+              {[...cinemaAudit.issues, ...cinemaAudit.crossIssues].slice(0, 3).map((msg, mi) => (
+                <span
+                  key={mi}
+                  className="rounded border border-amber-800/70 bg-amber-950/40 px-2 py-0.5 text-amber-200"
+                >
+                  {msg}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="grid grid-cols-4 gap-1.5 sm:flex sm:flex-wrap">
             {shots.map((s, idx) => {
               const ready = s.shot_type === "comfy" || Boolean(s.active_candidate);
@@ -1607,7 +1699,9 @@ export function StoryboardStudio({
                   }`}
                 >
                   <div className="truncate font-semibold">#{String(idx + 1).padStart(2, "0")}</div>
-                  <div className="text-[10px] opacity-80">{s.duration}s</div>
+                  <div className="truncate text-[10px] opacity-80">
+                    {s.duration}s{s.shot_scale ? ` · ${s.shot_scale}` : ""}
+                  </div>
                 </button>
               );
             })}

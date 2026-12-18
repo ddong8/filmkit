@@ -1644,6 +1644,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             project_slug=make_slug(body.project_slug, "proj"), episode_slug=make_slug(body.episode_slug, "ep"),
             title=body.title, rel_path=rel, duration=body.duration, aspect=body.aspect,
             project_name=body.project_name, note=body.note,
+            shots_meta=body.shots or None,
+            characters_meta=body.characters or None,
         )
         ensure_stream_copy(abs_path)
         return res

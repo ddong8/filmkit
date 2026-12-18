@@ -1,0 +1,441 @@
+"""电影级多景别分镜语法、反站桩质检门禁与跨集换装/多场景首帧解耦引擎（v3.2.0）。
+
+根治“每集都是 85mm 平视正脸站桩念词、同套西装穿到底、暗墙背景拍到底”的模板化问题：
+1) audit_storyboard_diversity(shots): 量化审计单集分镜的景别多样性、机位角度变化、长短镜节奏变化、
+   非正脸/过肩视线比例、以及连续重复景别拦截；
+2) compare_episode_blueprints(prev_shots, cur_shots): 跨集防套路检测，拦截续集照抄上一集角色出场顺序、
+   景别节奏或同服装同场景；
+3) compile_shot_cinematography(shot): 把结构化字段（shot_scale / camera_angle / camera_move / eyeline /
+   lens_mm / location / outfit / lighting）编译成精确的电影摄影指令，杜绝所有镜头退化成 85mm 站桩报幕；
+4) enforce_storyboard_diversity(shots): 对 AI 拆镜输出做确定性反站桩纠偏（若连续 3 镜相同景别或全员等长 5s，
+   自动插入 wide 建立 / ots 过肩 / closeup 反应 / extreme_closeup 道具特写与长短镜节奏）。
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+SHOT_SCALE_LENS: dict[str, tuple[str, str]] = {
+    "wide": (
+        "28mm wide-angle cinema prime lens",
+        "wide establishing composition revealing architectural depth, full body blocking, foreground-to-background spatial staging and real environmental atmosphere",
+    ),
+    "medium_wide": (
+        "35mm cinema prime lens",
+        "medium-wide 3/4 framing showing character body posture, surrounding space, doorway/corridor depth and purposeful movement",
+    ),
+    "medium": (
+        "50mm cinema prime lens",
+        "natural cinema medium shot from waist up with organic spatial depth and authentic blocking",
+    ),
+    "ots": (
+        "50mm cinema prime lens at f/2.0",
+        "authentic Over-The-Shoulder (OTS) film coverage anchored by the listener's softly defocused shoulder/back-of-head on the foreground frame edge while sharp focus locks onto the speaking character across the 180-degree axis",
+    ),
+    "closeup": (
+        "85mm telephoto cinema prime lens at f/1.8",
+        "intimate dramatic close-up focusing on micro-expressions, subtle eye shifts and authentic emotional nuance",
+    ),
+    "extreme_closeup": (
+        "100mm macro cinema prime lens at f/2.8",
+        "tactile cinematic insert extreme close-up highlighting hands, props, eyes, or decisive physical action (strictly zero garbled text)",
+    ),
+}
+
+CAMERA_ANGLE_DIRECTIVES: dict[str, str] = {
+    "eye_level": "natural eye-level camera placement",
+    "low_angle": "subtle heroic low-angle camera tilted gently upward to convey commanding power and stature",
+    "high_angle": "slight high-angle camera looking subtly downward to convey vulnerability, isolation, or cornered pressure",
+    "dutch": "subtle 8-degree Dutch tilt framing to heighten psychological tension and shock",
+    "over_shoulder": "angled 45-degree Over-The-Shoulder conversational camera placement",
+}
+
+CAMERA_MOVE_DIRECTIVES: dict[str, str] = {
+    "static": "steady tripod cinema framing with subtle organic breathing",
+    "dolly_in": "smooth deliberate slow cinema dolly push-in building dramatic intensity",
+    "dolly_out": "smooth slow pull-back revealing the wider room and onlookers",
+    "tracking": "fluid Steadicam tracking movement following the character striding forward through space",
+    "pan": "smooth motivated horizontal camera pan connecting two characters across the space",
+    "handheld": "organic prestige-drama subtle handheld camera movement conveying live immediacy",
+    "whip_pan": "crisp motivated camera shift snapping attention onto the decisive reaction",
+}
+
+EYELINE_DIRECTIVES: dict[str, str] = {
+    "off_left": "character looks naturally off-camera toward screen-left at their scene partner along the 180-degree axis (strictly NOT staring straight into the camera lens)",
+    "off_right": "character looks naturally off-camera toward screen-right at their scene partner along the 180-degree axis (strictly NOT staring straight into the camera lens)",
+    "profile_left": "3/4 side-angle facing screen-left engaging their opponent in space (NOT mugshot front-facing)",
+    "profile_right": "3/4 side-angle facing screen-right engaging their opponent in space (NOT mugshot front-facing)",
+    "at_prop": "eyes focused naturally downward on the physical prop/action before glancing up with a sharp reaction",
+    "to_camera": "direct deliberate breaking-the-fourth-wall or final payoff gaze toward camera",
+    "each_other": "characters angle 45 degrees toward each other in genuine dramatic confrontation instead of standing side-by-side staring at camera",
+}
+
+# 建议景别对应的 H3 推荐帧数（24fps）：打破全员死板 141 帧（5.8s）
+RECOMMENDED_LENGTH_BY_SCALE: dict[str, int] = {
+    "wide": 97,             # ~4.0s 环境建立 / 出场走位
+    "medium_wide": 121,     # ~5.0s 中远景动作推进
+    "ots": 121,             # ~5.0s 过肩对切交锋
+    "medium": 133,          # ~5.5s 标准对白
+    "closeup": 109,         # ~4.5s 紧迫情绪特写
+    "extreme_closeup": 73,  # ~3.0s 凌厉动作/道具/反应快切
+}
+
+
+def infer_shot_scale(shot: dict[str, Any]) -> str:
+    raw = str(shot.get("shot_scale") or "").strip().lower()
+    if raw in SHOT_SCALE_LENS:
+        return raw
+    txt = (str(shot.get("action") or "") + " " + str(shot.get("prompt") or "")).lower()
+    if any(k in txt for k in ("over-the-shoulder", "over the shoulder", "ots", "过肩")):
+        return "ots"
+    if any(k in txt for k in ("extreme close-up", "macro insert", "detail insert", "大特写", "道具特写")):
+        return "extreme_closeup"
+    if any(k in txt for k in ("wide establishing", "wide shot", "28mm", "24mm", "全景", "远景")):
+        return "wide"
+    if any(k in txt for k in ("medium-wide", "35mm", "中远景")):
+        return "medium_wide"
+    if any(k in txt for k in ("close-up", "closeup", "特写", "近景")):
+        return "closeup"
+    return "medium"
+
+
+def infer_camera_angle(shot: dict[str, Any]) -> str:
+    raw = str(shot.get("camera_angle") or "").strip().lower()
+    if raw in CAMERA_ANGLE_DIRECTIVES:
+        return raw
+    txt = (str(shot.get("action") or "") + " " + str(shot.get("prompt") or "")).lower()
+    if any(k in txt for k in ("low-angle", "low angle", "仰拍")):
+        return "low_angle"
+    if any(k in txt for k in ("high-angle", "high angle", "俯拍")):
+        return "high_angle"
+    if any(k in txt for k in ("dutch", "倾斜")):
+        return "dutch"
+    if any(k in txt for k in ("over-the-shoulder", "ots", "过肩")):
+        return "over_shoulder"
+    return "eye_level"
+
+
+def infer_eyeline(shot: dict[str, Any]) -> str:
+    raw = str(shot.get("eyeline") or "").strip().lower()
+    if raw in EYELINE_DIRECTIVES:
+        return raw
+    txt = (str(shot.get("action") or "") + " " + str(shot.get("prompt") or "")).lower()
+    if any(k in txt for k in ("toward camera-left", "screen-left", "off-camera left")):
+        return "off_left"
+    if any(k in txt for k in ("toward camera-right", "screen-right", "off-camera right")):
+        return "off_right"
+    if any(k in txt for k in ("each other", "facing each other", "snap his head", "turns toward her")):
+        return "each_other"
+    if any(k in txt for k in ("toward camera", "at camera", "into camera")):
+        return "to_camera"
+    sc = infer_shot_scale(shot)
+    ang = infer_camera_angle(shot)
+    if sc == "extreme_closeup":
+        return "at_prop"
+    if sc == "ots" or ang == "over_shoulder":
+        return "off_right"
+    if sc in ("wide", "medium_wide"):
+        return "off_left"
+    return "to_camera"
+
+
+def infer_duration_sec(shot: dict[str, Any]) -> float:
+    if shot.get("duration") is not None:
+        try:
+            v = float(shot["duration"])
+            if v > 0:
+                return round(v, 2)
+        except Exception:
+            pass
+    length = int(shot.get("length") or 141)
+    return round(length / 24.0, 2)
+
+
+def compile_shot_cinematography(shot: dict[str, Any]) -> str:
+    """将单镜结构化电影语言（景别/机位/运镜/视线/服装/场景）编译为可直接拼进 H3/Wan/Gemini 的专业摄影指令。"""
+    scale = infer_shot_scale(shot)
+    angle = infer_camera_angle(shot)
+    move = str(shot.get("camera_move") or shot.get("motion") or "dolly_in").strip().lower()
+    eyeline = infer_eyeline(shot)
+
+    lens_default, scale_desc = SHOT_SCALE_LENS.get(scale, SHOT_SCALE_LENS["medium"])
+    lens_str = f"{shot['lens_mm']}mm cinema prime lens" if shot.get("lens_mm") else lens_default
+    angle_desc = CAMERA_ANGLE_DIRECTIVES.get(angle, CAMERA_ANGLE_DIRECTIVES["eye_level"])
+    move_desc = CAMERA_MOVE_DIRECTIVES.get(move, CAMERA_MOVE_DIRECTIVES["static"])
+    eye_desc = EYELINE_DIRECTIVES.get(eyeline, "")
+
+    parts = [
+        f"ARRI Alexa 35 cinematography shot on {lens_str}",
+        scale_desc,
+        angle_desc,
+        move_desc,
+    ]
+    if eye_desc:
+        parts.append(eye_desc)
+    if shot.get("location"):
+        parts.append(f"location setting: {str(shot['location']).strip()}")
+    if shot.get("lighting"):
+        parts.append(f"lighting atmosphere: {str(shot['lighting']).strip()}")
+    if shot.get("outfit"):
+        parts.append(f"wardrobe styling: {str(shot['outfit']).strip()}")
+    return ", ".join(p for p in parts if p)
+
+
+def audit_storyboard_diversity(
+    shots: list[dict[str, Any]],
+    *,
+    max_consecutive_same_scale: int = 2,
+    min_distinct_scales: int = 3,
+    min_distinct_angles: int = 2,
+    min_duration_spread_sec: float = 1.2,
+    max_to_camera_ratio: float = 0.55,
+) -> dict[str, Any]:
+    """审计整集分镜是否陷入「站桩报幕模板」，返回 0-100 电影分镜多样性评分与具体缺陷列表。"""
+    n = len(shots)
+    if n == 0:
+        return {"passed": False, "score": 0, "issues": ["分镜列表为空"], "metrics": {}}
+
+    scales = [infer_shot_scale(s) for s in shots]
+    angles = [infer_camera_angle(s) for s in shots]
+    eyelines = [infer_eyeline(s) for s in shots]
+    durs = [infer_duration_sec(s) for s in shots]
+    locations = [str(s.get("location") or "").strip().lower() for s in shots if str(s.get("location") or "").strip()]
+    outfits = [str(s.get("outfit") or "").strip().lower() for s in shots if str(s.get("outfit") or "").strip()]
+
+    # 最长连续同景别+同角度段
+    max_run = 1
+    cur_run = 1
+    for i in range(1, n):
+        if scales[i] == scales[i - 1] and angles[i] == angles[i - 1]:
+            cur_run += 1
+            max_run = max(max_run, cur_run)
+        else:
+            cur_run = 1
+
+    distinct_scales = sorted(set(scales))
+    distinct_angles = sorted(set(angles))
+    dur_spread = round(max(durs) - min(durs), 2) if len(durs) >= 2 else 0.0
+    to_cam_count = sum(1 for e in eyelines if e == "to_camera")
+    to_cam_ratio = round(to_cam_count / n, 3)
+    has_wide_or_mw = any(s in ("wide", "medium_wide") for s in scales)
+    has_ots_or_off = any(s == "ots" or e in ("off_left", "off_right", "profile_left", "profile_right", "each_other") for s, e in zip(scales, eyelines))
+    has_insert_or_reaction = any(
+        (s == "extreme_closeup") or (not str(sh.get("line") or sh.get("dialogue") or "").strip()) or (d <= 3.5)
+        for s, sh, d in zip(scales, shots, durs)
+    )
+
+    issues: list[str] = []
+    score = 100
+
+    if n >= 4 and len(distinct_scales) < min_distinct_scales:
+        issues.append(f"景别过于单一（仅 {len(distinct_scales)} 种：{', '.join(distinct_scales)}，需至少 {min_distinct_scales} 种如 wide/ots/closeup）")
+        score -= 22
+    if n >= 4 and max_run > max_consecutive_same_scale:
+        issues.append(f"连续 {max_run} 镜采用相同景别与机位（上限 {max_consecutive_same_scale} 镜），易产生站桩感")
+        score -= 18
+    if n >= 4 and len(distinct_angles) < min_distinct_angles:
+        issues.append(f"机位角度缺乏变化（全片仅 {', '.join(distinct_angles)}，建议穿插仰拍/俯拍/过肩角度）")
+        score -= 16
+    if n >= 4 and dur_spread < min_duration_spread_sec:
+        issues.append(f"节奏过于均质（镜头时长极差仅 {dur_spread:.1f}s < {min_duration_spread_sec:.1f}s，需长短镜错落快切）")
+        score -= 16
+    if n >= 4 and to_cam_ratio > max_to_camera_ratio:
+        issues.append(f"直视镜头站桩比例过高（{to_cam_count}/{n} 镜，应多用 180 度过肩/斜侧视线对戏）")
+        score -= 18
+    if n >= 5 and not has_wide_or_mw:
+        issues.append("缺少广角全景/中远景空间建立镜头（wide / medium_wide），观众缺乏环境代入感")
+        score -= 10
+    if n >= 5 and not has_ots_or_off:
+        issues.append("缺少过肩正反打（OTS）或斜侧对话视线，人物像轮流对镜头报幕")
+        score -= 10
+    if n >= 6 and not has_insert_or_reaction:
+        issues.append("缺少 2-3.5 秒快切反应镜或动作/道具大特写插镜（extreme_closeup）")
+        score -= 8
+
+    score = max(0, min(100, score))
+    return {
+        "passed": len(issues) == 0,
+        "score": score,
+        "issues": issues,
+        "metrics": {
+            "shot_count": n,
+            "distinct_scales": distinct_scales,
+            "distinct_angles": distinct_angles,
+            "max_consecutive_same": max_run,
+            "duration_spread_sec": dur_spread,
+            "to_camera_ratio": to_cam_ratio,
+            "has_wide": has_wide_or_mw,
+            "has_ots_or_off_eyeline": has_ots_or_off,
+            "has_insert_or_fast_beat": has_insert_or_reaction,
+            "distinct_locations": len(set(locations)),
+            "distinct_outfits": len(set(outfits)),
+        },
+    }
+
+
+def compare_episode_blueprints(
+    prev_shots: list[dict[str, Any]],
+    cur_shots: list[dict[str, Any]],
+    *,
+    max_pattern_overlap: float = 0.65,
+) -> dict[str, Any]:
+    """跨集防模板复刻检查：比对上一集与当前集的说话人顺序、景别序列、服装与场景重合度。"""
+    n = min(len(prev_shots), len(cur_shots))
+    if n == 0:
+        return {"passed": True, "overlap": 0.0, "issues": []}
+
+    spk_matches = sum(
+        1 for i in range(n)
+        if str(prev_shots[i].get("speaker") or "") == str(cur_shots[i].get("speaker") or "")
+        and str(cur_shots[i].get("speaker") or "") != ""
+    )
+    scale_matches = sum(1 for i in range(n) if infer_shot_scale(prev_shots[i]) == infer_shot_scale(cur_shots[i]))
+    prev_locs = {str(s.get("location") or "").strip().lower() for s in prev_shots if str(s.get("location") or "").strip()}
+    cur_locs = {str(s.get("location") or "").strip().lower() for s in cur_shots if str(s.get("location") or "").strip()}
+    prev_outfits = {str(s.get("outfit") or "").strip().lower() for s in prev_shots if str(s.get("outfit") or "").strip()}
+    cur_outfits = {str(s.get("outfit") or "").strip().lower() for s in cur_shots if str(s.get("outfit") or "").strip()}
+
+    spk_ratio = round(spk_matches / n, 3)
+    scale_ratio = round(scale_matches / n, 3)
+    issues: list[str] = []
+    if spk_ratio > max_pattern_overlap and scale_ratio > max_pattern_overlap:
+        issues.append(f"续集与上集节拍结构高度雷同（说话人序列重合 {spk_ratio*100:.0f}%、景别重合 {scale_ratio*100:.0f}%）")
+    if prev_locs and cur_locs and cur_locs.issubset(prev_locs):
+        issues.append("续集未开辟全新大场景，完全沿用了上一集空间")
+    if prev_outfits and cur_outfits and cur_outfits.issubset(prev_outfits):
+        issues.append("续集主角未换装，服装造型与上一集完全雷同")
+    return {
+        "passed": len(issues) == 0,
+        "speaker_overlap": spk_ratio,
+        "scale_overlap": scale_ratio,
+        "issues": issues,
+    }
+
+
+def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """对 AI 拆镜输出做温和而确定的反站桩电影化纠偏，保证多景别、多机位、非全员正脸与长短镜节奏。"""
+    if len(shots) < 4:
+        return shots
+    out = [dict(s) for s in shots]
+    audit = audit_storyboard_diversity(out)
+    if audit["passed"]:
+        return out
+
+    n = len(out)
+    # 1) 首镜若仍是平庸 medium，改为 wide 空间建立镜头（不破坏台词，仅丰富空间景别）
+    if infer_shot_scale(out[0]) == "medium":
+        out[0]["shot_scale"] = "wide"
+        out[0]["camera_angle"] = out[0].get("camera_angle") or "eye_level"
+        out[0]["camera_move"] = out[0].get("camera_move") or "dolly_in"
+
+    # 2) 中段打散连续相同景别并注入 OTS / 仰拍 / 俯拍 / 快切特写节奏
+    cycle_scales = ["ots", "closeup", "medium_wide", "extreme_closeup", "ots", "closeup", "medium"]
+    cycle_angles = ["over_shoulder", "low_angle", "eye_level", "high_angle", "over_shoulder", "low_angle"]
+    cycle_eyes = ["off_right", "off_left", "off_right", "at_prop", "off_left", "off_right"]
+
+    for i in range(1, n - 1):
+        prev_sc = infer_shot_scale(out[i - 1])
+        cur_sc = infer_shot_scale(out[i])
+        need_rebalance = (
+            cur_sc == prev_sc
+            or cur_sc == "medium"
+            or (i >= 2 and cur_sc == infer_shot_scale(out[i - 2]))
+        )
+        if need_rebalance:
+            cand_sc = cycle_scales[(i - 1) % len(cycle_scales)]
+            if cand_sc == prev_sc:
+                cand_sc = "closeup" if prev_sc != "closeup" else "ots"
+            out[i]["shot_scale"] = cand_sc
+        if not out[i].get("camera_angle") or out[i].get("camera_angle") == "eye_level":
+            out[i]["camera_angle"] = cycle_angles[(i - 1) % len(cycle_angles)]
+        if not out[i].get("eyeline") or out[i].get("eyeline") == "to_camera":
+            out[i]["eyeline"] = cycle_eyes[(i - 1) % len(cycle_eyes)]
+
+    # 确保至少包含 1 个 OTS 过肩镜与 1 个快切特写/反应节拍（即使数据库只持久化 shot_scale/camera_angle/duration）
+    if not any(infer_shot_scale(s) == "ots" for s in out) and n >= 3:
+        out[1]["shot_scale"] = "ots"
+        out[1]["camera_angle"] = "over_shoulder"
+        out[1]["eyeline"] = "off_right"
+    if n >= 6 and not any(infer_shot_scale(s) == "extreme_closeup" or infer_duration_sec(s) <= 3.5 for s in out):
+        ins_i = min(n - 2, max(2, n // 2))
+        out[ins_i]["shot_scale"] = "extreme_closeup"
+        out[ins_i]["duration"] = 2.8
+        out[ins_i]["eyeline"] = "at_prop"
+
+    # 3) 若所有镜头时长过于平均（极差 < 1.2s），按景别微调出真实长短镜节奏
+    durs = [infer_duration_sec(s) for s in out]
+    if max(durs) - min(durs) < 1.2:
+        for i, s in enumerate(out):
+            sc = infer_shot_scale(s)
+            if sc == "extreme_closeup":
+                s["duration"] = 2.8
+            elif sc == "wide":
+                s["duration"] = 3.8
+            elif sc == "closeup":
+                s["duration"] = 3.4 if i % 2 == 0 else 4.2
+            elif sc == "ots":
+                s["duration"] = 4.6
+            else:
+                s["duration"] = 5.4
+    return out
+
+
+def generate_wardrobe_identity_ref(
+    face_crop_path: str | Path,
+    out_path: str | Path,
+    *,
+    character_desc: str,
+    outfit_desc: str,
+    scene_lighting: str = "clean neutral 5200K diffused natural daylight",
+    settings: dict[str, Any] | None = None,
+) -> Path:
+    """身份与服装解耦换装生图：仅输入纯脸部特写（只锁五官）+ 新服装/新光影描述，生成跨集新造型定妆照。
+
+    复用于 Nano Banana / Gemini Image 通道，确保跨集人脸 100% 锁死的同时彻底换装、换发型质感与换环境光影。
+    """
+    from filmkit.serve import engines as srv_engines
+
+    face_p = Path(face_crop_path).resolve()
+    out_p = Path(out_path).resolve()
+    if not face_p.is_file():
+        raise FileNotFoundError(f"纯面部身份参考照不存在: {face_p}")
+    prompt = (
+        f"Photorealistic candid Chinese cinema medium-portrait still of the EXACT same person from the reference face photo ({character_desc}). "
+        f"Preserve 100% of their exact facial bone structure, eyes, eyebrows, nose, lips and natural skin texture, "
+        f"while dressing them in a BRAND-NEW outfit: {outfit_desc}. "
+        f"Lighting and atmosphere: {scene_lighting}. "
+        "Dry velvety natural matte skin with zero oily forehead glare and zero plastic beauty filter; "
+        "shot on ARRI Alexa 35 50mm lens, authentic lived-in cinema film grain, zero text or watermark."
+    )
+    st = dict(settings or {})
+    return srv_engines._generate_via_gemini_image(prompt, [face_p], st, out_p)
+
+
+def generate_scene_first_frame(
+    ref_paths: list[str | Path],
+    out_path: str | Path,
+    *,
+    shot: dict[str, Any],
+    scene_desc: str,
+    settings: dict[str, Any] | None = None,
+) -> Path:
+    """为全景 / 过肩（OTS）/ 多人站位镜头生成锁定机位与服装的电影首帧图（供 H3 first_frame 或 Wan I2V 锚定）。"""
+    from filmkit.serve import engines as srv_engines
+
+    refs = [Path(p).resolve() for p in ref_paths if Path(p).is_file()]
+    if not refs:
+        raise FileNotFoundError("至少需要 1 张有效角色参考照用于生成场景首帧")
+    out_p = Path(out_path).resolve()
+    cinema_dir = compile_shot_cinematography(shot)
+    action = str(shot.get("action") or shot.get("prompt") or "").strip()
+    prompt = (
+        f"Single crisp high-budget Chinese cinema movie still frame. {cinema_dir}. "
+        f"Scene & atmosphere: {scene_desc}. "
+        f"Blocking & moment: {action}. "
+        "Preserve 100% of each referenced character's exact facial identity while staging them in natural live-action blocking "
+        "(strictly NO mugshot lineup staring at camera unless explicitly requested, dry velvety natural matte skin with zero oily shine, "
+        "strictly NO on-screen text, subtitles, or watermarks)."
+    )
+    st = dict(settings or {})
+    return srv_engines._generate_via_gemini_image(prompt, refs, st, out_p)

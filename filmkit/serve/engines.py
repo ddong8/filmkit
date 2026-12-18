@@ -671,14 +671,24 @@ def run_ai_breakdown(
         "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
         "- Physical micro-actions while speaking: anchor characters in real lived-in spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
         "- Candid camera & depth: alternate 45-degree OTS dialogue angles, foreground-occluded medium shots, reaction close-ups, and tactile prop inserts (`extreme_closeup`) with subtle organic handheld camera breathing; avoid static front-on tripod symmetry.\n"
+        "[Anti-Repetition & Cross-Episode Evolution Rules (CRITICAL FOR SERIES)]\n"
+        "- NEVER use the same `shot_scale` and `camera_angle` for more than 2 consecutive shots.\n"
+        "- EVERY episode MUST include at least: 1 wide/medium-wide establishing shot (`28mm`/`35mm`), 2 Over-The-Shoulder (`ots`) or off-camera 180-degree dialogue shots, 1 non-eye-level power angle (`low_angle` or `high_angle`), and 1 fast 2.0-3.2s tactile prop/action insert (`extreme_closeup`) or wordless reaction beat.\n"
+        "- For sequel episodes (Ep 2+), MANDATORILY evolve the physical location, lighting atmosphere (e.g., daylight street / car interior / sunlit corridor / rainy night / rooftop), character wardrobe styling, and dramatic conflict beat order — strictly FORBID copy-pasting the previous episode's scene layout, outfit, or 9-shot formula.\n"
     )
     prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
-        return _call_openai_compat_storyboard(prompt, settings)
-    key = gs._api_key()
-    explicit_model = (settings.get("gemini_model") or "").strip() or None
-    models = gs.rank_gemini_models(key, explicit_model)
-    return gs.call_gemini_storyboard(key, models, prompt)
+        used_model, spec = _call_openai_compat_storyboard(prompt, settings)
+    else:
+        key = gs._api_key()
+        explicit_model = (settings.get("gemini_model") or "").strip() or None
+        models = gs.rank_gemini_models(key, explicit_model)
+        used_model, spec = gs.call_gemini_storyboard(key, models, prompt)
+    if isinstance(spec, dict) and isinstance(spec.get("shots"), list) and spec["shots"]:
+        from filmkit import cinematography as cine
+        spec["shots"] = cine.enforce_storyboard_diversity(spec["shots"])
+        spec["storyboard_audit"] = cine.audit_storyboard_diversity(spec["shots"])
+    return used_model, spec
 
 
 def _aspect_to_size(aspect: str) -> str:
