@@ -16,6 +16,10 @@ from typing import Any
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS episode_reviews (
+    episode_id TEXT PRIMARY KEY,
+    selection_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS projects (
     id             TEXT PRIMARY KEY,
     name           TEXT NOT NULL,
@@ -439,6 +443,8 @@ class StudioStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
+        from filmkit.serve.store import backup_before_schema
+        backup_before_schema(self._conn, db_path, "episode_reviews")
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=15000")
@@ -449,6 +455,15 @@ class StudioStore:
             self._recover_interrupted_batch_jobs_locked()
             self._conn.commit()
         self._ensure_default_project()
+
+    def lock_batch(self, scope):
+        from filmkit.pipeline.render_cache import digest, lock_output
+        directory = self.db_path.parent / "batch_locks" / digest(scope)
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            return lock_output(directory)
+        except SystemExit:
+            return None
 
     def _recover_interrupted_batch_jobs_locked(self) -> int:
         """进程重启时把持久化表中残留 running=True 的批量记录回收为 interrupted=True，保留进度与错误日志。"""
@@ -470,12 +485,19 @@ class StudioStore:
             if not any("中断" in str(x) for x in errs):
                 errs.append(note)
             data["errors"] = errs[-50:]
-            self._conn.execute(
-                "UPDATE batch_jobs SET payload_json=?, updated_at=? WHERE scope_key=?",
-                (json.dumps(data, ensure_ascii=False), now, r["scope_key"]),
-            )
-            recovered += 1
+            guard = self.lock_batch(r["scope_key"])
+            if guard is None:
+                continue
+            with guard:
+                recovered += self._conn.execute(
+                    "UPDATE batch_jobs SET payload_json=?, updated_at=? WHERE scope_key=? AND payload_json=?",
+                    (json.dumps(data, ensure_ascii=False), now, r["scope_key"], r["payload_json"]),
+                ).rowcount
         return recovered
+
+    def recover_abandoned_batches(self):
+        with self._lock, self._conn:
+            return self._recover_interrupted_batch_jobs_locked()
 
     def _migrate(self):
         """对历史库做安全增量迁移，避免旧数据丢失。"""
@@ -970,10 +992,41 @@ class StudioStore:
         return out
 
     # ---------- Episodes ----------
+    def _selection(self, eid, *, with_hash=False):
+        from filmkit.pipeline.render_cache import file_digest
+        root = self.db_path.parent
+        if root.name == ".filmkit_serve":
+            root = root.parent
+        selection = {}
+        for shot in self.list_shots(eid):
+            active = shot.get("active_candidate") or {}
+            path = root / str(active.get("path") or "").lstrip("/")
+            item = {"origin": active.get("origin_id") or active.get("id", "")}
+            if with_hash:
+                item["sha256"] = file_digest(path)
+            selection[shot["id"]] = item
+        return selection
+
+    def media_reviewed(self, eid, *, verify_files=False):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT selection_json FROM episode_reviews JOIN episodes ON episodes.id=episode_id "
+                "WHERE episode_id=? AND story_confirmed=1", (eid,)).fetchone()
+            if not row:
+                return False
+            reviewed = json.loads(row[0])
+            current = self._selection(eid, with_hash=verify_files)
+            return current.keys() == reviewed.keys() and all(
+                item["origin"] == reviewed[sid]["origin"] and
+                (not verify_files or item["sha256"] in reviewed[sid]["files"])
+                for sid, item in current.items()
+            )
+
     def _hydrate_episode(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["duck_bgm"] = bool(d.get("duck_bgm", 1))
         d["story_confirmed"] = bool(d.get("story_confirmed", 0))
+        d["media_confirmed"] = d["story_confirmed"] and self.media_reviewed(d["id"])
         d["story_confirmed_at"] = float(d.get("story_confirmed_at") or 0.0)
         d["export_profile"] = (d.get("export_profile") or "standard").strip() or "standard"
         d["bpm"] = max(0.0, float(d.get("bpm") or 0.0))
@@ -1041,9 +1094,14 @@ class StudioStore:
             updates["export_profile"] = "standard"
         updates["updated_at"] = time.time()
         sql = ", ".join(f"{k}=?" for k in updates)
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(f"UPDATE episodes SET {sql} WHERE id=?", (*updates.values(), eid))
-            self._conn.commit()
+            if updates.get("story_confirmed"):
+                selection = self._selection(eid, with_hash=True)
+                for item in selection.values():
+                    item["files"] = [item.pop("sha256")]
+                self._conn.execute("INSERT OR REPLACE INTO episode_reviews VALUES (?,?)",
+                                   (eid, json.dumps(selection)))
         return self.get_episode(eid)
 
     def confirm_episode_story(self, eid: str, confirmed: bool = True) -> dict[str, Any] | None:
@@ -1057,6 +1115,7 @@ class StudioStore:
     def delete_episode(self, eid: str) -> bool:
         with self._lock:
             self._conn.execute("DELETE FROM shots WHERE episode_id=?", (eid,))
+            self._conn.execute("DELETE FROM episode_reviews WHERE episode_id=?", (eid,))
             cur = self._conn.execute("DELETE FROM episodes WHERE id=?", (eid,))
             self._conn.commit()
             return cur.rowcount > 0
@@ -1199,11 +1258,12 @@ class StudioStore:
         return self.get_shot(sid)
 
     _STORY_MUTATION_FIELDS = frozenset({
-        "shot_type", "duration", "motion", "transition", "sfx", "fx",
+        "duration", "motion", "transition", "sfx", "fx",
         "acting", "voice_space", "overlay_text", "shot_scale", "camera_angle",
         "scene_id", "last_frame_path", "emotion", "audio_bridge", "speaker_side",
         "dialogue", "subtitle", "prompt",
-        "sort_order", "lip_sync", "link_prev", "cast_json",
+        "sort_order", "lip_sync", "link_prev", "cast_json", "trim_start", "trim_end",
+        "keyframes_json", "driving_video_path", "inpaint_mask_json", "product_overlay_path", "product_overlay_pos",
     })
 
     def update_shot(self, sid: str, **fields) -> dict[str, Any] | None:
@@ -1235,19 +1295,29 @@ class StudioStore:
             updates["keyframes_json"] = json.dumps(kf_mod.normalize_keyframes(fields["keyframes"]), ensure_ascii=False)
         if not updates:
             return self.get_shot(sid)
-        story_changed = any(k in self._STORY_MUTATION_FIELDS for k in updates)
         now = time.time()
         updates["updated_at"] = now
         sql = ", ".join(f"{k}=?" for k in updates)
         with self._lock:
-            ep_row = self._conn.execute("SELECT episode_id FROM shots WHERE id=?", (sid,)).fetchone()
+            ep_row = self._conn.execute("SELECT * FROM shots WHERE id=?", (sid,)).fetchone()
+            story_changed = ep_row and any(
+                ep_row[k] != value and (k in self._STORY_MUTATION_FIELDS or
+                                        (k == "shot_type" and "active_candidate_id" not in updates))
+                for k, value in updates.items()
+            )
             self._conn.execute(f"UPDATE shots SET {sql} WHERE id=?", (*updates.values(), sid))
             if story_changed and ep_row:
                 self._invalidate_story_confirmed_locked(ep_row["episode_id"], now)
             self._conn.commit()
         return self.get_shot(sid)
 
-    def add_shot_candidate(self, sid: str, *, path: str, kind: str, source: str) -> dict[str, Any] | None:
+    def add_shot_candidate(self, sid: str, *, path: str, kind: str, source: str,
+                           derived_from: str = "") -> dict[str, Any] | None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            return self._append_candidate(sid, path, kind, source, derived_from)
+
+    def _append_candidate(self, sid, path, kind, source, derived_from):
         shot = self.get_shot(sid)
         if not shot:
             return None
@@ -1261,12 +1331,29 @@ class StudioStore:
             "created_at": time.time(),
         })
         shot_type = "clip" if kind == "clip" else "image"
-        with self._lock:
-            self._conn.execute(
-                "UPDATE shots SET candidates_json=?, active_candidate_id=?, shot_type=?, updated_at=? WHERE id=?",
-                (json.dumps(cands, ensure_ascii=False), cid, shot_type, time.time(), sid),
-            )
-            self._conn.commit()
+        if derived_from:
+            from filmkit.pipeline.render_cache import file_digest
+            parent = shot.get("active_candidate") or {}
+            eid = shot["episode_id"]
+            if parent.get("id") != derived_from or not self.media_reviewed(eid):
+                raise ValueError("确认版本已变化，停止回写过期超分片段")
+            cands[-1]["origin_id"] = parent.get("origin_id") or derived_from
+            root = self.db_path.parent
+            if root.name == ".filmkit_serve":
+                root = root.parent
+            reviewed = json.loads(self._conn.execute(
+                "SELECT selection_json FROM episode_reviews WHERE episode_id=?", (eid,)).fetchone()[0])
+            files = reviewed[sid]["files"]
+            signature = file_digest(root / path.lstrip("/"))
+            if not signature or file_digest(root / parent["path"].lstrip("/")) not in files:
+                raise ValueError("超分源片已变化或产物不存在")
+            files.append(signature)
+            self._conn.execute("UPDATE episode_reviews SET selection_json=? WHERE episode_id=?",
+                               (json.dumps(reviewed), eid))
+        self._conn.execute(
+            "UPDATE shots SET candidates_json=?, active_candidate_id=?, shot_type=?, updated_at=? WHERE id=?",
+            (json.dumps(cands, ensure_ascii=False), cid, shot_type, time.time(), sid),
+        )
         return self.get_shot(sid)
 
     def reorder_shots(self, episode_id: str, shot_ids: list[str]) -> list[dict[str, Any]]:
@@ -1336,7 +1423,6 @@ class StudioStore:
 
         ep = next((e for e in self.list_episodes(proj["id"]) if e["slug"] == episode_slug), None)
         created = ep is None
-        prev_confirmed = bool(ep.get("story_confirmed")) if ep else False
         if created:
             ep = self.create_episode(proj["id"], title=title or episode_slug, slug=episode_slug, aspect=aspect,
                                      engine="external", subtitle_preset="cinema_sub")
@@ -1365,8 +1451,6 @@ class StudioStore:
                 clip_rel = str(s_meta.get("clip_rel_path") or rel_path).lstrip("/")
                 src_tag = str(s_meta.get("source") or note or "external_shot")
                 self.add_shot_candidate(shot_row["id"], path=clip_rel, kind="clip", source=src_tag)
-            if prev_confirmed or ("1080P" in (title or "") or "1080p" in (note or "").lower()):
-                self.confirm_episode_story(ep["id"], confirmed=True)
             return {
                 "project": self.get_project(proj["id"]),
                 "episode": self.get_episode(ep["id"]),
@@ -2130,6 +2214,7 @@ class StudioStore:
             story_confirmed
             and bool(st.get("upscale_enabled", False))
             and (engine != "external" or has_video_clips)
+            and self.media_reviewed(episode_id, verify_files=True)
         )
         export_profile = (ep.get("export_profile") or "standard").strip().lower()
         if export_profile not in ("viral_skit", "clean_film", "standard"):
@@ -2297,4 +2382,11 @@ class StudioStore:
                 cfg["gemini_omni_task"] = str(st["gemini_omni_task"]).strip()
             if st.get("gemini_omni_resolution"):
                 cfg["gemini_omni_resolution"] = str(st["gemini_omni_resolution"]).strip()
+        if allow_upscale:
+            from filmkit.pipeline.render_cache import story_version
+            from make_film import DEFAULTS
+            cfg["studio_episode"] = episode_id
+            cfg["studio_confirmed_at"] = ep["story_confirmed_at"]
+            cfg["studio_selection"] = [[s["id"], s["active_candidate_id"]] for s in shots]
+            cfg["studio_review"] = story_version({**DEFAULTS, **cfg}, root / "configs" / "episode.yaml")
         return cfg, yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)

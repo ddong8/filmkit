@@ -683,7 +683,7 @@ export function StoryboardStudio({
 
   async function handleConfirmStory() {
     if (!episode) return;
-    const nextVal = !episode.story_confirmed;
+    const nextVal = !episode.story_confirmed || !episode.media_confirmed;
     setNotice(null);
     try {
       await studioApi.confirmStory(episode.id, nextVal);
@@ -914,13 +914,13 @@ export function StoryboardStudio({
               type="button"
               onClick={handleConfirmStory}
               className={`inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-medium transition sm:px-3 ${
-                episode.story_confirmed
+                episode.story_confirmed && episode.media_confirmed
                   ? "border-emerald-700 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/50"
                   : "border-amber-700/70 bg-amber-950/30 text-amber-200 hover:border-amber-500"
               }`}
             >
               <Check className="h-3.5 w-3.5 shrink-0" />
-              {episode.story_confirmed ? "已确认剧情" : "确认剧情"}
+              {episode.story_confirmed ? (episode.media_confirmed ? "已确认剧情" : "复核新画面") : "确认剧情"}
             </button>
           )}
           <button
@@ -943,7 +943,7 @@ export function StoryboardStudio({
           <button
             type="button"
             disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || clipCount === 0}
-            onClick={episode?.story_confirmed ? handleBatchUpscale : handleConfirmAndUpscale}
+            onClick={episode?.media_confirmed ? handleBatchUpscale : handleConfirmAndUpscale}
             className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/40 px-2.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-40 sm:px-3"
           >
             <Sparkles className="h-3.5 w-3.5 shrink-0" />
@@ -951,7 +951,7 @@ export function StoryboardStudio({
               ? `超分 ${serverBatch.done}/${serverBatch.total}${serverBatch.workers && serverBatch.workers > 1 ? ` (${serverBatch.workers}路)` : ""}`
               : confirmUpBusy
               ? "热卡准备中…"
-              : episode?.story_confirmed
+              : episode?.media_confirmed
               ? "1080P 超分"
               : "确认并1080P超分"}
           </button>

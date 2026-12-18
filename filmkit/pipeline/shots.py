@@ -121,7 +121,11 @@ def resolve_shot_asset(path_str, config_path):
     p = Path(path_str)
     if p.is_absolute():
         return p
-    cfg_rel = (Path(config_path).resolve().parent / p).resolve()
+    base = Path(config_path).resolve().parent
+    # Worker 的快照与 configs/ 下的原配置必须使用同一素材基准目录。
+    if base.name == "logs" and base.parent.name == ".filmkit_serve" and p.parts[:1] == ("..",):
+        return (base.parent.parent / Path(*p.parts[1:])).resolve()
+    cfg_rel = (base / p).resolve()
     if cfg_rel.is_file():
         return cfg_rel
     cwd_rel = (Path.cwd() / p).resolve()

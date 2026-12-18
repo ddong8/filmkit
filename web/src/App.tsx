@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   BarChart3,
   Clapperboard,
@@ -22,15 +22,16 @@ import {
   type Project,
   type VoiceOption,
 } from "./api/studio";
-import { AnalyticsView } from "./components/AnalyticsView";
-import { CharacterBible } from "./components/CharacterBible";
 import { ComputeControlBar } from "./components/ComputeControlBar";
 import { LoginModal } from "./components/LoginModal";
-import { PublishCenter } from "./components/PublishCenter";
-import { SettingsView } from "./components/SettingsView";
 import { StoryboardStudio } from "./components/StoryboardStudio";
 import { TaskDetailPanel } from "./components/TaskDetailPanel";
 import { TaskQueuePanel } from "./components/TaskQueuePanel";
+
+const AnalyticsView = lazy(() => import("./components/AnalyticsView").then(m => ({ default: m.AnalyticsView })));
+const CharacterBible = lazy(() => import("./components/CharacterBible").then(m => ({ default: m.CharacterBible })));
+const PublishCenter = lazy(() => import("./components/PublishCenter").then(m => ({ default: m.PublishCenter })));
+const SettingsView = lazy(() => import("./components/SettingsView").then(m => ({ default: m.SettingsView })));
 
 type NavKey = "studio" | "characters" | "theater" | "publish" | "analytics" | "settings";
 
@@ -539,6 +540,7 @@ export function App() {
         </aside>
 
         <main className="min-w-0 flex-1">
+          <Suspense fallback={<div role="status" className="p-4 text-sm text-slate-400">正在加载工作区…</div>}>
           {nav === "studio" && activeProject && (
             <StoryboardStudio
               key={`${activeProject.id}-${activeEpId || ""}`}
@@ -600,6 +602,7 @@ export function App() {
               }}
             />
           )}
+          </Suspense>
         </main>
       </div>
     </div>

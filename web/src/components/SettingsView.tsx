@@ -489,7 +489,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               onChange={(e) => setForm({ ...form, upscale_enabled: e.target.checked })}
               className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            <span className="min-w-0">允许在剧情确认后启用 SeedVR2 7B FP16 1080P 超分（未确认剧情的剧集默认仅出 768P 剧情版，防返工浪费算力）</span>
+                  <span className="min-w-0">合成时为已确认的剧情和画面启用 1080P 超分。新拍或换镜后，请先复核画面。</span>
           </label>
           <div>
             <label className="mb-1 block text-xs text-slate-400">超分色彩校正（防面部出油）</label>

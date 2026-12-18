@@ -1429,8 +1429,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
             if (spk_char and spk_char.get("voice_ref_path")) else None
         )
-        # R-STORY-BEFORE-UPSCALE：未确认剧情的单镜图生视频强制先出原分辨率，不提前烧超分算力
-        allow_upscale = bool(ep.get("story_confirmed")) and bool(st.get("upscale_enabled", False))
         cast_set = set(shot.get("cast") or [])
         shot_char_loras = [
             c for c in chars.values()
@@ -1450,7 +1448,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 preset=proj.get("preset") or "chinese_viral_skit",
                 motion=shot.get("motion") or "",
                 has_bgm=has_bgm,
-                upscale=allow_upscale,
+                upscale=False,
                 voice_ref_path=voice_ref_abs,
                 ref_image_paths=cast_ref_paths,
                 ref_image_labels=cast_ref_labels,
@@ -1705,11 +1703,27 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             out[key] = val
         return out
 
+    batch_guards = {}
+
+    def _begin_batch(kind, key, state):
+        scope = f"{kind}:{key}"
+        guard = studio.lock_batch(scope)
+        if guard is None:
+            raise HTTPException(status_code=409, detail="其他演播台实例正在处理该批次")
+        batch_guards[scope] = guard
+        _persist_batch(kind, key, state)
+
     def _persist_batch(kind: str, key: str, st_obj: dict[str, Any]) -> None:
+        scope = f"{kind}:{key}"
         try:
-            studio.save_batch_job(f"{kind}:{key}", kind, st_obj)
-        except Exception:
-            pass
+            studio.save_batch_job(scope, kind, st_obj)
+        except Exception as exc:
+            srv.log(f"批量进度保存失败 {scope}: {exc}")
+        finally:
+            if not st_obj.get("running"):
+                guard = batch_guards.pop(scope, None)
+                if guard:
+                    guard.close()
 
     batch_jobs: dict[str, dict[str, Any]] = _load_persisted_batches("episode")
     batch_lock = threading.Lock()
@@ -1835,7 +1849,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     @router.get("/episodes/{eid}/batch-status")
     def get_batch_status(eid: str):
         with batch_lock:
-            st = dict(batch_jobs.get(eid) or {"running": False, "mode": "", "total": 0, "done": 0, "succeeded": 0, "failed": 0, "errors": []})
+            st = dict(studio.get_batch_job(f"episode:{eid}") or {"running": False, "mode": "", "total": 0, "done": 0, "succeeded": 0, "failed": 0, "errors": []})
         return {"batch": st}
 
     @router.post("/episodes/{eid}/batch-generate")
@@ -1847,7 +1861,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         with batch_lock:
-            cur = batch_jobs.get(eid)
+            cur = studio.get_batch_job(f"episode:{eid}")
             if cur and cur.get("running"):
                 raise HTTPException(status_code=409, detail="该剧集已有批量任务正在运行，请等待完成")
             shots = studio.list_shots(eid)
@@ -1863,8 +1877,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "errors": [],
                 "updated_at": time.time(),
             }
+            _begin_batch("episode", eid, state)
             batch_jobs[eid] = state
-            _persist_batch("episode", eid, state)
 
         if not targets:
             with batch_lock:
@@ -1937,7 +1951,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         with batch_lock:
-            cur = batch_jobs.get(eid)
+            cur = studio.get_batch_job(f"episode:{eid}")
             if cur and cur.get("running"):
                 raise HTTPException(status_code=409, detail="该剧集已有批量任务正在运行，请等待完成")
             shots = studio.list_shots(eid)
@@ -1956,8 +1970,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "errors": [],
                 "updated_at": time.time(),
             }
+            _begin_batch("episode", eid, state)
             batch_jobs[eid] = state
-            _persist_batch("episode", eid, state)
 
         if not targets:
             with batch_lock:
@@ -1993,12 +2007,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             (has_explicit_link and (st_cfg.get("gemini_omni_task") or "auto") == "image_to_video")
             if all(e == "gemini_omni" for e in resolved_engines.values())
             else (bool(body.chain_frames) and has_explicit_link)
-        )
-        # R-STORY-BEFORE-UPSCALE：仅当本集「剧情已确认」且开启超分开关且存在本地 H3 镜头时，才自动衔接阶段二超分
-        do_stage2_upscale = (
-            any_comfy
-            and bool(ep.get("story_confirmed"))
-            and bool(st_cfg.get("upscale_enabled", False))
         )
         comfy_workers = _resolve_h3_worker_hosts(st_cfg) if any_comfy else []
         use_dual_comfy_h3 = any_comfy and (not any_cloud) and (not use_chain) and len(comfy_workers) >= 2
@@ -2092,75 +2100,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             )
             return fresh["id"], out_abs, source
 
-        def _run_parallel_upscale(items: list[tuple[dict[str, Any], Path, str]], worker_hosts: list[str]):
-            from filmkit import video as _vid
-            from filmkit.comfy import ComfyClient
-
-            ff_up = _vid.find_ffmpeg(None)
-            fp_up = _vid.find_ffprobe(ff_up)
-            # 混排模式下跳过已达到原生 1080P 的云端镜头，避免重复送 SeedVR2 白烧显卡算力
-            filtered_items: list[tuple[dict[str, Any], Path, str]] = []
-            for s_it, raw_it, src_it in items:
-                try:
-                    w_it, h_it = _vid.probe_resolution(raw_it, ff_up, fp_up)
-                    if min(w_it, h_it) >= 1080:
-                        continue
-                except Exception:
-                    pass
-                filtered_items.append((s_it, raw_it, src_it))
-            items = filtered_items
-            if not items:
-                return
-
-            active_hosts = worker_hosts[:max(1, len(items))]
-            with batch_lock:
-                state["mode"] = "upscale"
-                state["total"] = len(items)
-                state["done"] = 0
-                state["workers"] = len(active_hosts)
-                state["updated_at"] = time.time()
-
-            # 按 Worker 分片：每个 Worker 线程固定一个 ComfyUI 实例，启动前先 /free 一次释放显存，零竞争
-            buckets: list[list[tuple[dict[str, Any], Path, str]]] = [[] for _ in active_hosts]
-            for idx_item, it in enumerate(items):
-                buckets[idx_item % len(active_hosts)].append(it)
-
-            def _worker_fn(host_url: str, bucket: list[tuple[dict[str, Any], Path, str]]):
-                sr_client = ComfyClient(host_url, timeout=60)
-                try:
-                    sr_client.free()
-                except Exception:
-                    pass
-                for s, raw_abs, src_tag in bucket:
-                    with batch_lock:
-                        state["current_shot"] = s["sort_order"]
-                        state["updated_at"] = time.time()
-                    try:
-                        sr_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_1080p_{uuid.uuid4().hex[:6]}.mp4"
-                        sr_abs = (srv.root / sr_rel).resolve()
-                        _, sr_tag = engines.upscale_clip_via_seedvr2(raw_abs, st_cfg, sr_abs, client=sr_client)
-                        base_src = (src_tag or "clip").split("+")[0]
-                        studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"{base_src}+{sr_tag}")
-                        with batch_lock:
-                            state["succeeded"] += 1
-                    except Exception as e:
-                        with batch_lock:
-                            state["failed"] += 1
-                            state["errors"].append(f"#{s['sort_order']} 超分: {str(e)[:100]}")
-                    finally:
-                        with batch_lock:
-                            state["done"] += 1
-                            state["updated_at"] = time.time()
-                            _persist_batch("episode", eid, state)
-
-            if len(active_hosts) == 1:
-                _worker_fn(active_hosts[0], buckets[0])
-            else:
-                with ThreadPoolExecutor(max_workers=len(active_hosts)) as up_pool:
-                    futs = [up_pool.submit(_worker_fn, h, b) for h, b in zip(active_hosts, buckets) if b]
-                    for fut in as_completed(futs):
-                        fut.result()
-
         def _anim_multishot_group(group: list[dict[str, Any]]) -> list[tuple[dict[str, Any], Path, str]]:
             """将同场景多镜打包交给 Seedance 2.0/2.5 或 Kling 3.0 一次生成连续视频，再自动按时长比例切分回写各分镜。"""
             from filmkit import video as vid
@@ -2246,8 +2185,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         )
 
         def _runner():
-            raw_outputs: list[tuple[dict[str, Any], Path, str]] = []
-            raw_lock = threading.Lock()
             try:
                 if use_cloud_multishot:
                     from filmkit.serve.engine_adapters.volc_ark import group_shots_for_multishot
@@ -2263,7 +2200,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 state["updated_at"] = time.time()
                             try:
                                 grp_out = _anim_multishot_group(grp)
-                                raw_outputs.extend(grp_out)
                                 with batch_lock:
                                     state["succeeded"] += len(grp_out)
                                     state["done"] += len(grp_out)
@@ -2278,8 +2214,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 state["current_shot"] = s["sort_order"]
                                 state["updated_at"] = time.time()
                             try:
-                                _, out_abs, src_tag = _anim_one(s)
-                                raw_outputs.append((s, out_abs, src_tag))
+                                _anim_one(s)
                                 with batch_lock:
                                     state["succeeded"] += 1
                             except Exception as e:
@@ -2300,9 +2235,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
                     def _run_cloud_one(s: dict[str, Any]):
                         try:
-                            _, out_abs, src_tag = _anim_one(s)
-                            with raw_lock:
-                                raw_outputs.append((s, out_abs, src_tag))
+                            _anim_one(s)
                             with batch_lock:
                                 state["succeeded"] += 1
                         except Exception as e:
@@ -2322,9 +2255,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 state["current_shot"] = s["sort_order"]
                                 state["updated_at"] = time.time()
                             try:
-                                _, out_abs, src_tag = _anim_one(s, host_override=host_use)
-                                with raw_lock:
-                                    raw_outputs.append((s, out_abs, src_tag))
+                                _anim_one(s, host_override=host_use)
                                 with batch_lock:
                                     state["succeeded"] += 1
                             except Exception as e:
@@ -2370,9 +2301,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 state["current_shot"] = s["sort_order"]
                                 state["updated_at"] = time.time()
                             try:
-                                _, out_abs, src_tag = _anim_one(s, host_override=host_url)
-                                with raw_lock:
-                                    raw_outputs.append((s, out_abs, src_tag))
+                                _anim_one(s, host_override=host_url)
                                 with batch_lock:
                                     state["succeeded"] += 1
                                     state["done"] += 1
@@ -2400,8 +2329,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             state["current_shot"] = s["sort_order"]
                             state["updated_at"] = time.time()
                         try:
-                            _, out_abs, src_tag = _anim_one(s)
-                            raw_outputs.append((s, out_abs, src_tag))
+                            _anim_one(s)
                             with batch_lock:
                                 state["succeeded"] += 1
                         except Exception as e:
@@ -2423,8 +2351,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 state["current_shot"] = s["sort_order"]
                                 state["updated_at"] = time.time()
                             try:
-                                _, out_abs, src_tag = fut.result()
-                                raw_outputs.append((s, out_abs, src_tag))
+                                fut.result()
                                 with batch_lock:
                                     state["succeeded"] += 1
                                     _persist_batch("episode", eid, state)
@@ -2434,14 +2361,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                     state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
                                     _persist_batch("episode", eid, state)
 
-                # 阶段二：仅在剧情已确认且开启超分时集中跑 SeedVR2（多 Worker 自动并行 2x 提速）
-                if do_stage2_upscale and raw_outputs:
-                    worker_hosts = _resolve_worker_hosts(st_cfg)
-                    if worker_hosts:
-                        with batch_lock:
-                            state["succeeded"] = 0
-                            state["failed"] = 0
-                        _run_parallel_upscale(raw_outputs, worker_hosts)
             finally:
                 with batch_lock:
                     state["running"] = False
@@ -2457,7 +2376,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     @router.get("/projects/{pid}/batch-animate-status")
     def get_project_batch_animate_status(pid: str):
         with batch_lock:
-            st = dict(project_batch_jobs.get(pid) or {
+            st = dict(studio.get_batch_job(f"project:{pid}") or {
                 "running": False, "mode": "", "workers": 1,
                 "total_episodes": 0, "done_episodes": 0,
                 "total_shots": 0, "done_shots": 0,
@@ -2523,7 +2442,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         active_hosts = (worker_hosts or [""])[:max(1, len(target_eps))]
 
         with batch_lock:
-            cur = project_batch_jobs.get(pid)
+            cur = studio.get_batch_job(f"project:{pid}")
             if cur and cur.get("running"):
                 raise HTTPException(status_code=409, detail="该项目已有跨集批量任务正在运行")
             state: dict[str, Any] = {
@@ -2539,8 +2458,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "errors": [],
                 "updated_at": time.time(),
             }
+            _begin_batch("project", pid, state)
             project_batch_jobs[pid] = state
-            _persist_batch("project", pid, state)
 
         if not ep_plans:
             return {"batch": dict(state)}
@@ -2704,6 +2623,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 status_code=400,
                 detail="请先确认本集剧情无误后再执行批量 1080P 超分（可在顶栏点击「确认剧情」）",
             )
+        if not studio.media_reviewed(eid, verify_files=True):
+            raise HTTPException(status_code=400, detail="选用画面已变化，请复核新画面后再超分")
         _guard_qc_failed_shots(eid, "批量 1080P 超分")
         st_cfg = studio.get_settings()
         worker_hosts = _resolve_worker_hosts(st_cfg)
@@ -2711,7 +2632,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=400, detail="尚未配置或启动 ComfyUI 云算力，无法执行 1080P 超分")
 
         with batch_lock:
-            cur = batch_jobs.get(eid)
+            cur = studio.get_batch_job(f"episode:{eid}")
             if cur and cur.get("running"):
                 raise HTTPException(status_code=409, detail="该剧集已有批量任务正在运行，请等待完成")
             from filmkit import video as _vid
@@ -2761,8 +2682,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "errors": [],
                 "updated_at": time.time(),
             }
+            _begin_batch("episode", eid, state)
             batch_jobs[eid] = state
-            _persist_batch("episode", eid, state)
 
         if not items:
             with batch_lock:
@@ -2810,9 +2731,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             sr_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_1080p_{uuid.uuid4().hex[:6]}.mp4"
                             t_sr = time.time()
                             sr_abs = (srv.root / sr_rel).resolve()
+                            if not studio.media_reviewed(eid):
+                                raise ValueError("剧情或素材已变化，停止超分")
                             _, sr_tag = engines.upscale_clip_via_seedvr2(raw_abs, st_cfg, sr_abs, client=sr_client)
                             base_src = (src_tag or "clip").split("+")[0]
-                            studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"{base_src}+{sr_tag}")
+                            studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"{base_src}+{sr_tag}",
+                                                      derived_from=s["active_candidate_id"])
                             studio.record_usage(
                                 action="shot_upscale", engine=sr_tag.split(":")[0], model=sr_tag, target_id=s["id"],
                                 project_id=proj["id"], episode_id=eid,
@@ -3396,7 +3320,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         with batch_lock:
             for scope, jobs in (("episode", batch_jobs), ("project", project_batch_jobs)):
                 for key, st in jobs.items():
-                    if st.get("running") and st.get("resume"):
+                    if f"{scope}:{key}" in batch_guards and st.get("running") and st.get("resume"):
                         out[f"{scope}:{key}"] = {"scope": scope, "id": key, **st["resume"]}
         return out
 
@@ -3405,9 +3329,18 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         while not getattr(srv, "_stopping", False):
             try:
                 cur = _running_resume_entries()
-                if cur != last:
+                persisted = studio.list_batch_jobs()
+                foreign_running = any(v.get("running") and k not in batch_guards for k, v in persisted.items())
+                if foreign_running and studio.recover_abandoned_batches():
+                    abandoned = {k: v for k, v in studio.list_batch_jobs().items()
+                                 if v.get("interrupted") and persisted.get(k, {}).get("running")}
+                    entries = {k: {"scope": k.split(":", 1)[0], "id": k.split(":", 1)[1], **v["resume"]}
+                               for k, v in abandoned.items() if v.get("resume")}
+                    if entries:
+                        _resume_after_restart(entries, 0)
+                if cur != last and not foreign_running:
                     resume_file.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = resume_file.with_suffix(".tmp")
+                    tmp = resume_file.with_suffix(f".{uuid.uuid4().hex}.tmp")
                     tmp.write_text(_json.dumps(cur, ensure_ascii=False), encoding="utf-8")
                     os.replace(tmp, resume_file)
                     last = cur
@@ -3423,6 +3356,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             ready = False
         cur_i2v = (studio.get_settings().get("video_i2v_engine") or "comfy_h3").strip()
         for ent in entries.values():
+            scope = f"{ent.get('scope')}:{ent.get('id')}"
+            current = studio.get_batch_job(scope)
+            if current and not current.get("interrupted"):
+                continue
             fn_name = ent.get("fn") or ""
             fn_body = resume_fns.get(fn_name)
             if not fn_body:

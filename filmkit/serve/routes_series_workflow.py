@@ -507,6 +507,9 @@ def register_series_workflow_routes(
         class _UpscaleProxy:
             force = req.force
 
+            def model_dump(self):
+                return {"force": self.force}
+
         res = batch_upscale_fn(eid, _UpscaleProxy())
         return {
             "episode": ep,

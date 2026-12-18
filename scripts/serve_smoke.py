@@ -67,9 +67,13 @@ def test_store():
     t2 = s.add_task("r", "x", "h", "w"); s.claim(t2["id"])
     check("requeue running 回 queued",
           s.requeue(t2["id"], error="fault") is True and s.get(t2["id"])["status"] == "queued")
-    # recover:另一个真正 running 的任务,重启后被回收成 queued
+    # 只有租约过期后的任务才能回收
     t3 = s.add_task("run", "x", "h", "w"); s.claim(t3["id"])
-    rec = s.recover()
+    check("recover 不抢活跃任务", not s.recover())
+    from unittest.mock import patch
+    import time
+    with patch("filmkit.serve.store.time.time", return_value=time.time()+100):
+        rec = s.recover()
     check("recover 回收 running -> queued",
           t3["id"] in rec and s.get(t3["id"])["status"] == "queued")
     check("delete 删记录", s.delete(t3["id"]) is True)
@@ -82,11 +86,11 @@ def test_sched_rules():
     d = tempfile.mkdtemp()
     store = TaskStore(os.path.join(d, "t.db"))
     sc = S.Scheduler(store, ROOT, workers=2, vram_check=False)
-    sc._spawn = lambda tid, lp: None
-    sc._active['A'] = {'host': 'http://h:1'}
-    sc._active['B'] = {'host': 'http://h:2'}
+    sc._spawn = lambda tid, lp, slot: None
+    sc._active['A'] = {'host': 'http://h:1', 'slot': 'http://h:1'}
+    sc._active['B'] = {'host': 'http://h:2', 'slot': 'http://h:2'}
     t1 = sc.submit("same-host", "x", "http://h:1", "w")      # 与 A 同实例
-    t2 = sc.submit("new-host", "x", "http://h:3", "w", priority=9)  # 新实例 + 高优先级
+    t2 = sc.submit("new-host", "x", "http://h:3", "w2", priority=9)  # 新实例 + 高优先级
     sc._dispatch_once()
     check("满员(workers=2)时都排队",
           store.get(t1["id"])["status"] == "queued" and store.get(t2["id"])["status"] == "queued")
@@ -109,6 +113,7 @@ def test_retry():
                      log=lambda *a: None)
 
     def drive(fail_times):
+        from unittest.mock import patch
         calls = {"n": 0}
         class FakeWorker:
             def __init__(self, task, root, broadcast, python=None):
@@ -121,13 +126,13 @@ def test_retry():
                             "error": f"fault #{calls['n']}"}
                 return {"status": "succeeded", "exit_code": 0, "final_output": "films/x/x.mp4",
                         "error": None}
-        S.Worker = FakeWorker
         t = store.add_task("r", "x", "http://h:1", "w")
-        for _ in range(60):
-            sc._dispatch_once()
-            if store.get(t["id"])["status"] in ("succeeded", "failed"):
-                break
-            time.sleep(0.2)
+        with patch.object(S, "Worker", FakeWorker):
+            for _ in range(60):
+                sc._dispatch_once()
+                if store.get(t["id"])["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.2)
         g = store.get(t["id"])
         return g["status"], g.get("attempts", 0), calls["n"]
 
@@ -150,7 +155,7 @@ def test_vram():
     store = TaskStore(os.path.join(d, "t.db"))
     sc = S.Scheduler(store, ROOT, workers=2, vram_check=True,
                      vram_margin_gb=2.0, log=lambda *a: None)
-    h3 = "title: x\nengine: h3\nwidth: 832\nheight: 480\nlength: 39\nupscale: false\n"
+    h3 = "title: x\nengine: h3\nwidth: 832\nheight: 480\nlength: 39\nupscale: false\nshots:\n  - prompt: demo\n"
 
     # 峰值估算(复用 budget 实测系数)
     check("H3 峰值 19.5", abs(sc._est_peak({"config_text": h3}) - B.H3_PEAK_GB) < 0.01)
@@ -168,7 +173,7 @@ def test_vram():
 
     # 调度集成:显存不足不 spawn,够了才 spawn
     spawned = []
-    sc._spawn = lambda tid, lp: spawned.append(tid)
+    sc._spawn = lambda tid, lp, slot: spawned.append(tid)
     t = store.add_task("x", h3, "http://h:1", "w")
     sc._vram_cache = {"http://h:1": (20.0, time.time())}
     sc._dispatch_once()
@@ -190,10 +195,10 @@ def test_http():
     # configs 端点读 <root>/configs,把仓库的 configs 复制进来供测试用
     import shutil
     shutil.copytree(ROOT / "configs", Path(tmp_root) / "configs")
-    srv = FilmServer(tmp_root, port=port, workers=2, vram_check=False, log=lambda *a: None)
+    srv = FilmServer(tmp_root, port=port, workers=2, vram_check=False, auth_password="", log=lambda *a: None)
     # 不让真实任务起 make_film:spawn 记下来但不起进程
     spawned = []
-    srv.scheduler._spawn = lambda tid, lp: spawned.append(tid)
+    srv.scheduler._spawn = lambda tid, lp, slot: spawned.append(tid)
     srv.start()
     threading.Thread(target=srv.run_forever, daemon=True).start()
     time.sleep(0.6)
@@ -204,7 +209,7 @@ def test_http():
             return r.status, r.read().decode("utf-8", "replace")
 
     code, body = get("/")
-    check("GET / 返回首页", code == 200 and "filmkit" in body)
+    check("GET / 返回首页", code == 200 and "filmkit" in body.lower())
     code, body = get("/api/tasks")
     check("GET /api/tasks", code == 200 and json.loads(body)["tasks"] == [])
     code, body = get("/api/configs")

@@ -8,6 +8,8 @@ import os
 import subprocess
 import sys
 import threading
+import time
+import sqlite3
 from collections import deque
 from pathlib import Path
 
@@ -45,7 +47,7 @@ def _extract_final_output(tail):
     for line in reversed(tail):
         if "成片 ->" in line:
             rest = line.split("成片 ->", 1)[1].strip()
-            return rest.split()[0] if rest else None
+            return rest.rsplit("  (", 1)[0] if rest else None
     return None
 
 
@@ -57,6 +59,8 @@ class Worker:
         self.python = python or sys.executable   # 必须是有 pyyaml 的解释器
         self.cancel_event = threading.Event()
         self._proc = None
+        self.renew_lease = None
+        self.stop_event = None
         self._reader = None
         self._tail = deque(maxlen=200)
         self.log_path = Path(task["log_path"])
@@ -92,7 +96,26 @@ class Worker:
         self.cancel_event.set()
 
     def run(self):
+        if self.renew_lease and not self.renew_lease():
+            raise RuntimeError("任务已由其它实例接管")
+        next_renewal = time.monotonic() + 10
         task = self.task
+        import yaml
+        cfg = yaml.safe_load(task["config_text"])
+        if isinstance(cfg, dict) and cfg.get("upscale") and cfg.get("studio_episode"):
+            db = self.root / ".filmkit_serve" / "studio.db"
+            conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                current = conn.execute(
+                    "SELECT 1 FROM episodes WHERE id=? AND story_confirmed=1 AND story_confirmed_at=?",
+                    (cfg["studio_episode"], cfg.get("studio_confirmed_at"))).fetchone()
+                selection = conn.execute(
+                    "SELECT id, active_candidate_id FROM shots WHERE episode_id=? ORDER BY sort_order, id",
+                    (cfg["studio_episode"],)).fetchall()
+                if not current or [list(row) for row in selection] != cfg.get("studio_selection"):
+                    raise RuntimeError("排队期间剧情确认已改变，请重新提交渲染")
+            finally:
+                conn.close()
         config_path = self.log_path.parent / f"{task['id']}.config.yaml"
         config_path.write_text(task["config_text"], encoding="utf-8")
         script_path = self.root / "make_film.py"
@@ -110,8 +133,21 @@ class Worker:
 
         # 等它跑完,期间响应取消
         while True:
+            if self.renew_lease and time.monotonic() >= next_renewal:
+                try:
+                    if not self.renew_lease():
+                        raise RuntimeError("渲染任务租约已失效")
+                except Exception:
+                    _kill_tree(self._proc)
+                    raise
+                next_renewal = time.monotonic() + 10
             if self.cancel_event.is_set():
                 self._cancel_proc()
+            elif self.stop_event and self.stop_event.is_set() and self._proc.poll() is None:
+                _kill_tree(self._proc)
+                self._reader.join(timeout=2)
+                return {"status": "failed", "exit_code": self._proc.returncode, "final_output": None,
+                        "error": "演播台停止，等待续跑"}
             try:
                 self._proc.wait(timeout=0.5)
                 break

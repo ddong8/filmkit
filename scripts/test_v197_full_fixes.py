@@ -18,7 +18,7 @@ import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -235,6 +235,10 @@ def test_production_module_gates() -> None:
             raise AssertionError("should fail before confirm")
         except SystemExit:
             pass
+        with TestCase().assertRaises(SystemExit):
+            prod_mod.confirm_story(spec, note="missing draft")
+        prod_mod.write_record(tmp / ".story_draft.json", prod_mod._story_snapshot(
+            spec, tmp / "demo_h3_768p_30fps_story.mp4"))
         prod_mod.confirm_story(spec, note="ok")
         prod_mod._check_story_confirmed(spec)
         # 重拍了 shot_01 后确认标记自动失效

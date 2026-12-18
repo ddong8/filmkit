@@ -7,7 +7,7 @@
 所以 Windows / Linux / macOS 都能跑,ComfyUI 在本机还是局域网另一台机器也都一样
 (--host http://192.168.1.50:8188)。
 
-断点续跑:产物已存在就跳过;单镜失败不影响其它,重跑即补。
+断点续跑:逐镜校验输入与产物摘要，未通过的阶段保留原件并重新处理。
 """
 import argparse
 import asyncio
@@ -22,6 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from filmkit import graphs, video as vid, characters          # noqa: E402
 from filmkit.comfy import ComfyClient, ComfyError  # noqa: E402
+from filmkit.pipeline.render_cache import (
+    RenderCache, dialogue_tracks, digest, file_digest, lock_output, review_cli, story_version, write_record,
+)
 
 DEFAULTS = {
     "engine": "h3",                                # h3 | ltx25
@@ -247,6 +250,7 @@ def main():
     parser.add_argument("--extra-hosts", help="额外 ComfyUI Worker 地址(逗号分隔，如双路 G4 8189 隧道，用于并发超分)")
     parser.add_argument("--workdir", help="产物目录,默认 films/<title>")
     parser.add_argument("--shots", help="只跑指定镜号,如 1,3-5")
+    parser.add_argument("--confirm-story", action="store_true", help="审看完整剧情版后记录确认，不生成或超分")
     parser.add_argument("--upscale", action="store_true", help="开启 1080P 超分(确认剧情无误后再跑)")
     parser.add_argument("--no-upscale", action="store_true", help="跳过超分,直接拿生成片拼")
     parser.add_argument("--force", action="store_true", help="已有产物也重跑")
@@ -338,6 +342,15 @@ def main():
             shot["length"] = min(int(shot.get("length", cfg["length"])), 61)
         cfg["length"] = min(int(cfg.get("length", 121)), 61)
     do_upscale = (bool(cfg.get("upscale", False)) or bool(args.upscale)) and not args.no_upscale and not args.proxy
+    workdir = Path(args.workdir or cfg.get("workdir") or Path("films") / cfg["title"]).resolve()
+    if not args.check:
+        workdir.mkdir(parents=True, exist_ok=True)
+        _output_guard = lock_output(workdir)  # 保持到 main 返回
+    version = story_version(cfg, args.config)
+    review_cli(cfg, args, workdir, version, do_upscale)
+    if args.confirm_story:
+        log("已确认当前剧情版，可使用 --upscale")
+        return
     do_lips = bool(cfg.get("lip_sync")) and any(s.get("dialogue") for s in cfg["shots"])
     wanted = parse_shot_filter(args.shots, len(cfg["shots"]))
     has_comfy_gen = any(
@@ -399,7 +412,6 @@ def main():
         log("=== 预检通过 ===")
         return
 
-    workdir = Path(args.workdir or cfg.get("workdir") or Path("films") / cfg["title"]).resolve()
     (workdir / "video").mkdir(parents=True, exist_ok=True)
     (workdir / "up").mkdir(parents=True, exist_ok=True)
 
@@ -455,7 +467,16 @@ def main():
         log("  ! link_frames 与 reference_images 同开时参考图优先,首尾帧衔接已禁用")
 
     # 对白音频先合成(口型阶段要用它驱动嘴型;合成完也知道每句时长)。整片混音放在拼接前。
-    dial_lines, dial_files = synth_dialogue_audio(cfg, workdir, args.config, shots, ffprobe, ffmpeg)
+    cache = RenderCache(cfg, args.config, workdir, ready, args.force)
+    reviewed_cli = do_upscale and not (cfg.get("story_confirmed") is True and cfg.get("studio_review") == version)
+    dial_lines, dial_files = dialogue_tracks(
+        workdir, cfg, args.config, reviewed_cli,
+        lambda: synth_dialogue_audio(cfg, workdir, args.config, shots, ffprobe, ffmpeg),
+    )
+    audio_sigs = {}
+    for line, audio in zip(dial_lines or [], dial_files or []):
+        audio_sigs.setdefault(line[0], []).append(file_digest(audio))
+    no_lip_audio = set()
     actual_dur = [0.0] * len(shots)
 
     def is_lip(shot):
@@ -492,7 +513,11 @@ def main():
             ref2va_models = None
 
     def _shot_speaker(shot_obj):
-        dial_s = (shot_obj.get("dialogue") or "").strip()
+        dial_s = shot_obj.get("dialogue") or ""
+        if not isinstance(dial_s, str):
+            lines = _collect_dialogue_lines([shot_obj])
+            return lines[0][2] if lines else ""
+        dial_s = dial_s.strip()
         if not dial_s:
             return ""
         for sep in ("：", ":"):
@@ -533,17 +558,17 @@ def main():
             if len(all_hosts) >= 2:
                 pending = []
                 for idx_u, sh_u in enumerate(shots, 1):
-                    if idx_u not in wanted:
-                        continue
                     gen_u = workdir / "video" / f"{cfg['title']}_shot{idx_u:02d}_gen.mp4"
                     lips_u = workdir / "video" / f"{cfg['title']}_shot{idx_u:02d}_lips.mp4"
                     up_u = workdir / "up" / f"{cfg['title']}_shot{idx_u:02d}_up.mp4"
-                    src_u = lips_u if is_lip(sh_u) else gen_u
-                    if ready(up_u) and not args.force:
+                    src_u = lips_u if is_lip(sh_u) and idx_u not in no_lip_audio else gen_u
+                    if src_u not in cache.valid:
+                        continue
+                    if cache.check(up_u, cache.downstream("upscale", src_u), selected=idx_u in wanted):
                         actual_dur[idx_u - 1] = shot_duration(up_u)
                         log(f"shot{idx_u:02d}: 已有超分产物,跳过")
                         continue
-                    if ready(src_u):
+                    if idx_u in wanted and ready(src_u):
                         pending.append((idx_u, src_u, up_u))
                 if pending:
                     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -566,6 +591,7 @@ def main():
                         for idx_u, src_u, up_u in bucket:
                             try:
                                 upscale_shot(w_client, cfg, models, idx_u, src_u, up_u, ffmpeg=ffmpeg)
+                                cache.commit(up_u)
                                 if ready(up_u):
                                     actual_dur[idx_u - 1] = shot_duration(up_u)
                                     log(f"shot{idx_u:02d} [W{w_idx + 1}]: 超分完成 -> {up_u.name}({actual_dur[idx_u - 1]:.2f}s)")
@@ -582,24 +608,35 @@ def main():
         # stage 是 None、不会触发 client.free(),两个模型会同时驻留 —— 正好
         # 违背按阶段跑的初衷。
         for index, shot in enumerate(shots, 1):
-            if index not in wanted:
-                continue
+            selected = index in wanted
             gen = workdir / "video" / f"{cfg['title']}_shot{index:02d}_gen.mp4"
             lips = workdir / "video" / f"{cfg['title']}_shot{index:02d}_lips.mp4"
             up = workdir / "up" / f"{cfg['title']}_shot{index:02d}_up.mp4"
-            lip = is_lip(shot)
+            lip = is_lip(shot) and index not in no_lip_audio
             # 该镜最终画面:超分 > 口型 > 原始生成(口型镜若再超分,超分的是口型片)
             source_for_up = lips if lip else gen
             target = up if do_upscale else (lips if lip else gen)
-            if ready(target) and not args.force:
-                log(f"shot{index:02d}: 已有产物,跳过")
-                actual_dur[index - 1] = shot_duration(target)
-                if link_frames:
-                    prev_first = refresh_link_frame(client, ffmpeg, workdir, cfg["title"],
-                                                    index, gen) or prev_first
-                continue
+            if want("generate"):
+                prev_gen = gen.with_name(f"{cfg['title']}_shot{index - 1:02d}_gen.mp4")
+                speaker = _shot_speaker(shot)
+                base_key = cache.generation(
+                    index, shot, per_shot_local_refs[index - 1], audio_sigs.get(index),
+                    cache.valid.get(prev_gen) if link_frames and not shot.get("first_frame") else None,
+                    runtime_voice_refs.get(speaker),
+                )
+                key = digest((base_key, shot.get("pick", 1), cfg.get("candidates", 1)))
+                hit = cache.check(gen, key, selected=selected, required=reviewed_cli)
+                if hit:
+                    log(f"shot{index:02d}: 输入与产物一致，复用生成片")
+                    if (has_ref2va_backend and cfg.get("auto_voice_anchor", True) and speaker
+                            and speaker not in runtime_voice_refs and not is_external_shot(shot)):
+                        anchor = workdir / "voice_refs" / f"{speaker}.wav"
+                        if vid.extract_voice_anchor(ffmpeg, gen, anchor, ffprobe=ffprobe):
+                            runtime_voice_refs[speaker] = anchor
+                if not selected and link_frames and client is not None:
+                    prev_first = refresh_link_frame(client, ffmpeg, workdir, cfg["title"], index, gen) if hit else None
             try:
-                if want("generate") and (not ready(gen) or args.force):
+                if want("generate") and selected and not hit:
                     if is_external_shot(shot):
                         _, dial_dur = shot_dialogue_audio(workdir, index, dial_lines, dial_files,
                                                           ffmpeg, ffprobe)
@@ -716,7 +753,7 @@ def main():
                                 base_seed = shot_run.get("seed", 1000 + index)
                                 for k in range(1, n_cand + 1):
                                     cand = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{k}.mp4")
-                                    if ready(cand) and not args.force:
+                                    if cache.check(cand, digest((base_key, k))):
                                         continue
                                     variant = dict(shot_run, seed=base_seed + (k - 1) * 7919)
                                     generate_shot(client, cfg, use_models, index, variant,
@@ -727,9 +764,12 @@ def main():
                                                   last_frame=shot_last_frame,
                                                   first_frame_local=shot_first_local,
                                                   ref_local_items=per_shot_local_refs[index - 1])
+                                    cache.commit(cand)
                                 chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
-                                if ready(chosen):
+                                if chosen in cache.valid:
                                     shutil.copyfile(chosen, gen)
+                                    if chosen.with_suffix(".qc.json").is_file():
+                                        shutil.copyfile(chosen.with_suffix(".qc.json"), gen.with_suffix(".qc.json"))
                                     log(f"shot{index:02d}: {n_cand} 个候选已出,选用第 {pick} 个"
                                         f"(改 pick 换一个,不用重跑生成)")
                             # 自动声纹锚点提取：角色首次在 H3 开口说话时，截出干净声纹供后续镜头自动 ref2va 锁定
@@ -744,7 +784,16 @@ def main():
                                 if vid.extract_voice_anchor(ffmpeg, gen, anchor_wav, ffprobe=ffprobe):
                                     runtime_voice_refs[spk_nm] = anchor_wav
                                     log(f"  [声纹锚点] 已自动锁定角色「{spk_nm}」原声 -> {anchor_wav.name}（后续镜头自动 ref2va 锁声线）")
-                if lip and want("lips"):
+                    cache.commit(gen)
+                if gen not in cache.valid:
+                    continue
+                if lip and want("lips") and not cache.check(
+                    lips, cache.downstream("lips", gen, [shot.get("speaker_side"), shot.get("dialogue"),
+                                                       shot.get("speaker_box"), shot.get("other_boxes"),
+                                                       shot.get("speaker_look"), shot.get("seed"),
+                                                       audio_sigs.get(index)]),
+                    selected=selected, required=reviewed_cli,
+                ) and selected:
                     if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
                         client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B
                     stage = "lips"
@@ -768,26 +817,31 @@ def main():
                             client, cfg, shot, index, lip_src_video, lip_audio, lips, ffmpeg, ffprobe,
                             speaker_side=str(shot.get("speaker_side") or ""),
                         )
+                        cache.commit(lips)
                     else:
+                        no_lip_audio.add(index)
                         log(f"  ! shot{index:02d} 取不到对白音频,跳过口型,用原 gen")
                         lip = False
                         source_for_up = gen
                         target = up if do_upscale else gen
-                if do_upscale and want("upscale"):
+                if (do_upscale and want("upscale") and source_for_up in cache.valid
+                        and not cache.check(up, cache.downstream("upscale", source_for_up), selected=selected)
+                        and selected):
                     if stage and stage != "upscale" and cfg.get("free_vram_between_stages"):
                         client.free()
                     stage = "upscale"
                     upscale_shot(client, cfg, models, index, source_for_up, up, ffmpeg=ffmpeg)
+                    cache.commit(up)
                 # 只有本趟确实把该镜推到最终产物了才算"完成"。按阶段跑时,
                 # 生成趟结束时 target(up) 还不存在,不能在这里报完成、也不能记时长。
-                if ready(target):
+                if target in cache.valid:
                     actual_dur[index - 1] = shot_duration(target)
                     log(f"shot{index:02d}: 完成 -> {target.name}({actual_dur[index - 1]:.2f}s)")
                 elif phase:
                     log(f"shot{index:02d}: {phase} 完成")
                 if link_frames and want("generate") and client is not None:
                     prev_first = refresh_link_frame(client, ffmpeg, workdir, cfg["title"],
-                                                    index, gen, force=args.force)
+                                                    index, gen, force=not hit)
             except (ComfyError, vid.FFmpegError) as e:
                 log(f"shot{index:02d}: 失败,跳过 —— {e}")
             except KeyboardInterrupt:
@@ -835,8 +889,10 @@ def main():
         lips = workdir / "video" / f"{cfg['title']}_shot{index:02d}_lips.mp4"
         up = workdir / "up" / f"{cfg['title']}_shot{index:02d}_up.mp4"
         lip = is_lip(shot)
-        path = up if (do_upscale and ready(up)) else (lips if (lip and ready(lips)) else gen)
-        if not ready(path) or index in qc_excluded:
+        path = up if do_upscale else (lips if lip and index not in no_lip_audio else gen)
+        if path not in cache.valid or index in qc_excluded:
+            if index in wanted and index not in qc_excluded:
+                sys.exit(f"shot{index:02d}: 当前版本缺少有效产物，拒绝拼接旧片或残片")
             continue
         ts_cut = max(0.0, float(shot.get("trim_start") or 0.0))
         te_cut = max(0.0, float(shot.get("trim_end") or 0.0))
@@ -989,6 +1045,9 @@ def main():
         for e in errors:
             log(f"  ! 自检 FAIL: {e}")
         sys.exit("成片自检未通过,修复后重跑(镜头产物都在,只重做拼接)。")
+    if not do_upscale and not args.proxy and len(segments) == len(shots):
+        write_record(workdir / f".{cfg['title']}.draft.json",
+                     {"version": version, "film": file_digest(out)})
     log("  自检通过:可播放、音轨完整" + ("(有 warning,见上)" if warnings else ""))
 
 

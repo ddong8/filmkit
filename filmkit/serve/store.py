@@ -2,7 +2,7 @@
 
 一个任务 = 一份分镜配置(config yaml 的文本/路径)。状态机:
     queued -> running -> succeeded | failed | canceled
-重启时把上次没跑完的 running 回收成 queued(幂等,产物已存盘的镜头会被 make_film 跳过)。
+只回收过期租约，滚动更新期间仍在续约的任务继续由原进程负责。
 
 只依赖标准库,线程安全(WAL + 全局锁,单进程内串行),纯逻辑可单测。
 """
@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 # 状态机允许的迁移;cancel 只对 queued/running 有意义
@@ -37,17 +38,47 @@ CREATE TABLE IF NOT EXISTS tasks (
     attempts    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority, created_at);
+CREATE TABLE IF NOT EXISTS render_leases (
+    task_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    directory TEXT NOT NULL UNIQUE,
+    slot TEXT NOT NULL UNIQUE,
+    expires REAL NOT NULL
+);
 """
 
 
+def backup_before_schema(conn, db_path, table):
+    """首次引入租约或审核记录前，用 SQLite 在线备份包含 WAL 的完整旧库。"""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+        return
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+        return
+    directory = db_path.parent / "backups"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    dest = directory / f"{db_path.name}.before-{table}-{uuid.uuid4().hex}.bak"
+    tmp = dest.with_suffix(".tmp")
+    tmp.touch(mode=0o600, exist_ok=False)
+    with closing(sqlite3.connect(tmp)) as backup:
+        conn.backup(backup)
+        if backup.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise RuntimeError("数据库备份校验失败，已中止升级")
+    tmp.replace(dest)
+
+
 class TaskStore:
+    LEASE_SECONDS = 90
+
     def __init__(self, db_path):
+        self.owner = uuid.uuid4().hex
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
+        backup_before_schema(self._conn, db_path, "render_leases")
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=15000")
@@ -120,15 +151,46 @@ class TaskStore:
                                (*fields.values(), tid))
             self._conn.commit()
 
-    def claim(self, tid):
-        """queued -> running(原子:仅当当前还是 queued 才成功)。返回是否抢到。"""
-        with self._lock:
-            cur = self._conn.execute(
-                "UPDATE tasks SET status='running', started_at=?, attempts=attempts+1,"
-                " updated_at=? WHERE id=? AND status='queued'",
-                (time.time(), time.time(), tid))
-            self._conn.commit()
-            return cur.rowcount > 0
+    def claim(self, tid, *, root=None, slot=None):
+        """同一事务内抢占任务、输出目录和算力槽位。"""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT workdir, attempts FROM tasks WHERE id=? AND status='queued'", (tid,)
+            ).fetchone()
+            if not row:
+                return False
+            now = time.time()
+            directory = str((Path(root or self.db_path.parent) / row["workdir"]).resolve())
+            acquired = self._conn.execute(
+                "INSERT OR IGNORE INTO render_leases VALUES (?,?,?,?,?,?)",
+                (tid, self.owner, row["attempts"] + 1, directory, slot or tid, now + self.LEASE_SECONDS))
+            if not acquired.rowcount:
+                return False
+            self._conn.execute(
+                "UPDATE tasks SET status='running', started_at=?, attempts=attempts+1, updated_at=? WHERE id=?",
+                (now, now, tid))
+            return True
+
+    def renew(self, tid, attempt):
+        with self._lock, self._conn:
+            now = time.time()
+            return bool(self._conn.execute(
+                "UPDATE render_leases SET expires=? WHERE task_id=? AND owner=? AND attempt=? AND expires>?",
+                (now + self.LEASE_SECONDS, tid, self.owner, attempt, now)).rowcount)
+
+    def _complete(self, tid, attempt, **values):
+        with self._lock, self._conn:
+            now = time.time()
+            released = self._conn.execute(
+                "DELETE FROM render_leases WHERE task_id=? AND owner=? AND expires>? "
+                "AND (? IS NULL OR attempt=?)", (tid, self.owner, now, attempt, attempt))
+            if not released.rowcount:
+                return False
+            keys = ", ".join(f"{key}=?" for key in values)
+            return bool(self._conn.execute(
+                f"UPDATE tasks SET {keys}, updated_at=?, pid=NULL WHERE id=? AND status='running'",
+                (*values.values(), now, tid)).rowcount)
 
     def set_running_pid(self, tid, pid):
         self._set(tid, pid=pid)
@@ -143,26 +205,20 @@ class TaskStore:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def requeue(self, tid, error=None):
+    def requeue(self, tid, error=None, *, attempt=None):
         """running -> queued(自动重试用)。保留 attempts(claim 时会再 +1),
         清掉残留的 pid,把这次失败原因记到 error 里方便排查。返回是否改到。"""
-        with self._lock:
-            cur = self._conn.execute(
-                "UPDATE tasks SET status='queued', exit_code=NULL, final_output=NULL,"
-                " error=?, updated_at=?, pid=NULL WHERE id=? AND status='running'",
-                (error, time.time(), tid))
-            self._conn.commit()
-            return cur.rowcount > 0
+        return self._complete(tid, attempt, status="queued", exit_code=None, final_output=None, error=error)
 
     def set_log_path(self, tid, log_path):
         self._set(tid, log_path=str(log_path))
 
-    def finish(self, tid, status, exit_code=None, final_output=None, error=None):
+    def finish(self, tid, status, exit_code=None, final_output=None, error=None, *, attempt=None):
         """running -> 终态。status 必须是 succeeded/failed/canceled 之一。"""
         if status not in TERMINAL:
             raise ValueError(f"finish 只接受终态,收到 {status!r}")
-        self._set(tid, status=status, exit_code=exit_code, final_output=final_output,
-                  error=error, finished_at=time.time())
+        return self._complete(tid, attempt, status=status, exit_code=exit_code, final_output=final_output,
+                              error=error, finished_at=time.time())
 
     def cancel(self, tid):
         """queued/running -> canceled(标记;running 的实际终止由 worker 完成)。返回是否改到。"""
@@ -172,6 +228,8 @@ class TaskStore:
                 " finished_at=CASE WHEN status='running' THEN ? ELSE finished_at END,"
                 " error='canceled by user' WHERE id=? AND status IN ('queued','running')",
                 (time.time(), time.time(), tid))
+            if cur.rowcount:
+                self._conn.execute("DELETE FROM render_leases WHERE task_id=?", (tid,))
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -189,23 +247,22 @@ class TaskStore:
     def delete(self, tid):
         """删任务(只删记录,不动产物文件)。返回是否删到。"""
         with self._lock:
-            cur = self._conn.execute("DELETE FROM tasks WHERE id=?", (tid,))
+            cur = self._conn.execute("DELETE FROM tasks WHERE id=? AND status!='running'", (tid,))
             self._conn.commit()
             return cur.rowcount > 0
 
     # ---------- 重启恢复 ----------
     def recover(self):
-        """进程重启:上次 running 的任务(可能没跑完)回收成 queued,让调度器重新跑。
-        幂等——make_film 会跳过已存盘的镜头,所以重跑不会白烧。返回回收的任务 id 列表。"""
-        with self._lock:
-            cur = self._conn.execute(
-                "SELECT id FROM tasks WHERE status='running'")
-            ids = [r["id"] for r in cur.fetchall()]
-            self._conn.execute(
-                "UPDATE tasks SET status='queued', error='recovered after restart', "
-                "updated_at=?, pid=NULL WHERE status='running'", (time.time(),))
-            self._conn.commit()
-        return ids
+        """旧版未持有租约的任务仅在升级交接窗口结束后回收。"""
+        with self._lock, self._conn:
+            now = time.time()
+            self._conn.execute("DELETE FROM render_leases WHERE expires<=?", (now,))
+            rows = self._conn.execute(
+                "UPDATE tasks SET status='queued', error='lease expired', updated_at=?, pid=NULL "
+                "WHERE status='running' AND updated_at<=? AND NOT EXISTS "
+                "(SELECT 1 FROM render_leases WHERE task_id=tasks.id) RETURNING id",
+                (now, now - self.LEASE_SECONDS))
+            return [r["id"] for r in rows]
 
     # ---------- 小工具 ----------
     def log_file(self, tid, log_dir):

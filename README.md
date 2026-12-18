@@ -34,7 +34,7 @@ python make_film.py configs/chibi_redcliff.yaml
 - **首尾帧衔接**(H3):`link_frames: true` 自动把上一镜尾帧喂给下一镜当 first_frame,同场景镜头之间画面不「跳」。
 - **对白配音**:分镜加 `dialogue` 即合成角色台词,按 **人声>原生音效>BGM** 三层混音,零 API key。两个后端可选:默认 **edge-tts**(在线音色,零安装);`tts: cosyvoice` 切 **CosyVoice2 零样本克隆**(喂 3s~1min 参考音频复刻任意角色音色,还能用自然语言下情绪指令,效果最好,需独立 CosyVoice 环境,见下节)。
 - **口型同步**:`lip_sync: true` 让有对白的镜头跑 InfiniteTalk V2V 口型,嘴部随台词动且**保留原运镜**,真人/拟人动物脸通吃(见下节)。
-- **断点续跑**:产物已存则跳过,单镜失败不影响其它,重跑即补。
+- 断点续跑会校验每个阶段的输入与产物摘要。旧版没有摘要的片段和已失效的片段会移入工作目录下的 `.versions/` 留档。首次升级请预留磁盘空间，指定重拍范围可用 `--shots`。
 - **每镜可变时长**:做「长镜铺陈 + 短镜爆发」的节奏感。
 - **成片直接可播**:全程 h264 + `+faststart`(踩过 mp4v/moov 的坑,已内置修复)。
 
@@ -89,6 +89,8 @@ python make_film.py <config> --check              # 只预检
 python make_film.py <config> --host http://ip:8188  # ComfyUI 在别的机器上
 python make_film.py <config> --shots 1,3-5        # 只跑这几镜(补跑失败镜)
 python make_film.py <config> --no-upscale         # 跳过超分,先看生成效果
+python make_film.py <config> --confirm-story      # 审看完整剧情版无误后单独确认
+python make_film.py <config> --upscale            # 复用确认过的原片进行超分
 python make_film.py <config> --force              # 已有产物也重跑
 python make_film.py <config> --workdir D:/films/x # 换产物目录(默认 films/<title>)
 ```

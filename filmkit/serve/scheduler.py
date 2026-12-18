@@ -90,7 +90,12 @@ class Scheduler:
     def stop(self):
         self._stop.set()
         if self._thread:
-            self._thread.join(timeout=2)
+            self._thread.join()
+        # 先停止派发并等待所有执行线程写回，再由 FilmServer 关闭队列库。
+        with self._lock:
+            threads = [item["thread"] for item in self._active.values()]
+        for thread in threads:
+            thread.join()
 
     # ---------- 对外 ----------
     def submit(self, title, config_text, host, workdir, priority=0):
@@ -126,8 +131,8 @@ class Scheduler:
             if active:
                 active["worker"].request_cancel()
                 return self.store.get(tid)   # worker 会把它置为 canceled
-            # worker 已收尾,直接落终态
-            self.store.finish(tid, "canceled", error="canceled by user")
+            # 可能由另一实例执行，撤销租约后原 worker 会终止子进程。
+            self.store.cancel(tid)
             return self.store.get(tid)
         if task["status"] == "queued":
             if self.store.cancel(tid):
@@ -252,8 +257,12 @@ class Scheduler:
 
     # ---------- 调度循环 ----------
     def _loop(self):
+        next_recovery = 0
         while not self._stop.is_set():
             try:
+                if time.monotonic() >= next_recovery:
+                    self.store.recover()
+                    next_recovery = time.monotonic() + 15
                 self._dispatch_once()
             except Exception as e:   # 循环不能因一次异常死掉
                 self.log(f"  ! 调度异常(已忽略,继续): {e}")
@@ -267,14 +276,14 @@ class Scheduler:
             return
         queued = self.store.list_tasks(status="queued")
         for task in queued:
-            if n_active >= self.workers:
+            if self._stop.is_set() or n_active >= self.workers:
                 break
             slot = self._slot_key(task)
             if slot in busy_slots:
                 continue        # 同 ComfyUI 实例已有任务在跑,跳过
             if not self._vram_ok(task):
                 continue        # 显存不够(或实例不可达),暂缓,下一轮再试
-            if not self.store.claim(task["id"]):
+            if self._stop.is_set() or not self.store.claim(task["id"], root=self.root, slot=slot):
                 continue        # 被别处抢了
             lp = self.store.log_file(task["id"], str(self.root / SERVE_BASE / "logs"))
             self.store.set_log_path(task["id"], lp)
@@ -285,28 +294,43 @@ class Scheduler:
     def _spawn(self, tid, log_path, slot=None):
         task = self.store.get(tid)
         worker = Worker(task, self.root, self._broadcast, python=self.python)
+        attempt = task["attempts"]
+        worker.renew_lease = lambda: self.store.renew(tid, attempt)
+        worker.stop_event = self._stop
         self.store.set_running_pid(tid, None)
 
-        def run():
+        def execute():
             try:
                 result = worker.run()
             except Exception as e:
                 result = {"status": "failed", "exit_code": -1, "final_output": None,
                           "error": f"worker 崩溃: {e}"}
-            with self._lock:
-                self._active.pop(tid, None)   # 先释放槽,重派时按正常排队走
-            if result["status"] == "failed" and not self._stop.is_set():
+            if result["status"] == "failed" and self._stop.is_set():
+                self.store.requeue(tid, error="演播台停止，等待续跑", attempt=attempt)
+                return
+            if result["status"] == "failed":
                 attempts = (self.store.get(tid) or {}).get("attempts", 1) or 1
                 if attempts < self.max_attempts:
                     # 瞬态故障(0xC0000005 拼接崩 / 缺 moov / 服务抖动)重跑即愈,自动再派一次
-                    self.store.requeue(tid, error=result.get("error"))
+                    if not self.store.requeue(tid, error=result.get("error"), attempt=attempt):
+                        return
                     self.log(f"  task {tid[:8]} 第 {attempts} 次失败,自动重试 "
                              f"({attempts}/{self.max_attempts})…")
                     return
-            self.store.finish(tid, result["status"], result["exit_code"],
-                              result["final_output"], result["error"])
+            if not self.store.finish(tid, result["status"], result["exit_code"],
+                                     result["final_output"], result["error"], attempt=attempt):
+                return
             self.log(f"  task {tid[:8]} -> {result['status']}"
                      + (f" | {result['final_output']}" if result.get("final_output") else ""))
+
+        def run():
+            try:
+                execute()
+            finally:
+                with self._lock:
+                    current = self._active.get(tid)
+                    if current and current["worker"] is worker:
+                        self._active.pop(tid)
 
         thread = threading.Thread(target=run, daemon=True)
         with self._lock:

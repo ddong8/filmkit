@@ -34,7 +34,7 @@
 ### T-SHOT-ARTIFACTS 生成片、口型片与超分片（gen / lips / up）
 - 定义: CLI 每镜最多三个产物：`video/<title>_shotNN_gen.mp4`（H3/LTX 生成或外部素材规整）、`video/<title>_shotNN_lips.mp4`（InfiniteTalk 口型）、`up/<title>_shotNN_up.mp4`（SeedVR2 超分）。拼接时取「超分 > 口型 > 生成」中本次开启的最终一级。
 - 代码: `make_film.py#main`, `filmkit/pipeline/shots.py#generate_shot`, `filmkit/pipeline/lips.py#lips_shot`, `filmkit/pipeline/shots.py#upscale_shot`
-- 说明: 断点续跑按文件判断：最终一级产物已存在（大于 MIN_BYTES）就跳过该镜；只缺 up 时只补超分，不重新生成。
+- 说明: 断点续跑按镜头、候选和阶段核对输入与输出 SHA-256。缺少记录或摘要不匹配时，旧版移入 .versions 留档。只缺 up 时复用有效的原片或口型片。CLI 用 --no-upscale 出完整剧情版，审看后单独运行 --confirm-story，再运行 --upscale。
 
 ### T-UPSCALE 超分（SeedVR2）
 - 定义: 用 ComfyUI 里的 SeedVR2 时序超分（`upscale_model` 以 `flashvsr` 开头时改走 FlashVSR）把生成分辨率放大到短边 `upscale_res`（默认 1080），保留原生音轨；只改画质，不改内容和时长。生成分辨率：H3 竖屏默认 768x1344（CLI 竖屏画幅 `ASPECTS`、Studio 设置 `h3_resolution: 768p`），Studio 可切 576p 速出档（576x1024）；LTX-2.5 竖屏为 576x1024。
@@ -46,7 +46,7 @@
 - 定义: 预览档 = `make_film.py --proxy`（832x448、步数减半、关超分和口型、产物写到 `<title>_proxy`，只用来看构图运镜）；不超分片 = `--no-upscale` 或配置 `upscale: false`（原分辨率出片，同一 workdir）；粗剪 = Studio 外部引擎用静态分镜图做 Ken Burns 运镜拼片；正片 = 超分后拼出的 `films/<title>/<title>_final.mp4`。
 - 代码: `make_film.py#main`, `filmkit/video.py#image_to_clip`, `filmkit/pipeline/assemble.py#assemble`
 - 测试: `scripts/test_v3_pipeline_polish.py#rough-cut compile modes`
-- 说明: `--proxy` 换了分辨率和 title，正片要重新生成，不能复用预览产物，且 `make_film.py` 已强制 `--proxy` 禁用超分（同时传 `--proxy --upscale` 也不会给预览档跑超分）；`--no-upscale` 与正片同分辨率同目录，确认后去掉开关（或加 `--upscale`）重跑只补超分。
+- 说明: --proxy 强制关闭超分，分辨率和片名独立。--no-upscale 生成完整剧情版，审看后用 --confirm-story 确认，再以 --upscale 复用原片。
 
 ### T-ENGINE 出片引擎与图生视频引擎
 - 定义: 剧集/配置的 `engine`：h3（MiniMax-H3 原生音画）、ltx25（LTX-2.5）、external（外部素材：clip 动态片段或 image 静态图）。Studio 单镜视频生成另有 `video_i2v_engine`：comfy_h3（走 ComfyUI MiniMax-H3）、gemini_omni（官方 Google Gemini Omni 多图原照锁脸 `reference_to_video`，免抢卡/自带原生中文对白）或 openai_compat（商业视频网关，命中火山方舟 Ark 域名或 Seedance `/api/v3` 时自动走异步任务协议支持无首帧图直出与 4~30s 原生音画同出，其余走 `/v1/videos/generations`）。
@@ -105,7 +105,7 @@
 2. 写剧情并 AI 拆镜，整集分镜被覆盖重建 — `filmkit/serve/studio_api.py#ai_breakdown`, `filmkit/serve/studio_store.py#replace_episode_shots`
 3. 批量生成每镜静态首帧图 — `filmkit/serve/studio_api.py#batch_generate_episode`
 4. 逐镜挑选候选 — `filmkit/serve/studio_api.py#pick_shot_candidate`
-5. 批量图生视频：阶段一统一出 H3 原生音画，阶段二（upscale_enabled 时）集中 SeedVR2 超分 — `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/engines.py#animate_shot_i2v`
+5. 批量图生视频先出原分辨率画面，复核后通过独立批量超分入口提质 — `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/engines.py#animate_shot_i2v`
 6. 编译分镜 YAML 并提交渲染任务 — `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/serve/studio_api.py#render_episode`
 7. 调度器派发子进程跑 make_film（显存感知、同实例串行、失败重试）— `filmkit/serve/scheduler.py#Scheduler`, `filmkit/serve/worker.py#Worker`
 8. 取回剧集成片（支持 Range 拖动）— `filmkit/serve/studio_api.py#episode_video`
@@ -114,7 +114,7 @@
 ### F-STORY-THEN-UPSCALE 先定剧情、确认后再超分（系统硬门槛闭环）
 - 说明: 这是 R-STORY-BEFORE-UPSCALE 的标准执行路径：CLI 与 Studio 均默认不超分，必须显式确认剧情后才解锁超分（大显存 G4 自动双路并发 1080P 超分）。
 1. CLI 先出不超分剧情版：`python make_film.py <cfg>`（默认 `upscale: False`；也可显式加 `--no-upscale`）— `make_film.py#main`
-2. 用户看片确认剧情，CLI 加上 `--upscale`（或配置 `upscale: true`）重跑：已有 gen/lips 跳过，仅补跑超分趟（支持多 Worker 并发）— `make_film.py#main`, `filmkit/pipeline/shots.py#upscale_shot`
+2. 审看后单独执行 --confirm-story，再用 --upscale 或 upscale: true 补超分，输入或原片变化时重新确认 — `make_film.py#main`, `filmkit/pipeline/shots.py#upscale_shot`
 3. Studio 先跑批量转动态出原分辨率原生音画剧情版（`h3_resolution` 默认 768p 即竖屏 768x1344，可切 576p 速出；自动提取角色声纹锚点），未确认剧情时无论是否开启 `upscale_enabled` 都不会超分 — `filmkit/serve/studio_api.py#batch_animate_episode`
 4. 用户在演播台点击「确认剧情」（`POST /api/studio/episodes/{eid}/confirm-story`），解锁「一键 1080P 超分」（`POST /api/studio/episodes/{eid}/batch-upscale`）或超分渲染，复用已有动态片段双路并发超分、不重新生成 — `filmkit/serve/studio_store.py#confirm_episode_story`, `filmkit/serve/studio_api.py#batch_upscale_episode`, `filmkit/serve/studio_store.py#compile_episode_config`
 - 测试: `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
@@ -127,7 +127,7 @@
 - 代码: `make_film.py#DEFAULTS`, `make_film.py#main`, `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`, `filmkit/serve/studio_store.py#confirm_episode_story`, `filmkit/serve/studio_store.py#replace_episode_shots`, `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/serve/studio_api.py#animate_shot`, `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/studio_api.py#batch_upscale_episode`, `web/src/components/StoryboardStudio.tsx`
 - 测试: `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
 - 要求: `"upscale": False` @ `make_film.py`; `"upscale_enabled": False` @ `filmkit/serve/studio_store.py`; `story_confirmed` @ `filmkit/serve/studio_api.py`; `if not ep.get("story_confirmed"):` @ `filmkit/serve/studio_api.py`; `UPDATE episodes SET story_confirmed=0, story_confirmed_at=0` @ `filmkit/serve/studio_store.py`
-- 说明: 已全面落实系统级硬门槛：1) CLI 默认 `upscale: False`（确认后传 `--upscale`），Studio 默认 `upscale_enabled: False`；2) `episodes` 表新增 `story_confirmed` / `story_confirmed_at` 字段，AI 拆镜覆盖分镜（`replace_episode_shots`）以及手动 `add_shot`、`update_shot`（修改剧情相关字段）、`delete_shot`、`reorder_shots` 均会自动清零确认标记（仅切换候选/试听不误清）；3) 未确认剧情时，单镜 `animate_shot`、批量 `batch_animate_episode`、渲染编译 `compile_episode_config` 一律不跑超分，`batch-upscale` 直接返回 HTTP 400 拦截；4) 确认剧情后开放独立 `POST /api/studio/episodes/{eid}/batch-upscale` 入口（含 `engine=external` 已选 clip），直接复用已有片段走双路并行超分（热卡缺 SeedVR2 时自动免重启热补装）；5) 项目级跨集批量 `batch_animate_project_episodes` 固定 `upscale=False`；重启续跑的 batch-upscale 仍走同一个函数、照样校验确认标记。
+- 说明: CLI 和 Studio 均默认关闭超分。单镜、批量和跨集新拍先交付原分辨率。剧情确认和选用画面分开记录；重拍、上传、改选新候选须复核。合成时遵守超分开关与确认版本，独立 batch-upscale 直接复用已确认的动态片段。CLI 审看剧情版后单独执行 --confirm-story，单片制片脚本使用 master、confirm、upscale。
 - 测试补充: `scripts/test_v15_full_platform_optimizations.py#test_story_confirmed_invalidation`
 
 ### R-STORY-DRIVEN-LIGHTING 画面光影按具体剧情与题材决定，不全局写死明亮画风
@@ -200,26 +200,26 @@
 - 副本: `filmkit/serve/studio_store.py#compile_episode_config`（编译为 first_frame / image / clip）, `web/src/components/StoryboardStudio.tsx`（页面展示）
 - 同步: `filmkit/serve/studio_api.py#pick_shot_candidate`
 - 测试: `scripts/test_studio_api.py#multi-candidate picking & shot reorder`
-- 说明: `add_shot_candidate` 每次新增候选都把它设为当前选用，所以 batch-animate 阶段二超分和 batch-upscale 新增的 1080P 候选（source 带 `+seedvr2`）会自动顶替用户此前选的未超分片段；想换回旧片段要重新 pick。
+- 说明: 上传、新拍与超分会自动选中新候选。已审核源片的超分片继承来源标识，用户仍可手选原片。
 
 ### S-UPSCALE-SWITCH 是否超分
-- 事实源: `make_film.py#DEFAULTS`（CLI 默认 False）与分镜 YAML 的 upscale 字段、`make_film.py#main`（`--upscale` 打开，`--no-upscale` / `--proxy` 关闭）；Studio 侧为 `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`（settings 表 upscale_enabled，默认 False）与 `filmkit/serve/studio_store.py#confirm_episode_story`（episodes.story_confirmed），两者都为真才超分
-- 副本: `filmkit/serve/studio_store.py#compile_episode_config`（写入 YAML 的 upscale）, `filmkit/serve/studio_api.py#animate_shot`（单镜图生视频算 allow_upscale）, `filmkit/serve/studio_api.py#batch_animate_episode`（决定是否跑阶段二）, `filmkit/serve/studio_api.py#batch_upscale_episode`（确认后独立超分入口）, `filmkit/serve/engines.py#_animate_via_comfy_h3`（upscale 参数为 None 时读设置）, `filmkit/serve/scheduler.py#Scheduler._est_peak`（显存估算）, `web/src/components/SettingsView.tsx`（开关表单）
+- 事实源: `make_film.py#DEFAULTS`（默认关闭，确认后 --upscale 开启），`filmkit/serve/studio_store.py#DEFAULT_SETTINGS`（upscale_enabled 控制合成），`filmkit/serve/studio_store.py#confirm_episode_story`（剧情与选用画面）
+- 副本: `filmkit/serve/studio_store.py#compile_episode_config`（写入 YAML 的 upscale 和确认摘要），`filmkit/serve/studio_api.py#batch_upscale_episode`（独立批量超分），`web/src/components/SettingsView.tsx`（合成设置）
 - 同步: `filmkit/serve/studio_store.py#StudioStore.update_settings`
 - 测试: `scripts/test_v3_pipeline_polish.py#test_studio_store_compile_modes`, `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
-- 说明: 1) Studio 各处兜底值现在一致为 False：`compile_episode_config`、`animate_shot`、batch-animate 都读 `upscale_enabled` 默认 False，且都要求 `story_confirmed`；2) `_animate_via_comfy_h3` 在 `upscale=None` 时只看 `upscale_enabled`、不看确认标记，目前三个调用方都显式传了 upscale，新增调用方必须照做，否则会绕过剧情确认；3) 调度器 `_task_needs_comfy` / `_est_peak` 现已统一默认 `upscale=False`，与 `make_film.py#DEFAULTS` 完全一致。
+- 说明: 单镜和批量新拍不自动超分。合成开启超分时，Worker 会再检查排队期间的剧情确认时间和选用候选。
 
 ### S-STORY-CONFIRMED 剧情已确认标记
 - 事实源: `filmkit/serve/studio_store.py#confirm_episode_story`（episodes.story_confirmed / story_confirmed_at）
 - 副本: `filmkit/serve/studio_store.py#compile_episode_config`（写入 YAML 的 story_confirmed，并决定 upscale）, `web/src/components/StoryboardStudio.tsx`（顶栏「确认剧情 / 已确认剧情」按钮与「一键 1080P 超分」可用状态）
 - 同步: `filmkit/serve/studio_api.py#confirm_episode_story`（POST confirm-story，可撤销）, `filmkit/serve/studio_api.py#patch_episode`（PATCH 也能改）, `filmkit/serve/studio_store.py#replace_episode_shots`（AI 拆镜覆盖分镜时自动清零）
 - 测试: `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
-- 说明: 手动增删改分镜、调整镜头顺序现均会自动清零确认标记（仅切换候选/试听不误清）。
+- 说明: 手动增删改分镜、调整镜头顺序清零剧情确认。仅切换候选或试听保留剧情确认。新增、重拍、手选不同来源的画面需复核，原片与已核验的同源超分片共用审核结果。批量及单镜新拍画面先以原分辨率交付。测试见 scripts/test_v331_render_integrity.py。
 
 ### S-RENDER-TASK 渲染任务状态
 - 事实源: `filmkit/serve/store.py#TaskStore`（.filmkit_serve/queue.db 的 tasks 表）
 - 副本: `filmkit/serve/scheduler.py#Scheduler`（内存中的运行槽位）, `filmkit/serve/studio_api.py#render_episode`（episodes.last_task_id）, `web/src/components/TaskQueuePanel.tsx`
-- 同步: `filmkit/serve/store.py#TaskStore.recover`（重启时 running 回收为 queued）, `filmkit/serve/server.py#SSEHub`（实时日志推送）, `filmkit/serve/worker.py#Worker`（子进程结束写回状态与成片路径）
+- 同步: `filmkit/serve/store.py#TaskStore.recover`（只回收失效租约及超过交接期的旧版任务，同目录互斥）, `filmkit/serve/server.py#SSEHub`（实时日志推送）, `filmkit/serve/worker.py#Worker`（续约，按领取实例与批次写回状态和成片路径）
 - 测试: `scripts/test_serve_web.py#external task dispatch & HTTP 206 video stream`
 
 ### S-FINAL-FILM 成片文件

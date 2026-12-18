@@ -102,6 +102,7 @@ export interface Episode {
   story_text: string;
   last_task_id: string;
   story_confirmed?: boolean;
+  media_confirmed?: boolean;
   story_confirmed_at?: number;
   export_profile?: "viral_skit" | "clean_film" | "standard";
   bpm?: number;

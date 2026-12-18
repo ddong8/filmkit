@@ -41,6 +41,7 @@ from typing import Any, Callable
 from filmkit import graphs, sfx as sfx_mod
 from filmkit import video as vid
 from filmkit.comfy import ComfyClient, ComfyUnreachable
+from filmkit.pipeline.render_cache import RenderCache, digest, file_digest, lock_output, read_record, write_record
 
 ROOT = Path(__file__).resolve().parent.parent
 KUBECONFIG = Path.home() / ".kube" / "config-nas.yaml"
@@ -514,7 +515,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             anchors_local[spk] = ap
 
     w_gen, h_gen = spec.resolution_768p()
-    cfg = dict(DEFAULT_H3_CFG, width=w_gen, height=h_gen, **spec.h3_cfg)
+    cfg = {**DEFAULT_H3_CFG, "width": w_gen, "height": h_gen, **spec.h3_cfg}
     cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
     qc = {
         "gemini_api_key": api_key, "asr_api_key": api_key, "vlm_qc_enabled": True, "vlm_qc_min_score": 7.0,
@@ -533,15 +534,14 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 log(f"[VOICE ANCHOR] 已提取 {ext_k} 声纹锚点 ({ap.stat().st_size // 1024}KB)")
 
     results: list[dict[str, Any]] = []
+    cache = RenderCache(cfg, None, spec.film_dir, lambda p: p.is_file() and vid.mp4_valid(p, ff, fp), False)
     for s in spec.shots:
         idx = int(s["idx"])
         out_raw = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
         meta_file = spec.raw_dir / f"shot_{idx:02d}_meta.json"
-        if (only is None or idx not in only) and out_raw.is_file() and meta_file.is_file() and vid.mp4_valid(out_raw, ff, fp):
-            m = json.loads(meta_file.read_text(encoding="utf-8"))
-            log(f"[s{idx:02d}] CACHED spk={s['speaker']} qc_failed={bool(m.get('qc_failed'))}")
-            _extract_anchor(s, out_raw)
-            results.append(m)
+        if only is not None and idx not in only:
+            if meta_file.is_file():
+                results.append(read_record(meta_file))
             continue
 
         anc_key = s.get("use_anchor")
@@ -566,16 +566,25 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         face_keys = spec.face_refs_for(s)
         face_paths = [spec.ref_files[k] for k in face_keys]
         prompt = spec.h3_prompt(s, has_voice_anchor=bool(anc_name))
-        if only is not None and idx in only:
-            # 指定重拍：旧候选挪走留档，不复用
-            stamp = time.strftime("%Y%m%d%H%M%S")
-            for old in spec.cand_dir.glob(f"shot_{idx:02d}_t*.mp4"):
-                old.rename(old.with_name(f"{old.stem}_old{stamp}{old.suffix}"))
+        refs = [spec.ref_files.get(k) or spec.prop_bible[k]["path"] for k in shot_ref_keys if k in uploaded]
+        sources = [*refs, ff_local, s.get("last_frame"), anchors_local.get(anc_key) if anc_name else None]
+        key = digest((cfg, models, prompt, s, [file_digest(p) if p else None for p in sources]))
+        cache.force = only is not None
+        if cache.check(out_raw, key) and meta_file.is_file():
+            m = read_record(meta_file)
+            if m:
+                log(f"[s{idx:02d}] CACHED qc_failed={bool(m.get('qc_failed'))}")
+                _extract_anchor(s, out_raw)
+                results.append(m)
+                continue
+        if meta_file.is_file():
+            cache.archive.mkdir(parents=True, exist_ok=True)
+            meta_file.replace(cache.archive / meta_file.name)
         tries: list[dict[str, Any]] = []
         for attempt in range(max(1, spec.max_tries)):
             seed = int(s["seed"]) + attempt * 7919
             cand = spec.cand_dir / f"shot_{idx:02d}_t{attempt}.mp4"
-            if not (cand.is_file() and vid.mp4_valid(cand, ff, fp)):
+            if not cache.check(cand, digest((key, seed))):
                 g = graphs.h3_reference_graph(
                     cfg, models, prompt, seed, int(s.get("length", 141)), ref_names, f"{spec.slug}_s{idx:02d}_t{attempt}",
                     ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote, last_frame=lf_remote,
@@ -588,6 +597,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 assert outs, "ComfyUI 没有产出"
                 client.download(outs[-1], cand)
                 assert vid.mp4_valid(cand, ff, fp), "下载的 mp4 无效"
+                cache.commit(cand)
                 log(f"[s{idx:02d}] DONE try{attempt} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
 
             if face_paths:
@@ -632,7 +642,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             {"attempt": t["attempt"], "passed": t["judge"]["passed"], "primary": t["judge"]["primary_mean"], "reasons": t["judge"]["reasons"]}
             for t in tries
         ]
-        meta_file.write_text(json.dumps(best, ensure_ascii=False, indent=2), encoding="utf-8")
+        cache.commit(out_raw)
+        write_record(meta_file, best)
         flag = "⚠ 仍未通过质检，已标记 qc_failed" if best["qc_failed"] else "合格"
         log(f"[s{idx:02d}] PICKED try{best['attempt']} {flag} {best['candidates']}")
         results.append(best)
@@ -875,6 +886,7 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     if spec.artifact_dir.resolve() != spec.film_dir.resolve():
         shutil.copy2(out_mp4, spec.artifact_dir / out_name)
     build_sheets(spec, final_local)
+    write_record(spec.film_dir / ".story_draft.json", _story_snapshot(spec, final_local))
     # 素材变了，之前的剧情确认作废
     (spec.film_dir / STORY_CONFIRMED_MARK).unlink(missing_ok=True)
     if publish:
@@ -883,16 +895,21 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     return final_local
 
 
+def _story_snapshot(spec, story):
+    return {"story": file_digest(story), "shots": digest(spec.shots),
+            "raw": {f"shot_{int(s['idx']):02d}": file_digest(spec.raw_dir / f"shot_{int(s['idx']):02d}_raw.mp4")
+                    for s in spec.shots}}
+
+
 def confirm_story(spec: FilmSpec, note: str = "") -> Path:
     story = spec.film_dir / f"{spec.slug}_h3_768p_30fps_story.mp4"
     if not story.is_file():
         raise SystemExit("还没有 768P 剧情版，先跑 master")
-    raw_sig = {
-        f"shot_{int(s['idx']):02d}": hashlib.sha256((spec.raw_dir / f"shot_{int(s['idx']):02d}_raw.mp4").read_bytes()).hexdigest()[:16]
-        for s in spec.shots
-    }
+    snapshot = _story_snapshot(spec, story)
+    if not all(snapshot["raw"].values()) or snapshot != read_record(spec.film_dir / ".story_draft.json"):
+        raise SystemExit("分镜或原片与剧情版不一致，请重新运行 master 并审看")
     mark = spec.film_dir / STORY_CONFIRMED_MARK
-    mark.write_text(json.dumps({"confirmed_at": time.strftime("%Y-%m-%d %H:%M:%S"), "note": note, "raw": raw_sig}, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_record(mark, {"confirmed_at": time.strftime("%Y-%m-%d %H:%M:%S"), "note": note, **snapshot})
     log(f"[CONFIRM] 剧情已确认 -> {mark}")
     return mark
 
@@ -901,12 +918,10 @@ def _check_story_confirmed(spec: FilmSpec) -> None:
     mark = spec.film_dir / STORY_CONFIRMED_MARK
     if not mark.is_file():
         raise SystemExit("剧情尚未确认（R-STORY-BEFORE-UPSCALE）：用户确认 768P 剧情版后先跑 confirm 再超分")
-    data = json.loads(mark.read_text(encoding="utf-8"))
-    for s in spec.shots:
-        k = f"shot_{int(s['idx']):02d}"
-        cur = hashlib.sha256((spec.raw_dir / f"{k}_raw.mp4").read_bytes()).hexdigest()[:16]
-        if (data.get("raw") or {}).get(k) != cur:
-            raise SystemExit(f"{k} 在确认剧情之后被重拍过，需要重新出 768P 剧情版给用户确认")
+    data = read_record(mark)
+    current = _story_snapshot(spec, spec.film_dir / f"{spec.slug}_h3_768p_30fps_story.mp4")
+    if any(data.get(k) != value for k, value in current.items()):
+        raise SystemExit("原片被重拍过或剧情版本发生变化，需要重新出 768P 剧情版给用户确认")
 
 
 def upscale(
@@ -937,16 +952,16 @@ def upscale(
     }
 
     pending_sr: list[tuple[int, Path, Path, Path]] = []
+    cache = RenderCache(up_cfg, None, spec.film_dir,
+                        lambda p: p.is_file() and vid.mp4_valid(p, ff, fp) and min(vid.probe_resolution(p, ff, fp)) >= 1080,
+                        False)
     matte_only: list[tuple[int, Path, Path, Path]] = []
     for s in spec.shots:
         idx = int(s["idx"])
         src = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
         sr = up_raw / f"shot_{idx:02d}_sr1080_raw.mp4"
         mt = up_matte / f"shot_{idx:02d}_sr1080_matte.mp4"
-        cached = sr.is_file() and sr.stat().st_size > 2_000_000 and vid.mp4_valid(sr, ff, fp) and min(vid.probe_resolution(sr, ff, fp)) >= 1080
-        # 超分缓存必须比 768P 原片新，原片重拍过就重超
-        if cached and sr.stat().st_mtime < src.stat().st_mtime:
-            cached = False
+        cached = cache.check(sr, digest((file_digest(src), up_cfg)))
         if cached:
             log(f"[UP s{idx:02d}] CACHED {sr.name}")
             matte_only.append((idx, src, sr, mt))
@@ -954,11 +969,14 @@ def upscale(
             pending_sr.append((idx, src, sr, mt))
 
     def _run_matte(src: Path, sr: Path, mt: Path, *, threads: int = 6) -> None:
-        if not (mt.is_file() and mt.stat().st_mtime >= sr.stat().st_mtime):
+        if not cache.check(mt, digest((cache.keys[sr], cache.valid[sr], face_adaptive))):
             vid.blend_upscale_matte(
                 ff, src, sr, mt, ffprobe=fp, detail_strength=0.88, highlight_threshold=155, highlight_floor=0.25,
                 chroma_strength=0.72, grain=0.8, face_adaptive=face_adaptive, crf=15, preset="medium", threads=threads,
             )
+            cache.commit(mt)
+            if mt not in cache.valid:
+                raise RuntimeError(f"超分融合片校验失败：{mt.name}")
 
     if pending_sr:
         urls = [u.rstrip("/") for u in (worker_urls or comfy_worker_urls_for(spec, comfy_url)) if u]
@@ -999,6 +1017,9 @@ def upscale(
                 w_sr, h_sr = vid.probe_resolution(sr, ff, fp)
                 if min(w_sr, h_sr) < 1080:
                     raise RuntimeError(f"镜{idx} 超分后只有 {w_sr}x{h_sr}")
+                cache.commit(sr)
+                if sr not in cache.valid:
+                    raise RuntimeError(f"超分片校验失败：{sr.name}")
                 log(f"[UP {tag}s{idx:02d}] DONE {w_sr}x{h_sr} in {time.time() - t0:.0f}s")
             finally:
                 worker_pool.put((wid, w_client, w_models))
@@ -1367,6 +1388,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--note", default="", help="confirm 时记录的备注")
     args = ap.parse_args(argv)
     spec, _ = load_spec(args.script)
+    if args.cmd != "preflight":
+        spec.film_dir.mkdir(parents=True, exist_ok=True)
+        _output_guard = lock_output(spec.film_dir)
     only = {int(x) for x in args.shots.split(",") if x.strip()} or None
     if args.cmd == "preflight":
         preflight(spec)
