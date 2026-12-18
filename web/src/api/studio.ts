@@ -560,6 +560,10 @@ export interface FastRepackResult {
   sfx_applied?: number;
   film_mastering?: string;
   transition?: string;
+  karaoke_subs?: boolean;
+  lcut_applied?: number;
+  end_card_added?: boolean;
+  top_badge?: string;
   elapsed_sec: number;
   warnings?: string[];
 }
@@ -930,6 +934,14 @@ export const studioApi = {
       `/api/studio/episodes/${eid}/detect-bpm?apply=${apply ? "true" : "false"}`,
       { method: "POST" }
     ),
+  syncBpmDurations: (eid: string) =>
+    req<{
+      ok: boolean;
+      bpm: number;
+      auto_detected: boolean;
+      adjusted: Array<{ shot_id: string; sort_order: number; old_duration: number; duration: number }>;
+      shots: Shot[];
+    }>(`/api/studio/episodes/${eid}/sync-bpm-durations`, { method: "POST" }),
   fastRepackEpisode: (eid: string) =>
     req<FastRepackResult>(`/api/studio/episodes/${eid}/fast-repack`, { method: "POST" }),
   renderEpisode: (eid: string) =>

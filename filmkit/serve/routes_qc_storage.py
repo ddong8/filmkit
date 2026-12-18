@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import time
 import uuid
@@ -143,6 +144,53 @@ def register_qc_storage_routes(
             "applied_bpm": round(bpm) if apply else float(ep.get("bpm") or 0.0),
             "confidence": conf,
             "episode": updated_ep,
+        }
+
+    @router.post("/episodes/{eid}/sync-bpm-durations")
+    def sync_episode_bpm_durations(eid: str):
+        """生视频前按 BPM 拍点网格一键对齐全集分镜时长：让 AI 模型在生成阶段就把动作高潮演在拍点上，避免成片后硬裁尾帧。"""
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        shots = studio.list_shots(eid)
+        if not shots:
+            raise HTTPException(status_code=400, detail="该剧集还没有分镜")
+
+        bpm = max(0.0, float(ep.get("bpm") or 0.0))
+        auto_detected = False
+        if bpm <= 0.0:
+            bgm_rel = (ep.get("bgm_path") or (proj.get("bgm_path") if proj else "") or "").strip()
+            if bgm_rel:
+                bgm_abs = (srv.root / bgm_rel.lstrip("/")).resolve()
+                if bgm_abs.is_file():
+                    ff = vid.find_ffmpeg(None)
+                    det_bpm, _ = vid.detect_audio_bpm(ff, bgm_abs)
+                    if det_bpm > 0.0:
+                        bpm = float(round(det_bpm))
+                        studio.update_episode(eid, bpm=bpm)
+                        auto_detected = True
+        if bpm <= 0.0:
+            raise HTTPException(status_code=400, detail="请先设置本集 BPM 拍速，或绑定带节拍的 BGM 后再按拍对齐分镜时长")
+
+        adjusted: list[dict[str, Any]] = []
+        for s in shots:
+            old_dur = float(s.get("duration") or 3.5)
+            new_dur = round(vid.snap_duration_to_bpm(old_dur, bpm, min_sec=1.5, max_sec=8.0, trim_only=False), 2)
+            if abs(new_dur - old_dur) >= 0.02:
+                studio.update_shot(s["id"], duration=new_dur)
+            adjusted.append({
+                "shot_id": s["id"],
+                "sort_order": s["sort_order"],
+                "old_duration": round(old_dur, 2),
+                "duration": new_dur,
+            })
+        return {
+            "ok": True,
+            "bpm": bpm,
+            "auto_detected": auto_detected,
+            "adjusted": adjusted,
+            "shots": studio.list_shots(eid),
         }
 
     @router.post("/episodes/{eid}/fast-repack")
@@ -328,8 +376,84 @@ def register_qc_storage_routes(
             durations.append(dur)
             cur_t += dur
 
+        # 阶段三：真语音 L-Cut（说话镜切入静默反应镜时画面提前切、原声尾句自然延尾）与片尾追更卡
+        audio_segments = list(segments)
+        audio_durations = list(durations)
+        lcut_applied = 0
+        if bool(st.get("true_lcut_enabled", True)) and len(segments) >= 2:
+            lcut_shifts = [0.0] * len(segments)
+            for i in range(len(segments) - 1):
+                sh_cur = shots[i]
+                sh_nxt = shots[i + 1]
+                cur_spoken = bool((sh_cur.get("dialogue") or "").strip()) or bool(sh_cur.get("lip_sync"))
+                nxt_silent_reaction = (not (sh_nxt.get("dialogue") or "").strip()) and (sh_nxt.get("lip_sync") is False)
+                bridge_cur = str(sh_cur.get("audio_bridge") or "").strip().lower()
+                if bridge_cur in ("none", "hard"):
+                    continue
+                if cur_spoken and nxt_silent_reaction and durations[i] >= 2.4 and durations[i + 1] >= 1.8:
+                    shift = min(0.55, durations[i] * 0.16, durations[i + 1] * 0.25)
+                    if shift >= 0.22 and vid.has_audio(cache_dir / audio_segments[i], ff, fp):
+                        lc_sig = hashlib.sha256(f"{segments[i]}:{shift:.3f}".encode("utf-8")).hexdigest()[:12]
+                        lc_name = f"_lcutv_{i:02d}_{lc_sig}.mp4"
+                        new_v_dur = durations[i] - shift
+                        if not (cache_dir / lc_name).is_file():
+                            vid.trim_clip_video_end(
+                                ff, cache_dir / segments[i], cache_dir / lc_name, new_v_dur,
+                                crf=16, preset="fast", threads=4,
+                            )
+                        segments[i] = lc_name
+                        durations[i] = new_v_dur
+                        lcut_shifts[i + 1] = shift
+                        lcut_applied += 1
+            if lcut_applied and subs:
+                orig_starts = []
+                c0 = 0.0
+                for od in audio_durations:
+                    orig_starts.append(c0)
+                    c0 += od
+                cum = 0.0
+                cum_shifts = []
+                for sh_v in lcut_shifts:
+                    cum += sh_v
+                    cum_shifts.append(cum)
+                shifted_lcut_subs = []
+                for st_s, ed_s, txt_s in subs:
+                    idx_s = 0
+                    for j, o_st in enumerate(orig_starts):
+                        if st_s >= o_st - 0.05:
+                            idx_s = j
+                    dt = cum_shifts[min(idx_s, len(cum_shifts) - 1)]
+                    shifted_lcut_subs.append((max(0.0, st_s - dt), max(0.1, ed_s - dt), txt_s))
+                subs = shifted_lcut_subs
+
+        export_profile = str(ep.get("export_profile") or "standard").strip().lower()
+        if export_profile not in ("viral_skit", "clean_film", "standard"):
+            export_profile = "standard"
+        is_clean_film = export_profile == "clean_film"
+        is_viral_skit = export_profile == "viral_skit"
+
+        end_card_text = "" if (is_clean_film or is_viral_skit) else (ep.get("end_card") or "").strip()
+        end_card_dur = 2.4
+        end_card_start: float | None = None
+        if end_card_text:
+            ec_sig = hashlib.sha256(f"{w_out}x{h_out}:{end_card_text}".encode("utf-8")).hexdigest()[:12]
+            ec_name = f"_endcard_{ec_sig}.mp4"
+            if not (cache_dir / ec_name).is_file():
+                vid.make_end_card(
+                    ff, cache_dir, ec_name,
+                    width=w_out, height=h_out, fps=30, duration=end_card_dur,
+                    text=end_card_text, crf=16, preset="fast", threads=4,
+                )
+            end_card_start = sum(durations)
+            segments.append(ec_name)
+            durations.append(end_card_dur)
+            audio_segments.append(ec_name)
+            audio_durations.append(end_card_dur)
+
         total = sum(durations)
         shot_transitions = [str(s.get("transition") or "").strip().lower() or None for s in shots]
+        if end_card_start is not None:
+            shot_transitions.append("cut")
         has_custom_tr = any(shot_transitions)
         default_tr = str(ep.get("transition") or "cut").strip().lower()
         tr_dur = max(0.1, min(1.5, float(ep.get("transition_duration") or 0.30)))
@@ -391,11 +515,17 @@ def register_qc_storage_routes(
                 shot_transitions=shot_transitions if has_custom_tr else None,
             )
 
+        shot_audio_bridges = [str(s.get("audio_bridge") or "") for s in shots] + ([""] if end_card_start is not None else [])
+        lip_flags = [bool(s.get("lip_sync", True)) for s in shots] + ([True] if end_card_start is not None else [])
         native_audio = vid.concat_audio(
             ff, cache_dir, segments, durations, f"_aud_{cat_sig}.m4a", fp,
             room_tone=True, jcut_sec=float(st.get("audio_jcut_sec", 0.10) or 0.0),
             lcut_sec=float(st.get("audio_lcut_sec", 0.14) or 0.0),
-            lip_sync_flags=[True] * len(segments), normalize_shots=True,
+            shot_audio_bridges=shot_audio_bridges,
+            lip_sync_flags=lip_flags,
+            audio_segments=audio_segments,
+            audio_durations=audio_durations,
+            normalize_shots=True,
         )
 
         # 点状 SFX 音效排轨（对齐完整渲染管线）
@@ -411,16 +541,34 @@ def register_qc_storage_routes(
                     if p_sfx:
                         sfx_items.append((sfx_clock, p_sfx, 0.85))
             sfx_clock += float(d_item)
+        if end_card_start is not None:
+            p_slam = sfx_mod.ensure_sfx(ff, "end_slam", sfx_dir)
+            if p_slam:
+                sfx_items.append((max(0.0, total - end_card_dur), p_slam, 0.92))
         if sfx_items:
             sfx_track = vid.make_sfx_track(ff, cache_dir, sfx_items, f"_sfx_{cat_sig}.m4a", total=total)
+
+        raw_badge = (ep.get("title_banner") or proj.get("name") or ep.get("title") or "").strip()
+        top_badge = re.split(r"[，,。！？:：|\n]", raw_badge)[0][:12].strip() if is_viral_skit else ""
+        outro_badge_text = (ep.get("end_card") or "完整反转 · 全篇完").strip() if is_viral_skit else ""
+        outro_badge = (
+            (max(0.0, total - 2.3), max(0.4, total - 0.1), outro_badge_text)
+            if (is_viral_skit and outro_badge_text and total >= 3.0)
+            else None
+        )
+        use_karaoke = False if is_clean_film else bool(st.get("subtitle_karaoke", True))
+        title_banner = None if (is_clean_film or is_viral_skit) else ((ep.get("title_banner") or "").strip() or None)
 
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
         ass_name = f"{slug}_fast_{int(time.time())}.ass"
         ass_path = cache_dir / ass_name
         vid.write_ass(
             ass_path, subs, width=w_out, height=h_out, preset=sub_preset,
-            title_banner=(ep.get("title_banner") or ""), split_sentences=False,
-            strip_speaker=True, karaoke=False, overlays=overlays,
+            title_banner=title_banner, split_sentences=False,
+            strip_speaker=True, karaoke=use_karaoke,
+            overlays=[] if (is_clean_film or is_viral_skit) else overlays,
+            top_badge=top_badge or None,
+            outro_badge=outro_badge,
         )
 
         has_any_speech = any((s.get("dialogue") or "").strip() for s in shots)
@@ -433,7 +581,7 @@ def register_qc_storage_routes(
         if is_mv_no_speech:
             bgm_vol = max(bgm_vol, 0.78)
         eff_duck_bgm = False if is_mv_no_speech else bool(ep.get("duck_bgm", True))
-        bgm_flt = vid.build_emotion_bgm_filter(durations, [s.get("emotion") or "" for s in shots], auto_arc=not is_mv_no_speech)
+        bgm_flt = vid.build_emotion_bgm_filter(durations[: len(shots)], [s.get("emotion") or "" for s in shots], auto_arc=not is_mv_no_speech)
 
         rt_tone = str(st.get("room_tone") or "warm_indoor").strip()
         rt_str = None
@@ -460,7 +608,7 @@ def register_qc_storage_routes(
             bgm_emotion_filter=bgm_flt if (bgm_str and not is_mv_no_speech) else None,
             bgm_vocal_pocket=(False if is_mv_no_speech else bool(st.get("bgm_vocal_pocket", True))),
             room_tone_audio=rt_str, room_tone_volume=0.04,
-            fade_out=1.0, video_fade_out=0.5, total=total,
+            fade_out=1.0, video_fade_out=(0.0 if is_viral_skit else 0.5), total=total,
             crf=16, preset="fast", threads=4, loudnorm=True, target_lufs=-15.0,
             film_finish=False, film_mastering=eff_mastering, output_fps=30, strip_metadata=True,
         )
@@ -486,6 +634,10 @@ def register_qc_storage_routes(
             "sfx_applied": len(sfx_items),
             "film_mastering": eff_mastering,
             "transition": transition_mode,
+            "karaoke_subs": use_karaoke,
+            "lcut_applied": lcut_applied,
+            "end_card_added": end_card_start is not None,
+            "top_badge": top_badge,
             "elapsed_sec": elapsed,
             "warnings": warns,
         }

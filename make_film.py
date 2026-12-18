@@ -179,6 +179,63 @@ def _studio_sync_cli(argv: list[str]) -> None:
                         project_name=a.project_name, aspect=a.aspect, note=a.note)
 
 
+def _resolve_cli_shot_engine(
+    cfg: dict,
+    shot: dict,
+    *,
+    has_cast_refs: bool = False,
+    has_dialogue: bool = False,
+    comfy_ready: bool = True,
+) -> tuple[str, dict]:
+    """CLI make_film.py 单镜级多引擎路由：复用与演播台一致的 engines.resolve_shot_video_engine 决策器。"""
+    from filmkit.serve import engines as _eng
+
+    raw_ov = str(shot.get("engine_override") or "").strip().lower()
+    global_eng = str(cfg.get("video_i2v_engine") or "comfy_h3").strip().lower()
+    if not raw_ov and global_eng not in ("auto", "gemini_omni", "openai_compat"):
+        return "comfy_h3", {}
+
+    cli_st = {
+        "video_i2v_engine": global_eng,
+        "video_api_base_url": str(cfg.get("video_api_base_url") or os.environ.get("VIDEO_API_BASE_URL") or "").strip(),
+        "video_api_key": str(
+            cfg.get("video_api_key")
+            or os.environ.get("VIDEO_API_KEY")
+            or os.environ.get("ARK_API_KEY")
+            or os.environ.get("VOLC_ARK_API_KEY")
+            or ""
+        ).strip(),
+        "video_api_model": str(cfg.get("video_api_model") or "doubao-seedance-1-5-pro-251215").strip(),
+        "volc_seedance_resolution": str(cfg.get("volc_seedance_resolution") or "720p").strip(),
+        "gemini_api_key": str(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or "").strip(),
+        "gemini_omni_model": str(cfg.get("gemini_omni_model") or "gemini-omni-1.2-flash").strip(),
+        "gemini_omni_task": str(cfg.get("gemini_omni_task") or "auto").strip(),
+        "gemini_omni_resolution": str(cfg.get("gemini_omni_resolution") or "720p").strip(),
+        "gemini_omni_face_crop": bool(cfg.get("gemini_omni_face_crop", True)),
+        "vlm_qc_enabled": bool(cfg.get("vlm_qc_enabled", True)),
+        "asr_qc_enabled": bool(cfg.get("asr_qc_enabled", True)),
+        "face_lock_enabled": bool(cfg.get("face_lock_enabled", False)),
+    }
+    chosen = _eng.resolve_shot_video_engine(
+        shot,
+        {"preset": str(cfg.get("preset_key") or "live_action_drama")},
+        cli_st,
+        has_cast_refs=has_cast_refs,
+        has_dialogue=has_dialogue,
+        comfy_ready=comfy_ready,
+    )
+    cli_st["video_i2v_engine"] = chosen
+    return chosen, cli_st
+
+
+def _shot_aspect_label(cfg: dict) -> str:
+    w = int(cfg.get("width") or 1080)
+    h = int(cfg.get("height") or 1920)
+    if w == h:
+        return "square"
+    return "landscape" if w > h else "vertical"
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "studio-sync":
         _studio_sync_cli(sys.argv[2:])
@@ -284,7 +341,14 @@ def main():
     do_lips = bool(cfg.get("lip_sync")) and any(s.get("dialogue") for s in cfg["shots"])
     wanted = parse_shot_filter(args.shots, len(cfg["shots"]))
     has_comfy_gen = any(
-        not is_external_shot(cfg["shots"][i - 1])
+        (not is_external_shot(cfg["shots"][i - 1]))
+        and _resolve_cli_shot_engine(
+            cfg,
+            cfg["shots"][i - 1],
+            has_cast_refs=bool(cfg["shots"][i - 1].get("cast")),
+            has_dialogue=bool((cfg["shots"][i - 1].get("dialogue") or "").strip()),
+            comfy_ready=True,
+        )[0] == "comfy_h3"
         for i in wanted
     )
     needs_comfy = do_upscale or do_lips or has_comfy_gen
@@ -544,90 +608,142 @@ def main():
                             gen, ffmpeg, dialogue_dur=dial_dur,
                         )
                     else:
-                        if stage and stage != "generate" and cfg.get("free_vram_between_stages"):
-                            client.free()
-                        stage = "generate"
-                        n_cand = max(1, int(cfg.get("candidates", 1)))
-                        pick = max(1, min(n_cand, int(shot.get("pick", 1))))
-                        shot_first_frame = prev_first
-                        shot_first_local = None
-                        if shot.get("first_frame"):
-                            ff_path = resolve_shot_asset(shot["first_frame"], args.config)
-                            if ff_path.is_file():
-                                shot_first_local = ff_path
-                                if ff_path not in uploaded:
-                                    uploaded[ff_path] = client.upload(ff_path)["name"]
-                                shot_first_frame = uploaded[ff_path]
-                        shot_last_frame = None
-                        if shot.get("last_frame"):
-                            lf_path = resolve_shot_asset(shot["last_frame"], args.config)
-                            if lf_path.is_file():
-                                if lf_path not in uploaded:
-                                    uploaded[lf_path] = client.upload(lf_path)["name"]
-                                shot_last_frame = uploaded[lf_path]
-                        shot_voice_refs = None
-                        shot_run = shot
-                        use_models = models
-                        raw_vrefs = shot.get("voice_ref")
-                        spk_nm = _shot_speaker(shot)
-                        if not raw_vrefs and has_ref2va_backend and spk_nm and spk_nm in runtime_voice_refs:
-                            raw_vrefs = str(runtime_voice_refs[spk_nm])
-                        if raw_vrefs and (has_ref2va_backend or shot.get("voice_ref")):
-                            vref_list = [raw_vrefs] if isinstance(raw_vrefs, (str, Path)) else list(raw_vrefs)
-                            up_vrefs = []
-                            for vr in vref_list:
-                                vp = resolve_shot_asset(str(vr), args.config)
-                                if vp.is_file():
-                                    if vp not in uploaded:
-                                        uploaded[vp] = client.upload(vp)["name"]
-                                    up_vrefs.append(uploaded[vp])
-                            if up_vrefs:
-                                shot_voice_refs = up_vrefs
-                                shot_run = _inject_audio_ref_prompt(shot)
-                                if ref2va_models:
-                                    use_models = ref2va_models
-                        if n_cand == 1:
-                            generate_shot(client, cfg, use_models, index, shot_run, lengths[index - 1], gen,
-                                          ref_names=per_shot_refs[index - 1],
-                                          first_frame=shot_first_frame, ffmpeg=ffmpeg,
-                                          ref_audio_names=shot_voice_refs,
-                                          last_frame=shot_last_frame,
-                                          first_frame_local=shot_first_local,
-                                          ref_local_items=per_shot_local_refs[index - 1])
+                        shot_dial = str(shot.get("dialogue") or "").strip()
+                        cli_eng, cli_st = _resolve_cli_shot_engine(
+                            cfg, shot,
+                            has_cast_refs=bool(per_shot_local_refs[index - 1]),
+                            has_dialogue=bool(shot_dial),
+                            comfy_ready=bool(client is not None),
+                        )
+                        if cli_eng in ("gemini_omni", "openai_compat"):
+                            from filmkit.serve import engines as _eng
+                            shot_ff_local = None
+                            if shot.get("first_frame"):
+                                _ffp = resolve_shot_asset(shot["first_frame"], args.config)
+                                if _ffp.is_file():
+                                    shot_ff_local = _ffp
+                            shot_lf_local = None
+                            if shot.get("last_frame"):
+                                _lfp = resolve_shot_asset(shot["last_frame"], args.config)
+                                if _lfp.is_file():
+                                    shot_lf_local = _lfp
+                            shot_sc_local = None
+                            if shot.get("scene_reference"):
+                                _scp = resolve_shot_asset(shot["scene_reference"], args.config)
+                                if _scp.is_file():
+                                    shot_sc_local = _scp
+                            ref_paths = [Path(it[0]) for it in (per_shot_local_refs[index - 1] or []) if it and it[0]]
+                            ref_labels = [str(it[1]) for it in (per_shot_local_refs[index - 1] or []) if it and it[0]]
+                            dur_s = float(shot.get("duration") or round(lengths[index - 1] / max(1, int(cfg.get("fps") or 24)), 2))
+                            log(f"shot{index:02d}: CLI 单镜多引擎路由 -> {cli_eng} ({dur_s:.1f}s)…")
+                            _, cli_src = _eng.animate_shot_i2v(
+                                shot_ff_local,
+                                str(shot.get("prompt") or ""),
+                                _shot_aspect_label(cfg),
+                                dur_s,
+                                cli_st,
+                                gen,
+                                dialogue=shot_dial,
+                                acting=str(shot.get("acting") or ""),
+                                other_cast=list(shot.get("cast") or []),
+                                sfx=str(shot.get("sfx") or ""),
+                                voice_space=str(shot.get("voice_space") or ""),
+                                preset=str(cfg.get("preset_key") or "live_action_drama"),
+                                motion=str(shot.get("motion") or ""),
+                                has_bgm=bool(cfg.get("bgm")),
+                                upscale=False,
+                                ref_image_paths=ref_paths,
+                                ref_image_labels=ref_labels,
+                                scene_ref_path=shot_sc_local,
+                                last_frame_path=shot_lf_local,
+                                shot_scale=str(shot.get("shot_scale") or ""),
+                            )
+                            log(f"shot{index:02d}: 云端路由生成完成 ({cli_src})")
                         else:
-                            # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
-                            # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
-                            base_seed = shot_run.get("seed", 1000 + index)
-                            for k in range(1, n_cand + 1):
-                                cand = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{k}.mp4")
-                                if ready(cand) and not args.force:
-                                    continue
-                                variant = dict(shot_run, seed=base_seed + (k - 1) * 7919)
-                                generate_shot(client, cfg, use_models, index, variant,
-                                              lengths[index - 1], cand,
+                            if stage and stage != "generate" and cfg.get("free_vram_between_stages"):
+                                client.free()
+                            stage = "generate"
+                            n_cand = max(1, int(cfg.get("candidates", 1)))
+                            pick = max(1, min(n_cand, int(shot.get("pick", 1))))
+                            shot_first_frame = prev_first
+                            shot_first_local = None
+                            if shot.get("first_frame"):
+                                ff_path = resolve_shot_asset(shot["first_frame"], args.config)
+                                if ff_path.is_file():
+                                    shot_first_local = ff_path
+                                    if ff_path not in uploaded:
+                                        uploaded[ff_path] = client.upload(ff_path)["name"]
+                                    shot_first_frame = uploaded[ff_path]
+                            shot_last_frame = None
+                            if shot.get("last_frame"):
+                                lf_path = resolve_shot_asset(shot["last_frame"], args.config)
+                                if lf_path.is_file():
+                                    if lf_path not in uploaded:
+                                        uploaded[lf_path] = client.upload(lf_path)["name"]
+                                    shot_last_frame = uploaded[lf_path]
+                            shot_voice_refs = None
+                            shot_run = shot
+                            use_models = models
+                            raw_vrefs = shot.get("voice_ref")
+                            spk_nm = _shot_speaker(shot)
+                            if not raw_vrefs and has_ref2va_backend and spk_nm and spk_nm in runtime_voice_refs:
+                                raw_vrefs = str(runtime_voice_refs[spk_nm])
+                            if raw_vrefs and (has_ref2va_backend or shot.get("voice_ref")):
+                                vref_list = [raw_vrefs] if isinstance(raw_vrefs, (str, Path)) else list(raw_vrefs)
+                                up_vrefs = []
+                                for vr in vref_list:
+                                    vp = resolve_shot_asset(str(vr), args.config)
+                                    if vp.is_file():
+                                        if vp not in uploaded:
+                                            uploaded[vp] = client.upload(vp)["name"]
+                                        up_vrefs.append(uploaded[vp])
+                                if up_vrefs:
+                                    shot_voice_refs = up_vrefs
+                                    shot_run = _inject_audio_ref_prompt(shot)
+                                    if ref2va_models:
+                                        use_models = ref2va_models
+                            if n_cand == 1:
+                                generate_shot(client, cfg, use_models, index, shot_run, lengths[index - 1], gen,
                                               ref_names=per_shot_refs[index - 1],
                                               first_frame=shot_first_frame, ffmpeg=ffmpeg,
                                               ref_audio_names=shot_voice_refs,
                                               last_frame=shot_last_frame,
                                               first_frame_local=shot_first_local,
                                               ref_local_items=per_shot_local_refs[index - 1])
-                            chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
-                            if ready(chosen):
-                                shutil.copyfile(chosen, gen)
-                                log(f"shot{index:02d}: {n_cand} 个候选已出,选用第 {pick} 个"
-                                    f"(改 pick 换一个,不用重跑生成)")
-                        # 自动声纹锚点提取：角色首次在 H3 开口说话时，截出干净声纹供后续镜头自动 ref2va 锁定
-                        if (
-                            cfg.get("auto_voice_anchor", True)
-                            and has_ref2va_backend
-                            and spk_nm
-                            and spk_nm not in runtime_voice_refs
-                            and ready(gen)
-                        ):
-                            anchor_wav = workdir / "voice_refs" / f"{spk_nm}.wav"
-                            if vid.extract_voice_anchor(ffmpeg, gen, anchor_wav, ffprobe=ffprobe):
-                                runtime_voice_refs[spk_nm] = anchor_wav
-                                log(f"  [声纹锚点] 已自动锁定角色「{spk_nm}」原声 -> {anchor_wav.name}（后续镜头自动 ref2va 锁声线）")
+                            else:
+                                # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
+                                # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
+                                base_seed = shot_run.get("seed", 1000 + index)
+                                for k in range(1, n_cand + 1):
+                                    cand = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{k}.mp4")
+                                    if ready(cand) and not args.force:
+                                        continue
+                                    variant = dict(shot_run, seed=base_seed + (k - 1) * 7919)
+                                    generate_shot(client, cfg, use_models, index, variant,
+                                                  lengths[index - 1], cand,
+                                                  ref_names=per_shot_refs[index - 1],
+                                                  first_frame=shot_first_frame, ffmpeg=ffmpeg,
+                                                  ref_audio_names=shot_voice_refs,
+                                                  last_frame=shot_last_frame,
+                                                  first_frame_local=shot_first_local,
+                                                  ref_local_items=per_shot_local_refs[index - 1])
+                                chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
+                                if ready(chosen):
+                                    shutil.copyfile(chosen, gen)
+                                    log(f"shot{index:02d}: {n_cand} 个候选已出,选用第 {pick} 个"
+                                        f"(改 pick 换一个,不用重跑生成)")
+                            # 自动声纹锚点提取：角色首次在 H3 开口说话时，截出干净声纹供后续镜头自动 ref2va 锁定
+                            if (
+                                cfg.get("auto_voice_anchor", True)
+                                and has_ref2va_backend
+                                and spk_nm
+                                and spk_nm not in runtime_voice_refs
+                                and ready(gen)
+                            ):
+                                anchor_wav = workdir / "voice_refs" / f"{spk_nm}.wav"
+                                if vid.extract_voice_anchor(ffmpeg, gen, anchor_wav, ffprobe=ffprobe):
+                                    runtime_voice_refs[spk_nm] = anchor_wav
+                                    log(f"  [声纹锚点] 已自动锁定角色「{spk_nm}」原声 -> {anchor_wav.name}（后续镜头自动 ref2va 锁声线）")
                 if lip and want("lips"):
                     if stage and stage != "lips" and cfg.get("free_vram_between_stages"):
                         client.free()   # 单卡:先把 H3 的 20G 卸掉再上 Wan2.1-14B

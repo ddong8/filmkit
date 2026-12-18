@@ -298,6 +298,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                     first_frame_path=Path(first_frame_local) if first_frame_local else None,
                     ref_face_paths=[Path(it[0]) for it in (ref_local_items or []) if it and it[0]],
                     prompt_context=raw_prompt,
+                    preset=str(eff_cfg.get("preset_key") or ""),
                     settings=eff_cfg,
                     ffmpeg=ffmpeg,
                     vision_caller=vlm_qc_caller,

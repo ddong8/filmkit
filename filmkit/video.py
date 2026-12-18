@@ -2770,15 +2770,19 @@ Dialogue: 2,{ass_timestamp(0.08)},{ass_timestamp(dur)},Main,,0,0,0,,{{\\pos({w /
         )
     (workdir / ass_name).write_text(ass_text, encoding="utf-8")
 
-    # 深红黑暗角氛围底幕 + 轻微胶片颗粒 + ASS 居中重击字卡
+    # 深炭灰影院底幕 + 细金分隔线 + 轻微胶片颗粒 + ASS 居中重击字卡（避免被 blackdetect 误判为坏片全黑帧）
+    bar_w = max(80, int(w * 0.42))
+    bar_x = (w - bar_w) // 2
+    bar_y = int(h * 0.46)
     vf = (
-        f"noise=alls=4:allf=t+u,"
-        f"vignette=PI/4.5,"
+        f"drawbox=x={bar_x}:y={bar_y}:w={bar_w}:h=4:color=0xD4AF37@0.85:t=fill,"
+        f"noise=alls=5:allf=t+u,"
+        f"vignette=PI/5.2,"
         f"{build_ass_filter(ass_name)}"
     )
     run([
         ffmpeg, "-y", "-v", "error",
-        "-f", "lavfi", "-i", f"color=c=0x090508:s={w}x{h}:r={fps_i}:d={dur:.3f}",
+        "-f", "lavfi", "-i", f"color=c=0x1e2230:s={w}x{h}:r={fps_i}:d={dur:.3f}",
         "-vf", vf, "-an",
         "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
         "-threads", str(threads), "-pix_fmt", "yuv420p", "-movflags", "+faststart",

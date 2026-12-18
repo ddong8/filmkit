@@ -590,6 +590,68 @@ def build_qc_strip(
     return out_jpg
 
 
+GENRE_QC_CRITERIA: dict[str, str] = {
+    "product_commercial": (
+        "[Genre-Specific Commercial Product QC] Strictly inspect hero product geometry, bottle/packaging symmetry, "
+        "clean material reflections, and surface text. If product shape warps/melts or displays garbled nonsensical AI letters/logos, "
+        "set artifact_score <= 5 and state 'garbled product text' or 'warped product geometry' in issues."
+    ),
+    "action_scifi_blockbuster": (
+        "[Genre-Specific Action & Sci-Fi QC] Strictly inspect limb separation, weapon/vehicle structural rigidity, and kinetic clarity. "
+        "If limbs tangle, weapons bend/duplicate/vanish, or vehicles morph mid-motion, set artifact_score <= 5 and note in issues."
+    ),
+    "guofeng_xuanhuan_epic": (
+        "[Genre-Specific 2.5D/3D Guofeng Anime QC] Strictly verify consistent Chinese anime/donghua rendering style across all frames. "
+        "Penalize accidental drift into photorealistic live-action faces or broken cel/3D shading (style_score <= 5)."
+    ),
+    "guofeng_3d_dark": (
+        "[Genre-Specific Dark 3D Guofeng Anime QC] Strictly verify consistent dark 3D Chinese donghua modeling, costume armor/robes, "
+        "and moody lighting. Penalize photorealistic drift or face geometry collapse (style_score <= 5)."
+    ),
+    "suspense_anime": (
+        "[Genre-Specific Dark Suspense Anime QC] Strictly verify crisp dark anime linework and atmospheric shadow consistency. "
+        "Penalize abrupt shift to 3D CGI or live-action texture (style_score <= 5)."
+    ),
+    "cinematic_documentary": (
+        "[Genre-Specific Documentary QC] Strictly verify authentic observational realism, real-world natural skin pores, and honest available light. "
+        "Penalize glossy beauty-filter plastic skin or exaggerated theatrical soap-opera posing (style_score <= 5 or performance_score <= 5)."
+    ),
+    "music_video_rhythm": (
+        "[Genre-Specific Music Video QC] Strictly verify fluid expressive rhythmic motion energy and cohesive bold color palette. "
+        "If the performer stands stiff/frozen or motion stalls dead mid-shot, set performance_score <= 5."
+    ),
+    "feature_film_trailer": (
+        "[Genre-Specific Theatrical Trailer QC] Strictly verify prestige theatrical cinema gravitas, layered depth framing, "
+        "restrained grounded acting, and consistent motivated lighting across every sampled frame."
+    ),
+    "chinese_viral_skit": (
+        "[Genre-Specific Viral Skit QC] Strictly verify lively authentic comedic micro-expressions, mainland Chinese everyday props, "
+        "dry matte natural skin (zero oily plastic shine), and complete full-head framing."
+    ),
+    "live_action_drama": (
+        "[Genre-Specific Live-Action Drama QC] Strictly verify authentic restrained dramatic acting, natural dry matte Han Chinese skin texture "
+        "(zero oily glare/waxiness), stable hand-held props, and consistent eye-line/framing."
+    ),
+    "urban_romance": (
+        "[Genre-Specific Urban Romance QC] Strictly verify warm authentic chemistry, natural matte skin texture without over-bright plastic sheen, "
+        "and gentle genuine emotional micro-expressions."
+    ),
+    "costume_drama": (
+        "[Genre-Specific Costume Drama QC] Strictly verify authentic historical Chinese hairstyle/hairpins/hanfu layering continuity "
+        "and zero modern objects or costume collar/sleeve morphing across frames."
+    ),
+}
+
+
+def build_qc_prompt_context(prompt_context: str = "", preset: str = "") -> str:
+    """将单镜画面描述与 12 类题材专属视觉质检细则合并为 VLM 审查上下文。"""
+    base = (prompt_context or "").strip()
+    extra = GENRE_QC_CRITERIA.get((preset or "").strip().lower(), "")
+    if base and extra:
+        return f"{base}\n\n{extra}"
+    return base or extra
+
+
 def _parse_qc_json(raw_text: str) -> dict[str, Any]:
     txt = (raw_text or "").strip()
     if txt.startswith("```"):
@@ -608,7 +670,7 @@ def _call_gemini_vision(api_key: str, model: str, strip_jpg: Path, prompt_contex
     b64 = base64.b64encode(strip_jpg.read_bytes()).decode("ascii")
     user_text = _QC_SYSTEM_PROMPT
     if prompt_context:
-        user_text += f"\n\nIntended shot description:\n{prompt_context[:600]}"
+        user_text += f"\n\nIntended shot description:\n{prompt_context[:1000]}"
     api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
     url = f"{api_base}/v1beta/models/{model}:generateContent"
     payload = {
@@ -643,7 +705,7 @@ def _call_openai_compat_vision(
     b64 = base64.b64encode(strip_jpg.read_bytes()).decode("ascii")
     user_text = _QC_SYSTEM_PROMPT
     if prompt_context:
-        user_text += f"\n\nIntended shot description:\n{prompt_context[:600]}"
+        user_text += f"\n\nIntended shot description:\n{prompt_context[:1000]}"
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     payload = {
         "model": model,
@@ -722,6 +784,7 @@ def evaluate_shot_clip(
     ref_face_path: Path | None = None,
     ref_face_paths: list[Path] | None = None,
     prompt_context: str = "",
+    preset: str = "",
     settings: dict[str, Any] | None = None,
     min_score: float | None = None,
     ffmpeg: str | None = None,
@@ -782,12 +845,14 @@ def evaluate_shot_clip(
                 Path(clip_path), strip_jpg,
                 first_frame_path=first_frame_path, ffmpeg=ffmpeg, ffprobe=ffprobe,
             )
+            eff_preset = (preset or str(st.get("preset_key") or "")).strip()
+            effective_ctx = build_qc_prompt_context(prompt_context, eff_preset)
             if vision_caller is not None:
-                raw = vision_caller(strip_jpg, prompt_context)
+                raw = vision_caller(strip_jpg, effective_ctx)
             elif provider == "openai_compat":
-                raw = _call_openai_compat_vision(base_url, api_key, model, strip_jpg, prompt_context)
+                raw = _call_openai_compat_vision(base_url, api_key, model, strip_jpg, effective_ctx)
             else:
-                raw = _call_gemini_vision(api_key, model, strip_jpg, prompt_context)
+                raw = _call_gemini_vision(api_key, model, strip_jpg, effective_ctx)
             parsed = _parse_qc_json(raw)
             res = _score_dict_to_result(parsed, threshold)
             res["model"] = model

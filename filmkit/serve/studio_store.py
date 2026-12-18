@@ -1512,6 +1512,8 @@ class StudioStore:
                 item["audio_bridge"] = s["audio_bridge"]
             if s.get("speaker_side"):
                 item["speaker_side"] = s["speaker_side"]
+            if s.get("engine_override"):
+                item["engine_override"] = _normalize_engine_override(s["engine_override"])
             ov_rel = (s.get("product_overlay_path") or "").strip()
             if ov_rel and (root / ov_rel.lstrip("/")).resolve().is_file():
                 item["product_overlay"] = f"../{ov_rel.lstrip('/')}"
@@ -1624,6 +1626,7 @@ class StudioStore:
             "story_confirmed": story_confirmed,
             "export_profile": export_profile,
             "bpm": max(0.0, float(ep.get("bpm") or 0.0)),
+            "video_i2v_engine": str(st.get("video_i2v_engine") or "comfy_h3").strip(),
             "strip_speaker_prefix": is_clean_film or is_viral_skit,
             "auto_voice_anchor": bool(st.get("auto_voice_anchor", True)),
             "h3_safe_sage_attention": bool(st.get("compute_h3_safe_sage_attention", True)),
@@ -1744,4 +1747,22 @@ class StudioStore:
             cfg["characters"] = char_map
         if has_bgm and bgm_rel:
             cfg["bgm"] = str((root / bgm_rel.lstrip("/")).resolve())
+        # 若全局或任意单镜启用了多引擎混排/云端视频引擎，导出非敏感云端路由参数供 CLI make_film.py 按镜路由（密钥从环境变量读取）
+        wants_cloud_route = (
+            cfg.get("video_i2v_engine") in ("auto", "gemini_omni", "openai_compat")
+            or any(sh.get("engine_override") in ("auto", "gemini_omni", "openai_compat") for sh in compiled_shots)
+        )
+        if wants_cloud_route:
+            if st.get("video_api_base_url"):
+                cfg["video_api_base_url"] = str(st["video_api_base_url"]).strip()
+            if st.get("video_api_model"):
+                cfg["video_api_model"] = str(st["video_api_model"]).strip()
+            if st.get("volc_seedance_resolution"):
+                cfg["volc_seedance_resolution"] = str(st["volc_seedance_resolution"]).strip()
+            if st.get("gemini_omni_model"):
+                cfg["gemini_omni_model"] = str(st["gemini_omni_model"]).strip()
+            if st.get("gemini_omni_task"):
+                cfg["gemini_omni_task"] = str(st["gemini_omni_task"]).strip()
+            if st.get("gemini_omni_resolution"):
+                cfg["gemini_omni_resolution"] = str(st["gemini_omni_resolution"]).strip()
         return cfg, yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)

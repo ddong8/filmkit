@@ -1935,7 +1935,24 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             return fresh["id"], out_abs, source
 
         def _run_parallel_upscale(items: list[tuple[dict[str, Any], Path, str]], worker_hosts: list[str]):
+            from filmkit import video as _vid
             from filmkit.comfy import ComfyClient
+
+            ff_up = _vid.find_ffmpeg(None)
+            fp_up = _vid.find_ffprobe(ff_up)
+            # 混排模式下跳过已达到原生 1080P 的云端镜头，避免重复送 SeedVR2 白烧显卡算力
+            filtered_items: list[tuple[dict[str, Any], Path, str]] = []
+            for s_it, raw_it, src_it in items:
+                try:
+                    w_it, h_it = _vid.probe_resolution(raw_it, ff_up, fp_up)
+                    if min(w_it, h_it) >= 1080:
+                        continue
+                except Exception:
+                    pass
+                filtered_items.append((s_it, raw_it, src_it))
+            items = filtered_items
+            if not items:
+                return
 
             active_hosts = worker_hosts[:max(1, len(items))]
             with batch_lock:
@@ -2539,8 +2556,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             cur = batch_jobs.get(eid)
             if cur and cur.get("running"):
                 raise HTTPException(status_code=409, detail="该剧集已有批量任务正在运行，请等待完成")
+            from filmkit import video as _vid
+
+            ff_up = _vid.find_ffmpeg(None)
+            fp_up = _vid.find_ffprobe(ff_up)
             shots = studio.list_shots(eid)
             items: list[tuple[dict[str, Any], Path, str]] = []
+            skipped_already_1080p = 0
             for s in shots:
                 active = s.get("active_candidate")
                 if not active or not active.get("path"):
@@ -2555,8 +2577,17 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 if not force and ("seedvr2:" in src_tag or "flashvsr:" in src_tag):
                     continue
                 clip_abs = (srv.root / active["path"].lstrip("/")).resolve()
-                if clip_abs.is_file():
-                    items.append((s, clip_abs, src_tag))
+                if not clip_abs.is_file():
+                    continue
+                if not force:
+                    try:
+                        w_c, h_c = _vid.probe_resolution(clip_abs, ff_up, fp_up)
+                        if min(w_c, h_c) >= 1080:
+                            skipped_already_1080p += 1
+                            continue
+                    except Exception:
+                        pass
+                items.append((s, clip_abs, src_tag))
 
             active_hosts = worker_hosts[:max(1, len(items))]
             state = {
@@ -2566,6 +2597,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "done": 0,
                 "succeeded": 0,
                 "failed": 0,
+                "skipped_already_1080p": skipped_already_1080p,
                 "workers": len(active_hosts),
                 "current_shot": 0,
                 "errors": [],

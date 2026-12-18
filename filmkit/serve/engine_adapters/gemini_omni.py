@@ -431,6 +431,7 @@ def animate_via_gemini_omni(
                         first_frame_path=qc_ref_img,
                         ref_face_paths=[Path(it[0]) for it in (char_items or []) if it and it[0]],
                         prompt_context=prompt,
+                        preset=preset,
                         settings=settings,
                     )
                     if do_vlm_qc

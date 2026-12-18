@@ -456,7 +456,11 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 log(f"[s{idx:02d}] DONE try{attempt} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
 
             ident = vlm_qc.score_clip_identity_multi(face_paths, cand, frames=5, ffmpeg=ff, ffprobe=fp)
-            vlm_res = vlm_qc.evaluate_shot_clip(cand, first_frame_path=None, prompt_context=str(s.get("action") or ""), settings=qc, ffmpeg=ff, ffprobe=fp)
+            vlm_res = vlm_qc.evaluate_shot_clip(
+                cand, first_frame_path=None, prompt_context=str(s.get("action") or ""),
+                preset=str(getattr(spec, "preset", "") or "live_action_drama"),
+                settings=qc, ffmpeg=ff, ffprobe=fp,
+            )
             anc_local = anchors_local.get(anc_key) if anc_key else None
             asr_res = audio_sync.evaluate_shot_audio(cand, s["line"], settings=qc, ffmpeg=ff, voice_anchor_path=anc_local)
             asr_ok = bool(asr_res.get("passed", True))

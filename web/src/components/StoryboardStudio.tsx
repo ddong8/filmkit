@@ -866,6 +866,8 @@ export function StoryboardStudio({
                   res.overlays_applied ? `产品叠加 ${res.overlays_applied} 镜` : "",
                   res.bpm_snapped ? `BPM 踩点 ${res.bpm_snapped} 镜` : "",
                   res.sfx_applied ? `SFX ${res.sfx_applied} 处` : "",
+                  res.lcut_applied ? `真 L-Cut ${res.lcut_applied} 处` : "",
+                  res.karaoke_subs ? "卡点字幕" : "",
                   res.film_mastering && res.film_mastering !== "none" ? `母带 ${res.film_mastering}` : "",
                 ].filter(Boolean);
                 setNotice({
@@ -1116,6 +1118,33 @@ export function StoryboardStudio({
                   title="自动分析已绑定的 BGM 节拍能量并回填拍速 BPM"
                 >
                   {busyShotId === "detect-bpm" ? "测速…" : "测速"}
+                </button>
+              )}
+              {((episode.bpm || 0) > 0 || episode.bgm_path || project.bgm_path) && shots.length > 0 && (
+                <button
+                  type="button"
+                  disabled={busyShotId === "sync-bpm"}
+                  onClick={async () => {
+                    setBusyShotId("sync-bpm");
+                    setNotice(null);
+                    try {
+                      const r = await studioApi.syncBpmDurations(episode.id);
+                      setNotice({
+                        text: `已按 ${r.bpm} BPM 拍点网格对齐全集 ${r.adjusted.length} 镜时长（生视频即踩点）`,
+                        ok: true,
+                      });
+                      await onRefreshAll();
+                    } catch (err) {
+                      if (err instanceof UnauthorizedError) return onUnauthorized();
+                      setNotice({ text: err instanceof Error ? err.message : "按拍对齐时长失败", ok: false });
+                    } finally {
+                      setBusyShotId(null);
+                    }
+                  }}
+                  className="inline-flex shrink-0 items-center rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-emerald-300 hover:border-emerald-500 disabled:opacity-45"
+                  title="生视频前先按 BPM 拍点对齐每镜时长，让 AI 动作高潮精准落在拍点上"
+                >
+                  {busyShotId === "sync-bpm" ? "对齐…" : "按拍对齐"}
                 </button>
               )}
               <button

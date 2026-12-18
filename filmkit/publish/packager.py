@@ -359,6 +359,230 @@ def _clean_tags(raw: Any, max_tags: int) -> list[str]:
     return out
 
 
+_GENRE_PUBLISH_PROFILES: dict[str, dict[str, Any]] = {
+    "product_commercial": {
+        "label": "品牌商业广告 / 产品实拍种草",
+        "llm_guidance": (
+            "以产品核心卖点、高级工业质感与真实生活使用场景种草为核心，禁用“悬疑反转/狗血短剧/结局”话术；"
+            "标题突出高级质感与种草利益点，标签围绕品牌广告、产品实拍、质感美学与好物推荐。"
+        ),
+        "title_tpl": {
+            "douyin": "{hook}｜这实拍质感太高级了",
+            "xiaohongshu": "{hook}｜把高级感拍成电影",
+            "kuaishou": "{hook}，实拍细节太顶了",
+            "bilibili": "【商业质感短片】{proj}{extra}",
+            "youtube": "{proj}{extra} #Commercial #Shorts",
+        },
+        "desc_tail": {
+            "douyin": "每一帧都是商业实拍质感，你最心动哪个细节？",
+            "xiaohongshu": "好的设计经得起微距镜头考验，你被哪个画面种草了？",
+            "kuaishou": "高级质感肉眼可见，喜欢这类实拍短片记得点赞收藏。",
+            "bilibili": "本片采用商业电影级布光与实拍质感打造，呈现产品细节美学。",
+            "youtube": "#Shorts #Commercial #ProductFilm #Cinematography",
+        },
+        "tags": {
+            "douyin": ["品牌广告", "商业质感", "产品实拍", "好物推荐"],
+            "xiaohongshu": ["质感美学", "产品实拍", "高级感好物", "品牌短片", "生活方式", "视觉美学"],
+            "kuaishou": ["好物推荐", "实拍质感", "品牌短片", "品质生活"],
+            "bilibili": ["商业广告", "影视级实拍", "创意短片", "视觉美学", "产品摄影"],
+            "youtube": ["Shorts", "Commercial", "ProductFilm", "Cinematography"],
+        },
+    },
+    "music_video_rhythm": {
+        "label": "音乐 MV / 节奏卡点视觉大片",
+        "llm_guidance": (
+            "以视听节奏、旋律氛围、踩点转场与情绪张力为核心，禁用“剧情反转/短剧”话术；"
+            "标签围绕原创MV、音乐视觉、卡点剪辑与视听氛围。"
+        ),
+        "title_tpl": {
+            "douyin": "{hook}｜戴上耳机看这一段踩点",
+            "xiaohongshu": "{hook}｜氛围感拉满的音乐视觉",
+            "kuaishou": "{hook}，这节奏踩点太爽了",
+            "bilibili": "【原创音乐MV】{proj}{extra}",
+            "youtube": "{proj}{extra} | Official Visual MV #Shorts",
+        },
+        "desc_tail": {
+            "douyin": "建议戴耳机观看，哪一帧踩点最戳你？",
+            "xiaohongshu": "光影和旋律一起流动的感觉，单曲循环了。",
+            "kuaishou": "戴耳机体验拉满，喜欢这首氛围感 MV 记得点个赞。",
+            "bilibili": "原创节奏卡点音乐视觉短片，建议全屏戴耳机感受声画同步。",
+            "youtube": "#Shorts #MusicVideo #VisualArt #CinematicMV",
+        },
+        "tags": {
+            "douyin": ["原创MV", "音乐视觉", "踩点剪辑", "氛围感"],
+            "xiaohongshu": ["音乐MV", "氛围感大片", "视听盛宴", "光影美学", "踩点剪辑", "创意短片"],
+            "kuaishou": ["原创MV", "卡点视频", "氛围感", "音乐短片"],
+            "bilibili": ["MV", "原创音乐视觉", "踩点", "氛围感", "AI影像"],
+            "youtube": ["Shorts", "MusicVideo", "VisualArt", "MV"],
+        },
+    },
+    "cinematic_documentary": {
+        "label": "人文纪录片 / 科普纪实短片",
+        "llm_guidance": (
+            "以纪实温度、真实观察与知识/人文洞察为核心，克制真诚不浮夸，禁用“狗血反转/短剧”话术；"
+            "标签围绕人文纪录片、纪实影像、科普短片与真实记录。"
+        ),
+        "title_tpl": {
+            "douyin": "{hook}｜镜头记录真实人间烟火",
+            "xiaohongshu": "{hook}｜真实才最动人",
+            "kuaishou": "{hook}，值得静下心看完的纪实短片",
+            "bilibili": "【人文纪实短片】{proj}{extra}",
+            "youtube": "{proj}{extra} | Documentary Short #Shorts",
+        },
+        "desc_tail": {
+            "douyin": "慢下来看一段真实记录，你印象最深的是哪一幕？",
+            "xiaohongshu": "没有刻意滤镜，只有真实的光影与生活细节。",
+            "kuaishou": "用心记录生活本来的样子，看完很有触动。",
+            "bilibili": "人文纪实风格原创短片，聚焦真实细节与自然光影。",
+            "youtube": "#Shorts #Documentary #HumanStory #Cinema",
+        },
+        "tags": {
+            "douyin": ["人文纪录片", "纪实影像", "真实记录", "科普短片"],
+            "xiaohongshu": ["人文纪录片", "纪实摄影", "人间烟火", "治愈系", "科普分享", "好片推荐"],
+            "kuaishou": ["纪录片", "真实记录", "人间烟火", "科普"],
+            "bilibili": ["纪录片", "人文纪实", "科普", "短片", "真实记录"],
+            "youtube": ["Shorts", "Documentary", "Storytelling", "Cinema"],
+        },
+    },
+    "action_scifi_blockbuster": {
+        "label": "动作武打 / 科幻视效大片",
+        "llm_guidance": (
+            "以大银幕动作张力、科幻奇观与肾上腺素快切为核心，突出视效冲击力；"
+            "标签围绕科幻大片、动作短片、电影视效与高燃剪辑。"
+        ),
+        "title_tpl": {
+            "douyin": "{hook}｜全程高燃电影级动作视效",
+            "xiaohongshu": "{hook}｜这科幻视效像院线大片",
+            "kuaishou": "{hook}，这打戏和特效太炸了",
+            "bilibili": "【科幻动作短片】{proj}{extra}",
+            "youtube": "{proj}{extra} | Sci-Fi Action Short #Shorts",
+        },
+        "desc_tail": {
+            "douyin": "高能快切全程无尿点，哪个动作镜头最炸裂？",
+            "xiaohongshu": "把动作科幻拍出院线大银幕质感，建议横屏/全屏看。",
+            "kuaishou": "硬核动作加科幻视效，一口气看到底太爽了。",
+            "bilibili": "硬核动作与科幻视效原创电影短片，建议全屏高码率观看。",
+            "youtube": "#Shorts #SciFi #ActionFilm #VFX",
+        },
+        "tags": {
+            "douyin": ["科幻大片", "动作短片", "高燃视效", "电影质感"],
+            "xiaohongshu": ["科幻短片", "动作大片", "电影美学", "视觉震撼", "高燃剪辑", "AI电影"],
+            "kuaishou": ["科幻大片", "动作电影", "高燃", "视效"],
+            "bilibili": ["科幻短片", "动作", "影视视效", "AI电影", "高燃"],
+            "youtube": ["Shorts", "SciFi", "Action", "ShortFilm"],
+        },
+    },
+    "feature_film_trailer": {
+        "label": "院线电影预告片 / 章节式史诗微电影",
+        "llm_guidance": (
+            "以三幕悬念递进、宏大世界观与院线级电影史诗感为核心，营造大银幕期待值；"
+            "标签围绕电影预告、院线质感、史诗短片与原创电影。"
+        ),
+        "title_tpl": {
+            "douyin": "{hook}｜院线级质感先导预告",
+            "xiaohongshu": "{hook}｜每一帧都像院线电影",
+            "kuaishou": "{hook}，这先导预告直接把期待值拉满",
+            "bilibili": "【院线级先导预告】{proj}{extra}",
+            "youtube": "{proj}{extra} | Official Teaser Trailer #Shorts",
+        },
+        "desc_tail": {
+            "douyin": "大银幕史诗氛围拉满，你最期待下一章揭晓什么？",
+            "xiaohongshu": "光影构图和配乐节奏太有电影感了，期待正片。",
+            "kuaishou": "院线级先导片，悬念感拉满。",
+            "bilibili": "宽银幕电影质感先导预告与章节式微电影，欢迎三连催更下一章。",
+            "youtube": "#Shorts #Trailer #Cinema #OriginalFilm",
+        },
+        "tags": {
+            "douyin": ["电影预告", "院线质感", "原创微电影", "史诗大片"],
+            "xiaohongshu": ["电影预告", "院线质感", "电影美学", "视觉史诗", "微电影", "好片分享"],
+            "kuaishou": ["电影预告", "微电影", "院线大片", "悬念"],
+            "bilibili": ["电影预告", "微电影", "宽银幕", "AI电影", "原创短片"],
+            "youtube": ["Shorts", "Trailer", "ShortFilm", "Cinema"],
+        },
+    },
+    "guofeng_xuanhuan_epic": {
+        "label": "国风玄幻 2.5D/3D 史诗漫剧",
+        "llm_guidance": "以东方国风美学、玄幻世界观与高燃名场面为核心，标签围绕国漫、国风玄幻、AI漫剧与原创动画。",
+        "title_tpl": {
+            "douyin": "{hook}｜国风玄幻名场面太燃了",
+            "xiaohongshu": "{hook}｜东方玄幻国漫美学封神",
+            "kuaishou": "{hook}，这国漫特效太震撼了",
+            "bilibili": "【国风玄幻漫剧】{proj}{extra}",
+            "youtube": "{proj}{extra} | Chinese Fantasy Donghua #Shorts",
+        },
+        "desc_tail": {
+            "douyin": "东方美学配史诗配乐，哪一幕最戳你的国漫魂？",
+            "xiaohongshu": "光影和服化道太有东方奇幻韵味了。",
+            "kuaishou": "高燃国风玄幻原创漫剧，一口气看完超解压。",
+            "bilibili": "原创国风玄幻视觉短片，致敬东方奇幻美学。",
+            "youtube": "#Shorts #Donghua #ChineseFantasy #Anime",
+        },
+        "tags": {
+            "douyin": ["国风玄幻", "原创国漫", "AI漫剧", "东方美学"],
+            "xiaohongshu": ["国漫", "国风美学", "东方玄幻", "原创动画", "AI漫剧", "视觉盛宴"],
+            "kuaishou": ["国漫", "国风玄幻", "原创动画", "高燃"],
+            "bilibili": ["国创", "国风玄幻", "漫剧", "AI动画", "原创短片"],
+            "youtube": ["Shorts", "Donghua", "Anime", "Fantasy"],
+        },
+    },
+    "guofeng_3d_dark": {
+        "label": "暗黑国风 3D 奇幻漫剧",
+        "llm_guidance": "以暗黑中式奇幻氛围、冷峻叙事与精良 3D 国漫质感为核心，标签围绕暗黑国漫、中式奇幻与原创动画。",
+        "title_tpl": {
+            "douyin": "{hook}｜暗黑中式奇幻氛围拉满",
+            "xiaohongshu": "{hook}｜冷峻暗黑国风美学太绝了",
+            "kuaishou": "{hook}，中式暗黑奇幻后劲太大",
+            "bilibili": "【暗黑国风3D】{proj}{extra}",
+            "youtube": "{proj}{extra} | Dark Chinese Fantasy #Shorts",
+        },
+        "desc_tail": {
+            "douyin": "中式暗黑奇幻氛围拉满，细节藏在每一帧里。",
+            "xiaohongshu": "又冷又美的暗黑国风，越品越有味道。",
+            "kuaishou": "暗黑国风原创奇幻短片，值得反复刷。",
+            "bilibili": "暗黑中式奇幻 3D 原创短片，沉浸式东方悬疑氛围。",
+            "youtube": "#Shorts #DarkFantasy #Donghua #Anime",
+        },
+        "tags": {
+            "douyin": ["暗黑国风", "中式奇幻", "国漫", "AI漫剧"],
+            "xiaohongshu": ["暗黑国风", "国漫美学", "中式奇幻", "悬疑动画", "原创短片", "氛围感"],
+            "kuaishou": ["暗黑国风", "国漫", "奇幻故事", "原创动画"],
+            "bilibili": ["国创", "暗黑奇幻", "3D动画", "AI漫剧", "中式美学"],
+            "youtube": ["Shorts", "DarkFantasy", "Donghua", "Anime"],
+        },
+    },
+    "suspense_anime": {
+        "label": "暗黑悬疑推理漫剧",
+        "llm_guidance": "以悬疑推理线索、细思极恐氛围与高能揭晓为核心，标签围绕悬疑漫剧、推理动画与细思极恐。",
+        "title_tpl": {
+            "douyin": "{hook}｜细思极恐的悬疑细节",
+            "xiaohongshu": "{hook}｜看完背脊发凉的悬疑短片",
+            "kuaishou": "{hook}，你发现藏在画面里的线索了吗",
+            "bilibili": "【暗黑悬疑漫剧】{proj}{extra}",
+            "youtube": "{proj}{extra} | Mystery Thriller Anime #Shorts",
+        },
+        "desc_tail": {
+            "douyin": "每一个镜头都有伏笔，你看懂最后真相了吗？",
+            "xiaohongshu": "细节控狂喜的悬疑短片，评论区对一下答案。",
+            "kuaishou": "悬疑反转一步步逼近真相，胆小慎入但真好看。",
+            "bilibili": "暗黑悬疑原创动画短片，欢迎弹幕一起推理细节。",
+            "youtube": "#Shorts #Mystery #Thriller #Anime",
+        },
+        "tags": {
+            "douyin": ["悬疑漫剧", "细思极恐", "推理短片", "反转"],
+            "xiaohongshu": ["悬疑短片", "推理故事", "细思极恐", "暗黑动漫", "高能反转", "好片分享"],
+            "kuaishou": ["悬疑故事", "漫剧", "推理", "反转"],
+            "bilibili": ["悬疑", "推理", "暗黑动画", "原创漫剧", "细思极恐"],
+            "youtube": ["Shorts", "Mystery", "Thriller", "Anime"],
+        },
+    },
+}
+
+
+def get_genre_publish_profile(preset: str = "") -> dict[str, Any] | None:
+    """返回指定题材的多平台宣发风格配置；剧情短剧/生活爆梗默认返回 None 沿用经典爆款短剧模板。"""
+    return _GENRE_PUBLISH_PROFILES.get((preset or "").strip().lower())
+
+
 def _fallback_platform_copy(
     proj: dict[str, Any],
     ep: dict[str, Any],
@@ -391,38 +615,76 @@ def _fallback_platform_copy(
         fallback_title=proj_name,
     )
     dy_hook = hook_short or proj_name
-    templates: dict[str, dict[str, Any]] = {
-        "weixin_channels": {
-            "title": wx_title,
-            "description": wx_desc,
-            "tags": wx_tags,
-        },
-        "douyin": {
-            "title": f"「{dy_hook[:18]}」结局太戳心！"[:30],
-            "description": f"{summary or proj_name}\n看到最后一步反转，你猜到了吗？",
-            "tags": ["高能反转", "原创剧情", "影视微电影", "现实题材"],
-        },
-        "xiaohongshu": {
-            "title": f"{dy_hook[:16]}｜后劲好大"[:20],
-            "description": f"{summary or proj_name}\n如果是你遇到这种情况，会怎么选？评论区聊聊。",
-            "tags": ["原创短片", "情感共鸣", "人间清醒", "真实故事", "家庭与成长", "好片分享"],
-        },
-        "kuaishou": {
-            "title": f"{dy_hook[:20]}，最后全员破防！"[:30],
-            "description": f"{summary or proj_name}\n完整版一次性播完，真实又扎心。",
-            "tags": ["反转故事", "原创短片", "真实情感", "推荐"],
-        },
-        "bilibili": {
-            "title": f"【AI原创短片】{proj_name}{('｜' + hook_short) if hook_short else ''}"[:80],
-            "description": f"作品：{proj_name}{(' ' + ep_title) if ep_title else ''}\n内容简介：{summary or proj_name}\n本片由 AI 影视流水线原创制作，一次完整呈现全篇结局。",
-            "tags": ["短片", "AI影像", "原创故事", "情感", "现实题材"],
-        },
-        "youtube": {
-            "title": f"{proj_name}{(' - ' + hook_short) if hook_short else ''} #Shorts"[:100],
-            "description": f"{summary or proj_name}\n#Shorts #ShortFilm #AIStory",
-            "tags": ["Shorts", "ShortFilm", "Story", "AIStory"],
-        },
-    }
+    gprof = get_genre_publish_profile(str(proj.get("preset") or ""))
+    if gprof:
+        extra_zh = f"｜{hook_short}" if hook_short else ""
+        extra_en = f" - {hook_short}" if hook_short else ""
+        wx_raw_title = proj_name[:22].rstrip("，。！？,.;：:")
+        wx_raw_desc = f"{gprof['label']}《{proj_name}》：{summary or gprof['desc_tail']['douyin']}"
+        wx_title, wx_desc, wx_tags, _ = sanitize_weixin_copy(
+            wx_raw_title, wx_raw_desc, list(gprof["tags"]["douyin"]), fallback_title=proj_name,
+        )
+        templates = {
+            "weixin_channels": {"title": wx_title, "description": wx_desc, "tags": wx_tags},
+            "douyin": {
+                "title": gprof["title_tpl"]["douyin"].format(hook=dy_hook[:16], proj=proj_name, extra=extra_zh)[:30],
+                "description": f"{summary or proj_name}\n{gprof['desc_tail']['douyin']}",
+                "tags": list(gprof["tags"]["douyin"]),
+            },
+            "xiaohongshu": {
+                "title": gprof["title_tpl"]["xiaohongshu"].format(hook=dy_hook[:12], proj=proj_name, extra=extra_zh)[:20],
+                "description": f"{summary or proj_name}\n{gprof['desc_tail']['xiaohongshu']}",
+                "tags": list(gprof["tags"]["xiaohongshu"]),
+            },
+            "kuaishou": {
+                "title": gprof["title_tpl"]["kuaishou"].format(hook=dy_hook[:18], proj=proj_name, extra=extra_zh)[:30],
+                "description": f"{summary or proj_name}\n{gprof['desc_tail']['kuaishou']}",
+                "tags": list(gprof["tags"]["kuaishou"]),
+            },
+            "bilibili": {
+                "title": gprof["title_tpl"]["bilibili"].format(hook=dy_hook[:20], proj=proj_name, extra=extra_zh)[:80],
+                "description": f"作品：{proj_name}{(' ' + ep_title) if ep_title else ''}\n类型：{gprof['label']}\n简介：{summary or proj_name}\n{gprof['desc_tail']['bilibili']}",
+                "tags": list(gprof["tags"]["bilibili"]),
+            },
+            "youtube": {
+                "title": gprof["title_tpl"]["youtube"].format(hook=dy_hook[:24], proj=proj_name, extra=extra_en)[:100],
+                "description": f"{summary or proj_name}\n{gprof['desc_tail']['youtube']}",
+                "tags": list(gprof["tags"]["youtube"]),
+            },
+        }
+    else:
+        templates: dict[str, dict[str, Any]] = {
+            "weixin_channels": {
+                "title": wx_title,
+                "description": wx_desc,
+                "tags": wx_tags,
+            },
+            "douyin": {
+                "title": f"「{dy_hook[:18]}」结局太戳心！"[:30],
+                "description": f"{summary or proj_name}\n看到最后一步反转，你猜到了吗？",
+                "tags": ["高能反转", "原创剧情", "影视微电影", "现实题材"],
+            },
+            "xiaohongshu": {
+                "title": f"{dy_hook[:16]}｜后劲好大"[:20],
+                "description": f"{summary or proj_name}\n如果是你遇到这种情况，会怎么选？评论区聊聊。",
+                "tags": ["原创短片", "情感共鸣", "人间清醒", "真实故事", "家庭与成长", "好片分享"],
+            },
+            "kuaishou": {
+                "title": f"{dy_hook[:20]}，最后全员破防！"[:30],
+                "description": f"{summary or proj_name}\n完整版一次性播完，真实又扎心。",
+                "tags": ["反转故事", "原创短片", "真实情感", "推荐"],
+            },
+            "bilibili": {
+                "title": f"【AI原创短片】{proj_name}{('｜' + hook_short) if hook_short else ''}"[:80],
+                "description": f"作品：{proj_name}{(' ' + ep_title) if ep_title else ''}\n内容简介：{summary or proj_name}\n本片由 AI 影视流水线原创制作，一次完整呈现全篇结局。",
+                "tags": ["短片", "AI影像", "原创故事", "情感", "现实题材"],
+            },
+            "youtube": {
+                "title": f"{proj_name}{(' - ' + hook_short) if hook_short else ''} #Shorts"[:100],
+                "description": f"{summary or proj_name}\n#Shorts #ShortFilm #AIStory",
+                "tags": ["Shorts", "ShortFilm", "Story", "AIStory"],
+            },
+        }
     result: dict[str, dict[str, Any]] = {}
     for pid in platforms:
         meta = PLATFORMS.get(pid)
@@ -460,8 +722,15 @@ def generate_platform_copy(
         f"- `{pid}` ({PLATFORMS[pid]['name']}): 标题<={PLATFORMS[pid]['max_title']}字，标签<={PLATFORMS[pid]['max_tags']}个，风格要求：{PLATFORMS[pid]['style_hint']}"
         for pid in valid_platforms
     )
+    gprof = get_genre_publish_profile(str(proj.get("preset") or ""))
+    genre_clause = (
+        f"作品题材：{gprof['label']}\n题材专属宣发要求：{gprof['llm_guidance']}\n"
+        if gprof
+        else "作品题材：真人剧情短片 / 爆梗微故事\n"
+    )
     prompt = (
         "你是资深短视频与微电影多平台宣发总监。请为下面这部原创视频，针对每个目标平台生成**完全差异化**的标题、简介和话题标签（绝不能跨平台照抄同一文案，防止算法判定同质化搬运）。\n"
+        f"{genre_clause}"
         f"项目名：{proj.get('name', '')}\n"
         f"剧集名：{ep.get('title', '')}\n"
         f"剧情梗概：{(ep.get('story_text') or '')[:600]}\n"
