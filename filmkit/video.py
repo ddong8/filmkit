@@ -1254,6 +1254,7 @@ def blend_upscale_matte(
     highlight_floor: float = 0.25,
     chroma_strength: float = 0.70,
     grain: float = 0.9,
+    face_adaptive: bool = True,
     crf: int = 16,
     preset: str = "medium",
     threads: int = 4,
@@ -1263,7 +1264,9 @@ def blend_upscale_matte(
     原理：将原片 src_clip 用 Lanczos 缩放到与 sr_clip 同尺寸（精确兼容任意画幅如 1080x1890 / 1080x1920）：
     - 暗部、中间调、正常白皙肤色（A <= B 或 B <= highlight_threshold，默认 145）：按 detail_strength（0.88）充分保留超分细节；
     - 亮区正向尖峰（A > B 且 B > highlight_threshold，即额头/鼻梁/颧骨镜面反光过冲）：随亮度平滑衰减至 highlight_floor（0.25），
-      将“打油反光”拉回原片自然肤质，同时保护顺光白皙肤色与眼神光绝不发灰、整体曝光与色温几乎零偏移。
+      将“打油反光”拉回原片自然肤质；
+    - face_adaptive=True（默认开启）：用 1/4 分辨率羽化 YCbCr 肤色亮区掩码（Cb∈[77,128], Cr∈[133,175], Y∈[110,236]）
+      配合 maskedmerge 仅对人脸/皮肤区域施加防油压制，100% 保留眼神高光、珍珠耳饰、衣物织纹与舞台灯光通透度。
     """
     src_clip = Path(src_clip)
     sr_clip = Path(sr_clip)
@@ -1277,6 +1280,7 @@ def blend_upscale_matte(
     ht = max(50, min(200, int(highlight_threshold)))
     cs = max(0.0, min(1.0, float(chroma_strength)))
     span = max(35.0, 215.0 - float(ht))
+    y_sharp_expr = f"B + (A-B)*{ds:.2f}"
     y_expr = (
         f"if(gt(A,B)*gt(B,{ht}),"
         f" B + (A-B)*max({hf:.2f}, {ds:.2f} - (B-{ht})/{span:.1f}),"
@@ -1285,13 +1289,28 @@ def blend_upscale_matte(
     c_expr = f"B + (A-B)*{cs:.2f}"
     grain_flt = f",noise=c0s={float(grain):.1f}:c0f=t+u:c1s=0:c2s=0" if grain and float(grain) > 0 else ""
 
-    fc = (
-        f"[1:v][0:v]scale2ref=flags=lanczos[orig0][sr0];"
-        f"[sr0]setpts=PTS-STARTPTS,format=yuv420p[sr];"
-        f"[orig0]setpts=PTS-STARTPTS,format=yuv420p[orig];"
-        f"[sr][orig]blend=c0_expr='{y_expr}':c1_expr='{c_expr}':c2_expr='{c_expr}':shortest=1:repeatlast=1"
-        f"{grain_flt}[vout]"
-    )
+    if face_adaptive:
+        # 1/4 分辨率生成羽化 YCbCr 肤色亮区掩码：保护极暗瞳孔/睫毛（<110）与极亮纯白眼神高光（>236）及非肤色饰品/灯光
+        fc = (
+            f"[1:v][0:v]scale2ref=flags=lanczos[orig0][sr0];"
+            f"[sr0]setpts=PTS-STARTPTS,format=yuv420p,split=2[sr_a][sr_b];"
+            f"[orig0]setpts=PTS-STARTPTS,format=yuv420p,split=3[orig_a][orig_b][orig_m];"
+            f"[sr_a][orig_a]blend=c0_expr='{y_sharp_expr}':c1_expr='{c_expr}':c2_expr='{c_expr}':shortest=1:repeatlast=1[sharp];"
+            f"[sr_b][orig_b]blend=c0_expr='{y_expr}':c1_expr='{c_expr}':c2_expr='{c_expr}':shortest=1:repeatlast=1[matte];"
+            f"[orig_m]scale=max(16\\,trunc(iw/4/2)*2):max(16\\,trunc(ih/4/2)*2):flags=area,format=yuv444p,"
+            f"geq=lum='if(between(cb(X,Y),77,128)*between(cr(X,Y),133,175)*between(lum(X,Y),110,236),255,0)':cb=128:cr=128,"
+            f"boxblur=3:1,format=yuv420p[mask_s];"
+            f"[mask_s][sharp]scale2ref=flags=bilinear[mask][sharp_ref];"
+            f"[sharp_ref][matte][mask]maskedmerge=planes=1{grain_flt}[vout]"
+        )
+    else:
+        fc = (
+            f"[1:v][0:v]scale2ref=flags=lanczos[orig0][sr0];"
+            f"[sr0]setpts=PTS-STARTPTS,format=yuv420p[sr];"
+            f"[orig0]setpts=PTS-STARTPTS,format=yuv420p[orig];"
+            f"[sr][orig]blend=c0_expr='{y_expr}':c1_expr='{c_expr}':c2_expr='{c_expr}':shortest=1:repeatlast=1"
+            f"{grain_flt}[vout]"
+        )
 
     tmp_out = out_path.with_name(f".{out_path.stem}_matte_tmp{out_path.suffix}")
     cmd = [

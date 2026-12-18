@@ -480,7 +480,7 @@ _QC_SYSTEM_PROMPT = (
     "Evaluate strictly for visual continuity defects:\n"
     "1. identity_score (0-10): Face, hairstyle, outfit, and props stay consistent across all panels (if a character appears).\n"
     "2. style_score (0-10): Background environment, color palette, lighting, and art style remain consistent without sudden warm/cool or style shifts.\n"
-    "3. framing_score (0-10): Primary subject stays properly framed; penalize heavily (<5) if the character walks out of frame or camera cuts away to an empty room/chair unexpectedly.\n"
+    "3. framing_score (0-10): Primary speaking subject stays properly framed. A smooth, intentional cinematic dolly push-in from an establishing two-shot onto the active speaker as the line peaks is GOOD cinema framing (>=7.5) and must NOT be penalized just because the secondary listener exits the close-up naturally. Penalize heavily (<5) ONLY if the primary speaker walks out of frame, half a face is awkwardly sliced on the frame edge, or camera jump-cuts unexpectedly to an empty room/chair.\n"
     "4. artifact_score (0-10): Free of double weapons/bows, mangled extra hands/fingers, severe melting, black/corrupted frames, "
     "or props rendered as the wrong object versus the intended action (e.g. an auction paddle turning into a table tennis racket).\n"
     "5. performance_score (0-10): Acting looks like a real live-action human performance — natural blinking, shifting eye gaze, "

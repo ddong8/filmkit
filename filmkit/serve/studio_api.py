@@ -3459,6 +3459,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     from filmkit.serve.routes_admin import register_admin_routes
     from filmkit.serve.routes_continuity import register_continuity_routes
     from filmkit.serve.routes_qc_storage import register_qc_storage_routes
+    from filmkit.serve.routes_series_workflow import register_series_workflow_routes
     from filmkit.serve.routes_timeline import register_timeline_routes
     from filmkit.serve.routes_v3_frontier import register_v3_frontier_routes
 
@@ -3467,5 +3468,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     register_timeline_routes(router, srv, studio)
     register_admin_routes(router, srv, studio)
     register_v3_frontier_routes(router, srv, studio, _read_upload, _safe_suffix)
+    register_series_workflow_routes(router, srv, studio, batch_upscale_episode)
 
     return router

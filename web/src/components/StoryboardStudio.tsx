@@ -47,6 +47,7 @@ import { CandidateCompareModal } from "./studio/CandidateCompareModal";
 import { ContinuityBiblePanel } from "./studio/ContinuityBiblePanel";
 import { MultiTrackTimeline } from "./studio/MultiTrackTimeline";
 import { AdaptiveVideo } from "./studio/AdaptiveVideo";
+import { SeriesCompileModal } from "./studio/SeriesCompileModal";
 
 interface Props {
   project: Project;
@@ -200,6 +201,9 @@ export function StoryboardStudio({
   const [fastRepackBusy, setFastRepackBusy] = useState(false);
   const [showTimeline, setShowTimeline] = useState(false);
   const [trimDraft, setTrimDraft] = useState<Record<string, { start: number; end: number }>>({});
+  const [nextEpBusy, setNextEpBusy] = useState(false);
+  const [confirmUpBusy, setConfirmUpBusy] = useState(false);
+  const [showCompileModal, setShowCompileModal] = useState(false);
 
   const episode = detail?.episode || null;
   const shots = detail?.shots || [];
@@ -699,6 +703,48 @@ export function StoryboardStudio({
     }
   }
 
+  async function handleConfirmAndUpscale() {
+    if (!episode) return;
+    setConfirmUpBusy(true);
+    setNotice(null);
+    try {
+      const res = await studioApi.confirmAndUpscaleEpisode(episode.id, {
+        force: false,
+        auto_install_model: true,
+      });
+      await onRefreshAll();
+      const st = await studioApi.getBatchStatus(episode.id);
+      setServerBatch(st.batch);
+      const wTag = st.batch.workers && st.batch.workers > 1 ? `（${st.batch.workers} 路并行）` : "";
+      const instTag = res.installed_models?.ok ? "（已热补装 SeedVR2 7B FP16）" : "";
+      setNotice({ text: `已确认剧情并启动 1080P 防油超分${wTag}${instTag}…`, ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "一键确认并超分失败", ok: false });
+    } finally {
+      setConfirmUpBusy(false);
+    }
+  }
+
+  async function handleCreateNextSeriesEpisode() {
+    setNextEpBusy(true);
+    setNotice(null);
+    try {
+      const res = await studioApi.createNextEpisode(project.id, { inherit_bgm: true });
+      await onRefreshAll();
+      onSelectEpisode(res.episode.id);
+      setNotice({
+        text: `已创建 ${res.episode.title}（${res.episode.slug}），自动继承 ${res.cast_count} 位角色定妆与 ${res.voice_anchor_count} 条声纹锚点`,
+        ok: true,
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "一键续拍下一集失败", ok: false });
+    } finally {
+      setNextEpBusy(false);
+    }
+  }
+
   async function handleRender() {
     if (!episode) return;
     setRenderBusy(true);
@@ -750,6 +796,25 @@ export function StoryboardStudio({
             >
               <Plus className="h-3.5 w-3.5 shrink-0" />
               新集
+            </button>
+
+            <button
+              type="button"
+              disabled={nextEpBusy}
+              onClick={handleCreateNextSeriesEpisode}
+              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-sky-700/80 bg-sky-950/50 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900/50 disabled:opacity-45"
+            >
+              <Zap className="h-3.5 w-3.5 shrink-0" />
+              {nextEpBusy ? "续建中…" : "一键续拍"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowCompileModal(true)}
+              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/50 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50"
+            >
+              <Layers className="h-3.5 w-3.5 shrink-0" />
+              合集海报
             </button>
 
             {episode && (
@@ -834,14 +899,18 @@ export function StoryboardStudio({
           </button>
           <button
             type="button"
-            disabled={Boolean(serverBatch?.running) || !episode?.story_confirmed || clipCount === 0}
-            onClick={handleBatchUpscale}
+            disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || clipCount === 0}
+            onClick={episode?.story_confirmed ? handleBatchUpscale : handleConfirmAndUpscale}
             className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/40 px-2.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-40 sm:px-3"
           >
             <Sparkles className="h-3.5 w-3.5 shrink-0" />
             {serverBatch?.running && serverBatch.mode === "upscale"
               ? `超分 ${serverBatch.done}/${serverBatch.total}${serverBatch.workers && serverBatch.workers > 1 ? ` (${serverBatch.workers}路)` : ""}`
-              : "1080P 超分"}
+              : confirmUpBusy
+              ? "热卡准备中…"
+              : episode?.story_confirmed
+              ? "1080P 超分"
+              : "确认并1080P超分"}
           </button>
           <button
             type="button"
@@ -2370,6 +2439,13 @@ export function StoryboardStudio({
           await studioApi.pickCandidate(sid, cid);
           await onRefreshAll();
         }}
+      />
+
+      <SeriesCompileModal
+        project={project}
+        open={showCompileModal}
+        onClose={() => setShowCompileModal(false)}
+        onUnauthorized={onUnauthorized}
       />
     </div>
   );

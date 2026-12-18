@@ -92,8 +92,17 @@ def push_film_to_studio(
     remote_sha = _kubectl("exec", pod, "--", "sh", "-c", f"[ -f '{dst}' ] && sha256sum '{dst}' | cut -d' ' -f1 || true")
     if remote_sha != local_sha:
         print(f"[studio-sync] 上传 {src.name}（{src.stat().st_size // 1024 // 1024} MB）→ {rel}", flush=True)
-        _kubectl("cp", str(src), f"{NAMESPACE}/{pod}:{dst}.part", capture=False)
-        _kubectl("exec", pod, "--", "mv", "-f", f"{dst}.part", dst)
+        # 使用 stdin 流式写入替代 kubectl cp：避免 macOS tar 携带 uid/gid 在丢弃 CAP_CHOWN 的加固容器里报错
+        with open(src, "rb") as fh:
+            subprocess.run(
+                [
+                    "kubectl", "--kubeconfig", str(KUBECONFIG), "-n", NAMESPACE,
+                    "exec", "-i", pod, "--",
+                    "sh", "-c", f'cat > "{dst}.part" && mv -f "{dst}.part" "{dst}"',
+                ],
+                stdin=fh,
+                check=True,
+            )
     else:
         print(f"[studio-sync] 线上已是同一份成片，跳过上传：{rel}", flush=True)
     payload = {

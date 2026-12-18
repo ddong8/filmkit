@@ -1313,4 +1313,93 @@ export const studioApi = {
       `/api/studio/shots/${sid}/inpaint`,
       jsonInit("POST", payload)
     ),
+
+  createNextEpisode: (
+    pid: string,
+    payload?: { title?: string; story_hint?: string; inherit_bgm?: boolean }
+  ) =>
+    req<{
+      episode: Episode;
+      episode_num: number;
+      inherited_from: string;
+      inherited_cast: Array<{
+        id: string;
+        name: string;
+        portrait_path: string;
+        voice_anchor: string;
+        lora_trigger: string;
+        lora_path: string;
+      }>;
+      cast_count: number;
+      voice_anchor_count: number;
+    }>(`/api/studio/projects/${pid}/next-episode`, jsonInit("POST", payload || {})),
+
+  listProjectCompilations: (pid: string) =>
+    req<{
+      project: Project;
+      episodes: Array<{
+        id: string;
+        slug: string;
+        title: string;
+        story_confirmed: boolean;
+        has_video: boolean;
+        size_mb: number;
+        duration: number;
+        video_url: string;
+      }>;
+      compilations: Array<{
+        id: string;
+        title: string;
+        badge: string;
+        aspect: string;
+        episode_ids: string[];
+        episode_titles: string[];
+        episode_count: number;
+        duration: number;
+        size_bytes: number;
+        size_mb: number;
+        video_url: string;
+        poster_url: string;
+        created_at: number;
+      }>;
+    }>(`/api/studio/projects/${pid}/compilations`),
+
+  compileProjectSeries: (
+    pid: string,
+    payload: {
+      episode_ids?: string[];
+      title?: string;
+      subtitle_badge?: string;
+      transition_sec?: number;
+      poster_episode_id?: string;
+    }
+  ) =>
+    req<{
+      compilation: {
+        id: string;
+        title: string;
+        badge: string;
+        aspect: string;
+        episode_ids: string[];
+        episode_titles: string[];
+        episode_count: number;
+        duration: number;
+        size_bytes: number;
+        size_mb: number;
+        video_url: string;
+        poster_url: string;
+        created_at: number;
+      };
+    }>(`/api/studio/projects/${pid}/compile`, jsonInit("POST", payload)),
+
+  confirmAndUpscaleEpisode: (
+    eid: string,
+    payload?: { force?: boolean; auto_install_model?: boolean }
+  ) =>
+    req<{
+      episode: Episode;
+      installed_models?: { ok?: boolean; warning?: string } | null;
+      started: boolean;
+      batch?: EpisodeBatchStatus;
+    }>(`/api/studio/episodes/${eid}/confirm-and-upscale`, jsonInit("POST", payload || {})),
 };

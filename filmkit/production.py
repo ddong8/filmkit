@@ -122,6 +122,8 @@ class FilmSpec:
     h3_prompt: Callable[..., str]
     project_slug: str = ""
     project_name: str = ""
+    episode_slug: str = "ep01"
+    episode_num: int = 1
     film_dir: Path = Path()
     session_file: Path = Path()
     artifact_dir: Path = Path()
@@ -179,6 +181,8 @@ class FilmSpec:
             h3_prompt=g("h3_prompt"),
             project_slug=str(g("PROJECT_SLUG") or slug),
             project_name=str(g("PROJECT_NAME") or g("FILM_TITLE")),
+            episode_slug=str(g("EPISODE_SLUG") or "ep01"),
+            episode_num=int(g("EPISODE_NUM", 1)),
             film_dir=film_dir,
             session_file=Path(g("SESSION_FILE") or f"/tmp/colab_{slug}_session.json"),
             artifact_dir=Path(g("ARTIFACT_DIR") or film_dir),
@@ -234,31 +238,66 @@ def judge_candidate(
     asr_ok: bool,
     costar_min_id: float = 0.50,
     presence_min: float = 0.60,
+    allow_cinematic_push_in: bool | None = None,
 ) -> dict[str, Any]:
-    """判一条候选是否合格：ASR、画面质检都过，主角色像本人，同框配角也像且一直在画面里。"""
+    """判一条候选是否合格：ASR、画面质检都过，主角色像本人，同框配角也像且在画合理。
+
+    双人同框智能区分：
+    - 若镜头未显式设置 lock_two_shot=True 且允许电影感推近（默认 True），
+      当主讲人全程稳健在画（presence>=0.80 且相似度达标）且同框副角色在开场建立镜头中清晰入画（前两帧峰值 >= costar_min_id），
+      则认定后半段自然推近主讲人特写为「电影感推近」而不误判为穿帮切脸，避免无效重拍。
+    """
     per_ref = identity.get("per_ref") or []
     by_key = {face_keys[i]: per_ref[i] for i in range(min(len(face_keys), len(per_ref)))}
     reasons: list[str] = []
     primary = by_key.get(face_keys[0]) if face_keys else None
     primary_mean = float((primary or {}).get("mean") or 0.0)
+    primary_pres = float((primary or {}).get("presence") or 0.0)
     id_skipped = bool(identity.get("skipped"))
+    min_id = float(shot.get("min_id", 0.72))
+    lock_two_shot = bool(shot.get("lock_two_shot", False))
+    if allow_cinematic_push_in is None:
+        allow_cinematic_push_in = (not lock_two_shot) and bool(shot.get("allow_push_in", True))
+    cinematic_push_in = False
+
     if not asr_ok:
         reasons.append("ASR 台词未达标")
     if not vlm_ok:
         reasons.append("画面质检未通过")
     if not id_skipped and primary is not None:
-        if primary_mean < float(shot.get("min_id", 0.72)):
-            reasons.append(f"主角色[{face_keys[0]}]相似度 {primary_mean:.3f} < {float(shot.get('min_id', 0.72)):.2f}")
+        if primary_mean < min_id:
+            reasons.append(f"主角色[{face_keys[0]}]相似度 {primary_mean:.3f} < {min_id:.2f}")
         for k in face_keys:
             pr = by_key.get(k) or {}
             if pr.get("skipped"):
                 reasons.append(f"角色[{k}]没检测到脸")
                 continue
-            if k != face_keys[0] and float(pr.get("mean") or 0.0) < costar_min_id:
-                reasons.append(f"同框角色[{k}]相似度 {float(pr.get('mean') or 0):.3f} < {costar_min_id:.2f}")
-            if float(pr.get("presence") or 0.0) < presence_min:
-                reasons.append(f"角色[{k}]只在 {float(pr.get('presence') or 0) * 100:.0f}% 的抽帧里出现（被挤出画面）")
-    return {"passed": not reasons, "reasons": reasons, "primary_mean": round(primary_mean, 4)}
+            mean_v = float(pr.get("mean") or 0.0)
+            pres_v = float(pr.get("presence") or 0.0)
+            if k != face_keys[0]:
+                # 检查是否属于「开场双人建立 + 后半段顺滑推近主讲人特写」
+                per_frame = [float(x) for x in (pr.get("per_frame") or []) if x is not None]
+                opening_peak = max(per_frame[:2]) if per_frame else float(pr.get("max") or 0.0)
+                is_push_in = (
+                    allow_cinematic_push_in
+                    and primary_mean >= min_id
+                    and primary_pres >= 0.80
+                    and opening_peak >= costar_min_id
+                    and pres_v >= 0.20
+                )
+                if is_push_in:
+                    cinematic_push_in = True
+                    continue
+                if mean_v < costar_min_id:
+                    reasons.append(f"同框角色[{k}]相似度 {mean_v:.3f} < {costar_min_id:.2f}")
+            if pres_v < presence_min:
+                reasons.append(f"角色[{k}]只在 {pres_v * 100:.0f}% 的抽帧里出现（被挤出画面）")
+    return {
+        "passed": not reasons,
+        "reasons": reasons,
+        "primary_mean": round(primary_mean, 4),
+        "cinematic_push_in": cinematic_push_in,
+    }
 
 
 def pick_best(tries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -364,6 +403,35 @@ def comfy_url_for(spec: FilmSpec) -> str:
     return str(json.loads(spec.session_file.read_text(encoding="utf-8"))["comfy_url"]).rstrip("/")
 
 
+def comfy_worker_urls_for(spec: FilmSpec, comfy_url: str | None = None) -> list[str]:
+    """解析可用 ComfyUI Worker 列表（支持双路并行超分）：
+    优先级：显式 comfy_url → 环境变量 FILMKIT_COMFY_WORKER_URLS → session_file.comfy_worker_urls → comfy_url_for(spec)。
+    """
+    raw: list[str] = []
+    if comfy_url:
+        raw.extend(x.strip() for x in str(comfy_url).split(",") if x.strip())
+    elif os.environ.get("FILMKIT_COMFY_WORKER_URLS"):
+        raw.extend(x.strip() for x in os.environ["FILMKIT_COMFY_WORKER_URLS"].split(",") if x.strip())
+    else:
+        try:
+            sess = json.loads(spec.session_file.read_text(encoding="utf-8"))
+            wlist = sess.get("comfy_worker_urls") or []
+            if isinstance(wlist, list):
+                raw.extend(str(x).strip() for x in wlist if str(x or "").strip())
+            if not raw and sess.get("comfy_url"):
+                raw.append(str(sess["comfy_url"]).strip())
+        except Exception:
+            pass
+    if not raw:
+        raw = [comfy_url_for(spec)]
+    out: list[str] = []
+    for u in raw:
+        norm = u.rstrip("/")
+        if norm and norm not in out:
+            out.append(norm)
+    return out
+
+
 def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | None = None) -> list[dict[str, Any]]:
     from filmkit.pipeline import audio_sync, vlm_qc
 
@@ -428,6 +496,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         anc_key = s.get("use_anchor")
         anc_name = anchors_remote.get(anc_key) if anc_key else None
         ref_names = [uploaded[k] for k in s["refs"]]
+        # 支持双人同框首帧定构图锁定（shot["first_frame"] 可指定本地首帧图路径，走 H3 fl2va/ref2va 首帧锚定）
+        ff_remote = None
+        ff_path_val = s.get("first_frame")
+        if ff_path_val:
+            ff_p = Path(ff_path_val)
+            if ff_p.is_file():
+                ff_remote = _upload(spec, client, ff_p, f"{spec.slug}_s{idx:02d}_ff{ff_p.suffix}")
         face_keys = spec.face_refs_for(s)
         face_paths = [spec.ref_files[k] for k in face_keys]
         prompt = spec.h3_prompt(s, has_voice_anchor=bool(anc_name))
@@ -443,7 +518,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if not (cand.is_file() and vid.mp4_valid(cand, ff, fp)):
                 g = graphs.h3_reference_graph(
                     cfg, models, prompt, seed, int(s.get("length", 141)), ref_names, f"{spec.slug}_s{idx:02d}_t{attempt}",
-                    ref_audio_names=([anc_name] if anc_name else None), first_frame=None,
+                    ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote,
                 )
                 t0 = time.time()
                 pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
@@ -636,8 +711,8 @@ def _publish(spec: FilmSpec, final_local: Path, label: str) -> None:
         log(f"[WARN] MinIO 上传失败: {exc}")
     try:
         reg = push_film_to_studio(
-            final_local, project_slug=spec.project_slug, episode_slug="ep01",
-            title=f"第1集：{spec.title}（{label}）", project_name=spec.project_name, aspect="vertical",
+            final_local, project_slug=spec.project_slug, episode_slug=spec.episode_slug,
+            title=f"第{spec.episode_num}集：{spec.title}（{label}）", project_name=spec.project_name, aspect="vertical",
         )
         log(f"STUDIO_SYNCED: {reg.get('episode', {}).get('id')}")
     except Exception as exc:
@@ -695,8 +770,18 @@ def _check_story_confirmed(spec: FilmSpec) -> None:
             raise SystemExit(f"{k} 在确认剧情之后被重拍过，需要重新出 768P 剧情版给用户确认")
 
 
-def upscale(spec: FilmSpec, comfy_url: str | None = None, *, publish: bool = True) -> Path:
-    """确认剧情后一键 1080P：逐镜 SeedVR2 7B 真超分（断点续跑）→ 防油人像融合 → 对比图 → 1080x1920 母带。"""
+def upscale(
+    spec: FilmSpec,
+    comfy_url: str | None = None,
+    *,
+    publish: bool = True,
+    worker_urls: list[str] | None = None,
+    face_adaptive: bool = True,
+) -> Path:
+    """确认剧情后一键 1080P：逐镜 SeedVR2 7B 真超分（自动检测多 Worker 并行 + 断点续跑）→ 人脸自适应防油融合 → 对比图 → 1080x1920 母带。"""
+    import concurrent.futures
+    import queue as _queue
+
     from filmkit.pipeline import shots as shots_mod
 
     _check_story_confirmed(spec)
@@ -706,13 +791,14 @@ def upscale(spec: FilmSpec, comfy_url: str | None = None, *, publish: bool = Tru
     up_matte = spec.film_dir / "clips_1080p_matte"
     up_raw.mkdir(parents=True, exist_ok=True)
     up_matte.mkdir(parents=True, exist_ok=True)
-    client = None
-    models_up = None
     up_cfg = {
         "title": f"{spec.slug}_1080p", "fps": 24, "upscale": True, "upscale_model": "7b_fp16", "upscale_res": 1080,
         "upscale_segment_frames": 160, "color_correction": "wavelet", "keep_native_audio": True,
         "upscale_matte_blend": False, "upscale_crf": 14, "timeout_upscale": 900, "encode_threads": 4,
     }
+
+    pending_sr: list[tuple[int, Path, Path, Path]] = []
+    matte_only: list[tuple[int, Path, Path, Path]] = []
     for s in spec.shots:
         idx = int(s["idx"])
         src = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
@@ -722,36 +808,75 @@ def upscale(spec: FilmSpec, comfy_url: str | None = None, *, publish: bool = Tru
         # 超分缓存必须比 768P 原片新，原片重拍过就重超
         if cached and sr.stat().st_mtime < src.stat().st_mtime:
             cached = False
-        if not cached:
-            if client is None:
-                client = ComfyClient(comfy_url or comfy_url_for(spec), timeout=300)
-                client.system_stats()
-                models_up, _ = graphs.resolve_all(
-                    client, {"engine": "external", "upscale": True, "upscale_model": "7b_fp16", "color_correction": "wavelet"}, with_upscale=True,
-                )
-                assert models_up and models_up.get("upscale"), f"SeedVR2 权重缺失: {models_up}"
-                if not client.busy():
-                    client.free()
-                    time.sleep(2.0)
-            t0 = time.time()
-            log(f"[UP s{idx:02d}] SeedVR2 7B 超分 -> 1080P")
-            try:
-                shots_mod.upscale_shot(client, up_cfg, models_up, idx, src, sr, ffmpeg=ff)
-            except Exception as exc:
-                log(f"[UP s{idx:02d}] 改 121 帧分段重试: {exc}")
-                time.sleep(3.0)
-                shots_mod.upscale_shot(client, dict(up_cfg, upscale_segment_frames=121), models_up, idx, src, sr, ffmpeg=ff)
-            w_sr, h_sr = vid.probe_resolution(sr, ff, fp)
-            if min(w_sr, h_sr) < 1080:
-                raise RuntimeError(f"镜{idx} 超分后只有 {w_sr}x{h_sr}")
-            log(f"[UP s{idx:02d}] DONE {w_sr}x{h_sr} in {time.time() - t0:.0f}s")
-        else:
+        if cached:
             log(f"[UP s{idx:02d}] CACHED {sr.name}")
+            matte_only.append((idx, src, sr, mt))
+        else:
+            pending_sr.append((idx, src, sr, mt))
+
+    def _run_matte(src: Path, sr: Path, mt: Path, *, threads: int = 6) -> None:
         if not (mt.is_file() and mt.stat().st_mtime >= sr.stat().st_mtime):
             vid.blend_upscale_matte(
                 ff, src, sr, mt, ffprobe=fp, detail_strength=0.88, highlight_threshold=155, highlight_floor=0.25,
-                chroma_strength=0.72, grain=0.8, crf=15, preset="medium", threads=6,
+                chroma_strength=0.72, grain=0.8, face_adaptive=face_adaptive, crf=15, preset="medium", threads=threads,
             )
+
+    if pending_sr:
+        urls = [u.rstrip("/") for u in (worker_urls or comfy_worker_urls_for(spec, comfy_url)) if u]
+        worker_pool: _queue.Queue[tuple[int, ComfyClient, dict[str, Any]]] = _queue.Queue()
+        for wi, u in enumerate(urls):
+            try:
+                c = ComfyClient(u, timeout=300)
+                c.system_stats()
+                models_up, _ = graphs.resolve_all(
+                    c, {"engine": "external", "upscale": True, "upscale_model": "7b_fp16", "color_correction": "wavelet"}, with_upscale=True,
+                )
+                assert models_up and models_up.get("upscale"), f"SeedVR2 权重缺失: {models_up}"
+                if not c.busy():
+                    c.free()
+                    time.sleep(1.5)
+                worker_pool.put((wi + 1, c, models_up))
+            except Exception as exc:
+                log(f"[UP WORKER {wi + 1}] {u} 不可用，跳过: {exc}")
+        active_workers = worker_pool.qsize()
+        if active_workers == 0:
+            raise RuntimeError(f"没有可用的 SeedVR2 ComfyUI Worker: {urls}")
+        if active_workers > 1:
+            log(f"[UP PARALLEL] 已启用 {active_workers} 路并行 SeedVR2 7B 超分（预计提速 ~{min(active_workers, 2) * 0.9:.1f}x）")
+
+        def _do_one(item: tuple[int, Path, Path, Path]) -> None:
+            idx, src, sr, mt = item
+            wid, w_client, w_models = worker_pool.get()
+            try:
+                t0 = time.time()
+                tag = f"W{wid} " if active_workers > 1 else ""
+                log(f"[UP {tag}s{idx:02d}] SeedVR2 7B 超分 -> 1080P")
+                try:
+                    shots_mod.upscale_shot(w_client, up_cfg, w_models, idx, src, sr, ffmpeg=ff)
+                except Exception as exc:
+                    log(f"[UP {tag}s{idx:02d}] 改 121 帧分段重试: {exc}")
+                    time.sleep(3.0)
+                    shots_mod.upscale_shot(w_client, dict(up_cfg, upscale_segment_frames=121), w_models, idx, src, sr, ffmpeg=ff)
+                w_sr, h_sr = vid.probe_resolution(sr, ff, fp)
+                if min(w_sr, h_sr) < 1080:
+                    raise RuntimeError(f"镜{idx} 超分后只有 {w_sr}x{h_sr}")
+                log(f"[UP {tag}s{idx:02d}] DONE {w_sr}x{h_sr} in {time.time() - t0:.0f}s")
+            finally:
+                worker_pool.put((wid, w_client, w_models))
+            _run_matte(src, sr, mt, threads=(4 if active_workers > 1 else 6))
+
+        if active_workers == 1:
+            for item in pending_sr:
+                _do_one(item)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=active_workers) as ex:
+                futs = [ex.submit(_do_one, item) for item in pending_sr]
+                for fut in futs:
+                    fut.result()
+
+    for _, src, sr, mt in matte_only:
+        _run_matte(src, sr, mt)
+
     sources = [up_matte / f"shot_{int(s['idx']):02d}_sr1080_matte.mp4" for s in spec.shots]
     out_name = f"{spec.slug}_h3_1080p_30fps_final.mp4"
     work = spec.work_dir("1080p")

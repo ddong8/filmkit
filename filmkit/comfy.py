@@ -3,6 +3,7 @@
 编排器不碰 ComfyUI 的文件系统:提交图、等结果、下载产物、上传素材全走 HTTP,
 所以 ComfyUI 跑在本机还是另一台机器都一样。
 """
+import http.client
 import json
 import mimetypes
 import os
@@ -32,10 +33,11 @@ class ComfyUnreachable(ComfyError):
 
 
 class ComfyClient:
-    def __init__(self, host, client_id=None, timeout=60):
+    def __init__(self, host, client_id=None, timeout=60, stall_timeout=45.0):
         self.host = host.rstrip("/")
         self.client_id = client_id or f"filmkit-{uuid.uuid4().hex[:8]}"
         self.timeout = timeout
+        self.stall_timeout = max(10.0, float(stall_timeout))
         self._object_info = {}
         self._active_model_key = ""
         self._model_lock = threading.Lock()
@@ -48,14 +50,22 @@ class ComfyClient:
                 body = resp.read()
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")
-            if e.code in (502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530):
+            if e.code in (408, 429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530):
                 raise ComfyUnreachable(f"{method or 'GET'} {path} -> HTTP {e.code} (网关/隧道瞬断)") from None
             raise ComfyError(f"{method or 'GET'} {path} -> HTTP {e.code}\n{detail[:4000]}") from None
-        except (urllib.error.URLError, OSError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
             raise ComfyUnreachable(f"{method or 'GET'} {path} 连接失败: {e}") from None
         if raw:
             return body
         return json.loads(body) if body else None
+
+    def probe_alive(self, timeout=8.0):
+        """独立短超时心跳探测，用于快速识别 Cloudflare 隧道半开死连接。"""
+        try:
+            self.get("/system_stats", timeout=timeout)
+            return True
+        except ComfyError:
+            return False
 
     def get(self, path, **kw):
         return self._request(path, **kw)
@@ -129,9 +139,10 @@ class ComfyClient:
         return []
 
     # ---------- 文件进出 ----------
-    def upload(self, path, subfolder="", overwrite=True):
-        """把本地文件塞进 ComfyUI 的 input 目录(LoadVideo 只认 input 根目录)。"""
+    def upload(self, path, subfolder="", overwrite=True, retries=4):
+        """把本地文件塞进 ComfyUI 的 input 目录（带合理单次超时上限 + 隧道瞬断快退避重试，避免死等 600s）。"""
         path = Path(path)
+        raw_bytes = path.read_bytes()
         boundary = "----filmkit" + uuid.uuid4().hex
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         parts = []
@@ -142,48 +153,102 @@ class ComfyClient:
         parts.append((f"--{boundary}\r\n"
                       f'Content-Disposition: form-data; name="image"; filename="{path.name}"\r\n'
                       f"Content-Type: {mime}\r\n\r\n").encode())
-        parts.append(path.read_bytes())
+        parts.append(raw_bytes)
         parts.append(f"\r\n--{boundary}--\r\n".encode())
         body = b"".join(parts)
-        return self._request("/upload/image", data=body,
-                             headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
-                                      "Content-Length": str(len(body))},
-                             method="POST", timeout=600)
+        size_mb = len(body) / (1024.0 * 1024.0)
+        # 按体积动态设定单次超时（60s~240s），隧道半死时快速断掉重连而非卡死 10 分钟
+        req_timeout = max(60.0, min(240.0, 60.0 + size_mb * 4.0))
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(body)),
+        }
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            try:
+                return self._request("/upload/image", data=body, headers=headers, method="POST", timeout=req_timeout)
+            except ComfyUnreachable:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(min(10.0, 1.5 * (2 ** attempt)))
 
-    def download(self, ref, dest):
-        """按 history 里的 {filename, subfolder, type} 引用下载产物（自动重试瞬时隧道抖动）。"""
+    def download(self, ref, dest, retries=5, chunk_size=262144):
+        """按 history 引用流式分块下载产物：支持单块卡顿快速超时、HTTP Range 断点续传与瞬断快退避重试。"""
         query = urllib.parse.urlencode({"filename": ref["filename"],
                                         "subfolder": ref.get("subfolder", ""),
                                         "type": ref.get("type", "output")})
-        last_err = None
-        for attempt in range(4):
-            try:
-                data = self._request("/view?" + query, timeout=1800, raw=True)
-                break
-            except ComfyUnreachable as e:
-                last_err = e
-                if attempt == 3:
-                    raise
-                time.sleep(2 * (attempt + 1))
+        url = self.host + "/view?" + query
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(dest.suffix + ".part")
-        tmp.write_bytes(data)
-        os.replace(tmp, dest)
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            existing = tmp.stat().st_size if tmp.is_file() else 0
+            headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=self.stall_timeout) as resp:
+                    status = getattr(resp, "status", 200) or 200
+                    expected_len = resp.headers.get("Content-Length")
+                    expected_int = int(expected_len) if expected_len and str(expected_len).isdigit() else None
+                    # 服务端返回 206 才续写，返回 200 则从头覆盖
+                    mode = "ab" if (existing > 0 and status == 206) else "wb"
+                    got = 0
+                    with open(tmp, mode) as fh:
+                        while True:
+                            chunk = resp.read(chunk_size)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            got += len(chunk)
+                    if expected_int is not None and got < expected_int:
+                        raise ComfyUnreachable(f"GET /view 传输截断 ({got}/{expected_int} bytes)")
+                os.replace(tmp, dest)
+                return dest
+            except urllib.error.HTTPError as e:
+                if e.code == 416 and tmp.is_file() and tmp.stat().st_size > 0:
+                    # 本地分片已等于目标长度，重新完整校验一次
+                    tmp.unlink(missing_ok=True)
+                    if attempt + 1 < attempts:
+                        continue
+                detail = e.read().decode("utf-8", "replace")
+                if e.code in (408, 429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530):
+                    if attempt + 1 >= attempts:
+                        raise ComfyUnreachable(f"GET /view -> HTTP {e.code} (网关/隧道瞬断)") from None
+                    time.sleep(min(10.0, 1.5 * (2 ** attempt)))
+                    continue
+                raise ComfyError(f"GET /view -> HTTP {e.code}\n{detail[:4000]}") from None
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ComfyUnreachable) as e:
+                if attempt + 1 >= attempts:
+                    if isinstance(e, ComfyUnreachable):
+                        raise
+                    raise ComfyUnreachable(f"GET /view 下载连接中断: {e}") from None
+                time.sleep(min(10.0, 1.5 * (2 ** attempt)))
         return dest
 
     # ---------- 跑图 ----------
-    def submit(self, graph):
-        resp = self.post("/prompt", {"prompt": graph, "client_id": self.client_id})
+    def submit(self, graph, retries=3):
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            try:
+                resp = self.post("/prompt", {"prompt": graph, "client_id": self.client_id}, timeout=min(45, self.timeout))
+                break
+            except ComfyUnreachable:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(min(8.0, 1.5 * (2 ** attempt)))
         if "prompt_id" not in resp:
             raise ComfyError(f"/prompt 没返回 prompt_id: {json.dumps(resp, ensure_ascii=False)[:2000]}")
         return resp["prompt_id"]
 
-    def history(self, prompt_id):
-        return self.get(f"/history/{prompt_id}") or {}
+    def history(self, prompt_id, timeout=None):
+        return self.get(f"/history/{prompt_id}", timeout=timeout) or {}
 
-    def in_queue(self, prompt_id):
-        queue = self.get("/queue") or {}
+    def in_queue(self, prompt_id, timeout=None):
+        queue = self.get("/queue", timeout=timeout) or {}
         for key in ("queue_running", "queue_pending"):
             for item in queue.get(key, []):
                 if len(item) > 1 and item[1] == prompt_id:
@@ -191,8 +256,9 @@ class ComfyClient:
         return False
 
     def wait(self, prompt_id, timeout=7200, poll=3.0, on_tick=None):
-        """等一个 prompt 跑完。返回 history 里那条记录;失败/超时抛 ComfyError。"""
+        """等一个 prompt 跑完。单次轮询使用短超时（<=20s）防隧道假死卡顿；失败/超时抛 ComfyError。"""
         start = time.time()
+        poll_timeout = min(20.0, float(self.timeout))
         # ComfyUI 在开始执行时就建 history 条目,完成前 completed 还是 false;
         # 而它离开队列到写完 history 之间有个空隙。所以「不在队列又没完成」要连着看到几次才算数,
         # 否则跑了半小时的镜头会在最后一秒被误判成失败。
@@ -200,13 +266,13 @@ class ComfyClient:
         net_errors = 0
         while time.time() - start < timeout:
             try:
-                entry = self.history(prompt_id).get(prompt_id)
+                entry = self.history(prompt_id, timeout=poll_timeout).get(prompt_id)
                 net_errors = 0
             except ComfyUnreachable:
                 net_errors += 1
                 if net_errors >= 15:
                     raise
-                time.sleep(poll)
+                time.sleep(min(10.0, poll * (1.0 + 0.25 * min(net_errors, 6))))
                 continue
             status = (entry or {}).get("status", {})
             if status.get("status_str") == "error":
@@ -214,12 +280,12 @@ class ComfyClient:
             if status.get("completed"):
                 return entry
             try:
-                queued = self.in_queue(prompt_id)
+                queued = self.in_queue(prompt_id, timeout=poll_timeout)
             except ComfyUnreachable:
                 net_errors += 1
                 if net_errors >= 15:
                     raise
-                time.sleep(poll)
+                time.sleep(min(10.0, poll * (1.0 + 0.25 * min(net_errors, 6))))
                 continue
             if queued:
                 limbo = 0
