@@ -597,6 +597,24 @@ ROOM_TONE_PRESETS: dict[str, dict[str, str]] = {
         "amp": "0.026",
         "filter": "highpass=f=60,lowpass=f=1600,aecho=0.84:0.62:48|96:0.22|0.12",
     },
+    # 雨夜古战场/城头攻防氛围（低沉风雷雨幕底噪，避让中频人声确保战术口令清晰）
+    "rain_battlefield": {
+        "color": "pink",
+        "amp": "0.045",
+        "filter": "highpass=f=95,lowpass=f=3200,equalizer=f=1400:t=q:w=1.2:g=-5.0,equalizer=f=180:t=q:w=1.0:g=3.5,aecho=0.82:0.55:55|110:0.20|0.12",
+    },
+    # 宋代城头夜风呼啸氛围
+    "wind_city_wall": {
+        "color": "brown",
+        "amp": "0.042",
+        "filter": "highpass=f=55,lowpass=f=1400,equalizer=f=220:t=q:w=1.4:g=4.0,equalizer=f=1100:t=q:w=1.2:g=-4.5,aecho=0.80:0.58:62:0.18",
+    },
+    # 深夜军营篝火噼啪低噪
+    "campfire_night": {
+        "color": "pink",
+        "amp": "0.030",
+        "filter": "highpass=f=85,lowpass=f=2600,equalizer=f=1500:t=q:w=1.3:g=-4.0,aecho=0.88:0.48:30:0.10",
+    },
 }
 
 
@@ -620,6 +638,10 @@ def infer_room_tone_for_episode(shots: list[dict] | None, *, preset: str = "", e
         blob_parts.append(str(sh.get("prompt") or ""))
     blob = " ".join(blob_parts).lower()
 
+    if any(k in blob for k in ("battlefield", "城墙", "城头", "战场", "烽火", "攻城", "雨夜城", "battlement")):
+        return "rain_battlefield" if any(k in blob for k in ("rain", "雨")) else "wind_city_wall"
+    if any(k in blob for k in ("campfire", "军营", "营帐", "篝火")):
+        return "campfire_night"
     if any(k in blob for k in ("rain", "下雨", "雨夜", "细雨", "窗外雨")):
         return "rain_window"
     if spaces:

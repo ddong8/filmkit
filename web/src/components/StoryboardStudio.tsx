@@ -48,6 +48,7 @@ import { ContinuityBiblePanel } from "./studio/ContinuityBiblePanel";
 import { MultiTrackTimeline } from "./studio/MultiTrackTimeline";
 import { AdaptiveVideo } from "./studio/AdaptiveVideo";
 import { SeriesCompileModal } from "./studio/SeriesCompileModal";
+import { PropBibleModal } from "./studio/PropBibleModal";
 
 interface Props {
   project: Project;
@@ -204,6 +205,7 @@ export function StoryboardStudio({
   const [nextEpBusy, setNextEpBusy] = useState(false);
   const [confirmUpBusy, setConfirmUpBusy] = useState(false);
   const [showCompileModal, setShowCompileModal] = useState(false);
+  const [showPropModal, setShowPropModal] = useState(false);
   const [diversifyBusy, setDiversifyBusy] = useState(false);
   const [cinemaAudit, setCinemaAudit] = useState<{
     score: number;
@@ -847,6 +849,15 @@ export function StoryboardStudio({
             >
               <Layers className="h-3.5 w-3.5 shrink-0" />
               合集海报
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowPropModal(true)}
+              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-700/80 bg-amber-950/50 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-900/50"
+            >
+              <Wand2 className="h-3.5 w-3.5 shrink-0" />
+              道具库
             </button>
 
             {episode && (
@@ -2539,6 +2550,13 @@ export function StoryboardStudio({
         project={project}
         open={showCompileModal}
         onClose={() => setShowCompileModal(false)}
+        onUnauthorized={onUnauthorized}
+      />
+
+      <PropBibleModal
+        project={project}
+        open={showPropModal}
+        onClose={() => setShowPropModal(false)}
         onUnauthorized={onUnauthorized}
       />
     </div>

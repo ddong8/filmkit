@@ -143,6 +143,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             sc = studio.get_scene(str(params["scid"]))
             if sc:
                 project_id = str(sc.get("project_id") or "")
+        elif params.get("prid"):
+            pr = studio.get_prop(str(params["prid"]))
+            if pr:
+                project_id = str(pr.get("project_id") or "")
         elif params.get("jid"):
             job = studio.get_publish_job(str(params["jid"]))
             if job:
@@ -3470,6 +3474,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     register_timeline_routes(router, srv, studio)
     register_admin_routes(router, srv, studio)
     register_v3_frontier_routes(router, srv, studio, _read_upload, _safe_suffix)
-    register_series_workflow_routes(router, srv, studio, batch_upscale_episode)
+    register_series_workflow_routes(router, srv, studio, batch_upscale_episode, _read_upload, _safe_suffix)
 
     return router

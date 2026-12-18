@@ -388,10 +388,12 @@ def build_cinema_h3_prompt(
     voice_spec: str = "",
     has_voice_anchor: bool = False,
     ref_desc: str = "",
+    action_physics: bool = False,
 ) -> str:
     """标准电影级 MiniMax-H3 多模态提示词构造器：
     - 自动注入 28mm/35mm/50mm OTS/85mm/100mm 电影景别、机位角度、运镜与 180 度非正脸视线；
-    - 正确区分「有对白镜」与「无台词空镜/反应镜/道具大特写」（无台词时彻底省略 <d>...</d> 并禁说胡话）。
+    - 正确区分「有对白镜」与「无台词空镜/反应镜/道具大特写」（无台词时彻底省略 <d>...</d> 并禁说胡话）；
+    - action_physics=True 或镜头标注 weapon_action=True 时自动追加武器几何刚体锁与实战物理约束（杜绝软枪管/错乱扳机）。
     """
     cinema = compile_shot_cinematography(shot)
     refs = (ref_desc or str(shot.get("ref_desc") or "")).strip()
@@ -402,6 +404,13 @@ def build_cinema_h3_prompt(
     action = str(shot.get("action") or shot.get("prompt") or "").strip()
     sound = str(shot.get("sound") or "Authentic realistic on-location ambient room tone and natural foley.").strip()
     style_part = f"{style_base.strip()}. " if style_base.strip() else ""
+    weapon_guard = ""
+    if action_physics or shot.get("weapon_action") or shot.get("prop_refs"):
+        weapon_guard = (
+            "Strictly preserve rigid straight steel barrel, optical scope, tactical rail, stock, armor plates and exact prop geometry from the reference images and first frame — "
+            "zero rubbery bending, zero warping barrels, zero extra weapons or mangled hands; "
+            "render authentic physical recoil, crisp realistic muzzle flash, rain mist, firelight sparks and grounded live-action weight. "
+        )
 
     if line:
         tone = str(shot.get("tone") or shot.get("acting") or "natural expressive live-action cadence").strip()
@@ -418,6 +427,7 @@ def build_cinema_h3_prompt(
 
     body = (
         f"integrated_multimodal_description: [Shot 1] {style_part}{cinema}. {action} "
+        f"{weapon_guard}"
         "Keep facial textures realistic and natural with zero plastic smoothing and zero oily forehead glare "
         "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
         f"{speech_block}\n"
@@ -428,6 +438,37 @@ def build_cinema_h3_prompt(
         f"overall_soundscape: {sound}\n"
         "non_diegetic_music: None. Pure authentic on-location foley sound only, zero background music."
     )
+
+
+def generate_prop_reference_sheet(
+    out_path: str | Path,
+    *,
+    prop_name: str,
+    prop_desc: str,
+    category: str = "weapon",
+    aspect: str = "square",
+    settings: dict[str, Any] | None = None,
+) -> Path:
+    """生成「道具/武器/装备圣经（Prop Bible）」标准工业参考照，用于跨镜锁死枪械、盔甲、载具与关键信物外形。"""
+    from filmkit.serve import engines as srv_engines
+
+    out_p = Path(out_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cat_hint = {
+        "weapon": "authentic military tactical firearm / historical weapon prop studio product reference photograph",
+        "gear": "authentic tactical armor / historical lamellar armor & field equipment prop reference photograph",
+        "vehicle": "authentic cinematic vehicle / warhorse tack prop reference photograph",
+        "artifact": "authentic tactile close-up cinema hero prop reference photograph",
+    }.get(str(category or "weapon").strip().lower(), "authentic cinema hero prop reference photograph")
+
+    prompt = (
+        f"High-resolution photorealistic {cat_hint} of: {prop_name} — {prop_desc}. "
+        "Clean 3/4 side hero angle resting clearly centered on a matte dark charcoal-slate studio table under soft neutral 5200K diffused studio lighting, "
+        "razor-sharp metallic/leather/polymer micro-textures, authentic weathered film-prop realism, "
+        "strictly NO human hands, NO background clutter, NO text labels, NO callout arrows, NO watermarks."
+    )
+    st = dict(settings or {})
+    return srv_engines._generate_via_gemini_image(prompt, [], st, out_p, aspect=aspect)
 
 
 def generate_wardrobe_identity_ref(
@@ -452,6 +493,7 @@ def generate_wardrobe_identity_ref(
 
     face_p = Path(face_crop_path).resolve()
     out_p = Path(out_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     if not face_p.is_file():
         raise FileNotFoundError(f"纯面部身份参考照不存在: {face_p}")
     prompt = (
@@ -467,7 +509,7 @@ def generate_wardrobe_identity_ref(
     if harmonize_anchor:
         anc_p = Path(harmonize_anchor).resolve()
         if anc_p.is_file() and anc_p != out_p:
-            vid.harmonize_portrait_to_anchor(res, anc_p, res, strength=float(harmonize_strength))
+            vid.harmonize_portrait_to_anchor(vid.find_ffmpeg(None), anc_p, res, res, strength=float(harmonize_strength))
     return res
 
 
@@ -487,13 +529,20 @@ def generate_scene_first_frame(
     if not refs:
         raise FileNotFoundError("至少需要 1 张有效角色参考照用于生成场景首帧")
     out_p = Path(out_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     cinema_dir = compile_shot_cinematography(shot)
     action = str(shot.get("action") or shot.get("prompt") or "").strip()
+    has_explicit_ff = bool(str(shot.get("first_frame_prompt") or "").strip())
+    moment_clause = (
+        "This is the OPENING FRAME (t=0.0s) right before peak action: strictly depict the exact initial posture/setup described above, with ZERO premature muzzle flash, explosion, or climax motion blur."
+        if has_explicit_ff
+        else f"Opening moment (t=0.0s): {action}."
+    )
     prompt = (
         f"Single crisp high-budget Chinese cinema movie still frame. {cinema_dir}. "
-        f"Scene & atmosphere: {scene_desc}. "
-        f"Blocking & moment: {action}. "
-        "Preserve 100% of each referenced character's exact facial identity while staging them in natural live-action blocking "
+        f"Opening frame scene & blocking: {scene_desc}. "
+        f"{moment_clause} "
+        "Preserve 100% of each referenced character's exact facial identity and every referenced weapon/prop's exact rigid geometry while staging them in natural live-action blocking "
         "(strictly NO mugshot lineup staring at camera unless explicitly requested, dry velvety natural matte skin with zero oily shine, "
         "strictly NO on-screen text, subtitles, or watermarks)."
     )

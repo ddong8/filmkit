@@ -1435,4 +1435,100 @@ export const studioApi = {
       after: { score: number; issues: string[] };
       shots: Shot[];
     }>(`/api/studio/episodes/${eid}/diversify-storyboard`, { method: "POST" }),
+
+  listProjectProps: (pid: string) =>
+    req<{
+      props: Array<{
+        id: string;
+        project_id: string;
+        name: string;
+        category: "weapon" | "gear" | "vehicle" | "artifact";
+        description: string;
+        reference_path: string;
+        reference_url: string;
+        created_at: number;
+        updated_at: number;
+      }>;
+    }>(`/api/studio/projects/${pid}/props`),
+
+  createProjectProp: (
+    pid: string,
+    payload: { name: string; category?: string; description?: string; reference_path?: string }
+  ) =>
+    req<{
+      prop: {
+        id: string;
+        project_id: string;
+        name: string;
+        category: "weapon" | "gear" | "vehicle" | "artifact";
+        description: string;
+        reference_path: string;
+        reference_url: string;
+      };
+    }>(`/api/studio/projects/${pid}/props`, jsonInit("POST", payload)),
+
+  deleteProjectProp: (prid: string) =>
+    req<{ ok: boolean }>(`/api/studio/props/${prid}`, { method: "DELETE" }),
+
+  generatePropRef: (prid: string) =>
+    req<{
+      prop: {
+        id: string;
+        name: string;
+        category: string;
+        description: string;
+        reference_path: string;
+        reference_url: string;
+      };
+    }>(`/api/studio/props/${prid}/generate-ref`, { method: "POST" }),
+
+  uploadPropRef: (prid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{
+      prop: {
+        id: string;
+        name: string;
+        category: string;
+        description: string;
+        reference_path: string;
+        reference_url: string;
+      };
+    }>(`/api/studio/props/${prid}/upload-ref`, { method: "POST", body: form });
+  },
+
+  getSeasonPlan: (pid: string) =>
+    req<{
+      project_id: string;
+      plan: {
+        title: string;
+        worldview: string;
+        episodes: Array<{
+          ep_num: number;
+          title: string;
+          location: string;
+          wardrobe: string;
+          props: string;
+          conflict: string;
+          cliffhanger: string;
+        }>;
+      };
+    }>(`/api/studio/projects/${pid}/season-plan`),
+
+  saveSeasonPlan: (
+    pid: string,
+    payload: {
+      title?: string;
+      worldview?: string;
+      episodes: Array<{
+        ep_num: number;
+        title: string;
+        location: string;
+        wardrobe: string;
+        props: string;
+        conflict: string;
+        cliffhanger: string;
+      }>;
+    }
+  ) => req<{ project_id: string; plan: unknown }>(`/api/studio/projects/${pid}/season-plan`, jsonInit("PUT", payload)),
 };

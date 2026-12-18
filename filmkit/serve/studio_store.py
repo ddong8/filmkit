@@ -55,6 +55,18 @@ CREATE TABLE IF NOT EXISTS scenes (
 );
 CREATE INDEX IF NOT EXISTS idx_scenes_project ON scenes(project_id);
 
+CREATE TABLE IF NOT EXISTS props (
+    id             TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    category       TEXT NOT NULL DEFAULT 'weapon',
+    description    TEXT NOT NULL DEFAULT '',
+    reference_path TEXT NOT NULL DEFAULT '',
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_props_project ON props(project_id);
+
 CREATE TABLE IF NOT EXISTS batch_jobs (
     scope_key    TEXT PRIMARY KEY,
     kind         TEXT NOT NULL,
@@ -727,6 +739,7 @@ class StudioStore:
             self._conn.execute("DELETE FROM episodes WHERE project_id=?", (pid,))
             self._conn.execute("DELETE FROM characters WHERE project_id=?", (pid,))
             self._conn.execute("DELETE FROM scenes WHERE project_id=?", (pid,))
+            self._conn.execute("DELETE FROM props WHERE project_id=?", (pid,))
             cur = self._conn.execute("DELETE FROM projects WHERE id=?", (pid,))
             self._conn.commit()
             return cur.rowcount > 0
@@ -851,6 +864,61 @@ class StudioStore:
         with self._lock:
             self._conn.execute("UPDATE shots SET scene_id='' WHERE scene_id=?", (scid,))
             cur = self._conn.execute("DELETE FROM scenes WHERE id=?", (scid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Props / Weapon / Gear Bible (v3.3) ----------
+    def list_props(self, project_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM props WHERE project_id=? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_prop(self, prid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM props WHERE id=?", (prid,)).fetchone()
+            return dict(row) if row else None
+
+    def create_prop(
+        self,
+        project_id: str,
+        name: str,
+        category: str = "weapon",
+        description: str = "",
+        reference_path: str = "",
+    ) -> dict[str, Any]:
+        now = time.time()
+        prid = uuid.uuid4().hex[:10]
+        cat = str(category or "weapon").strip().lower()
+        if cat not in ("weapon", "gear", "vehicle", "artifact"):
+            cat = "weapon"
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO props(id,project_id,name,category,description,reference_path,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (prid, project_id, name.strip(), cat, description.strip(), reference_path.strip(), now, now),
+            )
+            self._conn.commit()
+        return self.get_prop(prid)
+
+    def update_prop(self, prid: str, **fields) -> dict[str, Any] | None:
+        allowed = {"name", "category", "description", "reference_path"}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if "category" in updates and str(updates["category"]).strip().lower() not in ("weapon", "gear", "vehicle", "artifact"):
+            updates["category"] = "weapon"
+        if not updates:
+            return self.get_prop(prid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE props SET {sql} WHERE id=?", (*updates.values(), prid))
+            self._conn.commit()
+        return self.get_prop(prid)
+
+    def delete_prop(self, prid: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM props WHERE id=?", (prid,))
             self._conn.commit()
             return cur.rowcount > 0
 

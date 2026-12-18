@@ -16,13 +16,34 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from filmkit import video as vid
 from filmkit.publish.packager import resolve_episode_video
 from filmkit.serve import gpu_pool
+from filmkit.serve.studio_store import make_slug
+
+
+class PropCreateReq(BaseModel):
+    name: str
+    category: str = "weapon"  # weapon | gear | vehicle | artifact
+    description: str = ""
+    reference_path: str = ""
+
+
+class PropPatchReq(BaseModel):
+    name: str | None = None
+    category: str | None = None
+    description: str | None = None
+    reference_path: str | None = None
+
+
+class SeasonPlanSaveReq(BaseModel):
+    title: str = ""
+    worldview: str = ""
+    episodes: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class NextEpisodeReq(BaseModel):
@@ -236,6 +257,8 @@ def register_series_workflow_routes(
     srv: Any,
     studio: Any,
     batch_upscale_fn: Callable[[str, Any], dict[str, Any]] | None = None,
+    read_upload: Callable | None = None,
+    safe_suffix: Callable | None = None,
 ) -> None:
     """挂载系列剧一键续拍、多集合集导出与封面海报、剧情确认一键热卡超分路由。"""
 
@@ -547,3 +570,122 @@ def register_series_workflow_routes(
             "after": after,
             "shots": fresh,
         }
+
+    # ---------- v3.3 道具/武器/装备圣经（Prop Bible） ----------
+    @router.get("/projects/{pid}/props")
+    def list_project_props(pid: str):
+        proj = studio.get_project(pid)
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        props = studio.list_props(pid)
+        return {
+            "props": [
+                {**p, "reference_url": (f"/api/assets?path={p['reference_path']}" if p.get("reference_path") else "")}
+                for p in props
+            ]
+        }
+
+    @router.post("/projects/{pid}/props", status_code=201)
+    def create_project_prop(pid: str, body: PropCreateReq):
+        proj = studio.get_project(pid)
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if not body.name.strip():
+            raise HTTPException(status_code=400, detail="道具/武器名称不能为空")
+        p = studio.create_prop(pid, name=body.name, category=body.category, description=body.description, reference_path=body.reference_path)
+        return {"prop": {**p, "reference_url": (f"/api/assets?path={p['reference_path']}" if p.get("reference_path") else "")}}
+
+    @router.patch("/props/{prid}")
+    def patch_project_prop(prid: str, body: PropPatchReq):
+        cur = studio.get_prop(prid)
+        if not cur:
+            raise HTTPException(status_code=404, detail="道具不存在")
+        p = studio.update_prop(prid, **body.model_dump())
+        return {"prop": {**p, "reference_url": (f"/api/assets?path={p['reference_path']}" if p.get("reference_path") else "")}}
+
+    @router.delete("/props/{prid}")
+    def delete_project_prop(prid: str):
+        if not studio.delete_prop(prid):
+            raise HTTPException(status_code=404, detail="道具不存在")
+        return {"ok": True}
+
+    @router.post("/props/{prid}/generate-ref")
+    def generate_prop_ref_image(prid: str):
+        """一键用 Nano Banana / Gemini 生图生成标准中性光影武器/装备参考照，锁死跨镜外形一致。"""
+        from filmkit import cinematography as cine
+
+        pr = studio.get_prop(prid)
+        if not pr:
+            raise HTTPException(status_code=404, detail="道具不存在")
+        proj = studio.get_project(pr["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        rel = f"assets/{proj['slug']}/props/{make_slug(pr['name'], prid)}_{uuid.uuid4().hex[:6]}.jpg"
+        dst = (srv.root / rel).resolve()
+        st = studio.get_settings()
+        try:
+            cine.generate_prop_reference_sheet(
+                dst,
+                prop_name=pr["name"],
+                prop_desc=pr.get("description") or pr["name"],
+                category=pr.get("category") or "weapon",
+                aspect="square",
+                settings=st,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"生成道具参考图失败: {exc}") from exc
+        updated = studio.update_prop(prid, reference_path=rel)
+        return {"prop": {**updated, "reference_url": f"/api/assets?path={rel}"}}
+
+    @router.post("/props/{prid}/upload-ref", status_code=201)
+    async def upload_prop_ref_image(prid: str, request: Request):
+        pr = studio.get_prop(prid)
+        if not pr:
+            raise HTTPException(status_code=404, detail="道具不存在")
+        proj = studio.get_project(pr["project_id"])
+        if not proj or read_upload is None or safe_suffix is None:
+            raise HTTPException(status_code=400, detail="上传处理器未初始化")
+        data, fname = await read_upload(request)
+        suf = safe_suffix(fname, ".jpg")
+        if suf not in (".png", ".jpg", ".jpeg", ".webp"):
+            raise HTTPException(status_code=400, detail="道具参考图仅支持 png / jpg / jpeg / webp")
+        rel = f"assets/{proj['slug']}/props/{make_slug(pr['name'], prid)}_{uuid.uuid4().hex[:6]}{suf}"
+        dst = (srv.root / rel).resolve()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+        updated = studio.update_prop(prid, reference_path=rel)
+        return {"prop": {**updated, "reference_url": f"/api/assets?path={rel}"}}
+
+    # ---------- v3.3 多季连续剧大纲与装备/人物状态账本 ----------
+    def _season_plan_path(proj: dict[str, Any]) -> Path:
+        return _series_dir(srv, proj) / "season_plan.json"
+
+    @router.get("/projects/{pid}/season-plan")
+    def get_season_plan(pid: str):
+        proj = studio.get_project(pid)
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        pf = _season_plan_path(proj)
+        if pf.is_file():
+            try:
+                plan = json.loads(pf.read_text(encoding="utf-8"))
+            except Exception:
+                plan = {}
+        else:
+            plan = {"title": proj["name"], "worldview": "", "episodes": []}
+        return {"project_id": pid, "plan": plan}
+
+    @router.put("/projects/{pid}/season-plan")
+    def save_season_plan(pid: str, body: SeasonPlanSaveReq):
+        proj = studio.get_project(pid)
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        plan = {
+            "title": (body.title or proj["name"]).strip(),
+            "worldview": (body.worldview or "").strip(),
+            "episodes": list(body.episodes or []),
+            "updated_at": time.time(),
+        }
+        pf = _season_plan_path(proj)
+        pf.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"project_id": pid, "plan": plan}

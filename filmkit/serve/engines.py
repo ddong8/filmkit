@@ -715,7 +715,7 @@ def _generate_via_gemini_image(
     explicit = (settings.get("gemini_image_model") or "").strip()
     candidates = gs.rank_gemini_image_models(key, explicit=explicit)
     parts: list[dict[str, Any]] = []
-    for rp in ref_paths[:3]:
+    for rp in ref_paths[:6]:
         if rp.is_file():
             mime = mimetypes.guess_type(str(rp))[0] or "image/png"
             parts.append({

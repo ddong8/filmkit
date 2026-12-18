@@ -142,6 +142,8 @@ class FilmSpec:
     h3_cfg: dict[str, Any] = field(default_factory=dict)
     strict_cinematography: bool = False
     wardrobe_plan: dict[str, dict[str, Any]] = field(default_factory=dict)
+    prop_bible: dict[str, dict[str, Any]] = field(default_factory=dict)
+    auto_first_frame: bool = False
     prev_episode_script: Path | None = None
     characters_meta: list[dict[str, Any]] = field(default_factory=list)
 
@@ -206,6 +208,8 @@ class FilmSpec:
             h3_cfg=dict(g("H3_CFG") or {}),
             strict_cinematography=bool(g("STRICT_CINEMATOGRAPHY", False)),
             wardrobe_plan=dict(g("WARDROBE_PLAN") or {}),
+            prop_bible=dict(g("PROP_BIBLE") or {}),
+            auto_first_frame=bool(g("AUTO_FIRST_FRAME", False)),
             prev_episode_script=(Path(g("PREV_EPISODE_SCRIPT")) if g("PREV_EPISODE_SCRIPT") else None),
             characters_meta=list(g("CHARACTERS_META") or []),
         )
@@ -493,6 +497,10 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         time.sleep(2.0)
 
     uploaded = {k: _upload(spec, client, p, f"{spec.slug}_{k}{p.suffix}") for k, p in spec.ref_files.items()}
+    for pk, pinfo in (spec.prop_bible or {}).items():
+        pp = Path(pinfo["path"])
+        if pk not in uploaded and pp.is_file():
+            uploaded[pk] = _upload(spec, client, pp, f"{spec.slug}_prop_{pk}{pp.suffix}")
     anchors_remote: dict[str, str] = {}
     anchors_local: dict[str, Path] = {}
     for spk, ap in spec.initial_anchors.items():
@@ -539,13 +547,17 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         anc_key = s.get("use_anchor")
         line_text = str(s.get("line") or s.get("dialogue") or "").strip()
         anc_name = (anchors_remote.get(anc_key) if (anc_key and line_text) else None)
-        ref_names = [uploaded[k] for k in (s.get("refs") or []) if k in uploaded]
-        # 支持首帧与尾帧双锚定（shot["first_frame"] / shot["last_frame"] 走 H3 MiniMaxH3AddGuide 锁死机位构图）
+        shot_ref_keys = list(s.get("refs") or []) + [pk for pk in (s.get("prop_refs") or []) if pk not in (s.get("refs") or [])]
+        ref_names = [uploaded[k] for k in shot_ref_keys if k in uploaded]
+        # 支持首帧与尾帧双锚定（shot["first_frame"] 或 AUTO_FIRST_FRAME 预生成首帧 -> H3 MiniMaxH3AddGuide 锁死机位与武器构图）
         ff_remote = None
-        if s.get("first_frame"):
-            ff_p = Path(s["first_frame"])
-            if ff_p.is_file():
-                ff_remote = _upload(spec, client, ff_p, f"{spec.slug}_s{idx:02d}_ff{ff_p.suffix}")
+        ff_local = Path(s["first_frame"]) if s.get("first_frame") else None
+        if (ff_local is None or not ff_local.is_file()) and (spec.auto_first_frame or bool(s.get("auto_first_frame"))):
+            auto_ff = spec.film_dir / "keyframes" / f"shot_{idx:02d}_ff.jpg"
+            if auto_ff.is_file() and auto_ff.stat().st_size > 10_000:
+                ff_local = auto_ff
+        if ff_local and ff_local.is_file():
+            ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}")
         lf_remote = None
         if s.get("last_frame"):
             lf_p = Path(s["last_frame"])
@@ -583,7 +595,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             else:
                 ident = {"skipped": True, "per_ref": []}
             vlm_res = vlm_qc.evaluate_shot_clip(
-                cand, first_frame_path=(Path(s["first_frame"]) if s.get("first_frame") and Path(s["first_frame"]).is_file() else None),
+                cand, first_frame_path=(ff_local if (ff_local and ff_local.is_file()) else None),
                 prompt_context=str(s.get("action") or s.get("prompt") or ""),
                 preset=str(getattr(spec, "preset", "") or "live_action_drama"),
                 settings=qc, ffmpeg=ff, ffprobe=fp,
@@ -1162,35 +1174,114 @@ def preflight(spec: FilmSpec) -> None:
     _, _, api_key = load_gemini_credentials()
     assert api_key, "缺少 GEMINI_API_KEY"
 
+    # 0) 若声明了核心道具/武器圣经 PROP_BIBLE 且道具参考图尚未生成，先生成干净无杂物的道具标准照
+    for pk, pinfo in (spec.prop_bible or {}).items():
+        pp = Path(pinfo["path"])
+        if not pp.is_file() or pp.stat().st_size <= 10_000:
+            log(f"  [PROP BIBLE] 生成武器/道具标准参考照 -> {pp.name}")
+            cine.generate_prop_reference_sheet(
+                pp,
+                prop_name=str(pinfo.get("name") or pk),
+                prop_desc=str(pinfo.get("description") or pinfo.get("desc") or pk),
+                category=str(pinfo.get("category") or "weapon"),
+                aspect=str(pinfo.get("aspect") or "square"),
+            )
+
     # 1) 若声明了跨集换装计划 WARDROBE_PLAN 且目标新造型图尚未生成，先用纯面部参考照解耦生成新装定妆照（支持自动肤色对齐）
     for ref_key, plan in (spec.wardrobe_plan or {}).items():
         dst = spec.ref_files.get(ref_key)
         if dst and (not dst.is_file() or dst.stat().st_size <= 10_000):
-            face_src = Path(plan["face_crop"])
+            face_src = Path(plan["face_crop"]) if plan.get("face_crop") else None
             harm_anc = plan.get("harmonize_anchor")
             if harm_anc and str(harm_anc) in spec.ref_files:
                 harm_anc = spec.ref_files[str(harm_anc)]
-            log(f"  [WARDROBE] 基于纯面部照 {face_src.name} 生成跨集新造型 ({spec.aspect}) -> {dst.name}")
-            cine.generate_wardrobe_identity_ref(
-                face_src, dst,
-                character_desc=str(plan.get("character_desc") or ref_key),
-                outfit_desc=str(plan["outfit_desc"]),
-                scene_lighting=str(plan.get("scene_lighting") or "clean neutral 5200K diffused natural daylight"),
-                aspect=spec.aspect,
-                harmonize_anchor=harm_anc,
-                harmonize_strength=float(plan.get("harmonize_strength", 0.50)),
-            )
-
-    # 2) 若单镜声明了 first_frame + first_frame_prompt 且首帧尚未生成，自动预生多机位/全景/OTS 精准画幅首帧锚定图
-    for s in spec.shots:
-        ff_p = Path(s["first_frame"]) if s.get("first_frame") else None
-        if ff_p and s.get("first_frame_prompt") and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
-            ref_ps = [spec.ref_files[k] for k in (s.get("refs") or []) if k in spec.ref_files and spec.ref_files[k].is_file()]
-            if ref_ps:
-                log(f"  [KEYFRAME s{int(s['idx']):02d}] 生成电影机位首帧 ({spec.aspect}) -> {ff_p.name}")
-                cine.generate_scene_first_frame(
-                    ref_ps, ff_p, shot=s, scene_desc=str(s["first_frame_prompt"]), aspect=spec.aspect,
+            if face_src and face_src.is_file():
+                log(f"  [WARDROBE] 基于纯面部照 {face_src.name} 生成跨集新造型 ({spec.aspect}) -> {dst.name}")
+                cine.generate_wardrobe_identity_ref(
+                    face_src, dst,
+                    character_desc=str(plan.get("character_desc") or ref_key),
+                    outfit_desc=str(plan["outfit_desc"]),
+                    scene_lighting=str(plan.get("scene_lighting") or "clean neutral 5200K diffused natural daylight"),
+                    aspect=spec.aspect,
+                    harmonize_anchor=harm_anc,
+                    harmonize_strength=float(plan.get("harmonize_strength", 0.50)),
                 )
+            else:
+                # 全新原创角色（尚无原照）：直接按剧本造型生成 5200K 电影写实定妆照（可联动 PROP_BIBLE 锁盔甲/装备）
+                from filmkit.serve import engines as srv_engines
+                log(f"  [CAST GEN] 生成全新角色写实定妆照 ({spec.aspect}) -> {dst.name}")
+                cast_prop_refs: list[Path] = []
+                for pk in (plan.get("prop_refs") or []):
+                    pinfo = (spec.prop_bible or {}).get(pk)
+                    if pinfo and Path(pinfo["path"]).is_file():
+                        cast_prop_refs.append(Path(pinfo["path"]))
+                c_prompt = (
+                    f"Photorealistic high-budget Chinese cinema character portrait of {plan.get('character_desc') or ref_key}, "
+                    f"wearing {plan['outfit_desc']}. Lighting: {plan.get('scene_lighting') or 'clean neutral 5200K diffused natural light'}. "
+                    "Authentic Han Chinese facial features, dry velvety natural matte skin with zero oily forehead glare and zero plastic beauty filter, "
+                    "ARRI Alexa 35 50mm cinema lens, zero text or watermark."
+                )
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                srv_engines._generate_via_gemini_image(c_prompt, cast_prop_refs, {}, dst, aspect=spec.aspect)
+                if harm_anc and Path(harm_anc).is_file() and Path(harm_anc).resolve() != dst.resolve():
+                    vid.harmonize_portrait_to_anchor(vid.find_ffmpeg(None), harm_anc, dst, dst, strength=float(plan.get("harmonize_strength", 0.50)))
+
+    # 2) 若单镜声明了 first_frame + first_frame_prompt（或启用了 AUTO_FIRST_FRAME），自动预生多机位/全景/OTS/武器动作精准画幅首帧锚定图
+    keyframes_dir = spec.film_dir / "keyframes"
+    ff_imgs: list[Path] = []
+    for s in spec.shots:
+        idx = int(s["idx"])
+        sc = cine.infer_shot_scale(s)
+        want_ff = bool(s.get("first_frame")) or (
+            (spec.auto_first_frame or bool(s.get("auto_first_frame")))
+            and (sc in ("wide", "medium_wide", "ots", "extreme_closeup") or bool(s.get("weapon_action")) or bool(s.get("prop_refs")) or bool(s.get("first_frame_prompt")))
+        )
+        if want_ff and not s.get("first_frame"):
+            keyframes_dir.mkdir(parents=True, exist_ok=True)
+            s["first_frame"] = keyframes_dir / f"shot_{idx:02d}_ff.jpg"
+        ff_p = Path(s["first_frame"]) if s.get("first_frame") else None
+        if ff_p and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
+            scene_hint = str(s.get("first_frame_prompt") or s.get("location") or s.get("action") or "").strip()
+            ref_ps: list[Path] = []
+            for k in (s.get("refs") or []):
+                if k in spec.ref_files and spec.ref_files[k].is_file():
+                    ref_ps.append(spec.ref_files[k])
+            for pk in (s.get("prop_refs") or []):
+                pinfo = (spec.prop_bible or {}).get(pk)
+                if pinfo and Path(pinfo["path"]).is_file():
+                    ref_ps.append(Path(pinfo["path"]))
+            if scene_hint:
+                log(f"  [KEYFRAME s{idx:02d}] 生成电影机位首帧 ({sc}, {spec.aspect}, refs={len(ref_ps)}) -> {ff_p.name}")
+                if ref_ps:
+                    cine.generate_scene_first_frame(ref_ps, ff_p, shot=s, scene_desc=scene_hint, aspect=spec.aspect)
+                else:
+                    from filmkit.serve import engines as srv_engines
+                    cine_dir = cine.compile_shot_cinematography(s)
+                    srv_engines._generate_via_gemini_image(
+                        f"Single crisp high-budget Chinese cinema movie still frame. {cine_dir}. {scene_hint}. {s.get('action', '')}. Strictly zero text or watermark.",
+                        [], {}, ff_p, aspect=spec.aspect,
+                    )
+        if ff_p and ff_p.is_file() and ff_p.stat().st_size > 10_000:
+            ff_imgs.append(ff_p)
+
+    # 若生成了 >= 2 张电影首帧图，自动拼出 0-GPU 视觉分镜九宫格预览图供开卡前审片！
+    if len(ff_imgs) >= 2:
+        ff_bin = vid.find_ffmpeg(None)
+        prev_tmp = spec.film_dir / "_storyboard_tmp"
+        prev_tmp.mkdir(parents=True, exist_ok=True)
+        scaled = []
+        w_cell = 360 if spec.aspect != "landscape" else 480
+        h_cell = 640 if spec.aspect == "vertical" else (270 if spec.aspect == "landscape" else 360)
+        for fi, img in enumerate(ff_imgs):
+            out_i = prev_tmp / f"cell_{fi:02d}.jpg"
+            vid.run([ff_bin, "-y", "-v", "error", "-i", str(img), "-vf", f"scale={w_cell}:{h_cell}:force_original_aspect_ratio=increase,crop={w_cell}:{h_cell}", "-q:v", "2", str(out_i)])
+            scaled.append(out_i)
+        preview_out = spec.artifact_dir / f"{spec.slug}_storyboard_preview.jpg"
+        preview_out.parent.mkdir(parents=True, exist_ok=True)
+        _grid(ff_bin, scaled, 3, preview_out, prev_tmp)
+        if spec.artifact_dir.resolve() != spec.film_dir.resolve():
+            shutil.copy2(preview_out, spec.film_dir / preview_out.name)
+        log(f"  [0-GPU STORYBOARD PREVIEW] 已生成视觉分镜预演九宫格 -> {preview_out}")
 
     for k, p in spec.ref_files.items():
         assert p.is_file() and p.stat().st_size > 10_000, f"缺少参考照 {k}: {p}"
@@ -1222,12 +1313,16 @@ def preflight(spec: FilmSpec) -> None:
     }
     cfg = dict(DEFAULT_H3_CFG, **spec.h3_cfg)
     for s in spec.shots:
-        for k in s["refs"]:
+        for k in s.get("refs") or []:
             assert k in spec.ref_files, f"镜{s['idx']} 引用了不存在的参考照 {k}"
+        for pk in s.get("prop_refs") or []:
+            assert pk in spec.prop_bible, f"镜{s['idx']} 引用了不存在的道具圣经 {pk}"
+        all_ref_keys = list(s.get("refs") or []) + [pk for pk in (s.get("prop_refs") or []) if pk not in (s.get("refs") or [])]
         g = graphs.h3_reference_graph(
             cfg, dummy, spec.h3_prompt(s, has_voice_anchor=bool(s.get("use_anchor"))), s["seed"], int(s.get("length", 141)),
-            [f"{k}.jpg" for k in s["refs"]], f"{spec.slug}_s{s['idx']:02d}",
-            ref_audio_names=(["anchor.wav"] if s.get("use_anchor") else None), first_frame=None,
+            [f"{k}.jpg" for k in all_ref_keys], f"{spec.slug}_s{s['idx']:02d}",
+            ref_audio_names=(["anchor.wav"] if s.get("use_anchor") else None),
+            first_frame=("ff.jpg" if s.get("first_frame") else None),
         )
         assert "5" in g
     log(f"  [OK] {len(spec.ref_files)} 张参考照、{len(spec.shots)} 镜 H3 图校验通过")
