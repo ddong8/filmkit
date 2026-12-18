@@ -293,8 +293,22 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {**summary, "render_tasks": task_stats}
 
     def _with_compute_channel(st_cfg: dict[str, Any]) -> dict[str, Any]:
-        """将当前在线云算力的控制通道注入临时配置字典，供远端 GPU 真人锁脸自动优先使用。"""
+        """将当前在线云算力或常驻 GPU 集群池节点地址与控制通道注入临时配置字典。"""
+        from filmkit.serve import gpu_pool
+
         out_cfg = dict(st_cfg)
+        pool_nodes = [
+            n for n in studio.list_gpu_nodes(enabled_only=True)
+            if str(n.get("status") or "").lower() == "online"
+        ]
+        if pool_nodes:
+            pool_nodes.sort(key=lambda x: (int(x.get("queue_depth") or 0), int(x.get("priority") or 100), -float(x.get("vram_free_gb") or 0.0)))
+            best = pool_nodes[0]
+            out_cfg["comfy_host"] = str(best["comfy_url"]).rstrip("/")
+            if best.get("control_url") and best.get("control_token"):
+                out_cfg.setdefault("_compute_control_url", best["control_url"])
+                out_cfg.setdefault("_compute_control_token", best["control_token"])
+            return out_cfg
         if hasattr(srv, "compute") and hasattr(srv.compute, "get_control_channel"):
             cu, ct = srv.compute.get_control_channel()
             if cu and ct:
@@ -303,7 +317,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return out_cfg
 
     def _is_comfy_ready(st_cfg: dict[str, Any], host_override: str | None = None) -> bool:
-        """真实判定 ComfyUI 算力是否在线：优先读算力管理器状态，其次极速探测 /system_stats（避免默认占位 localhost:8188 误判在线）。"""
+        """真实判定 ComfyUI 算力是否在线：优先常驻 GPU 集群池，其次算力管理器，最后极速探测 /system_stats。"""
+        from filmkit.serve import gpu_pool
+
+        if not host_override and gpu_pool.select_cluster_worker_urls(studio, capability="h3", max_nodes=1):
+            return True
         c_state = srv.compute.get_status() if hasattr(srv, "compute") else {}
         if c_state.get("status") == "ready" and (host_override or c_state.get("comfy_url") or st_cfg.get("comfy_host")):
             return True
@@ -367,7 +385,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             or __import__("os").getenv("GOOGLE_API_KEY")
         )
         safe = dict(st)
-        for sk in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key", "publish_agent_token"):
+        for sk in (
+            "llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key",
+            "publish_agent_token", "cdn_s3_access_key", "cdn_s3_secret_key",
+        ):
             safe[f"{sk}_set"] = bool(safe.get(sk))
             safe[sk] = ""
         safe["gemini_key_set"] = gemini_key_set
@@ -375,11 +396,21 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     @router.put("/settings")
     def update_settings(body: SettingsPatchReq):
+        from filmkit.serve import media_cdn
+
         patch = {k: v for k, v in body.model_dump().items() if v is not None}
         # 留空表示不覆盖已有密钥
-        for secret_key in ("llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key", "publish_agent_token"):
+        for secret_key in (
+            "llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key",
+            "publish_agent_token", "cdn_s3_access_key", "cdn_s3_secret_key",
+        ):
             if patch.get(secret_key) == "":
                 patch.pop(secret_key, None)
+        if "cdn_s3_prefix" in patch:
+            try:
+                patch["cdn_s3_prefix"] = media_cdn.sanitize_cdn_prefix(str(patch["cdn_s3_prefix"]))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
         if "qc_fail_policy" in patch:
             patch["qc_fail_policy"] = normalize_qc_fail_policy(patch["qc_fail_policy"])
         studio.update_settings(patch)
@@ -489,8 +520,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"presets": engines.PROJECT_PRESETS}
 
     @router.get("/projects")
-    def list_projects():
-        projects = studio.list_projects()
+    def list_projects(request: Request):
+        user = getattr(request.state, "user", None)
+        projects = studio.list_projects(user=user)
         for p in projects:
             p["episode_count"] = len(studio.list_episodes(p["id"]))
             p["character_count"] = len(studio.list_characters(p["id"]))
@@ -498,14 +530,19 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"projects": projects}
 
     @router.post("/projects", status_code=201)
-    def create_project(body: ProjectCreateReq):
+    def create_project(request: Request, body: ProjectCreateReq):
         if not body.name.strip():
             raise HTTPException(status_code=400, detail="项目名称不能为空")
+        user = getattr(request.state, "user", None) or {}
         preset_key = (body.preset or "chinese_viral_skit").strip()
         preset_meta = engines.PROJECT_PRESETS.get(preset_key) or {}
         resolved_style = body.style.strip() or preset_meta.get("style", "")
         proj = studio.create_project(
-            body.name, body.slug, resolved_style, body.aspect, body.default_engine, preset=preset_key
+            body.name, body.slug, resolved_style, body.aspect, body.default_engine,
+            preset=preset_key,
+            owner_id=str(user.get("id") or ""),
+            tenant_id=str(user.get("tenant_id") or "default"),
+            visibility=body.visibility,
         )
         ep = studio.create_episode(
             proj["id"],
@@ -528,8 +565,25 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             ep = studio.update_episode(ep["id"], **ep_patch) or ep
         return {"project": proj, "default_episode": ep}
 
+    def _ensure_project_access(request: Request, pid: str) -> dict[str, Any]:
+        proj = studio.get_project(pid)
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        user = getattr(request.state, "user", None)
+        if not user or str(user.get("role") or "admin") == "admin":
+            return proj
+        uid = str(user.get("id") or "")
+        tid = str(user.get("tenant_id") or "default")
+        p_tid = str(proj.get("tenant_id") or "default")
+        p_vis = str(proj.get("visibility") or "team")
+        p_own = str(proj.get("owner_id") or "")
+        if p_tid != tid or (p_vis == "private" and p_own and p_own != uid):
+            raise HTTPException(status_code=403, detail="无权访问其他租户或私有项目")
+        return proj
+
     @router.patch("/projects/{pid}")
-    def patch_project(pid: str, body: ProjectPatchReq):
+    def patch_project(request: Request, pid: str, body: ProjectPatchReq):
+        _ensure_project_access(request, pid)
         fields = body.model_dump()
         apply_style = bool(fields.pop("apply_preset_style", False))
         if apply_style and fields.get("preset") and fields.get("style") is None:
@@ -542,7 +596,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"project": proj}
 
     @router.delete("/projects/{pid}")
-    def delete_project(pid: str):
+    def delete_project(request: Request, pid: str):
+        _ensure_project_access(request, pid)
         if not studio.delete_project(pid):
             raise HTTPException(status_code=404, detail="项目不存在")
         return {"ok": True}
@@ -754,7 +809,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     # ---------- Episodes ----------
     @router.get("/projects/{pid}/episodes")
-    def list_episodes(pid: str):
+    def list_episodes(request: Request, pid: str):
+        _ensure_project_access(request, pid)
         eps = studio.list_episodes(pid)
         for ep in eps:
             shots = studio.list_shots(ep["id"])
@@ -766,9 +822,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"episodes": eps}
 
     @router.post("/projects/{pid}/episodes", status_code=201)
-    def create_episode(pid: str, body: EpisodeCreateReq):
-        if not studio.get_project(pid):
-            raise HTTPException(status_code=404, detail="项目不存在")
+    def create_episode(request: Request, pid: str, body: EpisodeCreateReq):
+        _ensure_project_access(request, pid)
         ep = studio.create_episode(
             pid, body.title, body.slug, body.aspect, body.engine, body.story_text,
             subtitle_preset=body.subtitle_preset, title_banner=body.title_banner,
@@ -777,8 +832,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"episode": ep}
 
     @router.post("/episodes/{eid}/confirm-story")
-    def confirm_episode_story(eid: str, body: ConfirmStoryReq | None = None):
+    def confirm_episode_story(request: Request, eid: str, body: ConfirmStoryReq | None = None):
         """确认/撤销本集剧情无误（R-STORY-BEFORE-UPSCALE：确认后才解锁 1080P 超分入口）。"""
+        cur = studio.get_episode(eid)
+        if not cur:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        _ensure_project_access(request, cur["project_id"])
         confirmed = True if body is None else bool(body.confirmed)
         ep = studio.confirm_episode_story(eid, confirmed=confirmed)
         if not ep:
@@ -786,13 +845,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"episode": ep}
 
     @router.get("/episodes/{eid}")
-    def get_episode_detail(eid: str):
+    def get_episode_detail(request: Request, eid: str):
         from filmkit.publish.packager import resolve_episode_video
 
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
-        proj = studio.get_project(ep["project_id"])
+        proj = _ensure_project_access(request, ep["project_id"])
         chars = studio.list_characters(ep["project_id"])
         scenes = studio.list_scenes(ep["project_id"])
         shots = studio.list_shots(eid)
@@ -809,14 +868,22 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         }
 
     @router.patch("/episodes/{eid}")
-    def patch_episode(eid: str, body: EpisodePatchReq):
+    def patch_episode(request: Request, eid: str, body: EpisodePatchReq):
+        cur = studio.get_episode(eid)
+        if not cur:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        _ensure_project_access(request, cur["project_id"])
         ep = studio.update_episode(eid, **body.model_dump())
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         return {"episode": ep}
 
     @router.delete("/episodes/{eid}")
-    def delete_episode(eid: str):
+    def delete_episode(request: Request, eid: str):
+        cur = studio.get_episode(eid)
+        if not cur:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        _ensure_project_access(request, cur["project_id"])
         if not studio.delete_episode(eid):
             raise HTTPException(status_code=404, detail="剧集不存在")
         return {"ok": True}
@@ -1166,7 +1233,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"shot": updated, "voice": voice, "engine": used_engine, "url": f"/api/assets?path={rel}&t={int(time.time())}"}
 
     def _resolve_worker_hosts(st_cfg: dict[str, Any]) -> list[str]:
+        from filmkit.serve import gpu_pool
+
         hosts: list[str] = []
+        # 1) 优先路由常驻独立 GPU 集群池在线节点（按队列深度 + 优先级自动负载均衡）
+        for u in gpu_pool.select_cluster_worker_urls(studio, capability="", max_nodes=8):
+            if u and u not in hosts:
+                hosts.append(u)
+        if hosts:
+            return hosts
+        # 2) 其次读取按需云算力管理器
         c_state = srv.compute.get_status() if hasattr(srv, "compute") else {}
         if c_state.get("status") == "ready":
             for u in c_state.get("comfy_worker_urls") or []:
@@ -1512,9 +1588,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return res
 
     @router.get("/episodes/{eid}/stream-video")
-    def episode_stream_video(eid: str, check: bool = Query(False)):
-        """在线观看版（短边 720、约 1.4 Mbps）。还没压好时返回 404 并在后台开压，调用方先播原片。"""
-        from fastapi.responses import FileResponse
+    def episode_stream_video(eid: str, check: bool = Query(False), redirect: bool = Query(False)):
+        """在线观看版（短边 720、约 1.4 Mbps；若已同步至公网 CDN 则支持 302 边缘直出加速）。"""
+        from fastapi.responses import FileResponse, RedirectResponse
 
         from filmkit.publish.packager import resolve_episode_video
         from filmkit.serve.stream_copy import ensure_stream_copy
@@ -1525,6 +1601,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         proj = studio.get_project(ep["project_id"])
         if not proj:
             raise HTTPException(status_code=404, detail="项目不存在")
+        slug = f"{proj['slug']}_{ep['slug']}"
+        man_p = (srv.root / "films" / slug / "_cdn_manifest.json").resolve()
+        if redirect and not check and man_p.is_file():
+            try:
+                man = _json.loads(man_p.read_text(encoding="utf-8"))
+                mp4_u = str(man.get("mp4_url") or "").strip()
+                if mp4_u:
+                    return RedirectResponse(url=mp4_u, status_code=302)
+            except Exception:
+                pass
         last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
         src = resolve_episode_video(srv.root, proj, ep, last_task)
         if not src:
@@ -1532,7 +1618,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ready = ensure_stream_copy(src)
         if check:
             # 播放页先问一次再定用哪个地址，避免同一个地址播到一半换成另一份文件
-            return {"ready": bool(ready), "variant": ("original" if ready == src else "stream") if ready else ""}
+            return {
+                "ready": bool(ready),
+                "variant": ("original" if ready == src else "stream") if ready else "",
+                "hls_url": f"/api/studio/episodes/{eid}/hls/master.m3u8",
+                "cdn_synced": man_p.is_file(),
+            }
         if not ready:
             raise HTTPException(status_code=404, detail="在线观看版生成中，先播原片")
         return FileResponse(path=str(ready), media_type="video/mp4", filename=ready.name)
@@ -3304,10 +3395,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ).start()
     threading.Thread(target=_resume_sync_loop, daemon=True).start()
 
+    from filmkit.serve.routes_admin import register_admin_routes
     from filmkit.serve.routes_continuity import register_continuity_routes
     from filmkit.serve.routes_qc_storage import register_qc_storage_routes
+    from filmkit.serve.routes_timeline import register_timeline_routes
 
     register_continuity_routes(router, studio)
     register_qc_storage_routes(router, srv, studio, _guard_qc_failed_shots)
+    register_timeline_routes(router, srv, studio)
+    register_admin_routes(router, srv, studio)
 
     return router

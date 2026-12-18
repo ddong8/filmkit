@@ -308,7 +308,62 @@ export interface StudioSettings {
   publish_agent_token_set?: boolean;
   publish_default_mode?: "draft" | "publish";
   publish_dedup_remux?: boolean;
+  cdn_s3_endpoint?: string;
+  cdn_s3_bucket?: string;
+  cdn_s3_access_key?: string;
+  cdn_s3_access_key_set?: boolean;
+  cdn_s3_secret_key?: string;
+  cdn_s3_secret_key_set?: boolean;
+  cdn_s3_prefix?: string;
+  cdn_s3_region?: string;
+  cdn_public_base_url?: string;
+  cdn_auto_upload?: boolean;
   gemini_key_set?: boolean;
+}
+
+export interface StudioUser {
+  id: string;
+  username: string;
+  display_name: string;
+  role: "admin" | "editor" | "viewer" | string;
+  tenant_id: string;
+  active: boolean;
+  created_at?: number;
+}
+
+export interface GpuClusterNode {
+  id: string;
+  name: string;
+  comfy_url: string;
+  control_url?: string;
+  control_token_set?: boolean;
+  ssh_host?: string;
+  ssh_port?: number;
+  ssh_user?: string;
+  capabilities: string[];
+  gpu_model: string;
+  vram_gb: number;
+  max_concurrency: number;
+  priority: number;
+  enabled: boolean;
+  status: "online" | "offline" | "unknown" | string;
+  vram_free_gb: number;
+  queue_depth: number;
+  last_seen: number;
+  last_error: string;
+}
+
+export interface CdnManifest {
+  slug: string;
+  bucket: string;
+  prefix: string;
+  mp4_key: string;
+  hls_master_key: string;
+  mp4_url: string;
+  hls_url: string;
+  public_base_url: string;
+  uploaded_files: number;
+  synced_at: string;
 }
 
 export interface PublishPlatformAgentStatus {
@@ -576,6 +631,68 @@ export interface ProjectContinuity {
   weather: string;
   plot_threads: string[];
   notes: string;
+}
+
+export interface TimelineClip {
+  shot_id: string;
+  sort_order: number;
+  start: number;
+  duration: number;
+  orig_duration: number;
+  trim_start: number;
+  trim_end: number;
+  has_media: boolean;
+  has_clip: boolean;
+  filmstrip_url: string;
+  media_url: string;
+  waveform: number[];
+  transition: string;
+  sfx: string;
+  emotion: string;
+  engine_override: string;
+  lip_sync: boolean;
+  dialogue: string;
+  subtitle: string;
+  product_overlay_path: string;
+}
+
+export interface TimelineSubtitle {
+  shot_id: string;
+  sort_order: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface TimelineSfxMarker {
+  shot_id: string;
+  sort_order: number;
+  time: number;
+  name: string;
+}
+
+export interface EpisodeTimelineData {
+  episode_id: string;
+  project_id: string;
+  title: string;
+  total_duration: number;
+  bpm: number;
+  beats: number[];
+  transition: string;
+  has_video: boolean;
+  video_url: string;
+  hls_ready: boolean;
+  hls_url: string;
+  clips: TimelineClip[];
+  subtitles: TimelineSubtitle[];
+  sfx_markers: TimelineSfxMarker[];
+  bgm: {
+    path: string;
+    name: string;
+    volume: number;
+    duck_bgm: boolean;
+    waveform: number[];
+  };
 }
 
 export interface UsageLogItem {
@@ -944,6 +1061,30 @@ export const studioApi = {
     }>(`/api/studio/episodes/${eid}/sync-bpm-durations`, { method: "POST" }),
   fastRepackEpisode: (eid: string) =>
     req<FastRepackResult>(`/api/studio/episodes/${eid}/fast-repack`, { method: "POST" }),
+  getEpisodeTimeline: (eid: string) =>
+    req<EpisodeTimelineData>(`/api/studio/episodes/${eid}/timeline`),
+  applyEpisodeTimeline: (
+    eid: string,
+    payload: {
+      clips?: Array<{
+        shot_id: string;
+        trim_start?: number;
+        trim_end?: number;
+        duration?: number;
+        subtitle?: string;
+        transition?: string;
+        sfx?: string;
+      }>;
+      shot_order?: string[];
+      bpm?: number;
+      bgm_volume?: number;
+      duck_bgm?: boolean;
+    }
+  ) =>
+    req<{ ok: boolean; updated_clips: number; reordered: boolean; episode: Episode; shots: Shot[] }>(
+      `/api/studio/episodes/${eid}/timeline/apply`,
+      jsonInit("POST", payload)
+    ),
   renderEpisode: (eid: string) =>
     req<{ task: TaskItem; yaml: string; compute_started?: boolean }>(
       `/api/studio/episodes/${eid}/render`,
@@ -981,4 +1122,45 @@ export const studioApi = {
     req<{ job: PublishJob; sync_error?: string }>(`/api/studio/publish/jobs/${jid}/sync`),
   confirmPublishJob: (jid: string) =>
     req<{ job: PublishJob }>(`/api/studio/publish/jobs/${jid}/confirm`, { method: "POST" }),
+
+  listUsers: () => req<{ users: StudioUser[] }>("/api/studio/users"),
+  createUser: (payload: { username: string; password: string; display_name?: string; role?: string; tenant_id?: string }) =>
+    req<{ user: StudioUser }>("/api/studio/users", jsonInit("POST", payload)),
+  patchUser: (uid: string, patch: { display_name?: string; role?: string; tenant_id?: string; active?: boolean; password?: string }) =>
+    req<{ user: StudioUser }>(`/api/studio/users/${uid}`, jsonInit("PATCH", patch)),
+  deleteUser: (uid: string) =>
+    req<{ ok: boolean }>(`/api/studio/users/${uid}`, { method: "DELETE" }),
+
+  listGpuNodes: () => req<{ nodes: GpuClusterNode[] }>("/api/studio/gpu-nodes"),
+  createGpuNode: (payload: {
+    name: string;
+    comfy_url: string;
+    control_url?: string;
+    control_token?: string;
+    ssh_host?: string;
+    ssh_port?: number;
+    ssh_user?: string;
+    capabilities?: string[];
+    priority?: number;
+    enabled?: boolean;
+  }) => req<{ node: GpuClusterNode }>("/api/studio/gpu-nodes", jsonInit("POST", payload)),
+  patchGpuNode: (nid: string, patch: Partial<GpuClusterNode> & { control_token?: string }) =>
+    req<{ node: GpuClusterNode }>(`/api/studio/gpu-nodes/${nid}`, jsonInit("PATCH", patch)),
+  deleteGpuNode: (nid: string) =>
+    req<{ ok: boolean }>(`/api/studio/gpu-nodes/${nid}`, { method: "DELETE" }),
+  probeGpuNodes: () =>
+    req<{ nodes: GpuClusterNode[]; online_count: number; total_count: number }>("/api/studio/gpu-nodes/probe", {
+      method: "POST",
+    }),
+
+  probeCdn: () =>
+    req<{ ok: boolean; detail: string; endpoint: string; bucket: string; prefix: string }>("/api/studio/cdn/probe", {
+      method: "POST",
+    }),
+  syncEpisodeCdn: (eid: string) =>
+    req<{ ok: boolean; manifest: CdnManifest }>(`/api/studio/episodes/${eid}/cdn-sync`, { method: "POST" }),
+  getEpisodeCdnStatus: (eid: string) =>
+    req<{ hls_ready: boolean; hls_url: string; cdn_synced: boolean; manifest: CdnManifest | null }>(
+      `/api/studio/episodes/${eid}/cdn-status`
+    ),
 };

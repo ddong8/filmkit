@@ -1,8 +1,11 @@
 """商业级漫剧工作台结构化存储(SQLite):
 管理 项目(projects) -> 角色资产库(characters) -> 剧集(episodes) -> 分镜与多候选抽卡(shots) -> 系统引擎配置(settings)。
 """
+import hashlib
+import hmac
 import json
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -143,6 +146,45 @@ CREATE TABLE IF NOT EXISTS publish_jobs (
     updated_at    REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pub_ep ON publish_jobs(episode_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE,
+    display_name  TEXT NOT NULL DEFAULT '',
+    role          TEXT NOT NULL DEFAULT 'editor',
+    password_hash TEXT NOT NULL DEFAULT '',
+    salt          TEXT NOT NULL DEFAULT '',
+    tenant_id     TEXT NOT NULL DEFAULT 'default',
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id, active);
+
+CREATE TABLE IF NOT EXISTS gpu_nodes (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    comfy_url         TEXT NOT NULL,
+    control_url       TEXT NOT NULL DEFAULT '',
+    control_token     TEXT NOT NULL DEFAULT '',
+    ssh_host          TEXT NOT NULL DEFAULT '',
+    ssh_port          INTEGER NOT NULL DEFAULT 22,
+    ssh_user          TEXT NOT NULL DEFAULT 'root',
+    capabilities_json TEXT NOT NULL DEFAULT '["h3","seedvr2"]',
+    gpu_model         TEXT NOT NULL DEFAULT '',
+    vram_gb           REAL NOT NULL DEFAULT 0.0,
+    max_concurrency   INTEGER NOT NULL DEFAULT 1,
+    priority          INTEGER NOT NULL DEFAULT 100,
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    status            TEXT NOT NULL DEFAULT 'unknown',
+    vram_free_gb      REAL NOT NULL DEFAULT 0.0,
+    queue_depth       INTEGER NOT NULL DEFAULT 0,
+    last_seen         REAL NOT NULL DEFAULT 0.0,
+    last_error        TEXT NOT NULL DEFAULT '',
+    created_at        REAL NOT NULL,
+    updated_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gpu_nodes_enabled ON gpu_nodes(enabled, priority);
 """
 
 
@@ -296,6 +338,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "publish_agent_token": "",                     # 本机 Mac 分发代理 Bearer Token（与 ~/.secrets/filmkit_publish_token 一致）
     "publish_default_mode": "draft",               # draft（自动上传填表保存草稿，最稳）| publish（自动提交/定时发布）
     "publish_dedup_remux": True,                   # 为各平台做 FFmpeg -c copy 无损差异化重封，消除全网同 MD5 搬运限流
+    "cdn_s3_endpoint": "",                         # S3 / MinIO 对象存储端点（如 http://minio.memento.svc.cluster.local:9000）
+    "cdn_s3_bucket": "memento",                    # 对象存储桶名
+    "cdn_s3_access_key": "",                       # 对象存储 Access Key
+    "cdn_s3_secret_key": "",                       # 对象存储 Secret Key
+    "cdn_s3_prefix": "filmkit-cdn",                # CDN 媒体前缀（严禁写入 filmkit-backups/）
+    "cdn_s3_region": "us-east-1",                  # S3 签名区域
+    "cdn_public_base_url": "",                     # 可选公网 CDN 域名（配置后 HLS/视频可直接 302 边缘加速分发）
+    "cdn_auto_upload": False,                      # 快封/成片落地后自动同步 HLS 与 MP4 到对象存储 CDN
 }
 
 
@@ -396,6 +446,9 @@ class StudioStore:
         migrations = [
             ("projects", "preset", "TEXT NOT NULL DEFAULT 'suspense_anime'"),
             ("projects", "continuity_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("projects", "owner_id", "TEXT NOT NULL DEFAULT ''"),
+            ("projects", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
+            ("projects", "visibility", "TEXT NOT NULL DEFAULT 'team'"),
             ("characters", "rate", "TEXT NOT NULL DEFAULT '+0%'"),
             ("characters", "pitch", "TEXT NOT NULL DEFAULT '+0Hz'"),
             ("characters", "voice_ref_path", "TEXT NOT NULL DEFAULT ''"),
@@ -500,10 +553,24 @@ class StudioStore:
         return self.get_settings()
 
     # ---------- Projects ----------
-    def list_projects(self) -> list[dict[str, Any]]:
+    def list_projects(self, user: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
-            return [dict(r) for r in rows]
+            all_projs = [dict(r) for r in rows]
+        if not user or str(user.get("role") or "admin") == "admin":
+            return all_projs
+        uid = str(user.get("id") or "")
+        tid = str(user.get("tenant_id") or "default")
+        out: list[dict[str, Any]] = []
+        for p in all_projs:
+            p_tid = str(p.get("tenant_id") or "default")
+            p_vis = str(p.get("visibility") or "team")
+            p_own = str(p.get("owner_id") or "")
+            if p_tid != tid:
+                continue
+            if p_vis == "team" or not p_own or p_own == uid:
+                out.append(p)
+        return out
 
     def get_project(self, pid: str) -> dict[str, Any] | None:
         with self._lock:
@@ -511,27 +578,33 @@ class StudioStore:
             return dict(row) if row else None
 
     def create_project(self, name: str, slug: str = "", style: str = "", aspect: str = "vertical",
-                       default_engine: str = "external", preset: str = "chinese_viral_skit") -> dict[str, Any]:
+                       default_engine: str = "external", preset: str = "chinese_viral_skit",
+                       owner_id: str = "", tenant_id: str = "default", visibility: str = "team") -> dict[str, Any]:
         now = time.time()
         pid = uuid.uuid4().hex[:10]
         base_slug = make_slug(slug or name, "proj")
         final_slug = base_slug
+        vis = visibility if visibility in ("team", "private") else "team"
         with self._lock:
             suffix = 1
             while self._conn.execute("SELECT 1 FROM projects WHERE slug=?", (final_slug,)).fetchone():
                 suffix += 1
                 final_slug = f"{base_slug}_{suffix}"
             self._conn.execute(
-                "INSERT INTO projects(id,name,slug,style,aspect,default_engine,bgm_path,preset,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (pid, name.strip(), final_slug, style.strip(), aspect, default_engine, "", (preset or "suspense_anime").strip(), now, now),
+                "INSERT INTO projects(id,name,slug,style,aspect,default_engine,bgm_path,preset,owner_id,tenant_id,visibility,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, name.strip(), final_slug, style.strip(), aspect, default_engine, "",
+                 (preset or "suspense_anime").strip(), (owner_id or "").strip(),
+                 (tenant_id or "default").strip() or "default", vis, now, now),
             )
             self._conn.commit()
         return self.get_project(pid)
 
     def update_project(self, pid: str, **fields) -> dict[str, Any] | None:
-        allowed = {"name", "style", "aspect", "default_engine", "bgm_path", "preset"}
+        allowed = {"name", "style", "aspect", "default_engine", "bgm_path", "preset", "visibility", "tenant_id"}
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if "visibility" in updates and updates["visibility"] not in ("team", "private"):
+            updates["visibility"] = "team"
         if not updates:
             return self.get_project(pid)
         updates["updated_at"] = time.time()
@@ -1255,6 +1328,213 @@ class StudioStore:
     def delete_publish_job(self, jid: str) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM publish_jobs WHERE id=?", (jid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Multi-Tenant Users & RBAC ----------
+    @staticmethod
+    def _hash_password(password: str, salt: str) -> str:
+        return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+
+    @staticmethod
+    def _public_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        d = dict(row)
+        d.pop("password_hash", None)
+        d.pop("salt", None)
+        d["active"] = bool(d.get("active", 1))
+        return d
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
+            return [self._public_user(r) for r in rows]
+
+    def get_user(self, uid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            return self._public_user(row) if row else None
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE username=?", (username.strip().lower(),)).fetchone()
+            return self._public_user(row) if row else None
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        display_name: str = "",
+        role: str = "editor",
+        tenant_id: str = "default",
+    ) -> dict[str, Any]:
+        uname = re.sub(r"[^a-z0-9_.\-]", "", (username or "").strip().lower())
+        if len(uname) < 2 or len(uname) > 32:
+            raise ValueError("用户名需为 2~32 位字母/数字/下划线")
+        if len(password or "") < 6:
+            raise ValueError("用户密码长度至少 6 位")
+        r = role if role in ("admin", "editor", "viewer") else "editor"
+        tid = (tenant_id or "default").strip() or "default"
+        uid = uuid.uuid4().hex[:10]
+        salt = secrets.token_hex(16)
+        phash = self._hash_password(password, salt)
+        now = time.time()
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM users WHERE username=?", (uname,)).fetchone():
+                raise ValueError(f"用户名 {uname} 已存在")
+            self._conn.execute(
+                "INSERT INTO users(id,username,display_name,role,password_hash,salt,tenant_id,active,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (uid, uname, (display_name or uname).strip(), r, phash, salt, tid, 1, now, now),
+            )
+            self._conn.commit()
+        return self.get_user(uid)
+
+    def authenticate_user(self, username: str, password: str) -> dict[str, Any] | None:
+        uname = (username or "").strip().lower()
+        if not uname or not password:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE username=?", (uname,)).fetchone()
+        if not row or not bool(row["active"]):
+            return None
+        expected = self._hash_password(password, str(row["salt"] or ""))
+        if not hmac.compare_digest(expected, str(row["password_hash"] or "")):
+            return None
+        return self._public_user(row)
+
+    def update_user(self, uid: str, **fields) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {}
+        if fields.get("display_name") is not None:
+            updates["display_name"] = str(fields["display_name"]).strip()
+        if fields.get("role") in ("admin", "editor", "viewer"):
+            updates["role"] = fields["role"]
+        if fields.get("tenant_id") is not None:
+            updates["tenant_id"] = str(fields["tenant_id"]).strip() or "default"
+        if fields.get("active") is not None:
+            updates["active"] = 1 if fields["active"] else 0
+        if fields.get("password"):
+            pwd = str(fields["password"])
+            if len(pwd) < 6:
+                raise ValueError("新密码长度至少 6 位")
+            salt = secrets.token_hex(16)
+            updates["salt"] = salt
+            updates["password_hash"] = self._hash_password(pwd, salt)
+        if not updates:
+            return self.get_user(uid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE users SET {sql} WHERE id=?", (*updates.values(), uid))
+            self._conn.commit()
+        return self.get_user(uid)
+
+    def delete_user(self, uid: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM users WHERE id=?", (uid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Permanent GPU Cluster Pool ----------
+    @staticmethod
+    def _hydrate_gpu_node(row: sqlite3.Row, *, mask_token: bool = False) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            caps = json.loads(d.pop("capabilities_json", "[]") or "[]")
+            d["capabilities"] = [str(x).strip().lower() for x in caps if str(x or "").strip()] if isinstance(caps, list) else ["h3", "seedvr2"]
+        except Exception:
+            d["capabilities"] = ["h3", "seedvr2"]
+        d["enabled"] = bool(d.get("enabled", 1))
+        d["control_token_set"] = bool(d.get("control_token"))
+        if mask_token:
+            d["control_token"] = ""
+        return d
+
+    def list_gpu_nodes(self, *, enabled_only: bool = False, mask_token: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            sql = "SELECT * FROM gpu_nodes" + (" WHERE enabled=1" if enabled_only else "") + " ORDER BY priority ASC, created_at ASC"
+            rows = self._conn.execute(sql).fetchall()
+            return [self._hydrate_gpu_node(r, mask_token=mask_token) for r in rows]
+
+    def get_gpu_node(self, nid: str, *, mask_token: bool = False) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM gpu_nodes WHERE id=?", (nid,)).fetchone()
+            return self._hydrate_gpu_node(row, mask_token=mask_token) if row else None
+
+    def create_gpu_node(
+        self,
+        *,
+        name: str,
+        comfy_url: str,
+        control_url: str = "",
+        control_token: str = "",
+        ssh_host: str = "",
+        ssh_port: int = 22,
+        ssh_user: str = "root",
+        capabilities: list[str] | None = None,
+        gpu_model: str = "",
+        vram_gb: float = 0.0,
+        max_concurrency: int = 1,
+        priority: int = 100,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        clean_url = (comfy_url or "").strip().rstrip("/")
+        if not clean_url.startswith(("http://", "https://")):
+            raise ValueError("ComfyUI 节点地址必须以 http:// 或 https:// 开头")
+        nid = uuid.uuid4().hex[:10]
+        now = time.time()
+        caps = [str(x).strip().lower() for x in (capabilities or ["h3", "seedvr2"]) if str(x or "").strip()]
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO gpu_nodes(id,name,comfy_url,control_url,control_token,ssh_host,ssh_port,ssh_user,"
+                "capabilities_json,gpu_model,vram_gb,max_concurrency,priority,enabled,status,vram_free_gb,queue_depth,"
+                "last_seen,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    nid, (name or clean_url).strip(), clean_url,
+                    (control_url or "").strip().rstrip("/"), (control_token or "").strip(),
+                    (ssh_host or "").strip(), max(1, int(ssh_port or 22)), (ssh_user or "root").strip(),
+                    json.dumps(caps, ensure_ascii=False), (gpu_model or "").strip(),
+                    max(0.0, float(vram_gb or 0.0)), max(1, min(8, int(max_concurrency or 1))),
+                    int(priority if priority is not None else 100), 1 if enabled else 0,
+                    "unknown", 0.0, 0, 0.0, "", now, now,
+                ),
+            )
+            self._conn.commit()
+        return self.get_gpu_node(nid)
+
+    def update_gpu_node(self, nid: str, **fields) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {}
+        for k in ("name", "comfy_url", "control_url", "ssh_host", "ssh_user", "gpu_model", "status", "last_error"):
+            if k in fields and fields[k] is not None:
+                v = str(fields[k]).strip()
+                if k in ("comfy_url", "control_url"):
+                    v = v.rstrip("/")
+                updates[k] = v
+        if fields.get("control_token"):
+            updates["control_token"] = str(fields["control_token"]).strip()
+        for nk in ("ssh_port", "max_concurrency", "priority", "queue_depth"):
+            if nk in fields and fields[nk] is not None:
+                updates[nk] = int(fields[nk])
+        for fk in ("vram_gb", "vram_free_gb", "last_seen"):
+            if fk in fields and fields[fk] is not None:
+                updates[fk] = float(fields[fk])
+        if "enabled" in fields and fields["enabled"] is not None:
+            updates["enabled"] = 1 if fields["enabled"] else 0
+        if "capabilities" in fields and isinstance(fields["capabilities"], list):
+            caps = [str(x).strip().lower() for x in fields["capabilities"] if str(x or "").strip()]
+            updates["capabilities_json"] = json.dumps(caps, ensure_ascii=False)
+        if not updates:
+            return self.get_gpu_node(nid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE gpu_nodes SET {sql} WHERE id=?", (*updates.values(), nid))
+            self._conn.commit()
+        return self.get_gpu_node(nid)
+
+    def delete_gpu_node(self, nid: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM gpu_nodes WHERE id=?", (nid,))
             self._conn.commit()
             return cur.rowcount > 0
 

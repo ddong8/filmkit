@@ -295,8 +295,8 @@ export function App() {
     <div className="min-h-[100dvh] w-full overflow-x-clip bg-slate-950 pb-[env(safe-area-inset-bottom)] text-slate-100">
       {authChecked && authRequired && !authenticated && (
         <LoginModal
-          onLogin={async (pw) => {
-            await api.login(pw);
+          onLogin={async (pw, uname) => {
+            await api.login(pw, uname || "");
             setAuthenticated(true);
           }}
         />

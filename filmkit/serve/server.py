@@ -2,8 +2,10 @@
 提供口令鉴权、Gemini AI 分镜生成、Google Flow 素材上传、任务队列调度、SSE 实时日志、Range 视频流及 React 前端托管。
 """
 import asyncio
+import base64
 import hashlib
 import hmac
+import json
 import mimetypes
 import os
 import queue
@@ -162,7 +164,8 @@ class SSEHub:
 
 
 class LoginReq(BaseModel):
-    password: str = ""
+    password: str
+    username: str = ""
 
 
 class SubmitTaskReq(BaseModel):
@@ -237,18 +240,66 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 漫剧工作台", version="2.0.0")
+    app = FastAPI(title="filmkit AI 漫剧工作台", version="2.1.0")
+
+    def resolve_request_user(request: Request) -> dict[str, Any] | None:
+        """解析当前请求身份：支持 SSO 受信反代头、Bearer 超级口令、多用户签名 Cookie 及兼容旧单口令模式。"""
+        default_admin = {
+            "id": "root",
+            "username": "admin",
+            "display_name": "超级管理员",
+            "role": "admin",
+            "tenant_id": "default",
+        }
+        # 1) 可选受信 SSO 网关反代头（如 Authelia / Authentik / Nginx SSO，默认关闭，须显式开启环境变量）
+        if os.getenv("FILMKIT_TRUST_SSO_HEADER", "").strip() in ("1", "true", "yes"):
+            sso_user = (request.headers.get("x-filmkit-user") or "").strip().lower()
+            if sso_user:
+                found = srv.studio.get_user_by_username(sso_user)
+                if found and found.get("active"):
+                    return found
+                sso_role = (request.headers.get("x-filmkit-role") or "editor").strip().lower()
+                sso_tenant = (request.headers.get("x-filmkit-tenant") or "default").strip() or "default"
+                return {
+                    "id": f"sso_{sso_user}",
+                    "username": sso_user,
+                    "display_name": (request.headers.get("x-filmkit-name") or sso_user).strip(),
+                    "role": sso_role if sso_role in ("admin", "editor", "viewer") else "editor",
+                    "tenant_id": sso_tenant,
+                }
+        # 2) Bearer 超级口令
+        auth = (request.headers.get("authorization") or "").strip()
+        if srv.auth_password and auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), srv.auth_password):
+            return default_admin
+        # 3) 会话 Cookie（支持 v2 多用户载荷与旧版单口令 Cookie）
+        token = request.cookies.get("filmkit_session") or ""
+        if token:
+            parsed = srv.parse_session_token(token)
+            if parsed is not None:
+                uid = str(parsed.get("id") or "root")
+                if uid == "root":
+                    return default_admin
+                live_u = srv.studio.get_user(uid)
+                if live_u and live_u.get("active"):
+                    return live_u
+        # 4) 未设全局口令且未建任何多用户账号时（本地单机/测试免密模式）放行
+        if not srv.auth_password and not srv.studio.list_users():
+            return default_admin
+        return None
 
     def require_auth(request: Request):
-        if not srv.auth_password:
-            return
-        auth = (request.headers.get("authorization") or "").strip()
-        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), srv.auth_password):
-            return
-        token = request.cookies.get("filmkit_session")
-        if token and srv.verify_session_token(token):
-            return
-        raise HTTPException(status_code=401, detail="请先登录")
+        user = resolve_request_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="请先登录")
+        request.state.user = user
+        # viewer 角色仅允许只读查询，禁止写操作（除退出登录）
+        if (
+            str(user.get("role") or "") == "viewer"
+            and request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and not request.url.path.endswith("/logout")
+        ):
+            raise HTTPException(status_code=403, detail="当前为只读观察者账号，无修改权限")
+        return user
 
     @app.exception_handler(HTTPException)
     async def _http_err(_req: Request, exc: HTTPException):
@@ -260,27 +311,47 @@ def create_app(srv: "FilmServer") -> FastAPI:
 
     @app.get("/api/auth/status")
     def auth_status(request: Request):
-        ok = False
-        if not srv.auth_password:
-            ok = True
-        else:
-            auth = (request.headers.get("authorization") or "").strip()
-            if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), srv.auth_password):
-                ok = True
-            elif srv.verify_session_token(request.cookies.get("filmkit_session") or ""):
-                ok = True
-        return {"auth_required": bool(srv.auth_password), "authenticated": ok}
+        user = resolve_request_user(request)
+        has_users = bool(srv.studio.list_users())
+        auth_req = bool(srv.auth_password) or has_users
+        return {
+            "auth_required": auth_req,
+            "authenticated": user is not None,
+            "multi_user_enabled": has_users,
+            "user": user,
+        }
+
+    @app.get("/api/auth/me")
+    def auth_me(request: Request):
+        user = resolve_request_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="请先登录")
+        return {"user": user, "multi_user_enabled": bool(srv.studio.list_users())}
 
     @app.post("/api/login")
     def login(body: LoginReq):
-        if not srv.auth_password:
+        has_users = bool(srv.studio.list_users())
+        if not srv.auth_password and not has_users:
             return {"ok": True, "auth_required": False}
-        if not hmac.compare_digest(body.password, srv.auth_password):
-            raise HTTPException(status_code=401, detail="口令错误")
-        resp = JSONResponse({"ok": True})
+        uname = (body.username or "").strip().lower()
+        user_obj: dict[str, Any] | None = None
+        if uname:
+            user_obj = srv.studio.authenticate_user(uname, body.password)
+            if not user_obj:
+                # 兼容 username="admin" 配合全局超级口令登录
+                if uname == "admin" and srv.auth_password and hmac.compare_digest(body.password, srv.auth_password):
+                    user_obj = {"id": "root", "username": "admin", "display_name": "超级管理员", "role": "admin", "tenant_id": "default"}
+                else:
+                    raise HTTPException(status_code=401, detail="用户名或密码错误")
+        else:
+            if srv.auth_password and hmac.compare_digest(body.password, srv.auth_password):
+                user_obj = {"id": "root", "username": "admin", "display_name": "超级管理员", "role": "admin", "tenant_id": "default"}
+            else:
+                raise HTTPException(status_code=401, detail="口令错误（团队账号请同时填写用户名）")
+        resp = JSONResponse({"ok": True, "user": user_obj})
         resp.set_cookie(
             "filmkit_session",
-            srv.make_session_token(),
+            srv.make_session_token(user_obj),
             max_age=_SESSION_TTL,
             path="/",
             httponly=True,
@@ -588,10 +659,21 @@ class FilmServer:
         self.port = int(port)
         self.log = log or (lambda *a, **k: None)
         self.auth_password = _resolve_auth_password(auth_password)
-        self._hmac_key = hashlib.sha256(
-            (self.auth_password or secrets.token_hex(16)).encode("utf-8")
-        ).digest()
         base = self.root / ".filmkit_serve"
+        base.mkdir(parents=True, exist_ok=True)
+        sec_file = base / ".session_secret"
+        if self.auth_password:
+            seed = self.auth_password
+        elif sec_file.is_file():
+            seed = sec_file.read_text(encoding="utf-8").strip() or secrets.token_hex(24)
+        else:
+            seed = secrets.token_hex(24)
+            try:
+                sec_file.write_text(seed, encoding="utf-8")
+                os.chmod(sec_file, 0o600)
+            except OSError:
+                pass
+        self._hmac_key = hashlib.sha256(seed.encode("utf-8")).digest()
         self.store = TaskStore(base / db_name)
         self.studio = StudioStore(base / "studio.db")
         self.hub = SSEHub()
@@ -605,19 +687,53 @@ class FilmServer:
         self._server: uvicorn.Server | None = None
         self._httpd: Any = None
 
-    def make_session_token(self) -> str:
-        exp = str(int(time.time()) + _SESSION_TTL)
-        sig = hmac.new(self._hmac_key, exp.encode("utf-8"), hashlib.sha256).hexdigest()
-        return f"{exp}.{sig}"
+    def make_session_token(self, user: dict[str, Any] | None = None) -> str:
+        exp = int(time.time()) + _SESSION_TTL
+        if not user or str(user.get("id") or "root") == "root":
+            exp_s = str(exp)
+            sig = hmac.new(self._hmac_key, exp_s.encode("utf-8"), hashlib.sha256).hexdigest()
+            return f"{exp_s}.{sig}"
+        payload = json.dumps({
+            "id": str(user.get("id") or ""),
+            "username": str(user.get("username") or ""),
+            "display_name": str(user.get("display_name") or ""),
+            "role": str(user.get("role") or "editor"),
+            "tenant_id": str(user.get("tenant_id") or "default"),
+            "exp": exp,
+        }, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+        sig = hmac.new(self._hmac_key, f"v2.{b64}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"v2.{b64}.{sig}"
 
-    def verify_session_token(self, token: str) -> bool:
+    def parse_session_token(self, token: str) -> dict[str, Any] | None:
         if not token or "." not in token:
-            return False
+            return None
+        if token.startswith("v2."):
+            parts = token.split(".")
+            if len(parts) != 3:
+                return None
+            _, b64, sig = parts
+            expected = hmac.new(self._hmac_key, f"v2.{b64}".encode("utf-8"), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig, expected):
+                return None
+            try:
+                pad = "=" * (-len(b64) % 4)
+                data = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
+                if not isinstance(data, dict) or int(data.get("exp") or 0) < int(time.time()):
+                    return None
+                return data
+            except Exception:
+                return None
         exp, sig = token.split(".", 1)
         if not exp.isdigit() or int(exp) < int(time.time()):
-            return False
+            return None
         expected = hmac.new(self._hmac_key, exp.encode("utf-8"), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, expected)
+        if not hmac.compare_digest(sig, expected):
+            return None
+        return {"id": "root", "username": "admin", "display_name": "超级管理员", "role": "admin", "tenant_id": "default", "exp": int(exp)}
+
+    def verify_session_token(self, token: str) -> bool:
+        return self.parse_session_token(token) is not None
 
     def start(self):
         self.scheduler.start()

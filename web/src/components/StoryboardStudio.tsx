@@ -45,6 +45,7 @@ import {
 import { EpisodeQcPanel } from "./studio/EpisodeQcPanel";
 import { CandidateCompareModal } from "./studio/CandidateCompareModal";
 import { ContinuityBiblePanel } from "./studio/ContinuityBiblePanel";
+import { MultiTrackTimeline } from "./studio/MultiTrackTimeline";
 
 interface Props {
   project: Project;
@@ -196,6 +197,7 @@ export function StoryboardStudio({
   const [expandedAdvShots, setExpandedAdvShots] = useState<Record<string, boolean>>({});
   const [compareShot, setCompareShot] = useState<Shot | null>(null);
   const [fastRepackBusy, setFastRepackBusy] = useState(false);
+  const [showTimeline, setShowTimeline] = useState(false);
   const [trimDraft, setTrimDraft] = useState<Record<string, { start: number; end: number }>>({});
 
   const episode = detail?.episode || null;
@@ -851,6 +853,20 @@ export function StoryboardStudio({
           </button>
           <button
             type="button"
+            disabled={!episode || shots.length === 0}
+            onClick={() => setShowTimeline((v) => !v)}
+            className={`inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-medium disabled:opacity-45 ${
+              showTimeline
+                ? "border-blue-500 bg-blue-600/25 text-blue-200"
+                : "border-slate-700 bg-slate-950 text-slate-200 hover:border-blue-500"
+            }`}
+            title="打开剪映/达芬奇式多轨可视化时间轴（画轨缩略图+人声波形+BPM拍点+字幕拖拽裁切）"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+            {showTimeline ? "收起时间轴" : "多轨时间轴"}
+          </button>
+          <button
+            type="button"
             disabled={fastRepackBusy || !episode || clipCount === 0 || clipCount < shots.length}
             onClick={async () => {
               if (!episode) return;
@@ -1343,14 +1359,56 @@ export function StoryboardStudio({
               <span className="truncate">本集已有最新成片（点击{showEpisodeVideo ? "收起" : "展开"}预览）</span>
               {showEpisodeVideo ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
             </button>
-            <a
-              href={`/api/studio/episodes/${episode.id}/video`}
-              download
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-200 hover:border-blue-500"
-            >
-              <Download className="h-3 w-3 shrink-0" />
-              下载原画 MP4
-            </a>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <a
+                href={`/api/studio/episodes/${episode.id}/hls/master.m3u8`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 hover:border-cyan-500 hover:text-cyan-200"
+                title="2 秒自适应 HLS 分片流清单（首次访问自动生成并缓存）"
+              >
+                <Play className="h-3 w-3 shrink-0" />
+                HLS 流
+              </a>
+              <button
+                type="button"
+                disabled={busyShotId === "cdn-sync"}
+                onClick={async () => {
+                  setBusyShotId("cdn-sync");
+                  setNotice(null);
+                  try {
+                    const r = await studioApi.syncEpisodeCdn(episode.id);
+                    const man = r.manifest;
+                    const url = man?.hls_url || man?.mp4_url || "";
+                    setNotice({
+                      text: `已生成 2 秒 HLS 分片并推送至对象存储/CDN（${man?.uploaded_files || 0} 文件）：${url}`,
+                      ok: true,
+                    });
+                  } catch (err) {
+                    if (err instanceof UnauthorizedError) return onUnauthorized();
+                    setNotice({
+                      text: err instanceof Error ? err.message : "HLS/CDN 同步失败",
+                      ok: false,
+                    });
+                  } finally {
+                    setBusyShotId(null);
+                  }
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-800/70 bg-cyan-950/40 px-2.5 py-1 text-[11px] text-cyan-200 hover:border-cyan-500 disabled:opacity-45"
+                title="将本集成片与 2 秒 HLS 分片一键推送到 MinIO/S3 CDN"
+              >
+                <Sparkles className="h-3 w-3 shrink-0" />
+                {busyShotId === "cdn-sync" ? "推送中…" : "推送 CDN"}
+              </button>
+              <a
+                href={`/api/studio/episodes/${episode.id}/video`}
+                download
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-200 hover:border-blue-500"
+              >
+                <Download className="h-3 w-3 shrink-0" />
+                下载原画 MP4
+              </a>
+            </div>
           </div>
           {showEpisodeVideo && episodeVideoSrc && (
             <div className="border-t border-slate-800 p-3">
@@ -1370,6 +1428,15 @@ export function StoryboardStudio({
             </div>
           )}
         </div>
+      )}
+
+      {/* 多轨可视化时间轴编辑器（画轨缩略图 + 真实人声波形 + 字幕轨 + BGM/SFX + BPM拍点） */}
+      {showTimeline && episode && (
+        <MultiTrackTimeline
+          episodeId={episode.id}
+          onUnauthorized={onUnauthorized}
+          onChanged={onRefreshAll}
+        />
       )}
 
       {/* 可折叠 AI 剧本拆镜与全局画风面板 */}

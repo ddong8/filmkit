@@ -2,10 +2,11 @@ import { useState, type FormEvent } from "react";
 import { Lock } from "lucide-react";
 
 interface LoginModalProps {
-  onLogin: (password: string) => Promise<void>;
+  onLogin: (password: string, username?: string) => Promise<void>;
 }
 
 export function LoginModal({ onLogin }: LoginModalProps) {
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -15,7 +16,7 @@ export function LoginModal({ onLogin }: LoginModalProps) {
     setError("");
     setBusy(true);
     try {
-      await onLogin(password);
+      await onLogin(password, username.trim());
     } catch (err) {
       setError(err instanceof Error ? err.message : "登录失败");
     } finally {
@@ -34,19 +35,29 @@ export function LoginModal({ onLogin }: LoginModalProps) {
             <Lock className="h-5 w-5" />
           </div>
           <div>
-            <h2 className="text-base font-semibold text-slate-100">filmkit AI 漫剧工作台</h2>
-            <p className="text-xs text-slate-400">请输入访问口令继续</p>
+            <h2 className="text-base font-semibold text-slate-100">filmkit AI 影视工作台</h2>
+            <p className="text-xs text-slate-400">管理员可直接输入口令，团队成员请填用户名与密码</p>
           </div>
         </div>
 
-        <input
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          placeholder="访问口令"
-          autoComplete="current-password"
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-blue-500"
-        />
+        <div className="space-y-2.5">
+          <input
+            type="text"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            placeholder="用户名（选填，留空为管理员口令登录）"
+            autoComplete="username"
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-blue-500"
+          />
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="访问口令 / 密码"
+            autoComplete="current-password"
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-blue-500"
+          />
+        </div>
 
         {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
 

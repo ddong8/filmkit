@@ -618,11 +618,22 @@ def register_qc_storage_routes(
 
         final_dst = film_dir / out_name
         shutil.copy2(out_mp4, final_dst)
+        cdn_synced = False
+        if bool(st.get("cdn_auto_upload", False)):
+            try:
+                from filmkit.serve import media_cdn
+                if media_cdn.S3Config.from_settings(st) is not None:
+                    media_cdn.sync_episode_to_cdn(srv.root, proj, ep, final_dst, st, ffmpeg=ff)
+                    cdn_synced = True
+            except Exception:
+                cdn_synced = False
         elapsed = round(time.time() - t0, 2)
         return {
             "ok": True,
             "path": f"films/{slug}/{out_name}",
             "video_url": f"/api/studio/episodes/{eid}/video?t={int(time.time())}",
+            "hls_url": f"/api/studio/episodes/{eid}/hls/master.m3u8",
+            "cdn_synced": cdn_synced,
             "duration_sec": round(total, 2),
             "resolution": f"{w_out}x{h_out}",
             "reused_segments": reused_segs,

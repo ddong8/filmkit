@@ -1,6 +1,16 @@
+export interface AuthUser {
+  id: string;
+  username: string;
+  display_name: string;
+  role: "admin" | "editor" | "viewer" | string;
+  tenant_id: string;
+}
+
 export interface AuthStatus {
   auth_required: boolean;
   authenticated: boolean;
+  multi_user_enabled?: boolean;
+  user?: AuthUser | null;
 }
 
 export interface TaskItem {
@@ -64,11 +74,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   authStatus: () => request<AuthStatus>("/api/auth/status"),
-  login: (password: string) =>
-    request<{ ok: boolean }>("/api/login", {
+  login: (password: string, username = "") =>
+    request<{ ok: boolean; user?: AuthUser }>("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, username }),
     }),
   logout: () =>
     request<{ ok: boolean }>("/api/logout", {

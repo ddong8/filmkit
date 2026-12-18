@@ -12,6 +12,7 @@ class ProjectCreateReq(BaseModel):
     aspect: str = "vertical"
     default_engine: str = "external"
     preset: str = "chinese_viral_skit"
+    visibility: str = "team"
 
 
 class ProjectPatchReq(BaseModel):
@@ -21,6 +22,7 @@ class ProjectPatchReq(BaseModel):
     default_engine: str | None = None
     bgm_path: str | None = None
     preset: str | None = None
+    visibility: str | None = None
     apply_preset_style: bool = False
 
 
@@ -314,6 +316,14 @@ class SettingsPatchReq(BaseModel):
     publish_agent_token: str | None = None
     publish_default_mode: str | None = None
     publish_dedup_remux: bool | None = None
+    cdn_s3_endpoint: str | None = None
+    cdn_s3_bucket: str | None = None
+    cdn_s3_access_key: str | None = None
+    cdn_s3_secret_key: str | None = None
+    cdn_s3_prefix: str | None = None
+    cdn_s3_region: str | None = None
+    cdn_public_base_url: str | None = None
+    cdn_auto_upload: bool | None = None
 
 
 class PublishPrepareReq(BaseModel):
