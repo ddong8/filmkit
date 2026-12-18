@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Image as ImageIcon, Mic, Plus, Sparkles, Trash2, Upload, UserCircle2, Users, Volume2 } from "lucide-react";
 import { UnauthorizedError } from "../api/client";
 import { studioApi, type Character, type SceneAsset, type VoiceOption } from "../api/studio";
+import { CharacterLoraPanel } from "./studio/CharacterLoraPanel";
 
 const RATE_OPTIONS = ["-25%", "-15%", "-10%", "+0%", "+10%", "+15%", "+25%"];
 const PITCH_OPTIONS = ["-15Hz", "-10Hz", "-5Hz", "+0Hz", "+5Hz", "+10Hz", "+15Hz"];
@@ -623,6 +624,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
               placeholder="克隆参考音频的纯普通话原文（供 OmniVoice 精准锁音色去口音，失焦自动保存）…"
               className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500"
             />
+            <CharacterLoraPanel character={c} onUnauthorized={onUnauthorized} onChanged={onChanged} />
           </div>
         ))}
         {characters.length === 0 && (

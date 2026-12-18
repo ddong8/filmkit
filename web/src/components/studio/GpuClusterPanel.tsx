@@ -7,7 +7,7 @@ interface Props {
   onUnauthorized: () => void;
 }
 
-const ALL_CAPS = ["h3", "seedvr2", "omnivoice", "latentsync", "facefusion"];
+const ALL_CAPS = ["h3", "wan22", "seedvr2", "liveportrait", "omnivoice", "latentsync", "facefusion"];
 
 export function GpuClusterPanel({ onUnauthorized }: Props) {
   const [nodes, setNodes] = useState<GpuClusterNode[]>([]);

@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from filmkit import sfx as sfx_mod, video as vid
-from filmkit.pipeline import audio_sync
+from filmkit.pipeline import audio_sync, keyframes as kf_mod
 from filmkit.pipeline.verify import verify as verify_film
 from filmkit.serve import storage_gc, studio_qc
 from filmkit.serve.studio_schemas import ShotTrimReq, StorageCleanupReq
@@ -254,14 +254,19 @@ def register_qc_storage_routes(
         encoded_segs = 0
         overlays_applied = 0
         bpm_snapped = 0
+        keyframes_applied = 0
         color_matched_segments = 0
         clause_aligned_subs = 0
 
-        # 阶段一：标准化 + 首尾裁帧 + BPM 踩点 + 透明产品叠加（按指纹缓存）
+        # 阶段一：标准化 + 首尾裁帧 + BPM 踩点 + 透明产品叠加 + 关键帧曲线与独立音频增益（按指纹缓存）
         norm_entries: list[tuple[dict[str, Any], Path, str, str]] = []
         for idx, (s, ap, rp) in enumerate(clip_paths, 1):
             ts_cut = max(0.0, float(s.get("trim_start") or 0.0))
             te_cut = max(0.0, float(s.get("trim_end") or 0.0))
+            shot_kfs = kf_mod.normalize_keyframes(s.get("keyframes") or s.get("keyframes_json"))
+            has_kf = kf_mod.has_active_keyframes(shot_kfs)
+            shot_gain = max(0.0, min(2.0, float(s.get("audio_gain") if s.get("audio_gain") is not None else 1.0)))
+            has_gain = abs(shot_gain - 1.0) >= 0.01
             ov_rel = str(s.get("product_overlay_path") or "").strip()
             ov_pos = str(s.get("product_overlay_pos") or "bottom_right").strip()
             ov_abs = (srv.root / ov_rel.lstrip("/")).resolve() if ov_rel else None
@@ -270,9 +275,10 @@ def register_qc_storage_routes(
             if has_ov and ov_abs is not None:
                 ov_st = ov_abs.stat()
                 ov_sig = f":{ov_abs}:{ov_st.st_size}:{int(ov_st.st_mtime)}:{ov_pos}"
+            kf_sig = f":kf={json.dumps(shot_kfs, separators=(',', ':'))}:g={shot_gain:.2f}" if (has_kf or has_gain) else ""
             stat = ap.stat()
             sig = hashlib.sha256(
-                f"{ap}:{stat.st_size}:{int(stat.st_mtime)}:{w_out}x{h_out}:{ts_cut:.2f}:{te_cut:.2f}:bpm{ep_bpm:.1f}{ov_sig}".encode("utf-8")
+                f"{ap}:{stat.st_size}:{int(stat.st_mtime)}:{w_out}x{h_out}:{ts_cut:.2f}:{te_cut:.2f}:bpm{ep_bpm:.1f}{ov_sig}{kf_sig}".encode("utf-8")
             ).hexdigest()[:16]
             seg = cache_dir / f"seg_{idx:02d}_{sig}.mp4"
             if seg.is_file() and seg.stat().st_size > 8192:
@@ -281,6 +287,8 @@ def register_qc_storage_routes(
                     overlays_applied += 1
                 if ep_bpm > 0.0:
                     bpm_snapped += 1
+                if has_kf:
+                    keyframes_applied += 1
             else:
                 src_for_norm = ap
                 if ts_cut > 0.01 or te_cut > 0.01:
@@ -315,6 +323,27 @@ def register_qc_storage_routes(
                     norm_tmp.unlink(missing_ok=True)
                 else:
                     vid.normalize_clip(ff, src_for_norm, seg, w_out, h_out, 30, crf=16, preset="fast", threads=4)
+                if has_kf or has_gain:
+                    seg_dur = float(vid.probe_duration(seg, ff, fp) or 3.0)
+                    kf_vf = kf_mod.compile_keyframe_vf(shot_kfs, w_out, h_out, seg_dur) if has_kf else ""
+                    gain_af = kf_mod.compile_audio_gain_af(shot_gain) if has_gain else ""
+                    if kf_vf or gain_af:
+                        kf_tmp = cache_dir / f"kf_{idx:02d}_{sig}.mp4"
+                        cmd_kf = [ff, "-y", "-v", "error", "-i", str(seg)]
+                        if kf_vf:
+                            cmd_kf += ["-vf", kf_vf, "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p"]
+                        else:
+                            cmd_kf += ["-c:v", "copy"]
+                        if gain_af and vid.has_audio(seg, ff, fp):
+                            cmd_kf += ["-af", gain_af, "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+                        else:
+                            cmd_kf += ["-c:a", "copy"]
+                        cmd_kf.append(str(kf_tmp))
+                        vid.run(cmd_kf)
+                        if kf_tmp.is_file() and kf_tmp.stat().st_size > 4096:
+                            kf_tmp.replace(seg)
+                            if kf_vf:
+                                keyframes_applied += 1
                 encoded_segs += 1
             norm_entries.append((s, seg, sig, rp))
 
@@ -642,6 +671,7 @@ def register_qc_storage_routes(
             "color_matched_segments": color_matched_segments,
             "overlays_applied": overlays_applied,
             "bpm_snapped": bpm_snapped,
+            "keyframes_applied": keyframes_applied,
             "sfx_applied": len(sfx_items),
             "film_mastering": eff_mastering,
             "transition": transition_mode,

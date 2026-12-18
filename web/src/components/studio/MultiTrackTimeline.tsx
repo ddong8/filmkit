@@ -2,16 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  Eraser,
   Film,
   Music,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Save,
   Scissors,
   SkipBack,
   SkipForward,
+  Sliders,
+  Trash2,
   Type,
+  Video,
   Volume2,
   Zap,
   ZoomIn,
@@ -22,8 +27,11 @@ import {
   studioApi,
   type EpisodeTimelineData,
   type TimelineClip,
+  type TimelineKeyframe,
 } from "../../api/studio";
 import { AdaptiveVideo } from "./AdaptiveVideo";
+import { InpaintModal } from "./InpaintModal";
+import { PerformanceDriveModal } from "./PerformanceDriveModal";
 
 interface Props {
   episodeId: string;
@@ -53,6 +61,9 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
   const [playing, setPlaying] = useState(false);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
   const [videoBust, setVideoBust] = useState(() => Date.now());
+  const [showKeyframes, setShowKeyframes] = useState(false);
+  const [inpaintTarget, setInpaintTarget] = useState<TimelineClip | null>(null);
+  const [driveTarget, setDriveTarget] = useState<TimelineClip | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -232,6 +243,8 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
           subtitle: c.subtitle,
           transition: c.transition,
           sfx: c.sfx,
+          keyframes: c.keyframes || [],
+          audio_gain: c.audio_gain ?? 1.0,
         })),
         shot_order: layoutClips.map((c) => c.shot_id),
       });
@@ -445,6 +458,234 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                   className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-blue-500"
                 />
               </div>
+
+              {/* 独立混音增益 + 关键帧曲线 + 局部重绘 / 表演驱动 */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-2 text-[11px]">
+                <label className="flex items-center gap-2 text-slate-300">
+                  <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>本镜人声增益 {Math.round((selectedClip.audio_gain ?? 1.0) * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    value={selectedClip.audio_gain ?? 1.0}
+                    onChange={(e) =>
+                      updateClipField(selectedClip.shot_id, { audio_gain: Number(e.target.value) })
+                    }
+                    className="w-24 accent-emerald-500"
+                  />
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowKeyframes((v) => !v)}
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-1 ${
+                      showKeyframes || (selectedClip.keyframes?.length || 0) > 0
+                        ? "border-amber-600/80 bg-amber-950/50 text-amber-200"
+                        : "border-slate-700 bg-slate-950 text-slate-300 hover:border-amber-500"
+                    }`}
+                  >
+                    <Sliders className="h-3 w-3" />
+                    关键帧曲线 ({selectedClip.keyframes?.length || 0})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!selectedClip.has_clip}
+                    onClick={() => setInpaintTarget(selectedClip)}
+                    className="inline-flex items-center gap-1 rounded border border-rose-800/70 bg-rose-950/40 px-2 py-1 text-rose-200 hover:border-rose-500 disabled:opacity-40"
+                    title="框选穿帮区域进行 Wan VACE 局部重绘或秒级擦除"
+                  >
+                    <Eraser className="h-3 w-3" />
+                    局部重绘
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDriveTarget(selectedClip)}
+                    className="inline-flex items-center gap-1 rounded border border-violet-800/70 bg-violet-950/40 px-2 py-1 text-violet-200 hover:border-violet-500"
+                    title="上传或录制真人表演视频 1:1 驱动本镜角色表情"
+                  >
+                    <Video className="h-3 w-3" />
+                    表演驱动
+                  </button>
+                </div>
+              </div>
+
+              {showKeyframes && (
+                <div className="space-y-2 rounded-lg border border-amber-900/50 bg-slate-950/90 p-2.5 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-medium text-amber-300">
+                      镜 #{selectedClip.sort_order} 关键帧运动曲线（缩放 / 平移 / 透明度）
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateClipField(selectedClip.shot_id, {
+                            keyframes: [
+                              { t: 0, scale: 1.0, x: 0, y: 0, opacity: 1, easing: "ease_in_out" },
+                              { t: 1, scale: 1.18, x: 0, y: -0.02, opacity: 1, easing: "ease_in_out" },
+                            ],
+                          })
+                        }
+                        className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-200 hover:border-amber-500"
+                      >
+                        缓推聚焦
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateClipField(selectedClip.shot_id, {
+                            keyframes: [
+                              { t: 0, scale: 1.0, x: 0, y: 0, opacity: 1, easing: "linear" },
+                              { t: 0.7, scale: 1.04, x: 0, y: 0, opacity: 1, easing: "linear" },
+                              { t: 1, scale: 1.28, x: 0, y: -0.03, opacity: 1, easing: "ease_out" },
+                            ],
+                          })
+                        }
+                        className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-200 hover:border-amber-500"
+                      >
+                        爆梗急推
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateClipField(selectedClip.shot_id, {
+                            keyframes: [
+                              { t: 0, scale: 1.0, x: 0, y: 0, opacity: 0, easing: "ease_in_out" },
+                              { t: 0.2, scale: 1.03, x: 0, y: 0, opacity: 1, easing: "ease_in_out" },
+                              { t: 0.85, scale: 1.08, x: 0, y: 0, opacity: 1, easing: "ease_in_out" },
+                              { t: 1, scale: 1.1, x: 0, y: 0, opacity: 0, easing: "ease_out" },
+                            ],
+                          })
+                        }
+                        className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-200 hover:border-amber-500"
+                      >
+                        淡入淡出
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cur: TimelineKeyframe[] = [...(selectedClip.keyframes || [])];
+                          const nextT = cur.length === 0 ? 0 : cur.length === 1 ? 1 : 0.5;
+                          cur.push({ t: nextT, scale: 1.12, x: 0, y: 0, opacity: 1, easing: "ease_in_out" });
+                          cur.sort((a, b) => a.t - b.t);
+                          updateClipField(selectedClip.shot_id, { keyframes: cur });
+                        }}
+                        className="inline-flex items-center gap-0.5 rounded bg-amber-600/20 px-1.5 py-0.5 text-amber-200 hover:bg-amber-600/35"
+                      >
+                        <Plus className="h-3 w-3" /> 加点
+                      </button>
+                      {(selectedClip.keyframes?.length || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => updateClipField(selectedClip.shot_id, { keyframes: [] })}
+                          className="rounded border border-slate-800 px-1.5 py-0.5 text-slate-400 hover:text-red-300"
+                        >
+                          清空
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {(selectedClip.keyframes || []).length === 0 ? (
+                    <div className="text-slate-500">暂无关键帧，点击上方预设或「加点」即可为本镜添加缩放/平移/透明度动画。</div>
+                  ) : (
+                    <div className="space-y-1">
+                      {(selectedClip.keyframes || []).map((kf, idx) => (
+                        <div key={idx} className="grid grid-cols-6 items-center gap-1.5">
+                          <label className="text-slate-400">
+                            t
+                            <input
+                              type="number"
+                              step={0.05}
+                              min={0}
+                              max={1}
+                              value={kf.t}
+                              onChange={(e) => {
+                                const next = [...(selectedClip.keyframes || [])];
+                                next[idx] = { ...kf, t: Math.max(0, Math.min(1, Number(e.target.value) || 0)) };
+                                updateClipField(selectedClip.shot_id, { keyframes: next });
+                              }}
+                              className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                            />
+                          </label>
+                          <label className="text-slate-400">
+                            缩
+                            <input
+                              type="number"
+                              step={0.05}
+                              min={1}
+                              max={2.4}
+                              value={kf.scale}
+                              onChange={(e) => {
+                                const next = [...(selectedClip.keyframes || [])];
+                                next[idx] = { ...kf, scale: Math.max(1, Math.min(2.4, Number(e.target.value) || 1)) };
+                                updateClipField(selectedClip.shot_id, { keyframes: next });
+                              }}
+                              className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                            />
+                          </label>
+                          <label className="text-slate-400">
+                            X
+                            <input
+                              type="number"
+                              step={0.02}
+                              min={-0.4}
+                              max={0.4}
+                              value={kf.x}
+                              onChange={(e) => {
+                                const next = [...(selectedClip.keyframes || [])];
+                                next[idx] = { ...kf, x: Math.max(-0.4, Math.min(0.4, Number(e.target.value) || 0)) };
+                                updateClipField(selectedClip.shot_id, { keyframes: next });
+                              }}
+                              className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                            />
+                          </label>
+                          <label className="text-slate-400">
+                            Y
+                            <input
+                              type="number"
+                              step={0.02}
+                              min={-0.4}
+                              max={0.4}
+                              value={kf.y}
+                              onChange={(e) => {
+                                const next = [...(selectedClip.keyframes || [])];
+                                next[idx] = { ...kf, y: Math.max(-0.4, Math.min(0.4, Number(e.target.value) || 0)) };
+                                updateClipField(selectedClip.shot_id, { keyframes: next });
+                              }}
+                              className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                            />
+                          </label>
+                          <select
+                            value={kf.easing}
+                            onChange={(e) => {
+                              const next = [...(selectedClip.keyframes || [])];
+                              next[idx] = { ...kf, easing: e.target.value };
+                              updateClipField(selectedClip.shot_id, { keyframes: next });
+                            }}
+                            className="rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                          >
+                            <option value="ease_in_out">缓入缓出</option>
+                            <option value="ease_out">先快后慢</option>
+                            <option value="linear">匀速</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = (selectedClip.keyframes || []).filter((_, i) => i !== idx);
+                              updateClipField(selectedClip.shot_id, { keyframes: next });
+                            }}
+                            className="justify-self-end rounded p-1 text-slate-500 hover:text-red-400"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="text-xs text-slate-500">点击下方任意分镜片段以精修裁切、转场、音效或字幕</div>
@@ -641,6 +882,16 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                       </div>
                     </div>
 
+                    {/* 关键帧菱形标记点 */}
+                    {(c.keyframes || []).map((kf, kIdx) => (
+                      <div
+                        key={kIdx}
+                        title={`关键帧 t=${kf.t} 缩放=${kf.scale}x`}
+                        style={{ left: `${Math.max(4, Math.min(96, kf.t * 100))}%` }}
+                        className="pointer-events-none absolute bottom-1 z-20 h-2 w-2 -translate-x-1 rotate-45 border border-amber-200 bg-amber-400"
+                      />
+                    ))}
+
                     {/* 左裁切手柄 */}
                     <div
                       onPointerDown={(e) => startTrimDrag(e, c, "left")}
@@ -793,6 +1044,35 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
           </div>
         </div>
       </div>
+
+      {inpaintTarget && (
+        <InpaintModal
+          shotId={inpaintTarget.shot_id}
+          shotOrder={inpaintTarget.sort_order}
+          onClose={() => setInpaintTarget(null)}
+          onUnauthorized={onUnauthorized}
+          onApplied={async () => {
+            setVideoBust(Date.now());
+            await loadTimeline();
+            await onChanged();
+          }}
+        />
+      )}
+
+      {driveTarget && (
+        <PerformanceDriveModal
+          shotId={driveTarget.shot_id}
+          shotOrder={driveTarget.sort_order}
+          existingDrivingPath={driveTarget.driving_video_path || ""}
+          onClose={() => setDriveTarget(null)}
+          onUnauthorized={onUnauthorized}
+          onApplied={async () => {
+            setVideoBust(Date.now());
+            await loadTimeline();
+            await onChanged();
+          }}
+        />
+      )}
     </div>
   );
 }

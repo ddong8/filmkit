@@ -27,6 +27,8 @@ class TimelineClipEdit(BaseModel):
     subtitle: str | None = None
     transition: str | None = None
     sfx: str | None = None
+    keyframes: list[dict[str, Any]] | None = None
+    audio_gain: float | None = None
 
 
 class TimelineApplyReq(BaseModel):
@@ -295,6 +297,9 @@ def register_timeline_routes(router: APIRouter, srv: Any, studio: Any) -> None:
                 "dialogue": s.get("dialogue") or "",
                 "subtitle": s.get("subtitle") or "",
                 "product_overlay_path": s.get("product_overlay_path") or "",
+                "keyframes": s.get("keyframes") or [],
+                "audio_gain": float(s.get("audio_gain") if s.get("audio_gain") is not None else 1.0),
+                "driving_video_path": s.get("driving_video_path") or "",
             })
             cur_t += eff_dur
 
@@ -377,6 +382,10 @@ def register_timeline_routes(router: APIRouter, srv: Any, studio: Any) -> None:
                 fields["transition"] = item.transition
             if item.sfx is not None:
                 fields["sfx"] = item.sfx
+            if item.keyframes is not None:
+                fields["keyframes"] = item.keyframes
+            if item.audio_gain is not None:
+                fields["audio_gain"] = max(0.0, min(2.0, float(item.audio_gain)))
             if fields:
                 if studio.update_shot(item.shot_id, **fields):
                     updated_cnt += 1

@@ -10,6 +10,7 @@ import base64
 import json
 import mimetypes
 import os
+import random
 import re
 import shutil
 import time
@@ -528,25 +529,27 @@ def resolve_shot_video_engine(
     has_cast_refs: bool = False,
     has_dialogue: bool = False,
     comfy_ready: bool = True,
+    wan22_ready: bool = False,
 ) -> str:
-    """单镜级多引擎智能路由：支持单镜显式覆盖（comfy_h3 / gemini_omni / openai_compat）与 auto 按题材/镜别混排。
+    """单镜级多引擎智能路由：支持单镜显式覆盖（comfy_h3 / comfy_wan22 / gemini_omni / openai_compat）与 auto 按题材/镜别混排。
 
     混排原则：
     1) 单镜显式指定了 engine_override（非空且非 auto）时，严格使用指定引擎；
     2) auto 模式下：
        - 强锁脸/对白特写/中景（有角色参考照或对白）且 ComfyUI 就绪 -> 优先 comfy_h3（Ref2VA 锁脸+原生普通话最强）；
-       - 动作科幻大片、纯画面空镜/大场面/无对白视觉镜/广告产品镜 -> 若已配商业云引擎（火山方舟 Seedance / Gemini Omni），优先路由到商业云引擎，否则回落 comfy_h3；
+       - 动作科幻大片、纯画面空镜/大场面/无对白视觉镜/广告产品镜 -> 若已配商业云引擎优先云端，若本地已装 Wan 2.2 则路由 comfy_wan22，否则回落 comfy_h3；
     3) 未指定时沿用系统全局 video_i2v_engine。
     """
+    valid_engines = ("comfy_h3", "comfy_wan22", "gemini_omni", "openai_compat")
     global_eng = (settings.get("video_i2v_engine") or "comfy_h3").strip().lower()
     raw_ov = str((shot or {}).get("engine_override") or "").strip().lower()
-    if raw_ov in ("comfy_h3", "gemini_omni", "openai_compat"):
+    if raw_ov in valid_engines:
         return raw_ov
 
     preset = str((proj or {}).get("preset") or "chinese_viral_skit").strip().lower()
     use_auto = raw_ov == "auto" or global_eng == "auto"
     if not use_auto:
-        return global_eng if global_eng in ("comfy_h3", "gemini_omni", "openai_compat") else "comfy_h3"
+        return global_eng if global_eng in valid_engines else "comfy_h3"
 
     has_ark = bool((settings.get("video_api_base_url") or "").strip() and (settings.get("video_api_key") or "").strip())
     has_omni = bool(
@@ -568,8 +571,11 @@ def resolve_shot_video_engine(
         if comfy_ready:
             return "comfy_h3"
         return cloud_best or "comfy_h3"
-    if is_kinetic_or_wide and cloud_best:
-        return cloud_best
+    if is_kinetic_or_wide:
+        if cloud_best:
+            return cloud_best
+        if wan22_ready and comfy_ready:
+            return "comfy_wan22"
     return "comfy_h3" if comfy_ready else (cloud_best or "comfy_h3")
 
 _SCALE_PROMPT_MAP = {
@@ -1770,6 +1776,87 @@ def _animate_via_gemini_omni(
         vlm_qc=vlm_qc, shot_scale=shot_scale,
     )
 
+def _animate_via_comfy_wan22(
+    image_path: Path | None,
+    prompt: str,
+    aspect: str,
+    duration: float,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    last_frame_path: Path | None = None,
+    preset: str = "",
+    motion: str = "",
+    comfy_host: str | None = None,
+    character_loras: list[dict[str, Any]] | None = None,
+) -> tuple[Path, str]:
+    """本地开源阿里 Wan 2.2 I2V/TI2V 生成（支持 14B 高低噪双模、5B 单模、首尾双帧与角色专属 LoRA 注入）。"""
+    from filmkit import graphs
+    from filmkit.comfy import ComfyClient
+
+    host = (comfy_host or settings.get("comfy_host") or "").strip()
+    if not host:
+        raise RuntimeError("请先在系统设置中配置 ComfyUI 节点地址或登记常驻 GPU 集群节点")
+    client = ComfyClient(host)
+    if not client.has_node("WanImageToVideo"):
+        raise RuntimeError("当前 ComfyUI 节点未包含 WanImageToVideo 原生节点，请升级 ComfyUI 至最新版并安装 Wan 2.2 权重")
+
+    w, h = (768, 1280) if aspect == "vertical" else ((960, 960) if aspect == "square" else (1280, 768))
+    fps = 16.0
+    length = graphs.snap_len(max(17, int(round(max(1.5, float(duration or 4.0)) * fps)) + 1), engine="wan22")
+    cfg = {
+        "engine": "wan22",
+        "width": w,
+        "height": h,
+        "fps": fps,
+        "wan_fps": fps,
+        "wan_steps": int(settings.get("wan_steps") or 20),
+        "wan_cfg": float(settings.get("wan_cfg") or 3.5),
+        "wan_shift": float(settings.get("wan_shift") or 5.0),
+        "wan_use_flf2v": client.has_node("WanFirstLastFrameToVideo"),
+        "gen_crf": 18,
+    }
+    models, _ = graphs.resolve_wan22_models(client, cfg)
+    first_ref = client.upload(image_path) if (image_path and image_path.is_file()) else None
+    last_ref = client.upload(last_frame_path) if (last_frame_path and last_frame_path.is_file()) else None
+
+    lora_entries: list[dict[str, Any]] = []
+    triggers: list[str] = []
+    for lr in (character_loras or []):
+        lname = str(lr.get("lora_path") or lr.get("name") or "").strip()
+        if not lname:
+            continue
+        lora_entries.append({
+            "name": Path(lname).name,
+            "strength": float(lr.get("lora_strength", lr.get("strength", 0.85)) or 0.85),
+        })
+        trig = str(lr.get("lora_trigger") or "").strip()
+        if trig and trig.lower() not in prompt.lower():
+            triggers.append(trig)
+    genre_hint = (GENRE_DIRECTING_RULES.get(preset) or {}).get("shot") or ""
+    full_prompt = ", ".join(p for p in [*triggers, prompt.strip(), motion.strip(), genre_hint] if p)
+
+    seed = random.randint(1, 2**31 - 1)
+    g = graphs.wan22_i2v_graph(
+        cfg, models, full_prompt, seed, length,
+        filename_prefix=f"filmkit_wan22_{uuid.uuid4().hex[:6]}",
+        first_frame=first_ref,
+        last_frame=last_ref,
+        loras=lora_entries,
+    )
+    pid = client.submit(g)
+    entry = client.wait(pid, timeout=1800)
+    outs = ComfyClient.outputs(entry, kinds=("videos", "gifs"))
+    if not outs:
+        raise RuntimeError("Wan 2.2 生成完成但 ComfyUI 未返回视频文件")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    client.download(outs[0], out_path)
+    tag = f"comfy_wan22:{models.get('wan_mode', 'single')}"
+    if lora_entries:
+        tag += f"+lora({len(lora_entries)})"
+    return out_path, tag
+
+
 def animate_shot_i2v(
     image_path: Path | None,
     prompt: str,
@@ -1797,13 +1884,24 @@ def animate_shot_i2v(
     comfy_host: str | None = None,
     multi_shot_segments: list[dict[str, Any]] | None = None,
     shot_scale: str = "",
+    character_loras: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, str]:
     """将单镜转为动态视频候选：
     - `comfy_h3`: ComfyUI MiniMax-H3 原生音画 / ref2va 声纹与原照锁脸 + VLM 质检 + 可选超分
+    - `comfy_wan22`: 本地开源阿里 Wan 2.2（14B 高低噪双模 / 5B TI2V）+ 角色专属 LoRA 权重注入
     - `gemini_omni`: 官方 Google Gemini Omni 多图原照锁脸 (`reference_to_video` 自动像素人脸裁切 + 空景板，免抢卡/自带原生中文对白)
     - `openai_compat`: 商业视频网关（Kling / Seedance / Veo）
     """
     engine = (settings.get("video_i2v_engine") or "comfy_h3").strip()
+    if engine == "comfy_wan22":
+        return _animate_via_comfy_wan22(
+            image_path, prompt, aspect, duration, settings, out_path,
+            last_frame_path=last_frame_path,
+            preset=preset,
+            motion=motion,
+            comfy_host=comfy_host,
+            character_loras=character_loras,
+        )
     if engine == "gemini_omni":
         return _animate_via_gemini_omni(
             image_path, prompt, aspect, duration, settings, out_path,

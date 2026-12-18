@@ -192,7 +192,7 @@ def _resolve_cli_shot_engine(
 
     raw_ov = str(shot.get("engine_override") or "").strip().lower()
     global_eng = str(cfg.get("video_i2v_engine") or "comfy_h3").strip().lower()
-    if not raw_ov and global_eng not in ("auto", "gemini_omni", "openai_compat"):
+    if not raw_ov and global_eng not in ("auto", "comfy_wan22", "gemini_omni", "openai_compat"):
         return "comfy_h3", {}
 
     cli_st = {

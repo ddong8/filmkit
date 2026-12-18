@@ -185,6 +185,27 @@ CREATE TABLE IF NOT EXISTS gpu_nodes (
     updated_at        REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_gpu_nodes_enabled ON gpu_nodes(enabled, priority);
+
+CREATE TABLE IF NOT EXISTS lora_jobs (
+    id                TEXT PRIMARY KEY,
+    character_id      TEXT NOT NULL,
+    project_id        TEXT NOT NULL,
+    base_model        TEXT NOT NULL DEFAULT 'wan22',
+    trigger_word      TEXT NOT NULL DEFAULT '',
+    rank              INTEGER NOT NULL DEFAULT 32,
+    epochs            INTEGER NOT NULL DEFAULT 12,
+    learning_rate     REAL NOT NULL DEFAULT 0.0001,
+    sample_count      INTEGER NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL DEFAULT 'dataset_ready',
+    progress          INTEGER NOT NULL DEFAULT 0,
+    dataset_dir       TEXT NOT NULL DEFAULT '',
+    output_lora_name  TEXT NOT NULL DEFAULT '',
+    command_script    TEXT NOT NULL DEFAULT '',
+    log_text          TEXT NOT NULL DEFAULT '',
+    created_at        REAL NOT NULL,
+    updated_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lora_jobs_char ON lora_jobs(character_id, created_at DESC);
 """
 
 
@@ -346,10 +367,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "cdn_s3_region": "us-east-1",                  # S3 签名区域
     "cdn_public_base_url": "",                     # 可选公网 CDN 域名（配置后 HLS/视频可直接 302 边缘加速分发）
     "cdn_auto_upload": False,                      # 快封/成片落地后自动同步 HLS 与 MP4 到对象存储 CDN
+    "wan_steps": 20,                               # 本地开源 Wan 2.2 采样步数（12~35）
+    "wan_cfg": 3.5,                                # 本地开源 Wan 2.2 CFG 引导系数
+    "wan_shift": 5.0,                              # 本地开源 Wan 2.2 SD3 Shift 调度参数
 }
 
 
-_VALID_ENGINE_OVERRIDES = frozenset({"", "auto", "comfy_h3", "gemini_omni", "openai_compat"})
+_VALID_ENGINE_OVERRIDES = frozenset({"", "auto", "comfy_h3", "comfy_wan22", "gemini_omni", "openai_compat"})
 _VALID_OVERLAY_POSITIONS = frozenset({"bottom_right", "bottom_left", "top_right", "top_left", "center"})
 
 
@@ -453,6 +477,12 @@ class StudioStore:
             ("characters", "pitch", "TEXT NOT NULL DEFAULT '+0Hz'"),
             ("characters", "voice_ref_path", "TEXT NOT NULL DEFAULT ''"),
             ("characters", "voice_ref_text", "TEXT NOT NULL DEFAULT ''"),
+            ("characters", "lora_path", "TEXT NOT NULL DEFAULT ''"),
+            ("characters", "lora_trigger", "TEXT NOT NULL DEFAULT ''"),
+            ("characters", "lora_strength", "REAL NOT NULL DEFAULT 0.85"),
+            ("characters", "lora_base_model", "TEXT NOT NULL DEFAULT 'wan22'"),
+            ("characters", "lora_status", "TEXT NOT NULL DEFAULT ''"),
+            ("characters", "lora_dataset_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("episodes", "subtitle_preset", "TEXT NOT NULL DEFAULT 'manga_gold'"),
             ("episodes", "title_banner", "TEXT NOT NULL DEFAULT ''"),
             ("episodes", "end_card", "TEXT NOT NULL DEFAULT ''"),
@@ -482,6 +512,10 @@ class StudioStore:
             ("shots", "engine_override", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "product_overlay_path", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "product_overlay_pos", "TEXT NOT NULL DEFAULT 'bottom_right'"),
+            ("shots", "driving_video_path", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "keyframes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("shots", "audio_gain", "REAL NOT NULL DEFAULT 1.0"),
+            ("shots", "inpaint_mask_json", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "project_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "episode_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "compute_units", "REAL NOT NULL DEFAULT 0.0"),
@@ -698,17 +732,30 @@ class StudioStore:
             return cur.rowcount > 0
 
     # ---------- Characters ----------
+    def _hydrate_character(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["lora_dataset"] = json.loads(d.pop("lora_dataset_json", "[]") or "[]")
+        except Exception:
+            d["lora_dataset"] = []
+        d["lora_path"] = str(d.get("lora_path") or "").strip()
+        d["lora_trigger"] = str(d.get("lora_trigger") or "").strip()
+        d["lora_strength"] = float(d.get("lora_strength") if d.get("lora_strength") is not None else 0.85)
+        d["lora_base_model"] = str(d.get("lora_base_model") or "wan22").strip()
+        d["lora_status"] = str(d.get("lora_status") or "").strip()
+        return d
+
     def list_characters(self, project_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM characters WHERE project_id=? ORDER BY created_at ASC", (project_id,)
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._hydrate_character(r) for r in rows]
 
     def get_character(self, cid: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM characters WHERE id=?", (cid,)).fetchone()
-            return dict(row) if row else None
+            return self._hydrate_character(row) if row else None
 
     def create_character(self, project_id: str, name: str, role: str = "", look: str = "",
                          voice: str = "zh-CN-YunxiNeural", reference_path: str = "",
@@ -739,8 +786,14 @@ class StudioStore:
         return self.create_character(project_id, clean, look=look, voice=voice or "zh-CN-YunxiNeural")
 
     def update_character(self, cid: str, **fields) -> dict[str, Any] | None:
-        allowed = {"name", "role", "look", "voice", "rate", "pitch", "reference_path", "voice_ref_path", "voice_ref_text"}
+        allowed = {
+            "name", "role", "look", "voice", "rate", "pitch", "reference_path",
+            "voice_ref_path", "voice_ref_text",
+            "lora_path", "lora_trigger", "lora_strength", "lora_base_model", "lora_status",
+        }
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if "lora_dataset" in fields and isinstance(fields["lora_dataset"], list):
+            updates["lora_dataset_json"] = json.dumps(fields["lora_dataset"], ensure_ascii=False)
         if not updates:
             return self.get_character(cid)
         updates["updated_at"] = time.time()
@@ -957,6 +1010,13 @@ class StudioStore:
         d["engine_override"] = _normalize_engine_override(d.get("engine_override"))
         d["product_overlay_path"] = str(d.get("product_overlay_path") or "").strip()
         d["product_overlay_pos"] = _normalize_overlay_pos(d.get("product_overlay_pos"))
+        d["driving_video_path"] = str(d.get("driving_video_path") or "").strip()
+        try:
+            d["keyframes"] = json.loads(d.pop("keyframes_json", "[]") or "[]")
+        except Exception:
+            d["keyframes"] = []
+        d["audio_gain"] = max(0.0, min(2.0, float(d.get("audio_gain") if d.get("audio_gain") is not None else 1.0)))
+        d["inpaint_mask_json"] = str(d.get("inpaint_mask_json") or "")
         active = next((c for c in d["candidates"] if c["id"] == d["active_candidate_id"]), None)
         if active is None and d["candidates"]:
             active = d["candidates"][-1]
@@ -1085,6 +1145,7 @@ class StudioStore:
                   "shot_scale", "camera_angle", "scene_id", "last_frame_path",
                   "emotion", "audio_bridge", "speaker_side", "trim_start", "trim_end",
                   "engine_override", "product_overlay_path", "product_overlay_pos",
+                  "driving_video_path", "audio_gain", "inpaint_mask_json",
                   "dialogue", "subtitle", "prompt",
                   "active_candidate_id", "tts_preview_path", "sort_order"):
             if k in fields and fields[k] is not None:
@@ -1092,6 +1153,8 @@ class StudioStore:
                     updates[k] = _normalize_engine_override(fields[k])
                 elif k == "product_overlay_pos":
                     updates[k] = _normalize_overlay_pos(fields[k])
+                elif k == "audio_gain":
+                    updates[k] = max(0.0, min(2.0, float(fields[k])))
                 else:
                     updates[k] = fields[k]
         for bk in ("lip_sync", "link_prev"):
@@ -1099,6 +1162,9 @@ class StudioStore:
                 updates[bk] = 1 if fields[bk] else 0
         if "cast" in fields and fields["cast"] is not None:
             updates["cast_json"] = json.dumps(fields["cast"], ensure_ascii=False)
+        if "keyframes" in fields and fields["keyframes"] is not None:
+            from filmkit.pipeline import keyframes as kf_mod
+            updates["keyframes_json"] = json.dumps(kf_mod.normalize_keyframes(fields["keyframes"]), ensure_ascii=False)
         if not updates:
             return self.get_shot(sid)
         story_changed = any(k in self._STORY_MUTATION_FIELDS for k in updates)
@@ -1537,6 +1603,65 @@ class StudioStore:
             cur = self._conn.execute("DELETE FROM gpu_nodes WHERE id=?", (nid,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # ---------- Character LoRA Training Jobs ----------
+    def create_lora_job(
+        self,
+        character_id: str,
+        project_id: str,
+        *,
+        base_model: str = "wan22",
+        trigger_word: str = "",
+        rank: int = 32,
+        epochs: int = 12,
+        learning_rate: float = 1e-4,
+        sample_count: int = 0,
+        status: str = "dataset_ready",
+        dataset_dir: str = "",
+        output_lora_name: str = "",
+        command_script: str = "",
+        log_text: str = "",
+    ) -> dict[str, Any]:
+        jid = uuid.uuid4().hex[:10]
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO lora_jobs(id,character_id,project_id,base_model,trigger_word,rank,epochs,"
+                "learning_rate,sample_count,status,progress,dataset_dir,output_lora_name,command_script,log_text,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    jid, character_id, project_id, base_model, trigger_word, int(rank), int(epochs),
+                    float(learning_rate), int(sample_count), status, 0, dataset_dir, output_lora_name,
+                    command_script, log_text, now, now,
+                ),
+            )
+            self._conn.commit()
+        return self.get_lora_job(jid)
+
+    def get_lora_job(self, jid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM lora_jobs WHERE id=?", (jid,)).fetchone()
+            return dict(row) if row else None
+
+    def list_lora_jobs(self, character_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM lora_jobs WHERE character_id=? ORDER BY created_at DESC LIMIT ?",
+                (character_id, max(1, int(limit))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_lora_job(self, jid: str, **fields) -> dict[str, Any] | None:
+        allowed = {"status", "progress", "output_lora_name", "log_text", "command_script"}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not updates:
+            return self.get_lora_job(jid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE lora_jobs SET {sql} WHERE id=?", (*updates.values(), jid))
+            self._conn.commit()
+        return self.get_lora_job(jid)
 
     # ---------- Usage & Cost Audit ----------
     def record_usage(self, *, action: str, engine: str = "", model: str = "", target_id: str = "",

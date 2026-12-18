@@ -44,6 +44,50 @@ groups:
       kind: modelscope
     script: scripts/download_models.py --models h3
 
+  # ---------- 画面生成:阿里开源 Wan 2.2 (14B 高低噪双模 / 5B TI2V，支持角色专属 LoRA) ----------
+  wan22:
+    label: 画面生成 Wan 2.2 (本地开源 I2V / 支持 LoRA)
+    engine: wan22
+    files:
+      - dir: diffusion_models
+        name: wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors
+        size_gb: 14.3
+        alternatives:
+          - wan2.2_ti2v_5B_fp16.safetensors
+          - wan2.1_i2v_720p_14B_fp8_e4m3fn.safetensors
+      - dir: diffusion_models
+        name: wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors
+        size_gb: 14.3
+        optional: true
+      - dir: text_encoders
+        name: umt5_xxl_fp8_e4m3fn_scaled.safetensors
+        size_gb: 6.7
+        alternatives:
+          - umt5-xxl-enc-bf16.safetensors
+      - dir: vae
+        name: wan_2.1_vae.safetensors
+        alternatives:
+          - wan2.2_vae.safetensors
+    source:
+      repo: Comfy-Org/Wan_2.2_ComfyUI_Repackaged
+      kind: modelscope
+    script: "modelscope download --model Comfy-Org/Wan_2.2_ComfyUI_Repackaged"
+
+  # ---------- 局部重绘:Wan VACE 14B Video Inpainting ----------
+  wan_vace:
+    label: 局部重绘 Wan VACE 14B
+    feature: inpaint
+    files:
+      - dir: diffusion_models
+        name: wan2.1_vace_14B_fp8_e4m3fn.safetensors
+        size_gb: 15.8
+        alternatives:
+          - wan2.1_vace_1.3B_fp16.safetensors
+    source:
+      repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+      kind: modelscope
+    script: null
+
   # ---------- 画面生成:LTX-2.5(22B 带音频,长镜头滑动窗口) ----------
   ltx25:
     label: 画面生成 LTX-2.5 22B

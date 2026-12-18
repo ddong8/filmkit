@@ -241,7 +241,7 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 漫剧工作台", version="2.1.1")
+    app = FastAPI(title="filmkit AI 漫剧工作台", version="3.0.0")
 
     def resolve_request_user(request: Request) -> dict[str, Any] | None:
         """解析当前请求身份：支持 SSO 受信反代头、Bearer 超级口令、多用户签名 Cookie 及兼容旧单口令模式。"""

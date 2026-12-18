@@ -53,7 +53,7 @@ interface Props {
   episodes: Episode[];
   activeEpisodeId: string | null;
   detail: EpisodeDetail | null;
-  videoI2vEngine?: "auto" | "comfy_h3" | "gemini_omni" | "openai_compat";
+  videoI2vEngine?: "auto" | "comfy_h3" | "comfy_wan22" | "gemini_omni" | "openai_compat";
   isVolcArkVideo?: boolean;
   onSelectEpisode: (eid: string) => void;
   onRefreshAll: () => Promise<void>;
@@ -1850,6 +1850,7 @@ export function StoryboardStudio({
                       <option value="">跟随全局</option>
                       <option value="auto">智能混排</option>
                       <option value="comfy_h3">H3 锁脸对白</option>
+                      <option value="comfy_wan22">本地 Wan 2.2 (+LoRA)</option>
                       <option value="openai_compat">火山 Seedance / 商业云</option>
                       <option value="gemini_omni">Gemini Omni</option>
                     </select>

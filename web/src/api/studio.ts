@@ -51,6 +51,12 @@ export interface Character {
   reference_path: string;
   voice_ref_path: string;
   voice_ref_text?: string;
+  lora_path?: string;
+  lora_trigger?: string;
+  lora_strength?: number;
+  lora_base_model?: string;
+  lora_status?: "" | "dataset_ready" | "training" | "ready" | "failed" | string;
+  lora_dataset?: string[];
 }
 
 export function isVolcArkVideoSettings(
@@ -134,9 +140,12 @@ export interface Shot {
   emotion?: string;
   trim_start?: number;
   trim_end?: number;
-  engine_override?: "" | "auto" | "comfy_h3" | "gemini_omni" | "openai_compat" | string;
+  engine_override?: "" | "auto" | "comfy_h3" | "comfy_wan22" | "gemini_omni" | "openai_compat" | string;
   product_overlay_path?: string;
   product_overlay_pos?: "bottom_right" | "bottom_left" | "top_right" | "top_left" | "center" | string;
+  driving_video_path?: string;
+  keyframes?: TimelineKeyframe[];
+  audio_gain?: number;
   audio_bridge?: string;
   speaker_side?: "left" | "right" | "center" | "" | string;
   cast: string[];
@@ -219,7 +228,10 @@ export interface StudioSettings {
   upscale_color_correction?: "wavelet" | "lab" | "adain" | "none" | string;
   upscale_matte_blend?: boolean;
   auto_voice_anchor?: boolean;
-  video_i2v_engine?: "auto" | "comfy_h3" | "gemini_omni" | "openai_compat";
+  video_i2v_engine?: "auto" | "comfy_h3" | "comfy_wan22" | "gemini_omni" | "openai_compat";
+  wan_steps?: number;
+  wan_cfg?: number;
+  wan_shift?: number;
   gemini_omni_model?: string;
   gemini_omni_task?: "auto" | "reference_to_video" | "image_to_video" | string;
   gemini_omni_face_crop?: boolean;
@@ -642,6 +654,44 @@ export interface ProjectContinuity {
   notes: string;
 }
 
+export interface TimelineKeyframe {
+  t: number;
+  scale: number;
+  x: number;
+  y: number;
+  opacity: number;
+  easing: "linear" | "ease_in_out" | "ease_out" | string;
+}
+
+export interface LoraJob {
+  id: string;
+  character_id: string;
+  project_id: string;
+  base_model: string;
+  trigger_word: string;
+  rank: number;
+  epochs: number;
+  learning_rate: number;
+  sample_count: number;
+  status: string;
+  progress: number;
+  dataset_dir: string;
+  output_lora_name: string;
+  command_script: string;
+  log_text: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CharacterLoraInfo {
+  character: Character;
+  recommended_trigger: string;
+  dataset_photos: string[];
+  dataset_ready: boolean;
+  bundle_url: string;
+  jobs: LoraJob[];
+}
+
 export interface TimelineClip {
   shot_id: string;
   sort_order: number;
@@ -663,6 +713,9 @@ export interface TimelineClip {
   dialogue: string;
   subtitle: string;
   product_overlay_path: string;
+  keyframes?: TimelineKeyframe[];
+  audio_gain?: number;
+  driving_video_path?: string;
 }
 
 export interface TimelineSubtitle {
@@ -1083,6 +1136,8 @@ export const studioApi = {
         subtitle?: string;
         transition?: string;
         sfx?: string;
+        keyframes?: TimelineKeyframe[];
+        audio_gain?: number;
       }>;
       shot_order?: string[];
       bpm?: number;
@@ -1171,5 +1226,91 @@ export const studioApi = {
   getEpisodeCdnStatus: (eid: string) =>
     req<{ hls_ready: boolean; hls_url: string; cdn_synced: boolean; manifest: CdnManifest | null }>(
       `/api/studio/episodes/${eid}/cdn-status`
+    ),
+
+  getCharacterLora: (cid: string) =>
+    req<CharacterLoraInfo>(`/api/studio/characters/${cid}/lora`),
+  uploadCharacterLoraPhoto: (cid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ character: Character; path: string; url: string; dataset_photos: string[] }>(
+      `/api/studio/characters/${cid}/lora/photos`,
+      { method: "POST", body: form }
+    );
+  },
+  removeCharacterLoraPhoto: (cid: string, path: string) =>
+    req<{ character: Character; dataset_photos: string[] }>(
+      `/api/studio/characters/${cid}/lora/photos?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" }
+    ),
+  trainCharacterLora: (
+    cid: string,
+    payload: {
+      base_model?: string;
+      trigger_word?: string;
+      rank?: number;
+      epochs?: number;
+      learning_rate?: number;
+      resolution?: number;
+      dispatch_remote?: boolean;
+    }
+  ) =>
+    req<{
+      ok: boolean;
+      dispatched_remote: boolean;
+      job: LoraJob;
+      character: Character;
+      bundle_url: string;
+      command_script: string;
+    }>(`/api/studio/characters/${cid}/lora/train`, jsonInit("POST", payload)),
+  uploadCharacterLoraWeight: (cid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ ok: boolean; character: Character; lora_path: string; meta: { tensors: number; bytes: number } }>(
+      `/api/studio/characters/${cid}/lora/upload`,
+      { method: "POST", body: form }
+    );
+  },
+
+  uploadShotDrivingVideo: (sid: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return req<{ ok: boolean; shot: Shot; driving_video_path: string; url: string; duration: number }>(
+      `/api/studio/shots/${sid}/driving-video`,
+      { method: "POST", body: form }
+    );
+  },
+  runShotPerformanceDrive: (
+    sid: string,
+    payload: {
+      driving_multiplier?: number;
+      eye_retargeting?: boolean;
+      lip_retargeting?: boolean;
+      relative_motion?: boolean;
+      stitching?: boolean;
+      use_vace_refine?: boolean;
+      refine_prompt?: string;
+      denoise?: number;
+    }
+  ) =>
+    req<{ ok: boolean; shot: Shot; source: string; path: string; url: string }>(
+      `/api/studio/shots/${sid}/performance-drive`,
+      jsonInit("POST", payload)
+    ),
+  runShotInpaint: (
+    sid: string,
+    payload: {
+      mode: "auto" | "wan_vace" | "delogo_clean";
+      boxes: Array<{ x: number; y: number; w: number; h: number }>;
+      strokes?: Array<{ points: Array<[number, number]>; radius: number }>;
+      feather?: number;
+      prompt?: string;
+      denoise?: number;
+      strength?: number;
+    }
+  ) =>
+    req<{ ok: boolean; shot: Shot; source: string; path: string; mask_path: string; url: string }>(
+      `/api/studio/shots/${sid}/inpaint`,
+      jsonInit("POST", payload)
     ),
 };

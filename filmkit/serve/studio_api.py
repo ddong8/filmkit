@@ -1427,6 +1427,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         )
         # R-STORY-BEFORE-UPSCALE：未确认剧情的单镜图生视频强制先出原分辨率，不提前烧超分算力
         allow_upscale = bool(ep.get("story_confirmed")) and bool(st.get("upscale_enabled", False))
+        cast_set = set(shot.get("cast") or [])
+        shot_char_loras = [
+            c for c in chars.values()
+            if c.get("lora_status") == "ready" and c.get("lora_path") and (not cast_set or c["name"] in cast_set)
+        ]
         dur_val = float(shot.get("duration") or 5.0)
         t0 = time.time()
         try:
@@ -1448,6 +1453,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 scene_ref_path=scene_ref_abs,
                 last_frame_path=last_frame_abs,
                 shot_scale=shot.get("shot_scale") or "",
+                character_loras=shot_char_loras,
             )
         except Exception as e:
             studio.record_usage(
@@ -1973,7 +1979,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             )
         all_cloud = bool(targets) and all(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
         any_cloud = any(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
-        any_comfy = any(e == "comfy_h3" for e in resolved_engines.values())
+        any_comfy = any(e in ("comfy_h3", "comfy_wan22") for e in resolved_engines.values())
         is_cloud_api = all_cloud
         # Gemini Omni / 火山方舟等云端 API 仅在存在显式 link_prev 时才串行衔接上一镜尾帧，否则启用并发提速
         has_explicit_link = any(bool(s.get("link_prev")) for s in targets)
@@ -2280,9 +2286,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                     state["updated_at"] = time.time()
                                     _persist_batch("episode", eid, state)
                 elif use_mixed_parallel:
-                    # 混排模式：云端镜头并发池与本地 H3 队列同时并行，互不阻塞
-                    cloud_targets = [s for s in targets if resolved_engines.get(s["id"]) != "comfy_h3"]
-                    comfy_targets = [s for s in targets if resolved_engines.get(s["id"]) == "comfy_h3"]
+                    # 混排模式：云端镜头并发池与本地 ComfyUI (H3 / Wan 2.2) 队列同时并行，互不阻塞
+                    cloud_targets = [s for s in targets if resolved_engines.get(s["id"]) not in ("comfy_h3", "comfy_wan22")]
+                    comfy_targets = [s for s in targets if resolved_engines.get(s["id"]) in ("comfy_h3", "comfy_wan22")]
                     with batch_lock:
                         state["workers"] = min(len(cloud_targets), cloud_workers) + max(1, len(comfy_workers))
 
@@ -3454,10 +3460,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     from filmkit.serve.routes_continuity import register_continuity_routes
     from filmkit.serve.routes_qc_storage import register_qc_storage_routes
     from filmkit.serve.routes_timeline import register_timeline_routes
+    from filmkit.serve.routes_v3_frontier import register_v3_frontier_routes
 
     register_continuity_routes(router, studio)
     register_qc_storage_routes(router, srv, studio, _guard_qc_failed_shots)
     register_timeline_routes(router, srv, studio)
     register_admin_routes(router, srv, studio)
+    register_v3_frontier_routes(router, srv, studio, _read_upload, _safe_suffix)
 
     return router

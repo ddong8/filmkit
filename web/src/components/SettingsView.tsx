@@ -995,12 +995,52 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               }
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
-              <option value="auto">智能多引擎混排（对白/锁脸特写走 H3，动作/大场面/广告自动路由云引擎）</option>
-              <option value="comfy_h3">ComfyUI 云端 MiniMax-H3 图生视频（走 Colab A100，含原生立体声）</option>
+              <option value="auto">智能多引擎混排（对白/锁脸特写走 H3，动作/大场面/广告自动路由云引擎或本地 Wan 2.2）</option>
+              <option value="comfy_h3">ComfyUI 云端 MiniMax-H3 图生视频（走 Colab/常驻 GPU，含原生立体声）</option>
+              <option value="comfy_wan22">本地开源阿里 Wan 2.2 高精 I2V（支持 14B 高低噪双模 / 5B TI2V / 角色专属 LoRA）</option>
               <option value="gemini_omni">Google Gemini Omni 多图原照锁脸（官方 API，免抢卡/自带原生中文对白）</option>
               <option value="openai_compat">商业视频 API 网关（火山方舟 Seedance 2.0 / Kling 3.0 / Veo 3.1）</option>
             </select>
           </div>
+          {form.video_i2v_engine === "comfy_wan22" && (
+            <div className="grid grid-cols-1 gap-3 rounded-lg border border-cyan-800/60 bg-slate-950/70 p-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Wan 2.2 采样步数（默认 20）</label>
+                <input
+                  type="number"
+                  min={8}
+                  max={40}
+                  value={form.wan_steps ?? 20}
+                  onChange={(e) => setForm({ ...form, wan_steps: Number(e.target.value) || 20 })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Wan 2.2 CFG 系数（默认 3.5）</label>
+                <input
+                  type="number"
+                  step={0.1}
+                  min={1}
+                  max={10}
+                  value={form.wan_cfg ?? 3.5}
+                  onChange={(e) => setForm({ ...form, wan_cfg: Number(e.target.value) || 3.5 })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">SD3 Shift 参数（默认 5.0）</label>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={1}
+                  max={12}
+                  value={form.wan_shift ?? 5.0}
+                  onChange={(e) => setForm({ ...form, wan_shift: Number(e.target.value) || 5.0 })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+            </div>
+          )}
           {form.video_i2v_engine === "gemini_omni" && (
             <div className="space-y-3 rounded-lg border border-blue-800/60 bg-slate-950/70 p-3">
               <div className="text-xs leading-relaxed text-blue-200/90">

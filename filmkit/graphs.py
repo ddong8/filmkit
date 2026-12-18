@@ -28,6 +28,22 @@ AUDIO_REF_NODES = ["MiniMaxH3ReferenceToVideo", "LoadAudio", "MiniMaxH3AddGuide"
 FLASHVSR_NODES = ["LoadVideo", "GetVideoComponents", "AILab_FlashVSR_Advanced",
                   "ResizeImageMaskNode", "CreateVideo", "SaveVideo"]
 
+# 阿里开源 Wan 2.2 / 2.1 原生节点（ComfyUI 官方原生支持，支持 5B 单模与 14B 高低噪双模 + LoraLoaderModelOnly 角色权重）
+WAN22_NODES = ["UNETLoader", "CLIPLoader", "VAELoader", "CLIPTextEncode",
+               "WanImageToVideo", "KSampler", "VAEDecode", "CreateVideo", "SaveVideo"]
+WAN_VACE_INPAINT_NODES = ["LoadVideo", "GetVideoComponents", "LoadImage", "ImageToMask",
+                          "UNETLoader", "CLIPLoader", "VAELoader", "CLIPTextEncode",
+                          "WanVaceToVideo", "KSampler", "VAEDecode",
+                          "ImageCompositeMasked", "CreateVideo", "SaveVideo"]
+LIVEPORTRAIT_NODES = ["LoadImage", "LoadVideo", "GetVideoComponents",
+                      "DownloadAndLoadLivePortraitModels", "LivePortraitLoadCropper",
+                      "LivePortraitCropper", "LivePortraitProcess", "CreateVideo", "SaveVideo"]
+
+WAN_NEGATIVE = (
+    "blurry, overexposed, static, distorted face, extra fingers, fused fingers, deformed hands, "
+    "plastic oily skin, subtitles, watermark, text, logo, jpeg artifacts, flickering"
+)
+
 # LTX-2.5 是蒸馏模型:两段采样共 11 步(8 + 3),sigma 表照搬官方模板,别自己编。
 # 第一段在目标分辨率的一半上跑,LTXVLatentUpsampler 做 x2 latent 上采样后再精修。
 LTX_SIGMAS_COARSE = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
@@ -35,7 +51,7 @@ LTX_SIGMAS_REFINE = "0.85, 0.7250, 0.4219, 0.0"
 LTX_NEGATIVE = "pc game, console game, video game, cartoon, childish, ugly"
 
 # 每个引擎要哪些节点
-ENGINE_NODES = {"h3": H3_NODES, "ltx25": LTX25_NODES}
+ENGINE_NODES = {"h3": H3_NODES, "ltx25": LTX25_NODES, "wan22": WAN22_NODES}
 
 # 友好名 -> 文件名里的特征串
 ALIASES = {
@@ -53,6 +69,12 @@ ALIASES = {
                 "3b_fp16": "seedvr2_3b_fp16"},
     "ltx_diffusion": {"22b_int8": "22b-distilled", "distilled": "22b-distilled"},
     "ltx_encoder": {"gemma4_12b": "gemma4-12b-with-proj"},
+    "wan_diffusion": {"5b_fp16": "wan2.2_ti2v_5b", "14b_fp8": "wan2.2_i2v", "wan21_14b": "wan2.1_i2v"},
+    "wan_high_noise": {"14b_high_fp8": "high_noise_14b", "14b_high": "high_noise"},
+    "wan_low_noise": {"14b_low_fp8": "low_noise_14b", "14b_low": "low_noise"},
+    "wan_encoder": {"umt5_fp8": "umt5_xxl_fp8", "umt5_bf16": "umt5_xxl"},
+    "wan_vae": {"wan22_vae": "wan2.2_vae", "wan21_vae": "wan_2.1_vae"},
+    "wan_vace": {"vace_14b": "vace_14b", "vace_1.3b": "vace_1.3b"},
 }
 
 # 找不到指定的就在同族里退一个,按这个顺序挑（高精 BF16 / INT8 文本编码优先，24G 机自动平滑回退 INT8/NVFP4）
@@ -70,6 +92,13 @@ FAMILIES = {
     "ltx_video_vae": (r"ltx.*video[_-]vae", [""]),
     "ltx_audio_vae": (r"ltx.*audio[_-]vae", [""]),
     "ltx_upsampler": (r"ltx.*upscaler", [""]),
+    # 阿里开源 Wan 2.2 / 2.1（单模 5B TI2V 或 14B 高低噪双模 + VACE 局部重绘模型）
+    "wan_diffusion": (r"wan2[._-]?[12].*(?:ti2v|i2v|t2v)", ["wan2.2_ti2v_5b", "wan2.2_i2v_high", "fp16", "fp8", ""]),
+    "wan_high_noise": (r"wan2[._-]?2.*high[_-]?noise", ["14b", "fp8", "bf16", ""]),
+    "wan_low_noise": (r"wan2[._-]?2.*low[_-]?noise", ["14b", "fp8", "bf16", ""]),
+    "wan_encoder": (r"umt5[_-]?xxl", ["fp8_e4m3fn_scaled", "bf16", "fp8", ""]),
+    "wan_vae": (r"wan[_-]?2[._-]?[12][_-]?vae", ["wan2.2_vae", "wan_2.1_vae", "bf16", ""]),
+    "wan_vace": (r"wan.*vace", ["14b", "fp8", "bf16", "1.3b", ""]),
 }
 
 WHERE = {  # 每类权重该放到 ComfyUI 的哪个模型目录(报错时提示用)
@@ -80,6 +109,12 @@ WHERE = {  # 每类权重该放到 ComfyUI 的哪个模型目录(报错时提示
     "ltx_diffusion": "models/diffusion_models", "ltx_encoder": "models/text_encoders",
     "ltx_video_vae": "models/vae", "ltx_audio_vae": "models/vae",
     "ltx_upsampler": "models/latent_upscale_models",
+    "wan_diffusion": "models/diffusion_models",
+    "wan_high_noise": "models/diffusion_models",
+    "wan_low_noise": "models/diffusion_models",
+    "wan_encoder": "models/text_encoders",
+    "wan_vae": "models/vae",
+    "wan_vace": "models/diffusion_models",
 }
 
 
@@ -133,6 +168,47 @@ def resolve_model(kind, wanted, options):
     return sorted(family)[0], f"{kind}: 没有 '{wanted}',自动改用 {sorted(family)[0]}"
 
 
+def resolve_wan22_models(client, cfg=None):
+    """探测服务端已安装的 Wan 2.2 / Wan 2.1 权重（优先 14B 高低噪双模，其次 5B TI2V 单模）。"""
+    cfg = cfg or {}
+    unets = client.combo_options("UNETLoader", "unet_name")
+    clips = client.combo_options("CLIPLoader", "clip_name")
+    vaes = client.combo_options("VAELoader", "vae_name")
+    out, notes = {}, []
+    enc, n1 = resolve_model("wan_encoder", cfg.get("wan_encoder"), clips)
+    vae, n2 = resolve_model("wan_vae", cfg.get("wan_vae"), vaes)
+    out["wan_encoder"], out["wan_vae"] = enc, vae
+    for n in (n1, n2):
+        if n:
+            notes.append(n)
+    # 尝试 14B 高/低噪双模
+    dual_ok = False
+    try:
+        hi, nh = resolve_model("wan_high_noise", cfg.get("wan_high_noise"), unets)
+        lo, nl = resolve_model("wan_low_noise", cfg.get("wan_low_noise"), unets)
+        out["wan_high_noise"], out["wan_low_noise"] = hi, lo
+        out["wan_mode"] = "dual_14b"
+        for n in (nh, nl):
+            if n:
+                notes.append(n)
+        dual_ok = True
+    except ModelMissing:
+        dual_ok = False
+    if not dual_ok:
+        diff, nd = resolve_model("wan_diffusion", cfg.get("wan_diffusion"), unets)
+        out["wan_diffusion"] = diff
+        out["wan_mode"] = "single_5b" if "5b" in diff.lower() else "single"
+        if nd:
+            notes.append(nd)
+    # 可选 VACE 重绘模型
+    try:
+        vace, _ = resolve_model("wan_vace", cfg.get("wan_vace"), unets)
+        out["wan_vace"] = vace
+    except ModelMissing:
+        pass
+    return out, notes
+
+
 def resolve_all(client, cfg, with_upscale=True):
     """解析这次出片需要的全部权重名。返回 (models dict, 提示列表)。"""
     unets = client.combo_options("UNETLoader", "unet_name")
@@ -140,6 +216,11 @@ def resolve_all(client, cfg, with_upscale=True):
     vaes = client.combo_options("VAELoader", "vae_name")
     models, notes = {}, []
     if cfg.get("engine", "h3") == "external":
+        wanted = []
+    elif cfg.get("engine", "h3") == "wan22":
+        w_models, w_notes = resolve_wan22_models(client, cfg)
+        models.update(w_models)
+        notes.extend(w_notes)
         wanted = []
     elif cfg.get("engine", "h3") == "ltx25":
         # LTX 用自己的一组配置键,免得和 H3 的 diffusion/encoder 默认值串味。
@@ -176,23 +257,52 @@ def snap_len(frames, engine="h3"):
     """把帧数对齐到引擎的有效网格,就近取整。
 
     H3 要 17k+5(90 / 124 / 158 ...);LTX-2.5 的时序压缩是 8,要 8k+1(97 / 121 / 129 ...);
+    Wan 2.2 / 2.1 的时序压缩是 4,要 4k+1(49 / 65 / 81 ...);
     external(外部片段/静态图)不限制帧数网格。
     """
     if engine == "external":
         return max(1, int(frames))
     if engine == "ltx25":
         return max(9, 1 + round((frames - 1) / 8) * 8)
+    if engine == "wan22":
+        return max(5, 1 + round((frames - 1) / 4) * 4)
     k = round((frames - 5) / 17)
     return max(5, 5 + k * 17)
 
 
 def snap_dim(value, engine="h3"):
-    """LTX-2.5 的宽高要能被 64 整除:VAE 空间压缩是 32,而第一段还要先在一半分辨率上跑。
-    不合规会在 EmptyLTXVLatentVideo 那里悄悄取整、导致上采样后尺寸对不上。H3 不受此限。
-    """
-    if engine != "ltx25":
-        return int(value)
-    return max(64, int(round(value / 64)) * 64)
+    """LTX-2.5 需 64 整除，Wan 2.2 需 16 整除，H3 不受此限。"""
+    if engine == "ltx25":
+        return max(64, int(round(value / 64)) * 64)
+    if engine == "wan22":
+        return max(128, int(round(value / 16)) * 16)
+    return int(value)
+
+
+def _chain_loras(graph: dict, model_out: list, loras: list | None, id_prefix: str = "lora") -> list:
+    """将任意数量的角色专属/风格 LoRA 通过官方 LoraLoaderModelOnly 串联注入扩散模型。"""
+    cur = model_out
+    for idx, item in enumerate(loras or [], 1):
+        if isinstance(item, str):
+            name, strength = item.strip(), 0.85
+        elif isinstance(item, dict):
+            name = str(item.get("name") or item.get("lora_name") or item.get("path") or "").strip()
+            strength = float(item.get("strength", item.get("strength_model", 0.85)) or 0.85)
+        else:
+            continue
+        if not name:
+            continue
+        nid = f"{id_prefix}_{idx}"
+        graph[nid] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": cur,
+                "lora_name": name,
+                "strength_model": max(-2.0, min(2.0, strength)),
+            },
+        }
+        cur = [nid, 0]
+    return cur
 
 
 def _save_video(video, prefix, crf=None):
@@ -204,7 +314,7 @@ def _save_video(video, prefix, crf=None):
     return {"class_type": "SaveVideo", "inputs": inputs}
 
 
-def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_frame=None, *, last_frame=None):
+def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_frame=None, *, last_frame=None, loras=None):
     """文生视频(带原生立体声):H3 扩散 + 视频/音频双 VAE 解码 -> SaveVideo。
 
     first_frame:上一镜尾帧或本镜首帧(已上传 ComfyUI input 的文件名)，接入 MiniMaxH3ImageToVideo.first_frame。
@@ -237,6 +347,8 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
             "inputs": {"model": model_out},
         }
         model_out = ["15b", 0]
+    if loras or cfg.get("loras"):
+        model_out = _chain_loras(graph, model_out, loras or cfg.get("loras"), id_prefix="h3_lora")
     if cfg.get("h3_teacache"):
         graph["15c"] = {
             "class_type": "TeaCache",
@@ -1001,3 +1113,377 @@ def musetalk_lips_graph(
             },
         },
     }
+
+
+def wan22_i2v_graph(
+    cfg,
+    models,
+    prompt_text: str,
+    seed: int,
+    length: int,
+    filename_prefix: str,
+    first_frame: str | None = None,
+    *,
+    last_frame: str | None = None,
+    loras: list | None = None,
+    negative_prompt: str | None = None,
+) -> dict:
+    """阿里开源 Wan 2.2 官方原生 ComfyUI I2V/TI2V API 图（支持 14B 高低噪双模与 5B 单模 + 角色 LoRA 串联）。"""
+    w = snap_dim(int(cfg.get("width", 768)), engine="wan22")
+    h = snap_dim(int(cfg.get("height", 1280)), engine="wan22")
+    n_frames = snap_len(int(length), engine="wan22")
+    fps_f = float(cfg.get("wan_fps") or cfg.get("fps") or 16.0)
+    steps = max(8, int(cfg.get("wan_steps") or cfg.get("steps") or 20))
+    cfg_scale = float(cfg.get("wan_cfg") or 3.5)
+    shift = float(cfg.get("wan_shift") or 5.0)
+    neg = (negative_prompt if negative_prompt is not None else str(cfg.get("wan_negative") or WAN_NEGATIVE)).strip()
+    active_loras = list(loras or cfg.get("loras") or [])
+    is_dual = bool(models.get("wan_high_noise") and models.get("wan_low_noise"))
+
+    graph: dict = {
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {"clip_name": models["wan_encoder"], "type": "wan", "device": "default"},
+        },
+        "3": {
+            "class_type": "VAELoader",
+            "inputs": {"vae_name": models["wan_vae"]},
+        },
+        "4": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"clip": ["2", 0], "text": prompt_text},
+        },
+        "5": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"clip": ["2", 0], "text": neg},
+        },
+    }
+
+    if first_frame:
+        graph["50"] = {"class_type": "LoadImage", "inputs": {"image": first_frame}}
+        if last_frame and cfg.get("wan_use_flf2v", True):
+            graph["51"] = {"class_type": "LoadImage", "inputs": {"image": last_frame}}
+            graph["6"] = {
+                "class_type": "WanFirstLastFrameToVideo",
+                "inputs": {
+                    "positive": ["4", 0],
+                    "negative": ["5", 0],
+                    "vae": ["3", 0],
+                    "start_image": ["50", 0],
+                    "end_image": ["51", 0],
+                    "width": w,
+                    "height": h,
+                    "length": n_frames,
+                    "batch_size": 1,
+                },
+            }
+        else:
+            graph["6"] = {
+                "class_type": "WanImageToVideo",
+                "inputs": {
+                    "positive": ["4", 0],
+                    "negative": ["5", 0],
+                    "vae": ["3", 0],
+                    "start_image": ["50", 0],
+                    "width": w,
+                    "height": h,
+                    "length": n_frames,
+                    "batch_size": 1,
+                },
+            }
+        pos_out, neg_out, latent_out = ["6", 0], ["6", 1], ["6", 2]
+    else:
+        graph["6"] = {
+            "class_type": "EmptyHunyuanLatentVideo",
+            "inputs": {"width": w, "height": h, "length": n_frames, "batch_size": 1},
+        }
+        pos_out, neg_out, latent_out = ["4", 0], ["5", 0], ["6", 0]
+
+    if is_dual:
+        split_step = max(2, min(steps - 2, int(round(steps * float(cfg.get("wan_high_ratio", 0.5))))))
+        graph["1a"] = {
+            "class_type": "UNETLoader",
+            "inputs": {"unet_name": models["wan_high_noise"], "weight_dtype": cfg.get("weight_dtype", "default")},
+        }
+        graph["1b"] = {
+            "class_type": "UNETLoader",
+            "inputs": {"unet_name": models["wan_low_noise"], "weight_dtype": cfg.get("weight_dtype", "default")},
+        }
+        hi_out = _chain_loras(graph, ["1a", 0], active_loras, id_prefix="wan_hi_lora")
+        lo_out = _chain_loras(graph, ["1b", 0], active_loras, id_prefix="wan_lo_lora")
+        graph["1as"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": hi_out, "shift": shift}}
+        graph["1bs"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": lo_out, "shift": shift}}
+        graph["10a"] = {
+            "class_type": "KSamplerAdvanced",
+            "inputs": {
+                "model": ["1as", 0],
+                "add_noise": "enable",
+                "noise_seed": int(seed),
+                "steps": steps,
+                "cfg": cfg_scale,
+                "sampler_name": cfg.get("wan_sampler", "euler"),
+                "scheduler": cfg.get("wan_scheduler", "simple"),
+                "positive": pos_out,
+                "negative": neg_out,
+                "latent_image": latent_out,
+                "start_at_step": 0,
+                "end_at_step": split_step,
+                "return_with_leftover_noise": "enable",
+            },
+        }
+        graph["10b"] = {
+            "class_type": "KSamplerAdvanced",
+            "inputs": {
+                "model": ["1bs", 0],
+                "add_noise": "disable",
+                "noise_seed": int(seed),
+                "steps": steps,
+                "cfg": cfg_scale,
+                "sampler_name": cfg.get("wan_sampler", "euler"),
+                "scheduler": cfg.get("wan_scheduler", "simple"),
+                "positive": pos_out,
+                "negative": neg_out,
+                "latent_image": ["10a", 0],
+                "start_at_step": split_step,
+                "end_at_step": steps,
+                "return_with_leftover_noise": "disable",
+            },
+        }
+        sampled_out = ["10b", 0]
+    else:
+        graph["1"] = {
+            "class_type": "UNETLoader",
+            "inputs": {"unet_name": models["wan_diffusion"], "weight_dtype": cfg.get("weight_dtype", "default")},
+        }
+        m_out = _chain_loras(graph, ["1", 0], active_loras, id_prefix="wan_lora")
+        graph["1s"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": m_out, "shift": shift}}
+        graph["10"] = {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["1s", 0],
+                "seed": int(seed),
+                "steps": steps,
+                "cfg": cfg_scale,
+                "sampler_name": cfg.get("wan_sampler", "euler"),
+                "scheduler": cfg.get("wan_scheduler", "simple"),
+                "positive": pos_out,
+                "negative": neg_out,
+                "latent_image": latent_out,
+                "denoise": 1.0,
+            },
+        }
+        sampled_out = ["10", 0]
+
+    graph.update({
+        "11": {"class_type": "VAEDecode", "inputs": {"samples": sampled_out, "vae": ["3", 0]}},
+        "13": {"class_type": "CreateVideo", "inputs": {"images": ["11", 0], "fps": fps_f, "bit_depth": 8}},
+        "14": _save_video(["13", 0], filename_prefix, cfg.get("gen_crf")),
+    })
+    return graph
+
+
+def liveportrait_driving_graph(
+    cfg,
+    source_image: str,
+    driving_video: str,
+    filename_prefix: str,
+    *,
+    fps: float = 24.0,
+    driving_multiplier: float = 1.0,
+    eye_retargeting: bool = True,
+    lip_retargeting: bool = True,
+    relative_motion: bool = True,
+    stitching: bool = True,
+    use_vace_refine: bool = False,
+    vace_models: dict | None = None,
+    refine_prompt: str = "",
+    denoise: float = 0.40,
+    seed: int = 42,
+) -> dict:
+    """真人视频表演驱动 API 图（ComfyUI-LivePortraitKJ 表情/眼神/头态 1:1 迁移 + 可选 Wan VACE 皮肤光影精修）。"""
+    fps_f = float(fps or cfg.get("fps", 24.0))
+    graph: dict = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": source_image}},
+        "2": {"class_type": "LoadVideo", "inputs": {"file": driving_video}},
+        "3": {"class_type": "GetVideoComponents", "inputs": {"video": ["2", 0]}},
+        "4": {
+            "class_type": "DownloadAndLoadLivePortraitModels",
+            "inputs": {"precision": "fp16", "mode": "human"},
+        },
+        "5": {
+            "class_type": "LivePortraitLoadCropper",
+            "inputs": {"onnx_device": "CUDA", "keep_model_loaded": True, "detection_threshold": 0.5},
+        },
+        "6": {
+            "class_type": "LivePortraitCropper",
+            "inputs": {
+                "pipeline": ["4", 0],
+                "cropper": ["5", 0],
+                "source_image": ["1", 0],
+                "dsize": 512,
+                "scale": 2.3,
+                "vx_ratio": 0.0,
+                "vy_ratio": -0.125,
+                "face_index": 0,
+                "face_index_order": "large-small",
+                "rotate": True,
+            },
+        },
+        "7": {
+            "class_type": "LivePortraitProcess",
+            "inputs": {
+                "pipeline": ["4", 0],
+                "crop_info": ["6", 1],
+                "source_image": ["1", 0],
+                "driving_images": ["3", 0],
+                "lip_zero": False,
+                "lip_zero_threshold": 0.03,
+                "stitching": bool(stitching),
+                "delta_multiplier": float(driving_multiplier),
+                "mismatch_method": "constant",
+                "relative_motion_mode": "relative" if relative_motion else "single_frame",
+                "driving_smooth_observation_variance": 3e-6,
+                "expression_friendly": True,
+                "driving_multiplier": float(driving_multiplier),
+                "eyes_retargeting": bool(eye_retargeting),
+                "lip_retargeting": bool(lip_retargeting),
+            },
+        },
+    }
+    frames_out = ["7", 0]
+
+    # 可选二阶段 Wan VACE 皮肤纹理与片场光影精修
+    if use_vace_refine and vace_models and vace_models.get("wan_vace"):
+        graph.update({
+            "20": {"class_type": "UNETLoader", "inputs": {"unet_name": vace_models["wan_vace"], "weight_dtype": "default"}},
+            "21": {"class_type": "CLIPLoader", "inputs": {"clip_name": vace_models["wan_encoder"], "type": "wan", "device": "default"}},
+            "22": {"class_type": "VAELoader", "inputs": {"vae_name": vace_models["wan_vae"]}},
+            "23": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["21", 0], "text": refine_prompt or "photorealistic natural human skin texture, cinema lighting, subtle micro-expressions"}},
+            "24": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["21", 0], "text": WAN_NEGATIVE}},
+            "25": {
+                "class_type": "WanVaceToVideo",
+                "inputs": {
+                    "positive": ["23", 0],
+                    "negative": ["24", 0],
+                    "vae": ["22", 0],
+                    "control_video": frames_out,
+                    "width": snap_dim(int(cfg.get("width", 768)), engine="wan22"),
+                    "height": snap_dim(int(cfg.get("height", 1280)), engine="wan22"),
+                    "length": snap_len(int(cfg.get("length", 81)), engine="wan22"),
+                    "batch_size": 1,
+                    "strength": max(0.2, min(0.8, 1.0 - float(denoise))),
+                },
+            },
+            "26": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["20", 0],
+                    "seed": int(seed),
+                    "steps": 14,
+                    "cfg": 3.0,
+                    "sampler_name": "euler",
+                    "scheduler": "simple",
+                    "positive": ["25", 0],
+                    "negative": ["25", 1],
+                    "latent_image": ["25", 2],
+                    "denoise": max(0.25, min(0.75, float(denoise))),
+                },
+            },
+            "27": {"class_type": "VAEDecode", "inputs": {"samples": ["26", 0], "vae": ["22", 0]}},
+        })
+        frames_out = ["27", 0]
+
+    graph.update({
+        "13": {
+            "class_type": "CreateVideo",
+            "inputs": {"images": frames_out, "fps": fps_f, "audio": ["3", 1], "bit_depth": 8},
+        },
+        "14": _save_video(["13", 0], filename_prefix, cfg.get("gen_crf")),
+    })
+    return graph
+
+
+def wan_vace_inpaint_graph(
+    cfg,
+    models: dict,
+    video_name: str,
+    mask_image: str,
+    prompt_text: str,
+    seed: int,
+    length: int,
+    filename_prefix: str,
+    *,
+    width: int = 768,
+    height: int = 1280,
+    fps: float = 24.0,
+    denoise: float = 0.72,
+    strength: float = 1.0,
+    loras: list | None = None,
+) -> dict:
+    """Wan VACE 局部视频重绘（Video Inpainting）API 图：仅重绘蒙版标红穿帮区域，完整保留未遮罩画面与原声。"""
+    w = snap_dim(int(width), engine="wan22")
+    h = snap_dim(int(height), engine="wan22")
+    n_frames = snap_len(int(length), engine="wan22")
+    fps_f = float(fps or cfg.get("fps", 24.0))
+    graph: dict = {
+        "1": {"class_type": "LoadVideo", "inputs": {"file": video_name}},
+        "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
+        "3": {"class_type": "LoadImage", "inputs": {"image": mask_image}},
+        "4": {"class_type": "ImageToMask", "inputs": {"image": ["3", 0], "channel": "red"}},
+        "5": {"class_type": "UNETLoader", "inputs": {"unet_name": models["wan_vace"], "weight_dtype": "default"}},
+        "6": {"class_type": "CLIPLoader", "inputs": {"clip_name": models["wan_encoder"], "type": "wan", "device": "default"}},
+        "7": {"class_type": "VAELoader", "inputs": {"vae_name": models["wan_vae"]}},
+        "8": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["6", 0], "text": prompt_text}},
+        "9": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["6", 0], "text": WAN_NEGATIVE}},
+    }
+    m_out = _chain_loras(graph, ["5", 0], loras or cfg.get("loras"), id_prefix="vace_lora")
+    graph.update({
+        "10": {
+            "class_type": "WanVaceToVideo",
+            "inputs": {
+                "positive": ["8", 0],
+                "negative": ["9", 0],
+                "vae": ["7", 0],
+                "control_video": ["2", 0],
+                "control_masks": ["4", 0],
+                "width": w,
+                "height": h,
+                "length": n_frames,
+                "batch_size": 1,
+                "strength": max(0.3, min(1.0, float(strength))),
+            },
+        },
+        "11": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": m_out,
+                "seed": int(seed),
+                "steps": max(12, int(cfg.get("wan_steps") or 20)),
+                "cfg": float(cfg.get("wan_cfg") or 3.5),
+                "sampler_name": "euler",
+                "scheduler": "simple",
+                "positive": ["10", 0],
+                "negative": ["10", 1],
+                "latent_image": ["10", 2],
+                "denoise": max(0.3, min(1.0, float(denoise))),
+            },
+        },
+        "12": {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["7", 0]}},
+        "13": {
+            "class_type": "ImageCompositeMasked",
+            "inputs": {
+                "destination": ["2", 0],
+                "source": ["12", 0],
+                "mask": ["4", 0],
+                "x": 0,
+                "y": 0,
+                "resize_source": True,
+            },
+        },
+        "14": {
+            "class_type": "CreateVideo",
+            "inputs": {"images": ["13", 0], "fps": fps_f, "audio": ["2", 1], "bit_depth": 8},
+        },
+        "15": _save_video(["14", 0], filename_prefix, cfg.get("gen_crf")),
+    })
+    return graph

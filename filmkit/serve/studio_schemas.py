@@ -54,6 +54,11 @@ class CharacterPatchReq(BaseModel):
     rate: str | None = None
     pitch: str | None = None
     voice_ref_text: str | None = None
+    lora_path: str | None = None
+    lora_trigger: str | None = None
+    lora_strength: float | None = None
+    lora_base_model: str | None = None
+    lora_status: str | None = None
 
 
 class EpisodeCreateReq(BaseModel):
@@ -155,6 +160,9 @@ class ShotPatchReq(BaseModel):
     engine_override: str | None = None
     product_overlay_path: str | None = None
     product_overlay_pos: str | None = None
+    driving_video_path: str | None = None
+    keyframes: list[dict[str, Any]] | None = None
+    audio_gain: float | None = None
     cast: list[str] | None = None
     dialogue: str | None = None
     subtitle: str | None = None
@@ -324,6 +332,9 @@ class SettingsPatchReq(BaseModel):
     cdn_s3_region: str | None = None
     cdn_public_base_url: str | None = None
     cdn_auto_upload: bool | None = None
+    wan_steps: int | None = None
+    wan_cfg: float | None = None
+    wan_shift: float | None = None
 
 
 class PublishPrepareReq(BaseModel):

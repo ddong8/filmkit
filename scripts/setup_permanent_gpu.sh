@@ -38,12 +38,14 @@ filmkit:
   loras: loras
 YAML
 
-# 安装常用加速与视频节点（SeedVR2 / VHS / TeaCache）
+# 安装常用加速、视频、真人表演驱动（LivePortrait）与 Wan/VACE 节点
 mkdir -p "$INSTALL_ROOT/ComfyUI/custom_nodes"
 for repo in \
   "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git" \
   "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git" \
-  "https://github.com/welltop-cn/ComfyUI-TeaCache.git"; do
+  "https://github.com/welltop-cn/ComfyUI-TeaCache.git" \
+  "https://github.com/kijai/ComfyUI-KJNodes.git" \
+  "https://github.com/kijai/ComfyUI-LivePortraitKJ.git"; do
   name="$(basename "$repo" .git)"
   if [ ! -d "$INSTALL_ROOT/ComfyUI/custom_nodes/$name" ]; then
     git clone --depth 1 "$repo" "$INSTALL_ROOT/ComfyUI/custom_nodes/$name" || true
@@ -52,6 +54,34 @@ for repo in \
     pip install -q -r "$INSTALL_ROOT/ComfyUI/custom_nodes/$name/requirements.txt" || true
   fi
 done
+
+# 可选：安装 musubi-tuner 支持单角色专属 Wan/Flux LoRA 身份训练（INSTALL_MUSUBI=1 启用）
+if [ "${INSTALL_MUSUBI:-0}" = "1" ] && [ ! -d "$INSTALL_ROOT/musubi-tuner" ]; then
+  git clone --depth 1 https://github.com/kohya-ss/musubi-tuner.git "$INSTALL_ROOT/musubi-tuner" || true
+  if [ -d "$INSTALL_ROOT/musubi-tuner" ]; then
+    pip install -q -e "$INSTALL_ROOT/musubi-tuner" accelerate bitsandbytes toml || true
+  fi
+fi
+
+# 可选：从 ModelScope 国内源预装 Wan 2.2 5B TI2V 模型（INSTALL_WAN22=1 启用）
+if [ "${INSTALL_WAN22:-0}" = "1" ]; then
+  pip install -q modelscope || true
+  python3 -c "
+from modelscope.hub.file_download import model_file_download
+import shutil, os
+base = '$MODEL_DIR'
+items = [
+  ('Comfy-Org/Wan_2.2_ComfyUI_Repackaged', 'split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors', 'diffusion_models'),
+  ('Comfy-Org/Wan_2.2_ComfyUI_Repackaged', 'split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors', 'text_encoders'),
+  ('Comfy-Org/Wan_2.2_ComfyUI_Repackaged', 'split_files/vae/wan2.2_vae.safetensors', 'vae'),
+]
+for repo, fp, sub in items:
+  dst = os.path.join(base, sub, os.path.basename(fp))
+  if not os.path.exists(dst):
+    p = model_file_download(model_id=repo, file_path=fp)
+    shutil.copy2(p, dst)
+" || true
+fi
 
 # 写入后台常驻启动脚本（支持 systemd 或 nohup 守护）
 cat > "$INSTALL_ROOT/start_comfy.sh" <<SH
