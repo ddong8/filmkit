@@ -491,34 +491,55 @@ def apply_shot_face_lock(
     if not valid:
         return False, {"applied": False, "reason": "no_valid_ref_files"}
     skip_th = float(st.get("face_lock_skip_if_sim_ge", DEFAULT_FACE_LOCK_SKIP_SIM) or 0.0)
-    if len(valid) == 1 and skip_th > 0.0:
-        try:
-            from filmkit.pipeline import vlm_qc
-            sim_res = vlm_qc.compute_face_identity_similarity(valid[0][0], Path(clip_path), settings=st)
-            method = str(sim_res.get("method") or "")
-            sim_val = float(sim_res.get("similarity") or 0.0)
-            if not sim_res.get("skipped") and method.startswith("arcface") and sim_val >= skip_th:
-                log(
-                    f"[face-lock] 原生 512 维 ArcFace 相似度已达 {sim_val:.3f} (>= {skip_th:.2f})，"
-                    "跳过 256px 换脸保护自然五官与动态表情"
-                )
-                return False, {
-                    "applied": False,
-                    "reason": "native_sim_sufficient",
-                    "similarity": round(sim_val, 4),
-                    "threshold": round(skip_th, 4),
-                    "method": method,
-                }
-        except Exception as exc:
-            log(f"[face-lock] 原生人脸相似度预检异常，继续走锁脸流程: {exc}")
-    fl_targets = [
-        {"source": p, "label": lbl, "mode": "one" if len(valid) == 1 else "reference", "position": i}
-        for i, (p, lbl) in enumerate(valid)
-    ]
+    fl_targets: list[dict[str, Any]] = []
+    skipped_roles: list[dict[str, Any]] = []
+    per_role_sims: list[dict[str, Any]] = []
+    for i, (p, lbl) in enumerate(valid):
+        should_skip = False
+        if skip_th > 0.0:
+            try:
+                from filmkit.pipeline import vlm_qc
+                sim_res = vlm_qc.compute_face_identity_similarity(p, Path(clip_path), settings=st)
+                method = str(sim_res.get("method") or "")
+                sim_val = float(sim_res.get("similarity") or 0.0)
+                if not sim_res.get("skipped") and method.startswith("arcface"):
+                    rec = {"label": lbl, "position": i, "similarity": round(sim_val, 4), "threshold": round(skip_th, 4), "method": method}
+                    per_role_sims.append(rec)
+                    if sim_val >= skip_th:
+                        should_skip = True
+                        skipped_roles.append(rec)
+                        log(
+                            f"[face-lock] 角色[{lbl}] 原生 512 维 ArcFace 相似度已达 {sim_val:.3f} (>= {skip_th:.2f})，"
+                            "定向跳过该角色换脸以保护自然五官与微表情"
+                        )
+            except Exception as exc:
+                log(f"[face-lock] 角色[{lbl}] 原生人脸相似度预检异常，继续走锁脸流程: {exc}")
+        if not should_skip:
+            fl_targets.append({
+                "source": p, "label": lbl,
+                "mode": "one" if len(valid) == 1 else "reference",
+                "position": i,
+            })
+
+    if not fl_targets:
+        min_sim = min((r["similarity"] for r in skipped_roles), default=1.0)
+        return False, {
+            "applied": False,
+            "reason": "native_sim_sufficient",
+            "similarity": round(min_sim, 4),
+            "threshold": round(skip_th, 4),
+            "method": skipped_roles[0]["method"] if skipped_roles else "arcface",
+            "skipped_roles": skipped_roles,
+            "per_role": per_role_sims,
+        }
     fl_tmp = Path(clip_path).with_suffix(".facelock.mp4")
     _, fl_meta = lock_video_faces(
         Path(clip_path), fl_tmp, targets=fl_targets, settings=st, fail_open=fail_open, log=log,
     )
+    if skipped_roles:
+        fl_meta["skipped_roles"] = skipped_roles
+    if per_role_sims:
+        fl_meta["per_role"] = per_role_sims
     if fl_meta.get("applied") and fl_tmp.is_file():
         shutil.move(str(fl_tmp), str(clip_path))
         return True, fl_meta

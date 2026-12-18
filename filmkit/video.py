@@ -1493,6 +1493,113 @@ def probe_clip_yuv_stats(ffmpeg, clip_path, *, max_samples: int = 4):
     return (sum(ys) / len(ys), sum(us) / len(us), sum(vs) / len(vs))
 
 
+def probe_portrait_yuv_stats(ffmpeg, img_path):
+    """采样静态角色定妆照中心人像区域（宽 60% × 高 55%）的 Y/U/V 均值，供同剧配角光色自动拉齐至主角。"""
+    img_path = Path(img_path)
+    if not img_path.is_file():
+        return None
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-v", "info", "-i", str(img_path),
+            "-vf", "crop=iw*0.60:ih*0.55:iw*0.20:ih*0.08,scale=160:-2,signalstats,metadata=print:file=-",
+            "-frames:v", "1", "-f", "null", "-",
+        ],
+        capture_output=True, text=True, errors="replace",
+    )
+    txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    ys = [float(x) for x in re.findall(r"lavfi\.signalstats\.YAVG=([0-9.]+)", txt)]
+    us = [float(x) for x in re.findall(r"lavfi\.signalstats\.UAVG=([0-9.]+)", txt)]
+    vs = [float(x) for x in re.findall(r"lavfi\.signalstats\.VAVG=([0-9.]+)", txt)]
+    if not ys or not us or not vs:
+        return None
+    return (ys[0], us[0], vs[0])
+
+
+def harmonize_portrait_to_anchor(
+    ffmpeg,
+    anchor_img,
+    target_img,
+    out_img=None,
+    *,
+    strength: float = 0.55,
+):
+    """将新建配角定妆照的亮度与色温温和拉齐到主角基准照（消除黄白割裂与曝光差），返回 (out_path, applied_bool)。"""
+    anchor_p = Path(anchor_img)
+    target_p = Path(target_img)
+    dst_p = Path(out_img) if out_img else target_p
+    ref_s = probe_portrait_yuv_stats(ffmpeg, anchor_p)
+    tgt_s = probe_portrait_yuv_stats(ffmpeg, target_p)
+    if not ref_s or not tgt_s:
+        return target_p, False
+    st_w = max(0.1, min(0.85, float(strength)))
+    dy = max(-24.0, min(24.0, (ref_s[0] - tgt_s[0]) * st_w))
+    du = max(-14.0, min(14.0, (ref_s[1] - tgt_s[1]) * st_w))
+    dv = max(-14.0, min(14.0, (ref_s[2] - tgt_s[2]) * st_w))
+    if abs(dy) < 2.5 and abs(du) < 1.8 and abs(dv) < 1.8:
+        return target_p, False
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    vf = (
+        f"format=yuvj444p,"
+        f"lutyuv=y='clip(val+{dy:.2f},10,245)':u='clip(val+{du:.2f},10,245)':v='clip(val+{dv:.2f},10,245)'"
+    )
+    tmp = dst_p.with_name(f".{dst_p.stem}_harm_tmp{dst_p.suffix}")
+    try:
+        run([ffmpeg, "-y", "-v", "error", "-i", str(target_p), "-vf", vf, "-frames:v", "1", str(tmp)])
+        tmp.replace(dst_p)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return dst_p, True
+
+
+def trim_clip_bounds(
+    ffmpeg,
+    src_clip,
+    out_path,
+    *,
+    trim_start: float = 0.0,
+    trim_end: float = 0.0,
+    ffprobe=None,
+    crf: int = 16,
+    preset: str = "medium",
+    threads: int = 4,
+):
+    """按秒数裁去单镜开头 (trim_start) 与结尾 (trim_end) 瑕疵帧，保留音画同步，返回 (out_path, new_dur, applied_bool)。"""
+    src_p = Path(src_clip)
+    dst_p = Path(out_path)
+    ts = max(0.0, float(trim_start or 0.0))
+    te = max(0.0, float(trim_end or 0.0))
+    if ffprobe is None:
+        ffprobe = find_ffprobe(ffmpeg)
+    orig_dur = float(probe_duration(src_p, ffmpeg, ffprobe) or 0.0)
+    if (ts <= 0.01 and te <= 0.01) or orig_dur <= 0.5:
+        return src_p, orig_dur, False
+    keep_dur = max(0.4, orig_dur - ts - te)
+    if keep_dur >= orig_dur - 0.02:
+        return src_p, orig_dur, False
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_p.with_name(f".{dst_p.stem}_trimb_tmp{dst_p.suffix}")
+    cmd = [
+        ffmpeg, "-y", "-v", "error",
+        "-ss", f"{ts:.3f}", "-i", str(src_p), "-t", f"{keep_dur:.3f}",
+        "-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)),
+        "-pix_fmt", "yuv420p", "-threads", str(max(1, int(threads))),
+    ]
+    if has_audio(src_p, ffmpeg, ffprobe):
+        cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-movflags", "+faststart", str(tmp)]
+    try:
+        run(cmd)
+        tmp.replace(dst_p)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    new_dur = float(probe_duration(dst_p, ffmpeg, ffprobe) or keep_dur)
+    return dst_p, new_dur, True
+
+
 def match_scene_color_anchor(
     ffmpeg,
     ref_clip,

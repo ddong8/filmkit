@@ -147,7 +147,24 @@ CREATE INDEX IF NOT EXISTS idx_pub_ep ON publish_jobs(episode_id, created_at DES
 
 
 QC_FAIL_POLICIES = ("block_render", "warn", "block")
+H3_SPEED_TIERS: dict[str, dict[str, Any]] = {
+    "quality": {"steps": 24, "teacache": False, "teacache_thresh": 0.10, "label": "画质优先（24步，关闭TeaCache）"},
+    "balanced": {"steps": 20, "teacache": True, "teacache_thresh": 0.08, "label": "均衡提速（20步 + 保守TeaCache 0.08，提速约35%）"},
+    "fast": {"steps": 18, "teacache": True, "teacache_thresh": 0.11, "label": "极速出片（18步 + TeaCache 0.11，提速约45%）"},
+}
 _QC_FAILED_TAG = re.compile(r"\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|asr\d+(?:\.\d+)?)!")
+
+
+def resolve_h3_speed_tier(settings: dict[str, Any]) -> tuple[int, bool, float]:
+    """根据 h3_speed_tier 解析生效的 (steps, teacache_enabled, teacache_thresh)；custom 时尊重手动字段。"""
+    tier = str(settings.get("h3_speed_tier") or "custom").strip().lower()
+    if tier in H3_SPEED_TIERS:
+        p = H3_SPEED_TIERS[tier]
+        return int(p["steps"]), bool(p["teacache"]), float(p["teacache_thresh"])
+    steps = max(12, min(30, int(settings.get("h3_steps") or 24)))
+    tc = bool(settings.get("compute_h3_teacache", False))
+    th = max(0.05, min(0.20, float(settings.get("compute_h3_teacache_thresh") or 0.10)))
+    return steps, tc, th
 
 
 def normalize_qc_fail_policy(value: Any) -> str:
@@ -216,6 +233,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_h3_teacache": False,            # 提速档 C（可选）：ComfyUI-TeaCache 无训练跳步缓存，保守阈值 0.10 可再提速 ~25%
     "compute_h3_teacache_thresh": 0.10,      # TeaCache 相对 L1 阈值（0.06~0.16，越低越保真）
     "compute_colab_auto_attach": True,       # Colab CLI 遇 503 时自动扫描并接管云端已活跃 GPU 实例（如浏览器手动开的 G4）
+    "compute_ssh_host": "",                  # 常驻独立 GPU 服务器主机（AutoDL / RunPod / 内网 GPU，compute_provider=ssh_gpu 时生效）
+    "compute_ssh_port": 22,                  # 常驻 GPU 服务器 SSH 端口
+    "compute_ssh_user": "root",              # 常驻 GPU 服务器 SSH 用户名
+    "compute_ssh_key_path": "",              # 可选 SSH 私钥路径（留空走系统默认密钥或 ssh-agent）
+    "compute_ssh_remote_comfy_port": 8188,   # 远端 ComfyUI 端口
+    "compute_ssh_remote_ctrl_port": 8199,    # 远端控制通道端口（可选，0=不转发）
+    "h3_speed_tier": "custom",               # H3 推理档位：custom（按下方手动步数/TeaCache）| quality | balanced | fast
     "vlm_qc_enabled": True,                  # 热卡在线 VLM 视觉质检：每镜生成完 2 秒内自动抽帧打分，画风漂移/人物出画时趁热卡当场重抽
     "vlm_qc_model": "gemini-2.5-flash",      # 在线视觉质检模型（无 Key 时自动安全跳过，绝不阻塞渲染）
     "vlm_qc_min_score": 7.0,                 # 在线质检最低及格分（0~10）
@@ -223,6 +247,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "qc_fail_policy": "block_render",        # 重抽用完仍未过质检：block_render（保留素材标红，合成成片/批量超分前拦截，默认）| warn（只提示）| block（生成时直接丢弃）
     "asr_qc_enabled": True,                  # 热卡原生对白 ASR 听写质检：校验标准普通话清晰度与台词完整性，不达标自动重抽
     "asr_qc_min_ratio": 0.85,                # ASR 逐字覆盖率最低门槛（0.50~1.00）
+    "voice_qc_enabled": True,                # 跨镜声纹音色一致性门禁（MFCC13 + YIN 基频，拦截同角色跨镜变声）
+    "voice_qc_min_sim": 0.62,                # 跨镜声纹最低相似度门槛（0.45~0.90，实测同人 >=0.65、异人 <=0.58）
     "h3_precision": "bf16",                  # bf16（高精无量化 40GB + Qwen3-VL INT8，80G/96G 推荐）| int8（21GB 轻量速出，24G 适用）
     "h3_resolution": "768p",                 # 768p（768x1344 官方原生高清画质，推荐）| 576p（576x1024 剧情速出）
     "h3_steps": 24,                          # MiniMax-H3 默认采样步数（高精 BF16 + 768P 推荐 24 步，12~30 可调）
@@ -355,6 +381,8 @@ class StudioStore:
             ("shots", "emotion", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "audio_bridge", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "speaker_side", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "trim_start", "REAL NOT NULL DEFAULT 0.0"),
+            ("shots", "trim_end", "REAL NOT NULL DEFAULT 0.0"),
             ("usage_logs", "project_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "episode_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "compute_units", "REAL NOT NULL DEFAULT 0.0"),
@@ -730,6 +758,8 @@ class StudioStore:
         d["emotion"] = d.get("emotion") or ""
         d["audio_bridge"] = d.get("audio_bridge") or ""
         d["speaker_side"] = d.get("speaker_side") or ""
+        d["trim_start"] = max(0.0, float(d.get("trim_start") or 0.0))
+        d["trim_end"] = max(0.0, float(d.get("trim_end") or 0.0))
         active = next((c for c in d["candidates"] if c["id"] == d["active_candidate_id"]), None)
         if active is None and d["candidates"]:
             active = d["candidates"][-1]
@@ -850,7 +880,7 @@ class StudioStore:
         for k in ("shot_type", "duration", "motion", "transition", "sfx", "fx",
                   "acting", "voice_space", "overlay_text",
                   "shot_scale", "camera_angle", "scene_id", "last_frame_path",
-                  "emotion", "audio_bridge", "speaker_side",
+                  "emotion", "audio_bridge", "speaker_side", "trim_start", "trim_end",
                   "dialogue", "subtitle", "prompt",
                   "active_candidate_id", "tts_preview_path", "sort_order"):
             if k in fields and fields[k] is not None:
@@ -1288,6 +1318,12 @@ class StudioStore:
                 )
                 if is_clip_cand:
                     item["clip"] = rel
+                    ts = max(0.0, float(s.get("trim_start") or 0.0))
+                    te = max(0.0, float(s.get("trim_end") or 0.0))
+                    if ts > 0.0:
+                        item["trim_start"] = round(ts, 3)
+                    if te > 0.0:
+                        item["trim_end"] = round(te, 3)
                     if dial_str:
                         spoken_shots_clip += 1
                         src_low = str(active.get("source") or "").lower()
@@ -1427,21 +1463,22 @@ class StudioStore:
         is_clean_film = export_profile == "clean_film"
         is_viral_skit = export_profile == "viral_skit"
 
+        eff_h3_steps, eff_teacache, eff_teacache_th = resolve_h3_speed_tier(st)
         cfg: dict[str, Any] = {
             "title": f"{proj['slug']}_{ep['slug']}",
             "engine": engine,
             "width": dims[0],
             "height": dims[1],
             "fps": 24,
-            "steps": max(12, min(30, int(st.get("h3_steps") or 24))) if engine == "h3" else 30,
+            "steps": eff_h3_steps if engine == "h3" else 30,
             "upscale": allow_upscale,
             "story_confirmed": story_confirmed,
             "export_profile": export_profile,
             "strip_speaker_prefix": is_clean_film or is_viral_skit,
             "auto_voice_anchor": bool(st.get("auto_voice_anchor", True)),
             "h3_safe_sage_attention": bool(st.get("compute_h3_safe_sage_attention", True)),
-            "h3_teacache": bool(st.get("compute_h3_teacache", False)),
-            "h3_teacache_thresh": float(st.get("compute_h3_teacache_thresh") or 0.10),
+            "h3_teacache": eff_teacache,
+            "h3_teacache_thresh": eff_teacache_th,
             "vlm_qc_enabled": bool(st.get("vlm_qc_enabled", True)),
             "vlm_qc_model": str(st.get("vlm_qc_model") or "gemini-2.5-flash").strip(),
             "vlm_qc_min_score": float(st.get("vlm_qc_min_score") or 7.0),
@@ -1449,6 +1486,8 @@ class StudioStore:
             "qc_fail_policy": normalize_qc_fail_policy(st.get("qc_fail_policy")),
             "asr_qc_enabled": bool(st.get("asr_qc_enabled", True)),
             "asr_qc_min_ratio": float(st.get("asr_qc_min_ratio") or 0.85),
+            "voice_qc_enabled": bool(st.get("voice_qc_enabled", True)),
+            "voice_qc_min_sim": float(st.get("voice_qc_min_sim") or 0.62),
             "upscale_segment_frames": int(st.get("upscale_segment_frames", 121) or 121),
             "color_correction": str(st.get("upscale_color_correction") or "wavelet").strip().lower(),
             "upscale_matte_blend": bool(st.get("upscale_matte_blend", True)),

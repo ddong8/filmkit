@@ -262,17 +262,27 @@ def judge_candidate(
 
 
 def pick_best(tries: list[dict[str, Any]]) -> dict[str, Any]:
-    """合格优先；都不合格时依次按 ASR、画面质检、主角色相似度挑。"""
-    return max(
-        tries,
-        key=lambda t: (
+    """合格优先；同档位综合平衡「像本人（0.80 饱和）+ 表演自然度 + 画面综合分」，防止偏呆高分压过生动自然表演。"""
+    from filmkit.pipeline.vlm_qc import balanced_candidate_score
+
+    def _key(t: dict[str, Any]) -> tuple[int, int, int, float, float]:
+        vlm = t.get("vlm") or {}
+        scores = vlm.get("scores") or {}
+        perf = scores.get("performance")
+        bal = balanced_candidate_score(
+            float(t["judge"]["primary_mean"]),
+            float(vlm.get("overall_score") or 0.0),
+            float(perf) if perf is not None else None,
+        )
+        return (
             1 if t["judge"]["passed"] else 0,
             1 if t["asr_ok"] else 0,
             1 if t["vlm_ok"] else 0,
+            bal,
             float(t["judge"]["primary_mean"]),
-            float(t["vlm"].get("overall_score") or 0.0),
-        ),
-    )
+        )
+
+    return max(tries, key=_key)
 
 
 def collect_failed(spec: FilmSpec) -> list[dict[str, Any]]:
@@ -374,13 +384,16 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
 
     uploaded = {k: _upload(spec, client, p, f"{spec.slug}_{k}{p.suffix}") for k, p in spec.ref_files.items()}
     anchors_remote: dict[str, str] = {}
+    anchors_local: dict[str, Path] = {}
     for spk, ap in spec.initial_anchors.items():
         if Path(ap).is_file():
             anchors_remote[spk] = _upload(spec, client, Path(ap), f"{spec.slug}_anchor_{spk}.wav")
+            anchors_local[spk] = Path(ap)
     for ap in spec.anchor_dir.glob("*_voice_anchor.wav"):
         spk = ap.name.replace("_voice_anchor.wav", "")
         if spk not in anchors_remote and ap.stat().st_size > 16_000:
             anchors_remote[spk] = _upload(spec, client, ap, f"{spec.slug}_anchor_{spk}.wav")
+            anchors_local[spk] = ap
 
     cfg = dict(DEFAULT_H3_CFG, **spec.h3_cfg)
     cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
@@ -397,6 +410,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             ap = spec.anchor_dir / f"{ext_k}_voice_anchor.wav"
             if vid.extract_voice_anchor(ff, clip, ap, duration=4.0, ffprobe=fp) and ap.stat().st_size > 16_000:
                 anchors_remote[ext_k] = _upload(spec, client, ap, f"{spec.slug}_anchor_{ext_k}.wav")
+                anchors_local[ext_k] = ap
                 log(f"[VOICE ANCHOR] 已提取 {ext_k} 声纹锚点 ({ap.stat().st_size // 1024}KB)")
 
     results: list[dict[str, Any]] = []
@@ -443,7 +457,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
 
             ident = vlm_qc.score_clip_identity_multi(face_paths, cand, frames=5, ffmpeg=ff, ffprobe=fp)
             vlm_res = vlm_qc.evaluate_shot_clip(cand, first_frame_path=None, prompt_context=str(s.get("action") or ""), settings=qc, ffmpeg=ff, ffprobe=fp)
-            asr_res = audio_sync.evaluate_shot_audio(cand, s["line"], settings=qc, ffmpeg=ff)
+            anc_local = anchors_local.get(anc_key) if anc_key else None
+            asr_res = audio_sync.evaluate_shot_audio(cand, s["line"], settings=qc, ffmpeg=ff, voice_anchor_path=anc_local)
             asr_ok = bool(asr_res.get("passed", True))
             vlm_ok = bool(vlm_res.get("passed", True))
             judge = judge_candidate(s, ident, face_keys, vlm_ok=vlm_ok, asr_ok=asr_ok,

@@ -540,9 +540,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             prompt = (
                 f"{proj['style']}, candid natural mainland Chinese character casting photo, "
                 f"ordinary relatable native Han Chinese facial bone structure (natural monolid or inner-double eyelids, "
-                f"soft brow ridge, moderate nose bridge, warm natural skin tone with subtle real pores, everyday Chinese hairstyle and domestic attire, "
+                f"soft brow ridge, moderate nose bridge, clean neutral 5200K natural skin tone with subtle real pores "
+                f"and 100% dry velvety powder-set matte finish, strictly zero oily glare, zero sweat shine, everyday Chinese hairstyle and domestic attire, "
                 f"zero Eurasian mixed-race features, zero Korean plastic-surgery V-chin idol face, zero beauty-filter smoothing), "
-                f"waist-up three-quarter natural view, soft daylight in an everyday neutral mainland Chinese room, "
+                f"waist-up three-quarter natural view, clean neutral 5200K diffused soft front daylight in an everyday mainland Chinese room, "
                 f"{c['look'] or c['name']}"
             ).strip(", ")
         else:
@@ -561,12 +562,32 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e)
             )
             raise HTTPException(status_code=400, detail=str(e))
+        # 真人剧配角定妆照自动向同项目已上传/首个主角基准照对齐 5200K 亮度与白平衡，消除肤色割裂
+        harmonized = False
+        if is_live and target.is_file():
+            try:
+                cast_list = studio.list_characters(c["project_id"])
+                anchor_p = None
+                for other in cast_list:
+                    if other["id"] == cid:
+                        continue
+                    oref = (other.get("reference_path") or "").strip()
+                    if oref:
+                        cand_a = (srv.root / oref.lstrip("/")).resolve()
+                        if cand_a.is_file():
+                            anchor_p = cand_a
+                            break
+                if anchor_p is not None:
+                    ff = vid.find_ffmpeg(None)
+                    _, harmonized = vid.harmonize_portrait_to_anchor(ff, anchor_p, target, target, strength=0.55)
+            except Exception:
+                harmonized = False
         studio.record_usage(
             action="char_ref_image", engine=source.split(":")[0], model=source, target_id=cid,
             duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.04
         )
         updated = studio.update_character(cid, reference_path=rel)
-        return {"character": updated, "source": source, "url": f"/api/assets?path={rel}"}
+        return {"character": updated, "source": source, "harmonized": harmonized, "url": f"/api/assets?path={rel}"}
 
     # ---------- Scenes (常驻场景空景库 Scene Bible) ----------
     @router.get("/projects/{pid}/scenes")
@@ -821,11 +842,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not proj:
             raise HTTPException(status_code=404, detail="项目不存在")
         shots = studio.list_shots(eid)
-        return inspect_episode_qc(srv.root, proj, ep, shots, studio.get_settings(), run_asr=False, rebuild_sheet=rebuild)
+        chars = studio.list_characters(proj["id"])
+        return inspect_episode_qc(
+            srv.root, proj, ep, shots, studio.get_settings(),
+            characters=chars, run_asr=False, rebuild_sheet=rebuild,
+        )
 
     @router.post("/episodes/{eid}/qc-audit")
     def episode_qc_audit(eid: str, body: EpisodeQcAuditReq | None = None):
-        """主动触发整集接触表重建与/或逐镜原生对白 ASR 听写体检。"""
+        """主动触发整集接触表重建、逐镜原生对白 ASR 听写、多角色 ArcFace 查脸与跨镜声纹一致性体检。"""
         from filmkit.serve.studio_qc import inspect_episode_qc
 
         ep = studio.get_episode(eid)
@@ -835,10 +860,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not proj:
             raise HTTPException(status_code=404, detail="项目不存在")
         shots = studio.list_shots(eid)
+        chars = studio.list_characters(proj["id"])
         req = body or EpisodeQcAuditReq()
         return inspect_episode_qc(
             srv.root, proj, ep, shots, studio.get_settings(),
-            run_asr=bool(req.run_asr), rebuild_sheet=bool(req.rebuild_sheet),
+            characters=chars,
+            run_asr=bool(req.run_asr),
+            run_face=bool(req.run_face),
+            run_voice=bool(req.run_voice),
+            rebuild_sheet=bool(req.rebuild_sheet),
         )
 
     # ---------- Shots ----------
@@ -1697,11 +1727,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         use_chain = (
             (has_explicit_link and (st_cfg.get("gemini_omni_task") or "auto") == "image_to_video")
             if i2v_engine == "gemini_omni"
-            else (
-                (bool(body.chain_frames) and has_explicit_link)
-                if is_cloud_api
-                else (bool(body.chain_frames) or has_explicit_link)
-            )
+            else (bool(body.chain_frames) and has_explicit_link)
         )
         # R-STORY-BEFORE-UPSCALE：仅当本集「剧情已确认」且开启超分开关时，批量动效才会自动衔接阶段二超分
         do_stage2_upscale = (
@@ -3041,5 +3067,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             daemon=True,
         ).start()
     threading.Thread(target=_resume_sync_loop, daemon=True).start()
+
+    from filmkit.serve.routes_qc_storage import register_qc_storage_routes
+
+    register_qc_storage_routes(router, srv, studio, _guard_qc_failed_shots)
 
     return router

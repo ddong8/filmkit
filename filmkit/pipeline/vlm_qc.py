@@ -438,6 +438,21 @@ def score_clip_identity(
     }
 
 
+def balanced_candidate_score(
+    identity_mean: float,
+    vlm_overall: float = 8.0,
+    performance_score: float | None = None,
+) -> float:
+    """平衡「像本人」与「表演自然度」的综合选片分（0~10）：
+    - ArcFace 在 0.80 处封顶饱和（12.5x 映射），避免僵硬呆滞的 0.84 静态脸压过 0.76 但生动自然的真人表演；
+    - 权重：身份 50% + 表演自然度 30% + 画面综合 20%。
+    """
+    id_norm = max(0.0, min(10.0, float(identity_mean or 0.0) * 12.5))
+    vlm_norm = max(0.0, min(10.0, float(vlm_overall or 0.0)))
+    perf_norm = max(0.0, min(10.0, float(performance_score if performance_score is not None else vlm_norm)))
+    return round(0.50 * id_norm + 0.30 * perf_norm + 0.20 * vlm_norm, 3)
+
+
 def pick_best_identity_candidate(
     ref_image: Path,
     clips: list[Path],

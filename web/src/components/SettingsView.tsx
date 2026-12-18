@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { CheckCircle2, Cpu, PlugZap, RefreshCw, Save, Video } from "lucide-react";
 import { UnauthorizedError } from "../api/client";
 import { isVolcArkVideoSettings, studioApi, type StudioSettings } from "../api/studio";
+import { StorageHealthCard } from "./studio/StorageHealthCard";
 
 interface Props {
   onUnauthorized: () => void;
@@ -354,9 +355,69 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               <option value="auto">自动（优先官方 Colab 命令行，无人值守；未授权时用浏览器 MCP）</option>
               <option value="colab_cli">官方 Colab 命令行（直接申请 GPU，不需要浏览器）</option>
               <option value="colab_mcp">Colab Pro 本机浏览器 MCP（需开着 Chrome、手动切 GPU）</option>
+              <option value="ssh_gpu">常驻独立 GPU（AutoDL / RunPod / 内网 SSH 固定隧道，零 503 零掉线）</option>
               <option value="manual">仅手动固定 ComfyUI 地址</option>
             </select>
           </div>
+          {form.compute_provider === "ssh_gpu" && (
+            <div className="grid grid-cols-1 gap-2 rounded-lg border border-blue-900/60 bg-slate-950/70 p-3 sm:col-span-2 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">SSH 主机地址</label>
+                <input
+                  value={form.compute_ssh_host ?? ""}
+                  onChange={(e) => setForm({ ...form, compute_ssh_host: e.target.value })}
+                  placeholder="192.168.1.50 或 connect.autodl.com"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">SSH 端口</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={form.compute_ssh_port ?? 22}
+                  onChange={(e) => setForm({ ...form, compute_ssh_port: Number(e.target.value) || 22 })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">SSH 用户名</label>
+                <input
+                  value={form.compute_ssh_user ?? "root"}
+                  onChange={(e) => setForm({ ...form, compute_ssh_user: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">私钥路径（留空走默认密钥）</label>
+                <input
+                  value={form.compute_ssh_key_path ?? ""}
+                  onChange={(e) => setForm({ ...form, compute_ssh_key_path: e.target.value })}
+                  placeholder="~/.ssh/id_ed25519"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">远端 ComfyUI 端口</label>
+                <input
+                  type="number"
+                  value={form.compute_ssh_remote_comfy_port ?? 8188}
+                  onChange={(e) => setForm({ ...form, compute_ssh_remote_comfy_port: Number(e.target.value) || 8188 })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">远端控制端口（0=不转发）</label>
+                <input
+                  type="number"
+                  value={form.compute_ssh_remote_ctrl_port ?? 8199}
+                  onChange={(e) => setForm({ ...form, compute_ssh_remote_ctrl_port: Math.max(0, Number(e.target.value) || 0) })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+            </div>
+          )}
           <div>
             <label className="mb-1 block text-xs text-slate-400">申请 GPU 的优先顺序（没容量或额度就换下一个）</label>
             <input
@@ -483,6 +544,21 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             >
               <option value="768p">768P 官方原生高清（768x1344 竖屏 / 1344x768 横屏，推荐）</option>
               <option value="576p">576P 剧情速出（576x1024 竖屏，约快 1.8x）</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">
+              MiniMax-H3 推理提速档位
+            </label>
+            <select
+              value={form.h3_speed_tier || "custom"}
+              onChange={(e) => setForm({ ...form, h3_speed_tier: e.target.value })}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            >
+              <option value="custom">自定义（按下方手动步数与 TeaCache 开关）</option>
+              <option value="quality">画质旗舰档（24 步，关闭 TeaCache）</option>
+              <option value="balanced">均衡提速档（20 步 + 保守 TeaCache 0.08，提速约 35%）</option>
+              <option value="fast">极速出片档（18 步 + TeaCache 0.11，提速约 45%）</option>
             </select>
           </div>
           <div>
@@ -653,6 +729,33 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
                 />
               </div>
+              <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-200 sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={form.voice_qc_enabled ?? true}
+                  onChange={(e) => setForm({ ...form, voice_qc_enabled: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+                />
+                <span className="min-w-0">跨镜声纹音色一致性门禁（纯声学 MFCC13 + 基频比对，拦截同角色跨镜变声）</span>
+              </label>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">声纹相似度门槛 (0.45~0.90)</label>
+                <input
+                  type="number"
+                  step={0.02}
+                  min={0.45}
+                  max={0.9}
+                  disabled={!(form.voice_qc_enabled ?? true)}
+                  value={form.voice_qc_min_sim ?? 0.62}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      voice_qc_min_sim: Math.max(0.45, Math.min(0.9, Number(e.target.value) || 0.62)),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
             </div>
           </div>
           <div className="min-w-0 space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
@@ -774,6 +877,33 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                     setForm({
                       ...form,
                       face_lock_skip_if_sim_ge: Math.max(0, Math.min(0.95, Number(e.target.value) || 0)),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+              <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-200 sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={form.voice_qc_enabled ?? true}
+                  onChange={(e) => setForm({ ...form, voice_qc_enabled: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+                />
+                <span className="min-w-0">跨镜声纹音色一致性门禁（纯声学 MFCC13 + 基频比对，拦截同角色跨镜变声）</span>
+              </label>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">声纹相似度门槛 (0.45~0.90)</label>
+                <input
+                  type="number"
+                  step={0.02}
+                  min={0.45}
+                  max={0.9}
+                  disabled={!(form.voice_qc_enabled ?? true)}
+                  value={form.voice_qc_min_sim ?? 0.62}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      voice_qc_min_sim: Math.max(0.45, Math.min(0.9, Number(e.target.value) || 0.62)),
                     })
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
@@ -1370,6 +1500,8 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
           </label>
         </div>
       </div>
+
+      <StorageHealthCard onUnauthorized={onUnauthorized} />
 
       <div className="flex flex-wrap items-center gap-3">
         <button

@@ -4,9 +4,12 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
+  Film,
   Mic,
   RefreshCw,
   ShieldCheck,
+  UserCheck,
+  Waves,
   X,
 } from "lucide-react";
 import { UnauthorizedError } from "../../api/client";
@@ -22,7 +25,10 @@ export function EpisodeQcPanel({ episodeId, onUnauthorized }: Props) {
   const [data, setData] = useState<EpisodeQcSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [asrBusy, setAsrBusy] = useState(false);
+  const [faceBusy, setFaceBusy] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
   const [lightbox, setLightbox] = useState(false);
+  const [stripModal, setStripModal] = useState<{ title: string; url: string } | null>(null);
   const [errMsg, setErrMsg] = useState("");
 
   const load = useCallback(
@@ -52,16 +58,20 @@ export function EpisodeQcPanel({ episodeId, onUnauthorized }: Props) {
     }
   }, [open, data, loading, load]);
 
-  async function handleRunAsr() {
-    setAsrBusy(true);
+  async function handleRunAudit(opts: { run_asr?: boolean; run_face?: boolean; run_voice?: boolean }) {
+    if (opts.run_asr) setAsrBusy(true);
+    if (opts.run_face) setFaceBusy(true);
+    if (opts.run_voice) setVoiceBusy(true);
     setErrMsg("");
     try {
-      setData(await studioApi.runEpisodeQcAudit(episodeId, { run_asr: true, rebuild_sheet: false }));
+      setData(await studioApi.runEpisodeQcAudit(episodeId, { ...opts, rebuild_sheet: false }));
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
-      setErrMsg(err instanceof Error ? err.message : "ASR 听写体检失败");
+      setErrMsg(err instanceof Error ? err.message : "质检体检失败");
     } finally {
       setAsrBusy(false);
+      setFaceBusy(false);
+      setVoiceBusy(false);
     }
   }
 
@@ -88,7 +98,7 @@ export function EpisodeQcPanel({ episodeId, onUnauthorized }: Props) {
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              disabled={loading || asrBusy}
+              disabled={loading || asrBusy || faceBusy || voiceBusy}
               onClick={() => load(true)}
               className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-200 hover:border-blue-500 disabled:opacity-50"
             >
@@ -97,8 +107,26 @@ export function EpisodeQcPanel({ episodeId, onUnauthorized }: Props) {
             </button>
             <button
               type="button"
-              disabled={loading || asrBusy}
-              onClick={handleRunAsr}
+              disabled={loading || asrBusy || faceBusy || voiceBusy}
+              onClick={() => handleRunAudit({ run_face: true })}
+              className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-emerald-700/80 bg-emerald-950/50 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:border-emerald-500 disabled:opacity-50"
+            >
+              <UserCheck className="h-3 w-3" />
+              {faceBusy ? "验脸中…" : "多角色相似度体检"}
+            </button>
+            <button
+              type="button"
+              disabled={loading || asrBusy || faceBusy || voiceBusy}
+              onClick={() => handleRunAudit({ run_voice: true })}
+              className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-amber-700/80 bg-amber-950/50 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:border-amber-500 disabled:opacity-50"
+            >
+              <Waves className="h-3 w-3" />
+              {voiceBusy ? "查声纹中…" : "跨镜声纹一致性"}
+            </button>
+            <button
+              type="button"
+              disabled={loading || asrBusy || faceBusy || voiceBusy}
+              onClick={() => handleRunAudit({ run_asr: true })}
               className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-blue-700/80 bg-blue-950/60 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:border-blue-500 disabled:opacity-50"
             >
               <Mic className="h-3 w-3" />
@@ -223,11 +251,80 @@ export function EpisodeQcPanel({ episodeId, onUnauthorized }: Props) {
                         </span>
                       </div>
                     )}
+                    {sh.faces && sh.faces.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {sh.faces.map((f) => (
+                          <span
+                            key={f.name}
+                            className={`rounded border px-1.5 py-0.5 text-[10px] tabular-nums ${
+                              f.passed
+                                ? "border-emerald-800 bg-emerald-950/50 text-emerald-300"
+                                : "border-red-800 bg-red-950/50 text-red-300"
+                            }`}
+                          >
+                            {f.name} {f.mean.toFixed(2)} · 在画{Math.round(f.presence * 100)}%
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {sh.voice_timbre && !sh.voice_timbre.skipped && (
+                      <div
+                        className={`mt-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] tabular-nums ${
+                          sh.voice_timbre.passed
+                            ? "bg-emerald-950/50 text-emerald-300"
+                            : "bg-amber-950/60 text-amber-300"
+                        }`}
+                      >
+                        <Waves className="h-3 w-3 shrink-0" />
+                        <span>声纹一致 {Number(sh.voice_timbre.similarity || 0).toFixed(2)}</span>
+                      </div>
+                    )}
+                    {sh.motion_strip_url && (
+                      <div className="mt-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setStripModal({
+                              title: `镜 #${String(sh.sort_order).padStart(2, "0")} 5 时刻动态表情连拍`,
+                              url: `${sh.motion_strip_url}?t=${Date.now()}`,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 text-[10px] text-blue-400 hover:text-blue-300"
+                        >
+                          <Film className="h-3 w-3" />
+                          查看 5 时刻动态表情连拍
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {stripModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3"
+          onClick={() => setStripModal(null)}
+        >
+          <div
+            className="relative max-h-[90dvh] w-full max-w-5xl overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-100">{stripModal.title}</span>
+              <button
+                type="button"
+                onClick={() => setStripModal(null)}
+                className="rounded-lg bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <img src={stripModal.url} alt={stripModal.title} className="h-auto w-full rounded" />
+          </div>
         </div>
       )}
 

@@ -123,6 +123,8 @@ export interface Shot {
   scene_id?: string;
   last_frame_path?: string;
   emotion?: string;
+  trim_start?: number;
+  trim_end?: number;
   audio_bridge?: string;
   speaker_side?: "left" | "right" | "center" | "" | string;
   cast: string[];
@@ -218,12 +220,19 @@ export interface StudioSettings {
   volc_seedance_resolution?: "480p" | "720p" | "1080p" | string;
   comfy_host: string;
   comfy_worker_hosts?: string;
-  compute_provider?: "auto" | "colab_cli" | "colab_mcp" | "manual";
+  compute_provider?: "auto" | "colab_cli" | "colab_mcp" | "ssh_gpu" | "manual";
   compute_colab_mcp_bin?: string;
   compute_colab_cli_bin?: string;
   compute_colab_gpus?: string;
   compute_colab_high_mem?: boolean;
   compute_colab_session?: string;
+  compute_ssh_host?: string;
+  compute_ssh_port?: number;
+  compute_ssh_user?: string;
+  compute_ssh_key_path?: string;
+  compute_ssh_remote_comfy_port?: number;
+  compute_ssh_remote_ctrl_port?: number;
+  h3_speed_tier?: "custom" | "quality" | "balanced" | "fast" | string;
   compute_models?: string;
   compute_dual_worker?: boolean;
   compute_h3_safe_sage_attention?: boolean;
@@ -237,6 +246,8 @@ export interface StudioSettings {
   qc_fail_policy?: "block_render" | "warn" | "block" | string;
   asr_qc_enabled?: boolean;
   asr_qc_min_ratio?: number;
+  voice_qc_enabled?: boolean;
+  voice_qc_min_sim?: number;
   h3_precision?: "bf16" | "int8" | string;
   h3_resolution?: "768p" | "576p" | string;
   h3_steps?: number;
@@ -450,6 +461,10 @@ export interface EpisodeQcShotItem {
   source: string;
   upscaled: boolean;
   face_locked: boolean;
+  qc_failed?: boolean;
+  trim_start?: number;
+  trim_end?: number;
+  candidate_count?: number;
   dialogue: string;
   asr: {
     passed?: boolean;
@@ -460,6 +475,22 @@ export interface EpisodeQcShotItem {
     spoken_text?: string;
     issues?: string[];
   } | null;
+  faces?: Array<{
+    name: string;
+    mean: number;
+    min: number;
+    presence: number;
+    passed: boolean;
+  }>;
+  voice_timbre?: {
+    passed?: boolean;
+    skipped?: boolean;
+    similarity?: number;
+    spec_similarity?: number;
+    anchor_f0_hz?: number;
+    clip_f0_hz?: number;
+  } | null;
+  motion_strip_url?: string;
 }
 
 export interface EpisodeQcSummary {
@@ -472,10 +503,46 @@ export interface EpisodeQcSummary {
     ready_clips: number;
     upscaled: number;
     face_locked: number;
+    qc_failed?: number;
     asr_checked: number;
     asr_passed: number;
+    voice_checked?: number;
+    voice_passed?: number;
   };
   shots: EpisodeQcShotItem[];
+}
+
+export interface StorageHealthReport {
+  root: string;
+  disk: {
+    total_gb: number;
+    used_gb: number;
+    free_gb: number;
+    used_pct: number;
+    level: "ok" | "warning" | "critical" | string;
+    warning: boolean;
+  };
+  breakdown_mb: Record<string, number>;
+  retention_days?: number;
+  reclaimable_count: number;
+  reclaimable_mb: number;
+  items?: Array<{ path: string; kind: string; bytes: number }>;
+  protected_note: string;
+  dry_run?: boolean;
+  deleted_count?: number;
+  freed_mb?: number;
+}
+
+export interface FastRepackResult {
+  ok: boolean;
+  path: string;
+  video_url: string;
+  duration_sec: number;
+  resolution: string;
+  reused_segments: number;
+  encoded_segments: number;
+  elapsed_sec: number;
+  warnings?: string[];
 }
 
 export interface UsageLogItem {
@@ -578,8 +645,14 @@ export const studioApi = {
     ),
   getEpisodeQcSummary: (eid: string, rebuild = false) =>
     req<EpisodeQcSummary>(`/api/studio/episodes/${eid}/qc-summary${rebuild ? "?rebuild=true" : ""}`),
-  runEpisodeQcAudit: (eid: string, payload?: { run_asr?: boolean; rebuild_sheet?: boolean }) =>
-    req<EpisodeQcSummary>(`/api/studio/episodes/${eid}/qc-audit`, jsonInit("POST", payload || {})),
+  runEpisodeQcAudit: (
+    eid: string,
+    payload?: { run_asr?: boolean; run_face?: boolean; run_voice?: boolean; rebuild_sheet?: boolean }
+  ) => req<EpisodeQcSummary>(`/api/studio/episodes/${eid}/qc-audit`, jsonInit("POST", payload || {})),
+  getStorageHealth: (retentionDays = 7) =>
+    req<StorageHealthReport>(`/api/studio/storage/health?retention_days=${retentionDays}`),
+  cleanupStorage: (payload: { dry_run: boolean; retention_days: number }) =>
+    req<StorageHealthReport>("/api/studio/storage/cleanup", jsonInit("POST", payload)),
 
   getSettings: () => req<{ settings: StudioSettings }>("/api/studio/settings"),
   updateSettings: (patch: Partial<StudioSettings>) =>
@@ -791,6 +864,13 @@ export const studioApi = {
       shots: Shot[];
     }>(`/api/studio/episodes/${eid}/sync-audio-durations`, { method: "POST" }),
 
+  trimShot: (sid: string, trim_start: number, trim_end: number) =>
+    req<{ shot: Shot; trimmed: boolean; duration: number; path?: string }>(
+      `/api/studio/shots/${sid}/trim`,
+      jsonInit("POST", { trim_start, trim_end })
+    ),
+  fastRepackEpisode: (eid: string) =>
+    req<FastRepackResult>(`/api/studio/episodes/${eid}/fast-repack`, { method: "POST" }),
   renderEpisode: (eid: string) =>
     req<{ task: TaskItem; yaml: string; compute_started?: boolean }>(
       `/api/studio/episodes/${eid}/render`,

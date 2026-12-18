@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Copy,
   Download,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Scissors,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -25,6 +27,7 @@ import {
   Volume2,
   Wand2,
   X,
+  Zap,
 } from "lucide-react";
 import { UnauthorizedError, type TaskItem } from "../api/client";
 import {
@@ -40,6 +43,7 @@ import {
   type Shot,
 } from "../api/studio";
 import { EpisodeQcPanel } from "./studio/EpisodeQcPanel";
+import { CandidateCompareModal } from "./studio/CandidateCompareModal";
 
 interface Props {
   project: Project;
@@ -189,6 +193,9 @@ export function StoryboardStudio({
   const [showEpisodeVideo, setShowEpisodeVideo] = useState(false);
   const [episodeVideoSrc, setEpisodeVideoSrc] = useState<string>("");
   const [expandedAdvShots, setExpandedAdvShots] = useState<Record<string, boolean>>({});
+  const [compareShot, setCompareShot] = useState<Shot | null>(null);
+  const [fastRepackBusy, setFastRepackBusy] = useState(false);
+  const [trimDraft, setTrimDraft] = useState<Record<string, { start: number; end: number }>>({});
 
   const episode = detail?.episode || null;
   const shots = detail?.shots || [];
@@ -840,6 +847,35 @@ export function StoryboardStudio({
           >
             <Volume2 className="h-3.5 w-3.5 shrink-0 text-blue-400" />
             {busyShotId === "sync-audio" ? "对齐配音中…" : "以声定画"}
+          </button>
+          <button
+            type="button"
+            disabled={fastRepackBusy || !episode || clipCount === 0 || clipCount < shots.length}
+            onClick={async () => {
+              if (!episode) return;
+              setFastRepackBusy(true);
+              setNotice(null);
+              try {
+                const res = await studioApi.fastRepackEpisode(episode.id);
+                setEpisodeVideoSrc(res.video_url);
+                setShowEpisodeVideo(true);
+                setNotice({
+                  text: `秒级快封完成（${res.elapsed_sec}s，复用 ${res.reused_segments} 镜缓存 / 编码 ${res.encoded_segments} 镜，${res.resolution}）`,
+                  ok: true,
+                });
+                await onRefreshAll();
+              } catch (err) {
+                if (err instanceof UnauthorizedError) return onUnauthorized();
+                setNotice({ text: err instanceof Error ? err.message : "秒级快封失败", ok: false });
+              } finally {
+                setFastRepackBusy(false);
+              }
+            }}
+            className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/50 px-3 py-2 text-xs font-medium text-emerald-200 hover:border-emerald-500 disabled:opacity-45"
+            title="全部镜已有动态片段时，仅改字幕/配乐/裁帧可直接复用分镜缓存十几秒出成片"
+          >
+            <Zap className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            {fastRepackBusy ? "快封中…" : "秒级快封"}
           </button>
           <button
             type="button"
@@ -1557,6 +1593,84 @@ export function StoryboardStudio({
                           </button>
                         );
                       })}
+                      {shot.candidates.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setCompareShot(shot)}
+                          className="inline-flex h-11 items-center gap-1 rounded border border-blue-700/70 bg-blue-950/40 px-2 text-[11px] font-medium text-blue-300 hover:border-blue-500"
+                        >
+                          <Columns2 className="h-3.5 w-3.5" />
+                          并排对比
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {active?.kind === "clip" && (
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-300">
+                      <Scissors className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      <span>裁头(秒)</span>
+                      <input
+                        type="number"
+                        step={0.1}
+                        min={0}
+                        max={4}
+                        value={trimDraft[shot.id]?.start ?? shot.trim_start ?? 0}
+                        onChange={(e) =>
+                          setTrimDraft((prev) => ({
+                            ...prev,
+                            [shot.id]: {
+                              start: Math.max(0, Number(e.target.value) || 0),
+                              end: prev[shot.id]?.end ?? shot.trim_end ?? 0,
+                            },
+                          }))
+                        }
+                        className="w-14 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-100"
+                      />
+                      <span>裁尾(秒)</span>
+                      <input
+                        type="number"
+                        step={0.1}
+                        min={0}
+                        max={4}
+                        value={trimDraft[shot.id]?.end ?? shot.trim_end ?? 0}
+                        onChange={(e) =>
+                          setTrimDraft((prev) => ({
+                            ...prev,
+                            [shot.id]: {
+                              start: prev[shot.id]?.start ?? shot.trim_start ?? 0,
+                              end: Math.max(0, Number(e.target.value) || 0),
+                            },
+                          }))
+                        }
+                        className="w-14 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        disabled={busyShotId === `trim-${shot.id}`}
+                        onClick={async () => {
+                          const ts = trimDraft[shot.id]?.start ?? shot.trim_start ?? 0;
+                          const te = trimDraft[shot.id]?.end ?? shot.trim_end ?? 0;
+                          setBusyShotId(`trim-${shot.id}`);
+                          setNotice(null);
+                          try {
+                            const r = await studioApi.trimShot(shot.id, ts, te);
+                            setNotice({
+                              text: r.trimmed ? `镜 #${shot.sort_order} 已裁帧生成新候选（${r.duration}s）` : "裁帧参数已清零",
+                              ok: true,
+                            });
+                            await onRefreshAll();
+                          } catch (err) {
+                            if (err instanceof UnauthorizedError) return onUnauthorized();
+                            setNotice({ text: err instanceof Error ? err.message : "单镜裁帧失败", ok: false });
+                          } finally {
+                            setBusyShotId(null);
+                          }
+                        }}
+                        className="ml-auto rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-blue-300 hover:border-blue-500 disabled:opacity-50"
+                      >
+                        {busyShotId === `trim-${shot.id}` ? "裁切中…" : "生成裁切版"}
+                      </button>
                     </div>
                   )}
 
@@ -2006,6 +2120,15 @@ export function StoryboardStudio({
           新增一个分镜卡片
         </button>
       )}
+
+      <CandidateCompareModal
+        shot={compareShot}
+        onClose={() => setCompareShot(null)}
+        onPick={async (sid, cid) => {
+          await studioApi.pickCandidate(sid, cid);
+          await onRefreshAll();
+        }}
+      />
     </div>
   );
 }

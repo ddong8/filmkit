@@ -1103,7 +1103,8 @@ def _animate_via_comfy_h3(
             )
         if ref_clauses:
             h3_prompt = " ".join(ref_clauses) + "\n\n" + h3_prompt
-    h3_steps = max(12, min(30, int(settings.get("h3_steps") or 24)))
+    from filmkit.serve.studio_store import resolve_h3_speed_tier
+    h3_steps, use_tc, tc_thresh = resolve_h3_speed_tier(settings)
     cfg = {
         "width": dims[0],
         "height": dims[1],
@@ -1116,11 +1117,8 @@ def _animate_via_comfy_h3(
             settings.get("compute_h3_safe_sage_attention", True)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
         ),
-        "h3_teacache": bool(
-            settings.get("compute_h3_teacache", False)
-            and client.has_node("TeaCache")
-        ),
-        "h3_teacache_thresh": float(settings.get("compute_h3_teacache_thresh") or 0.10),
+        "h3_teacache": bool(use_tc and client.has_node("TeaCache")),
+        "h3_teacache_thresh": tc_thresh,
     }
     base_seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"
@@ -1200,7 +1198,10 @@ def _animate_via_comfy_h3(
                 else {"passed": True, "skipped": True, "overall_score": 10.0}
             )
             asr = (
-                audio_sync_mod.evaluate_shot_audio(cand_file, _spoken_chk, settings=settings)
+                audio_sync_mod.evaluate_shot_audio(
+                    cand_file, _spoken_chk, settings=settings,
+                    voice_anchor_path=Path(voice_ref_path) if voice_ref_path else None,
+                )
                 if do_asr_qc
                 else {"passed": True, "skipped": True, "match_ratio": 1.0}
             )

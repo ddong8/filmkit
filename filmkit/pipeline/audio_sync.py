@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -380,6 +381,149 @@ def _load_gemini_key(explicit: str = "") -> str:
     return ""
 
 
+DEFAULT_VOICE_SIM_MIN = 0.62
+_VOICE_MEL_FREQS = (
+    100.0, 140.0, 190.0, 250.0, 320.0, 410.0, 520.0, 650.0, 810.0, 1000.0,
+    1230.0, 1500.0, 1820.0, 2200.0, 2650.0, 3180.0, 3800.0, 4520.0, 5350.0, 6300.0,
+)
+
+
+def _extract_voice_timbre_signature(ffmpeg: str, media_path: Path | str, *, max_sec: float = 8.0) -> dict[str, Any] | None:
+    """用纯标准库 + FFmpeg 提取说话人音色向量（20 带梅尔 DCT-II MFCC C1..C13 + YIN CMNDF 基频 F0），零第三方依赖。"""
+    p = Path(media_path)
+    if not p.is_file():
+        return None
+    sr = 16000
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-v", "error", "-t", f"{max_sec:.1f}", "-i", str(p),
+            "-vn", "-af", "highpass=f=75,lowpass=f=6800", "-ac", "1", "-ar", str(sr),
+            "-f", "s16le", "pipe:1",
+        ],
+        capture_output=True,
+        timeout=25,
+    )
+    raw = proc.stdout or b""
+    n_samples = len(raw) // 2
+    if n_samples < sr // 4:
+        return None
+    samples = struct.unpack(f"<{n_samples}h", raw[: n_samples * 2])
+    win = 512
+    hop = 256
+    frames: list[tuple[float, int]] = []
+    for pos in range(0, n_samples - win, hop):
+        sq = 0.0
+        for s in samples[pos : pos + win : 2]:
+            v = s / 32768.0
+            sq += v * v
+        frames.append((math.sqrt(sq / (win // 2)), pos))
+    if not frames:
+        return None
+    rms_sorted = sorted(r for r, _ in frames)
+    p90 = rms_sorted[int(0.9 * (len(rms_sorted) - 1))]
+    thr = max(0.015, p90 * 0.28)
+    voiced = [pos for r, pos in frames if r >= thr]
+    if len(voiced) < 4:
+        return None
+    step = max(1, len(voiced) // 48)
+    picked = voiced[::step][:48]
+    hann = [0.5 - 0.5 * math.cos(2.0 * math.pi * i / (win - 1)) for i in range(win)]
+    nb = len(_VOICE_MEL_FREQS)
+    coeffs = [2.0 * math.cos(2.0 * math.pi * f / sr) for f in _VOICE_MEL_FREQS]
+    # 预计算 DCT-II 基矩阵（C1..C13，丢弃 C0 音量分量，纯保留声道共振峰形态）
+    n_mfcc = 13
+    dct = [[math.cos(math.pi * k * (m + 0.5) / nb) for m in range(nb)] for k in range(1, n_mfcc + 1)]
+    mfcc_sums = [0.0] * n_mfcc
+    f0s: list[float] = []
+    lag_min, lag_max = sr // 360, sr // 75  # 44..213 (75Hz..360Hz)
+
+    for pos in picked:
+        # 预加重 0.97 凸显高频共振峰细节
+        seg = [
+            ((samples[pos + i] - 0.97 * (samples[pos + i - 1] if pos + i > 0 else 0)) / 32768.0) * hann[i]
+            for i in range(win)
+        ]
+        log_e: list[float] = []
+        for c in coeffs:
+            s0 = s1 = s2 = 0.0
+            for x in seg:
+                s0 = x + c * s1 - s2
+                s2 = s1
+                s1 = s0
+            log_e.append(math.log(max(1e-12, s1 * s1 + s2 * s2 - c * s1 * s2)))
+        for k in range(n_mfcc):
+            mfcc_sums[k] += sum(log_e[m] * dct[k][m] for m in range(nb))
+
+        # YIN 差分函数 + 累计均值归一化 (CMNDF) 基频估计（消除八度倍频误判）
+        raw_seg = [samples[pos + i] / 32768.0 for i in range(win)]
+        half = win // 2
+        running = 0.0
+        chosen_lag = 0
+        min_cmndf = 1.0
+        for tau in range(1, min(lag_max, half), 2):
+            diff = 0.0
+            for j in range(0, half, 2):
+                d = raw_seg[j] - raw_seg[j + tau]
+                diff += d * d
+            running += diff
+            if tau >= lag_min and running > 1e-9:
+                cmndf = diff * ((tau + 1) / 2.0) / running
+                if cmndf < min_cmndf:
+                    min_cmndf = cmndf
+                    chosen_lag = tau
+                if cmndf < 0.18:
+                    chosen_lag = tau
+                    break
+        if chosen_lag > 0 and min_cmndf < 0.35:
+            f0s.append(sr / float(chosen_lag))
+
+    nf = float(len(picked))
+    mfcc_mean = [s / nf for s in mfcc_sums]
+    f0_med = sorted(f0s)[len(f0s) // 2] if f0s else 0.0
+    return {"mfcc": mfcc_mean, "f0_hz": round(f0_med, 1), "voiced_frames": len(picked)}
+
+
+def compute_voice_timbre_similarity(
+    ffmpeg: str,
+    anchor_audio: Path | str,
+    clip_path: Path | str,
+    *,
+    min_sim: float = DEFAULT_VOICE_SIM_MIN,
+) -> dict[str, Any]:
+    """跨镜声纹音色一致性评分（0~1）：综合 MFCC 共振峰余弦相似度 + YIN 基频音区吻合度，拦截同角色跨镜音色漂移。"""
+    s1 = _extract_voice_timbre_signature(ffmpeg, anchor_audio)
+    s2 = _extract_voice_timbre_signature(ffmpeg, clip_path)
+    if not s1 or not s2:
+        return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "reason": "insufficient_voiced_audio"}
+    v1 = s1["mfcc"]
+    v2 = s2["mfcc"]
+    dot = sum(a * b for a, b in zip(v1, v2))
+    n1 = math.sqrt(sum(a * a for a in v1)) or 1e-8
+    n2 = math.sqrt(sum(b * b for b in v2)) or 1e-8
+    # 原始余弦截断到 [0, 1]（不压缩到 0.5..1.0，保持不同说话人区分度）
+    mfcc_cos = max(0.0, min(1.0, dot / (n1 * n2)))
+    f1, f2 = float(s1.get("f0_hz") or 0.0), float(s2.get("f0_hz") or 0.0)
+    if f1 > 50.0 and f2 > 50.0:
+        oct_diff = abs(math.log2(f1 / f2))
+        pitch_sim = math.exp(-oct_diff * 1.4)
+        # 实测 13 维 MFCC 声道共振峰对同人/异人区分度最高（同人情绪起伏基频可差 40~60Hz，故基频只给 12% 轻权重）
+        sim = 0.88 * mfcc_cos + 0.12 * pitch_sim
+    else:
+        pitch_sim = 1.0
+        sim = mfcc_cos
+    return {
+        "passed": sim >= float(min_sim),
+        "skipped": False,
+        "similarity": round(sim, 4),
+        "spec_similarity": round(mfcc_cos, 4),
+        "pitch_similarity": round(pitch_sim, 4),
+        "anchor_f0_hz": f1,
+        "clip_f0_hz": f2,
+        "min_sim": float(min_sim),
+        "method": "mfcc13_yin_f0",
+    }
+
+
 def evaluate_shot_audio(
     clip_path: Path | str,
     expected_line: str,
@@ -387,6 +531,7 @@ def evaluate_shot_audio(
     settings: dict[str, Any] | None = None,
     ffmpeg: str | None = None,
     asr_caller: Any = None,
+    voice_anchor_path: Path | str | None = None,
     log: Any = None,
 ) -> dict[str, Any]:
     """热卡单镜原生音轨 ASR 听写质检：校验标准普通话清晰度、吞字漏句与文字覆盖率。
@@ -443,6 +588,19 @@ def evaluate_shot_audio(
         issues.append(f"口音/发音异常({accent_txt[:40]})")
 
     passed = (ratio >= min_ratio) and complete and (not accent_bad)
+    voice_res: dict[str, Any] | None = None
+    if voice_anchor_path and Path(voice_anchor_path).is_file() and bool(st.get("voice_qc_enabled", True)):
+        v_min = float(st.get("voice_qc_min_sim") or DEFAULT_VOICE_SIM_MIN)
+        try:
+            voice_res = compute_voice_timbre_similarity(ff, voice_anchor_path, clip_path, min_sim=v_min)
+            if not voice_res.get("skipped") and not voice_res.get("passed", True):
+                issues.append(
+                    f"跨镜声纹漂移({voice_res['similarity']:.2f}<{v_min:.2f}, F0 {voice_res.get('clip_f0_hz')}Hz vs {voice_res.get('anchor_f0_hz')}Hz)"
+                )
+                passed = False
+        except Exception:
+            voice_res = None
+
     fix_hint = ""
     if not passed:
         hints = [
@@ -451,9 +609,11 @@ def evaluate_shot_audio(
         ]
         if missing:
             hints.append(f"Do not omit or clip: {missing}.")
+        if voice_res and not voice_res.get("passed", True):
+            hints.append("Strictly preserve the exact vocal timbre, pitch register, and tone of the speaker's <Audio 1> voice reference.")
         fix_hint = " ".join(hints)
 
-    return {
+    out = {
         "passed": passed,
         "skipped": False,
         "match_ratio": round(ratio, 3),
@@ -465,6 +625,9 @@ def evaluate_shot_audio(
         "issues": issues,
         "fix_hint": fix_hint,
     }
+    if voice_res is not None:
+        out["voice_timbre"] = voice_res
+    return out
 
 
 def build_audio_reroll_prompt(base_prompt: str, asr_result: dict[str, Any]) -> str:

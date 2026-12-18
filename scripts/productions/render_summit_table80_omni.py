@@ -83,26 +83,8 @@ def probe_dims(mp4: Path, ff: str, fp: str | None) -> tuple[int, int]:
 
 
 def load_gemini_credentials() -> tuple[str, str, str]:
-    api_base = (os.environ.get("GEMINI_API_BASE") or "").strip()
-    proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    if KUBECONFIG.is_file() and (not api_base or not proxy_secret or not api_key):
-        try:
-            raw = subprocess.check_output(
-                ["kubectl", "--kubeconfig", str(KUBECONFIG), "-n", "memento", "get", "secret", "memento-studio", "-o", "json"],
-                text=True, timeout=15,
-            )
-            sec = json.loads(raw).get("data") or {}
-            def _dec(k: str) -> str:
-                v = sec.get(k) or ""
-                return base64.b64decode(v).decode("utf-8").strip() if v else ""
-            api_base = api_base or _dec("gemini_api_base")
-            proxy_secret = proxy_secret or _dec("gemini_proxy_secret")
-            api_key = api_key or _dec("gemini_api_key")
-        except Exception as exc:
-            print(f"[cred] fallback local: {exc}", flush=True)
-    api_base = (api_base or "https://generativelanguage.googleapis.com").rstrip("/")
-    return api_base, proxy_secret, api_key
+    from filmkit.production import load_gemini_credentials as _impl
+    return _impl()
 
 
 def build_shots() -> list[dict[str, Any]]:
@@ -425,25 +407,8 @@ def build_qc_sheets(shots: list[dict[str, Any]], ff: str) -> tuple[Path, Path]:
 
 
 def upload_minio(src: Path) -> str:
-    kcfg = str(KUBECONFIG)
-    pod = subprocess.check_output(
-        ["kubectl", "--kubeconfig", kcfg, "-n", "memento", "get", "pod", "-l", "app=minio", "-o", "jsonpath={.items[0].metadata.name}"],
-        text=True,
-    ).strip() or "minio-5b75dc6b4c-fnhz4"
-    raw = src.read_bytes()
-    sha24 = hashlib.sha256(raw).hexdigest()[:24]
-    key = f"videos/u/24cd0015-8db4-43d0-acfc-b31cb4301b5c/{sha24}.mp4"
-    sh = (
-        'mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && '
-        f'mc pipe --attr "Content-Type=video/mp4" "local/memento/{key}" && '
-        f'mc stat "local/memento/{key}" | head -n 4'
-    )
-    subprocess.run(
-        ["kubectl", "--kubeconfig", kcfg, "-n", "memento", "exec", "-i", pod, "--", "sh", "-c", sh],
-        input=raw,
-        check=True,
-    )
-    return f"/api/media/video/{key}"
+    from filmkit.production import upload_minio as _impl
+    return _impl(src)
 
 
 def audit_and_master(shots: list[dict[str, Any]], ff: str, fp: str) -> Path:

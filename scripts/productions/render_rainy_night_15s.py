@@ -167,37 +167,8 @@ SHOTS: list[dict[str, Any]] = [
 
 
 def load_gemini_credentials() -> tuple[str, str, str]:
-    api_base = (os.environ.get("GEMINI_API_BASE") or "").strip()
-    proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-
-    if KUBECONFIG.is_file() and (not api_base or not proxy_secret or not api_key):
-        try:
-            raw = subprocess.check_output(
-                ["kubectl", "--kubeconfig", str(KUBECONFIG), "-n", "memento", "get", "secret", "memento-studio", "-o", "json"],
-                text=True, timeout=15,
-            )
-            sec = json.loads(raw).get("data") or {}
-            def _dec(k: str) -> str:
-                v = sec.get(k) or ""
-                return base64.b64decode(v).decode("utf-8").strip() if v else ""
-            api_base = api_base or _dec("gemini_api_base")
-            proxy_secret = proxy_secret or _dec("gemini_proxy_secret")
-            api_key = api_key or _dec("gemini_api_key")
-        except Exception as exc:
-            print(f"[cred] 读取 k3s-nas secret 失败，回退本地: {exc}", flush=True)
-
-    if not api_key:
-        sec_file = Path.home() / ".secrets" / "gemini_api_key"
-        if sec_file.is_file():
-            api_key = sec_file.read_text(encoding="utf-8").strip()
-    api_base = (api_base or "https://generativelanguage.googleapis.com").rstrip("/")
-    if api_key:
-        os.environ["GEMINI_API_BASE"] = api_base
-        os.environ["GEMINI_API_KEY"] = api_key
-    if proxy_secret:
-        os.environ["GEMINI_PROXY_SECRET"] = proxy_secret
-    return api_base, proxy_secret, api_key
+    from filmkit.production import load_gemini_credentials as _impl
+    return _impl()
 
 
 def preflight() -> None:

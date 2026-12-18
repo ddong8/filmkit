@@ -410,6 +410,9 @@ class ColabComputeManager:
         self._account_lock = threading.Lock()
         self._account_cache: tuple[float, dict[str, Any]] | None = None
         self._boot_gpus_override: str = ""
+        self._ssh_proc: subprocess.Popen | None = None
+        self._ssh_local_comfy_port: int = 0
+        self._ssh_local_ctrl_port: int = 0
 
         try:
             from filmkit.serve.colab_keyring import ensure_colab_config_dir
@@ -865,6 +868,10 @@ class ColabComputeManager:
 
         stopped_via = []
         release_verified: bool | None = None  # None：这条通道没法核实
+        if self._ssh_proc is not None:
+            self._stop_ssh_tunnel()
+            stopped_via.append("ssh_gpu")
+            release_verified = True
         if cli_session and self._driver is None:
             # 官方命令行：colab stop 后在会话列表里核实机器已经没了，这是最可靠的释放方式
             from filmkit.serve.colab_cli import ColabCli
@@ -977,6 +984,9 @@ class ColabComputeManager:
                 return
             st_cfg = self.studio.get_settings() if self.studio else {}
             provider = (st_cfg.get("compute_provider") or "auto").strip()
+            if provider == "ssh_gpu":
+                self._boot_via_ssh_gpu(st_cfg)
+                return
             if provider in ("auto", "colab_cli"):
                 from filmkit.serve.colab_cli import ColabCli
 
@@ -1506,6 +1516,10 @@ class ColabComputeManager:
                     if self._try_heal_colab_tunnels(cli_sess):
                         self._missed_health = 0
                         return
+                if prov == "ssh_gpu" and self._driver is None:
+                    if self._try_heal_ssh_tunnel():
+                        self._missed_health = 0
+                        return
                 self._append_log("云端实例连续 3 次心跳不可达，判定已离线并同步状态", "warn")
                 with self._lock:
                     old_tts = self._state.get("tts_url", "")
@@ -1629,3 +1643,113 @@ class ColabComputeManager:
         except Exception as e:
             self._append_log(f"尝试重建隧道未成功: {e}", "warn")
             return False
+
+    # ---------- 常驻独立 GPU (SSH 固定端口转发，AutoDL / RunPod / 自有内网 GPU) ----------
+    @staticmethod
+    def _alloc_free_port() -> int:
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _stop_ssh_tunnel(self) -> None:
+        proc = self._ssh_proc
+        self._ssh_proc = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=4)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _start_ssh_tunnel(self, st_cfg: dict[str, Any]) -> tuple[str, str]:
+        host = str(st_cfg.get("compute_ssh_host") or "").strip()
+        if not host:
+            raise RuntimeError("请先在「设置 → 云算力」填写常驻 GPU 的 SSH 主机地址（compute_ssh_host）")
+        port = int(st_cfg.get("compute_ssh_port") or 22)
+        user = str(st_cfg.get("compute_ssh_user") or "root").strip() or "root"
+        key_path = str(st_cfg.get("compute_ssh_key_path") or "").strip()
+        rem_comfy = int(st_cfg.get("compute_ssh_remote_comfy_port") or 8188)
+        rem_ctrl = int(st_cfg.get("compute_ssh_remote_ctrl_port") or 0)
+
+        self._stop_ssh_tunnel()
+        local_comfy = self._alloc_free_port()
+        local_ctrl = self._alloc_free_port() if rem_ctrl > 0 else 0
+        cmd = [
+            "ssh", "-N",
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-p", str(port),
+            "-L", f"127.0.0.1:{local_comfy}:127.0.0.1:{rem_comfy}",
+        ]
+        if local_ctrl and rem_ctrl > 0:
+            cmd += ["-L", f"127.0.0.1:{local_ctrl}:127.0.0.1:{rem_ctrl}"]
+        if key_path:
+            cmd += ["-i", os.path.expanduser(key_path)]
+        cmd.append(f"{user}@{host}")
+        self._ssh_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self._ssh_local_comfy_port = local_comfy
+        self._ssh_local_ctrl_port = local_ctrl
+        return f"http://127.0.0.1:{local_comfy}", (f"http://127.0.0.1:{local_ctrl}" if local_ctrl else "")
+
+    def _boot_via_ssh_gpu(self, st_cfg: dict[str, Any]) -> None:
+        self._set_stage("booting", "正在建立常驻 GPU SSH 隧道…")
+        comfy_url, ctrl_url = self._start_ssh_tunnel(st_cfg)
+        deadline = time.time() + 25.0
+        probe: dict[str, Any] = {}
+        while time.time() < deadline:
+            if self._cancel_boot.is_set():
+                self._stop_ssh_tunnel()
+                return
+            if self._ssh_proc and self._ssh_proc.poll() is not None:
+                err = (self._ssh_proc.stderr.read() if self._ssh_proc.stderr else "").strip()[-300:]
+                raise RuntimeError(f"SSH 隧道提前退出: {err or '请检查主机、端口与公钥免密登录'}")
+            probe = self._probe_comfy_direct(comfy_url)
+            if probe.get("ok"):
+                break
+            time.sleep(1.0)
+        if not probe.get("ok"):
+            self._stop_ssh_tunnel()
+            raise RuntimeError(f"SSH 隧道已连上但远端 ComfyUI 无响应: {probe.get('error') or 'timeout'}")
+        with self._lock:
+            self._state["provider"] = "ssh_gpu"
+        self._mark_ready({
+            "comfy_url": comfy_url,
+            "comfy_worker_urls": [comfy_url],
+            "control_url": ctrl_url,
+            "control_token": "",
+            "gpu": probe.get("gpu") or f"SSH GPU ({st_cfg.get('compute_ssh_host')})",
+            "vram_total_gb": probe.get("vram_total_gb", 0.0),
+            "vram_free_gb": probe.get("vram_free_gb", 0.0),
+            "comfy_version": probe.get("comfy_version", ""),
+        })
+
+    def _try_heal_ssh_tunnel(self) -> bool:
+        try:
+            st_cfg = self.studio.get_settings() if self.studio else {}
+            self._append_log("常驻 GPU SSH 隧道心跳中断，尝试自动重建转发…", "warn")
+            comfy_url, ctrl_url = self._start_ssh_tunnel(st_cfg)
+            for _ in range(15):
+                probe = self._probe_comfy_direct(comfy_url)
+                if probe.get("ok"):
+                    now = time.time()
+                    with self._lock:
+                        self._state["comfy_url"] = comfy_url
+                        self._state["comfy_worker_urls"] = [comfy_url]
+                        self._state["control_url"] = ctrl_url
+                        self._state["last_health_at"] = now
+                    self._apply_comfy_host(comfy_url, [comfy_url])
+                    self._save_persisted()
+                    self._append_log(f"常驻 GPU SSH 隧道已自愈 -> {comfy_url}")
+                    return True
+                time.sleep(1.0)
+        except Exception as e:
+            self._append_log(f"SSH 隧道自愈失败: {e}", "warn")
+        return False

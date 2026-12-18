@@ -722,6 +722,19 @@ def main():
         path = up if (do_upscale and ready(up)) else (lips if (lip and ready(lips)) else gen)
         if not ready(path) or index in qc_excluded:
             continue
+        ts_cut = max(0.0, float(shot.get("trim_start") or 0.0))
+        te_cut = max(0.0, float(shot.get("trim_end") or 0.0))
+        if ts_cut > 0.01 or te_cut > 0.01:
+            bound_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_cut.mp4"
+            cut_p, cut_dur, did_cut = vid.trim_clip_bounds(
+                ffmpeg, path, bound_path, trim_start=ts_cut, trim_end=te_cut, ffprobe=ffprobe,
+                crf=int(cfg.get("crf", 18)), preset=str(cfg.get("preset", "medium")),
+                threads=int(cfg.get("encode_threads", 1)),
+            )
+            if did_cut:
+                log(f"  [首尾裁帧] shot{index:02d} 裁头 {ts_cut:.2f}s / 裁尾 {te_cut:.2f}s -> {cut_dur:.2f}s")
+                path = cut_p
+                actual_dur[index - 1] = cut_dur
         sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
         if trim_dead_air and sub and vid.has_audio(path, ffmpeg, ffprobe):
             trim_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_trim.mp4"

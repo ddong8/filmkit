@@ -133,10 +133,22 @@ class ShotPatchReq(BaseModel):
     emotion: str | None = None
     audio_bridge: str | None = None
     speaker_side: str | None = None
+    trim_start: float | None = None
+    trim_end: float | None = None
     cast: list[str] | None = None
     dialogue: str | None = None
     subtitle: str | None = None
     prompt: str | None = None
+
+
+class ShotTrimReq(BaseModel):
+    trim_start: float = 0.0
+    trim_end: float = 0.0
+
+
+class StorageCleanupReq(BaseModel):
+    dry_run: bool = True
+    retention_days: int = 7
 
 
 class BatchGenerateReq(BaseModel):
@@ -221,6 +233,13 @@ class SettingsPatchReq(BaseModel):
     compute_h3_teacache: bool | None = None
     compute_h3_teacache_thresh: float | None = None
     compute_colab_auto_attach: bool | None = None
+    compute_ssh_host: str | None = None
+    compute_ssh_port: int | None = None
+    compute_ssh_user: str | None = None
+    compute_ssh_key_path: str | None = None
+    compute_ssh_remote_comfy_port: int | None = None
+    compute_ssh_remote_ctrl_port: int | None = None
+    h3_speed_tier: str | None = None
     vlm_qc_enabled: bool | None = None
     vlm_qc_model: str | None = None
     vlm_qc_min_score: float | None = None
@@ -228,6 +247,8 @@ class SettingsPatchReq(BaseModel):
     qc_fail_policy: str | None = None
     asr_qc_enabled: bool | None = None
     asr_qc_min_ratio: float | None = None
+    voice_qc_enabled: bool | None = None
+    voice_qc_min_sim: float | None = None
     h3_precision: str | None = None
     h3_resolution: str | None = None
     h3_steps: int | None = None
@@ -378,4 +399,6 @@ class ComputeBindReq(BaseModel):
 
 class EpisodeQcAuditReq(BaseModel):
     run_asr: bool = False
+    run_face: bool = False
+    run_voice: bool = False
     rebuild_sheet: bool = False

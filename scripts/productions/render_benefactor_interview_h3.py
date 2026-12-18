@@ -200,37 +200,8 @@ SHOTS: list[dict[str, Any]] = [
 
 
 def load_gemini_credentials() -> tuple[str, str, str]:
-    api_base = (os.environ.get("GEMINI_API_BASE") or "").strip()
-    proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-
-    if KUBECONFIG.is_file() and (not api_base or not proxy_secret or not api_key):
-        try:
-            raw = subprocess.check_output(
-                ["kubectl", "--kubeconfig", str(KUBECONFIG), "-n", "memento", "get", "secret", "memento-studio", "-o", "json"],
-                text=True, timeout=15,
-            )
-            sec = json.loads(raw).get("data") or {}
-            def _dec(k: str) -> str:
-                v = sec.get(k) or ""
-                return base64.b64decode(v).decode("utf-8").strip() if v else ""
-            api_base = api_base or _dec("gemini_api_base")
-            proxy_secret = proxy_secret or _dec("gemini_proxy_secret")
-            api_key = api_key or _dec("gemini_api_key")
-        except Exception as exc:
-            print(f"[cred] 读取 k3s-nas secret 失败，回退本地: {exc}", flush=True)
-
-    if not api_key:
-        sec_file = Path.home() / ".secrets" / "gemini_api_key"
-        if sec_file.is_file():
-            api_key = sec_file.read_text(encoding="utf-8").strip()
-    api_base = (api_base or "https://generativelanguage.googleapis.com").rstrip("/")
-    if api_key:
-        os.environ["GEMINI_API_BASE"] = api_base
-        os.environ["GEMINI_API_KEY"] = api_key
-    if proxy_secret:
-        os.environ["GEMINI_PROXY_SECRET"] = proxy_secret
-    return api_base, proxy_secret, api_key
+    from filmkit.production import load_gemini_credentials as _impl
+    return _impl()
 
 
 def preflight() -> None:
@@ -748,25 +719,8 @@ def build_qc_sheets(final_mp4: Path, use_facelock: bool = True) -> tuple[Path, P
 
 
 def upload_minio(src: Path) -> str:
-    kcfg = str(KUBECONFIG)
-    pod = subprocess.check_output(
-        ["kubectl", "--kubeconfig", kcfg, "-n", "memento", "get", "pod", "-l", "app=minio", "-o", "jsonpath={.items[0].metadata.name}"],
-        text=True,
-    ).strip() or "minio-5b75dc6b4c-fnhz4"
-    raw = src.read_bytes()
-    sha24 = hashlib.sha256(raw).hexdigest()[:24]
-    key = f"videos/u/24cd0015-8db4-43d0-acfc-b31cb4301b5c/{sha24}.mp4"
-    sh = (
-        'mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && '
-        f'mc pipe --attr "Content-Type=video/mp4" "local/memento/{key}" && '
-        f'mc stat "local/memento/{key}" | head -n 4'
-    )
-    subprocess.run(
-        ["kubectl", "--kubeconfig", kcfg, "-n", "memento", "exec", "-i", pod, "--", "sh", "-c", sh],
-        input=raw,
-        check=True,
-    )
-    return f"/api/media/video/{key}"
+    from filmkit.production import upload_minio as _impl
+    return _impl(src)
 
 
 def master_final(*, use_facelock: bool = True, clip_starts: dict[int, float] | None = None) -> Path:
