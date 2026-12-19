@@ -35,7 +35,7 @@ class ComfyUnreachable(ComfyError):
 class ComfyClient:
     def __init__(self, host, client_id=None, timeout=60, stall_timeout=45.0):
         self.host = host.rstrip("/")
-        self.client_id = client_id or f"filmkit-{uuid.uuid4().hex[:8]}"
+        self.client_id = client_id or os.environ.get("FILMKIT_COMFY_CLIENT_ID") or f"filmkit-{uuid.uuid4().hex[:8]}"
         self.timeout = timeout
         self.stall_timeout = max(10.0, float(stall_timeout))
         self._object_info = {}
@@ -375,8 +375,34 @@ class ComfyClient:
         except ComfyError:
             return False
 
+    def cancel_owned(self):
+        """仅撤回当前 worker 这一次运行的图，绝不发全局 interrupt。"""
+        def read_queue():
+            result = self.get("/queue")
+            if not isinstance(result, dict):
+                raise ComfyError("无法确认 ComfyUI 工作流归属")
+            return result
+
+        def owned(items):
+            if not isinstance(items, list):
+                return []
+            return [item[1] for item in items
+                    if isinstance(item, (list, tuple)) and len(item) > 3
+                    and isinstance(item[1], str) and item[1]
+                    and isinstance(item[3], dict) and item[3].get("client_id") == self.client_id]
+
+        queue = read_queue()
+        pending = owned(queue.get("queue_pending"))
+        if pending:
+            self.post("/queue", {"delete": pending})
+            # 排队中的图可能恰好已转入运行状态。
+            queue = read_queue()
+        for prompt_id in owned(queue.get("queue_running")):
+            self.post("/interrupt", {"prompt_id": prompt_id})
+
     def interrupt(self):
+        """保留原接口，只中断本客户端的工作流。"""
         try:
-            self.post("/interrupt", {}, timeout=30)
+            self.cancel_owned()
         except ComfyError:
             pass

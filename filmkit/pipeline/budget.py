@@ -7,6 +7,8 @@
 用法:
   出片自动打印(make_film.py preflight 后);不单独暴露 CLI。
 """
+import os
+
 from .common import log
 
 # ---- 实测锚点(4090 D 24G)----
@@ -14,6 +16,7 @@ from .common import log
 # 两者工作量(像素×帧)比 ≈ 2.8,耗时比 6.6 —— 步数不同导致非线性,取保守的 660s/1.56Mpxf
 H3_SECONDS_PER_MEGAPIXEL_FRAME = 660.0 / (1344 * 768 * 124 / 1e6)
 H3_PEAK_GB = 19.5                      # 量化权重常驻,与分辨率基本无关(block swap)
+H3_BF16_PEAK_GB = 55.0
 # LTX25 生成(蒸馏): 1344x768/121f ≈ 74s; 1792x1024/121f ≈ 113s
 LTX_SECONDS_PER_MEGAPIXEL_FRAME = 74.0 / (1344 * 768 * 121 / 1e6)
 LTX_PEAK_GB = {                          # 实测峰值,按分辨率档
@@ -41,6 +44,70 @@ TTS_PER_LINE_SECONDS = 8.0
 ASSEMBLE_SECONDS = 30.0
 
 
+def render_route(cfg, shot, *, has_cast_refs=False, has_dialogue=False, comfy_ready=True):
+    """只由同一套路由规则决定是否使用本地算力。运行密钥仅传给调用方，不进入预算缓存。"""
+    engine = str(cfg.get("video_i2v_engine") or "comfy_h3").strip().lower()
+    if not shot.get("engine_override") and engine == "comfy_h3":
+        return "comfy_h3", {}
+    from filmkit.serve.engines import resolve_shot_video_engine
+    settings = {
+        "video_i2v_engine": engine,
+        "video_api_base_url": str(cfg.get("video_api_base_url") or os.environ.get("VIDEO_API_BASE_URL") or "").strip(),
+        "video_api_key": str(cfg.get("video_api_key") or os.environ.get("VIDEO_API_KEY")
+                             or os.environ.get("ARK_API_KEY") or os.environ.get("VOLC_ARK_API_KEY") or "").strip(),
+        "gemini_api_key": str(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or "").strip(),
+    }
+    chosen = resolve_shot_video_engine(
+        shot, {"preset": str(cfg.get("preset_key") or "live_action_drama")}, settings,
+        has_cast_refs=has_cast_refs, has_dialogue=has_dialogue, comfy_ready=comfy_ready,
+    )
+    settings["video_i2v_engine"] = chosen
+    return chosen, settings
+
+
+def needs_generation(cfg, wanted=None):
+    """只检查本次要渲染的镜头。external 模式、纯云端、静态图、成品片段不要求本地生成模型。"""
+    if str(cfg.get("engine") or "h3").strip().lower() == "external":
+        return False
+    for index, shot in enumerate(cfg.get("shots") or [], 1):
+        if (wanted is not None and index not in wanted) or shot.get("clip") or shot.get("image"):
+            continue
+        route, _ = render_route(cfg, shot, has_cast_refs=bool(shot.get("cast")), has_dialogue=bool(shot.get("dialogue")))
+        if route in ("comfy_h3", "comfy_wan22"):
+            return True
+    return False
+
+
+def needs_lips(cfg, wanted=None):
+    """演播台、调度器和 CLI 共用同一口型开关。"""
+    return bool(cfg.get("lip_sync") or cfg.get("redrive_dubbed_lips")) and any(
+        shot.get("dialogue") for i, shot in enumerate(cfg.get("shots") or [], 1) if wanted is None or i in wanted
+    )
+
+
+def generation_peak_gb(cfg, engine):
+    if engine == "external":
+        return 0.0
+    if engine == "h3":
+        return H3_BF16_PEAK_GB if "bf16" in str(cfg.get("diffusion") or "").lower() else H3_PEAK_GB
+    if engine != "ltx25" or not cfg.get("width") or not cfg.get("height"):
+        return LTX_PEAK_DEFAULT
+    key = f"{cfg['width']}x{cfg['height']}"
+    mp = int(cfg["width"]) * int(cfg["height"]) / 1e6
+    interp = LTX_PEAK_BASE_GB + LTX_PEAK_SLOPE_GB_PER_MP * mp
+    return LTX_PEAK_GB.get(key, min(LTX_PEAK_DEFAULT, max(LTX_PEAK_BASE_GB, interp)))
+
+
+def queued_peak_gb(cfg):
+    """队列的 ComfyUI 显存预算。纯本地剪辑返回 0，按阶段取峰值。"""
+    peak = UPSCALE_PEAK_GB if cfg.get("upscale") else 0.0
+    if needs_lips(cfg):
+        peak = max(peak, LIPS_PEAK_GB)
+    if needs_generation(cfg):
+        peak = max(peak, generation_peak_gb(cfg, cfg.get("engine", "h3")))
+    return peak
+
+
 def _est_generate(cfg, engine):
     """生成阶段: 返回 (单镜秒, 峰值GB, 说明)。H3 按步数线性缩放(锚点 30 步)。"""
     if engine == "external":
@@ -48,16 +115,11 @@ def _est_generate(cfg, engine):
     work = cfg["width"] * cfg["height"] * cfg["length"] / 1e6
     if engine == "ltx25":
         secs = work * LTX_SECONDS_PER_MEGAPIXEL_FRAME
-        key = f"{cfg['width']}x{cfg['height']}"
-        mp = cfg["width"] * cfg["height"] / 1e6
-        interp = LTX_PEAK_BASE_GB + LTX_PEAK_SLOPE_GB_PER_MP * mp
-        # 实测过的档直接用实测值;没测过的用插值,但不低于基线也不高于保守上限
-        peak = LTX_PEAK_GB.get(key, min(LTX_PEAK_DEFAULT, max(LTX_PEAK_BASE_GB, interp)))
-        return secs, peak, "ltx25 蒸馏"
+        return secs, generation_peak_gb(cfg, engine), "ltx25 蒸馏"
     steps = cfg.get("steps", 24)
     secs = work * H3_SECONDS_PER_MEGAPIXEL_FRAME * (steps / 30.0)
     diff = str(cfg.get("diffusion") or "").lower()
-    peak = 55.0 if "bf16" in diff else H3_PEAK_GB
+    peak = generation_peak_gb(cfg, engine)
     return secs, peak, f"h3 {'bf16 ' if 'bf16' in diff else ''}{steps} 步"
 
 

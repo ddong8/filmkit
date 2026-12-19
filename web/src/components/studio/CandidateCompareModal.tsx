@@ -1,5 +1,5 @@
 import { Check, Columns2, X } from "lucide-react";
-import type { Shot, ShotCandidate } from "../../api/studio";
+import { candidateUrl, type Shot, type ShotCandidate } from "../../api/studio";
 
 interface Props {
   shot: Shot | null;
@@ -45,7 +45,7 @@ export function CandidateCompareModal({ shot, onClose, onPick }: Props) {
 
         <div className="grid grid-cols-1 gap-3 overflow-y-auto p-4 sm:grid-cols-2">
           {cands.map((cand, idx) => {
-            const url = `/api/assets?path=${encodeURIComponent(cand.path)}`;
+            const url = candidateUrl(cand);
             const active = shot.active_candidate?.id === cand.id;
             const tag = parseTag(cand.source);
             return (
@@ -87,7 +87,9 @@ export function CandidateCompareModal({ shot, onClose, onPick }: Props) {
                 </div>
 
                 <div className="overflow-hidden rounded-lg border border-slate-800 bg-black">
-                  {cand.kind === "clip" ? (
+                  {!url ? (
+                    <p className="p-4 text-center text-sm text-amber-300">素材缺失</p>
+                  ) : cand.kind === "clip" ? (
                     <video src={url} controls playsInline preload="metadata" className="max-h-72 w-full object-contain" />
                   ) : (
                     <img src={url} alt="" className="max-h-72 w-full object-contain" />
@@ -98,7 +100,7 @@ export function CandidateCompareModal({ shot, onClose, onPick }: Props) {
                   <span className="min-w-0 truncate font-mono text-[10px] text-slate-400" title={cand.source}>
                     {cand.source || "manual"}
                   </span>
-                  {!active && (
+                  {!active && url && (
                     <button
                       type="button"
                       onClick={async () => {

@@ -11,6 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from filmkit.pipeline.budget import queued_peak_gb
 from filmkit.serve import engines
 from filmkit.serve.studio_store import StudioStore, make_slug, normalize_qc_fail_policy, qc_failed_shot_numbers
 
@@ -548,12 +549,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     @router.get("/projects")
     def list_projects(request: Request):
         user = getattr(request.state, "user", None)
-        projects = studio.list_projects(user=user)
-        for p in projects:
-            p["episode_count"] = len(studio.list_episodes(p["id"]))
-            p["character_count"] = len(studio.list_characters(p["id"]))
-            p["scene_count"] = len(studio.list_scenes(p["id"]))
-        return {"projects": projects}
+        return {"projects": studio.list_projects(user=user, with_counts=True)}
 
     @router.post("/projects", status_code=201)
     def create_project(request: Request, body: ProjectCreateReq):
@@ -839,15 +835,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     @router.get("/projects/{pid}/episodes")
     def list_episodes(request: Request, pid: str):
         _ensure_project_access(request, pid)
-        eps = studio.list_episodes(pid)
-        for ep in eps:
-            shots = studio.list_shots(ep["id"])
-            ep["shot_count"] = len(shots)
-            ep["ready_count"] = sum(
-                1 for s in shots if s.get("shot_type") == "comfy" or (s.get("active_candidate") is not None)
-            )
-            ep["total_duration"] = round(sum(float(s.get("duration") or 0) for s in shots), 1)
-        return {"episodes": eps}
+        return {"episodes": studio.list_episodes(pid, with_stats=True)}
 
     @router.post("/projects/{pid}/episodes", status_code=201)
     def create_episode(request: Request, pid: str, body: EpisodeCreateReq):
@@ -867,7 +855,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=404, detail="剧集不存在")
         _ensure_project_access(request, cur["project_id"])
         confirmed = True if body is None else bool(body.confirmed)
-        ep = studio.confirm_episode_story(eid, confirmed=confirmed)
+        try:
+            ep = studio.confirm_episode_story(eid, confirmed=confirmed, expected_version=body.preview_version if body else None)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail="预览后分镜或选用素材已变化，请复核新画面后再确认") from exc
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         return {"episode": ep}
@@ -883,6 +874,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         chars = studio.list_characters(ep["project_id"])
         scenes = studio.list_scenes(ep["project_id"])
         shots = studio.list_shots(eid)
+        # 同路径换片后浏览器必须请求新文件。版本只附加到本次响应，不写回候选记录。
+        stamps = {}
+        for shot in shots:
+            for candidate in shot["candidates"]:
+                candidate["revision"] = studio.candidate_revision(studio.candidate_stamp(candidate, stamps))
         last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
         video_file = resolve_episode_video(srv.root, proj, ep, last_task) if proj else None
         return {
@@ -891,6 +887,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             "characters": chars,
             "scenes": scenes,
             "shots": shots,
+            "preview_version": studio.preview_version((s, s["active_candidate"] or {}) for s in shots),
             "last_task": srv.public_task(last_task) if last_task else None,
             "has_video": bool(video_file and video_file.is_file()),
         }
@@ -901,7 +898,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         if not cur:
             raise HTTPException(status_code=404, detail="剧集不存在")
         _ensure_project_access(request, cur["project_id"])
-        ep = studio.update_episode(eid, **body.model_dump())
+        try:
+            ep = studio.update_episode(eid, **body.model_dump())
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail="预览后分镜或选用素材已变化，请复核新画面后再确认") from exc
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         return {"episode": ep}
@@ -1518,9 +1518,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     def _guard_qc_failed_shots(eid: str, action: str) -> None:
         """质检不合格不入片：当前选用的候选里有重抽后仍未通过质检的镜头时，拦截合成成片 / 批量超分。"""
+        shots = studio.list_shots(eid)
+        stamps = {}
+        missing = [str(shot["sort_order"]) for shot in shots if shot.get("active_candidate")
+                   and not studio.candidate_stamp(shot["active_candidate"], stamps)]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"第 {'、'.join(missing)} 镜素材缺失，请重新上传或切换候选")
         if normalize_qc_fail_policy(studio.get_settings().get("qc_fail_policy")) == "warn":
             return
-        bad = qc_failed_shot_numbers(studio.list_shots(eid))
+        bad = qc_failed_shot_numbers(shots)
         if bad:
             nums = "、".join(str(n) for n in bad)
             raise HTTPException(
@@ -1546,7 +1552,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         (cfg_dir / f"{cfg['title']}.yaml").write_text(yaml_text, encoding="utf-8")
 
         st = studio.get_settings()
-        needs_comfy = cfg.get("engine") != "external" or bool(cfg.get("upscale")) or bool(cfg.get("lip_sync"))
+        needs_comfy = queued_peak_gb(cfg) > 0
         compute_started = False
         if not needs_comfy:
             host = "local"

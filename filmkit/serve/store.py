@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     tenant_id   TEXT NOT NULL DEFAULT 'default'
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority, created_at);
+CREATE INDEX IF NOT EXISTS idx_queued_order ON tasks(status, priority DESC, created_at, id) WHERE status='queued';
 CREATE TABLE IF NOT EXISTS render_leases (
     task_id TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
@@ -143,11 +144,39 @@ class TaskStore:
         if where:
             q += " WHERE " + " AND ".join(where)
         q += " ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END," \
-             " priority DESC, created_at ASC LIMIT ?"
+             " priority DESC, created_at ASC, id ASC LIMIT ?"
         args.append(int(limit))
         with self._lock:
             cur = self._conn.execute(q, args)
             return [dict(r) for r in cur.fetchall()]
+
+    def iter_queued(self, page_size=128):
+        """按优先级、提交时间、ID 分页。领取会使队列缩短，不能按行数跳页。"""
+        if page_size < 1:
+            raise ValueError("page_size 必须为正数")
+        cursor = None
+        query = "SELECT id, host, config_text, priority, created_at FROM tasks WHERE status='queued'"
+        order = " ORDER BY priority DESC, created_at, id LIMIT ?"
+        while True:
+            # 优先级倒序、时间正序。分两个连续索引区间查，避免每页从队头重扫同优先级任务。
+            with self._lock:
+                if cursor is None:
+                    rows = self._conn.execute(query + order, (page_size,)).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        query + " AND priority=? AND (created_at, id) > (?, ?)" + order, (*cursor, page_size)
+                    ).fetchall()
+                    if len(rows) < page_size:
+                        rows.extend(self._conn.execute(
+                            query + " AND priority<?" + order, (cursor[0], page_size - len(rows))
+                        ).fetchall())
+            # 释放数据库锁之后才能探测远程显存或派发任务。
+            for row in rows:
+                yield dict(row)
+            if len(rows) < page_size:
+                return
+            last = rows[-1]
+            cursor = (last["priority"], last["created_at"], last["id"])
 
     def count(self, status=None):
         q = "SELECT COUNT(*) AS n FROM tasks"
@@ -159,6 +188,11 @@ class TaskStore:
             cur = self._conn.execute(q, args)
             return dict(cur.fetchone())["n"]
 
+    def running_configs(self):
+        """包括其他调度实例持有的任务，避免交接时把正在出片的机器判为空闲。"""
+        with self._lock:
+            return [dict(row) for row in self._conn.execute("SELECT config_text FROM tasks WHERE status='running'")]
+
     # ---------- 状态迁移 ----------
     def _set(self, tid, **fields):
         fields["updated_at"] = time.time()
@@ -168,14 +202,14 @@ class TaskStore:
                                (*fields.values(), tid))
             self._conn.commit()
 
-    def claim(self, tid, *, root=None, slot=None):
+    def claim(self, tid, *, root=None, slot=None, expected_host=None):
         """同一事务内抢占任务、输出目录和算力槽位。"""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
-                "SELECT workdir, attempts FROM tasks WHERE id=? AND status='queued'", (tid,)
+                "SELECT workdir, attempts, host FROM tasks WHERE id=? AND status='queued'", (tid,)
             ).fetchone()
-            if not row:
+            if not row or (expected_host is not None and row["host"] != expected_host):
                 return False
             now = time.time()
             directory = str((Path(root or self.db_path.parent) / row["workdir"]).resolve())

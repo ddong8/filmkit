@@ -1,7 +1,7 @@
 """worker:把 make_film.py 当子进程跑一个任务。
 
 - 逐行捕获 stdout(已合并 stderr)-> 追加日志文件 + 广播(server 转成 SSE)+ 维护有界 tail
-- 取消:先让 ComfyUI 中断当前生成,再终止子进程树(Windows 用 taskkill /F /T)
+- 取消:终止本任务进程树，再按本次运行的 client_id 撤回自己的 ComfyUI 工作流
 - 退出码 0 = 成功;收到取消 = canceled;其它 = failed(取 tail 末尾做错误摘要)
 """
 import os
@@ -11,10 +11,12 @@ import sys
 import threading
 import time
 import sqlite3
+import uuid
 from collections import deque
 from pathlib import Path
 
 from filmkit import comfy
+from filmkit.pipeline.budget import queued_peak_gb
 
 
 class NonRetryableTaskError(RuntimeError):
@@ -81,6 +83,8 @@ class Worker:
         self.python = python or sys.executable   # 必须是有 pyyaml 的解释器
         self.cancel_event = threading.Event()
         self._proc = None
+        self._comfy_id = f"filmkit-{uuid.uuid4().hex}"
+        self._comfy_hosts = set()
         self.renew_lease = None
         self.on_pid = None
         self.stop_event = None
@@ -147,6 +151,20 @@ class Worker:
             script_path = Path(__file__).resolve().parents[2] / "make_film.py"
         # 运行期安全注入 tts_api_key，避免明文写入 YAML 配置与前端回显
         child_env = _child_env()
+        if isinstance(cfg, dict) and queued_peak_gb(cfg) > 0:
+            child_env["FILMKIT_COMFY_CLIENT_ID"] = self._comfy_id
+            raw_hosts = [task.get("host")]
+            if (task.get("host") or "").strip().lower() in ("", "local", "auto"):
+                env_host = (os.environ.get("COMFY_HOST") or "").strip()
+                if env_host:
+                    raw_hosts.append(env_host)
+            if cfg.get("upscale") and cfg.get("stage_major", True):
+                raw_hosts.extend(cfg.get("comfy_hosts") or [])
+            for raw_h in raw_hosts:
+                h = str(raw_h or "").strip().rstrip("/")
+                if not h or h.lower() in ("local", "auto"):
+                    continue
+                self._comfy_hosts.add(h if "://" in h else f"http://{h}")
         try:
             db = self.root / ".filmkit_serve" / "studio.db"
             if db.is_file() and not child_env.get("FILMKIT_TTS_API_KEY"):
@@ -164,6 +182,8 @@ class Worker:
             pass
         cmd = [self.python, str(script_path),
                str(config_path), "--host", task["host"], "--workdir", task["workdir"]]
+        if self.cancel_event.is_set():
+            return self._finalize(-1)
         self._emit("$ " + " ".join(cmd))
         popen_kw = {"start_new_session": True} if os.name != "nt" else {}
         self._proc = subprocess.Popen(
@@ -185,13 +205,15 @@ class Worker:
                     if not self.renew_lease():
                         raise RuntimeError("渲染任务租约已失效")
                 except Exception:
-                    _kill_tree(self._proc)
+                    self._cancel_proc()
                     raise
                 next_renewal = time.monotonic() + 10
             if self.cancel_event.is_set():
+                self._emit("  ! 收到取消，正在停止本任务…")
                 self._cancel_proc()
+                break
             elif self.stop_event and self.stop_event.is_set() and self._proc.poll() is None:
-                _kill_tree(self._proc)
+                self._cancel_proc()
                 self._reader.join(timeout=2)
                 return {"status": "failed", "exit_code": self._proc.returncode, "final_output": None,
                         "error": "演播台停止，等待续跑"}
@@ -205,12 +227,12 @@ class Worker:
         return self._finalize(self._proc.returncode)
 
     def _cancel_proc(self):
-        try:
-            comfy.ComfyClient(self.task["host"]).interrupt()
-        except Exception:
-            pass
-        self._emit("  ! 收到取消,通知 ComfyUI 中断并终止子进程…")
         _kill_tree(self._proc)
+        for host in self._comfy_hosts:
+            try:
+                comfy.ComfyClient(host, client_id=self._comfy_id, timeout=3).cancel_owned()
+            except (comfy.ComfyError, ValueError, OSError) as exc:
+                self._emit(f"  ! 未能确认远端工作流停止 ({type(exc).__name__})，未执行全局中断")
 
     def _finalize(self, code):
         if self.cancel_event.is_set():

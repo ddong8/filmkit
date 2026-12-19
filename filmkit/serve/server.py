@@ -378,7 +378,7 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 影视创作工作台", version="3.5.0")
+    app = FastAPI(title="filmkit AI 影视创作工作台", version="3.5.1")
     app.add_middleware(_SecurityAndGZipMiddleware, minimum_size=1024)
     login_limiter = LoginRateLimiter()
 
@@ -485,7 +485,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
             srv.store.count()
             return srv.root.is_dir()
 
-        ver = (os.getenv("FILMKIT_VERSION") or "3.5.0").strip()
+        ver = (os.getenv("FILMKIT_VERSION") or "3.5.1").strip()
         sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         try:
             ok = await asyncio.to_thread(_probe_db)

@@ -63,6 +63,7 @@ class CompileSeriesReq(BaseModel):
 class ConfirmAndUpscaleReq(BaseModel):
     force: bool = False
     auto_install_model: bool = True
+    preview_version: str | None = None
 
 
 def _episode_sort_key(ep: dict[str, Any]) -> tuple[int, float]:
@@ -505,7 +506,12 @@ def register_series_workflow_routes(
             has_story_film = resolve_episode_video(srv.root, proj_now, ep, last_task) is not None
         if not has_playable_clips and not has_story_film:
             raise HTTPException(status_code=400, detail="请先生成并审看动态剧情分镜或剧情版成片，再执行确认剧情与 1080P 超分")
-        ep = studio.confirm_episode_story(eid, confirmed=True) or ep
+        try:
+            ep = studio.confirm_episode_story(eid, confirmed=True, expected_version=req.preview_version) or ep
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail="预览后分镜或选用素材已变化，请复核新画面后再确认") from exc
+        if not ep.get("media_confirmed"):
+            raise HTTPException(status_code=400, detail="选用素材缺失或已变化，请检查分镜并重新复核画面")
 
         installed_models: dict[str, Any] | None = None
         if req.auto_install_model and hasattr(srv, "compute") and srv.compute is not None:

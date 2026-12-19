@@ -114,9 +114,16 @@ export interface Episode {
 export interface ShotCandidate {
   id: string;
   path: string;
+  revision?: string;
   kind: "image" | "clip";
   source: string;
   created_at: number;
+}
+
+export function candidateUrl(candidate: ShotCandidate): string | null {
+  if (candidate.revision === "missing") return null;
+  const version = candidate.revision ? `&v=${encodeURIComponent(candidate.revision)}` : "";
+  return `/api/assets?path=${encodeURIComponent(candidate.path)}${version}`;
 }
 
 export interface Shot {
@@ -162,6 +169,7 @@ export interface Shot {
 export interface EpisodeDetail {
   project: Project;
   episode: Episode;
+  preview_version?: string;
   characters: Character[];
   scenes?: SceneAsset[];
   shots: Shot[];
@@ -991,8 +999,8 @@ export const studioApi = {
     req<{ episode: Episode }>(`/api/studio/episodes/${eid}`, jsonInit("PATCH", patch)),
   deleteEpisode: (eid: string) =>
     req<{ ok: boolean }>(`/api/studio/episodes/${eid}`, { method: "DELETE" }),
-  confirmStory: (eid: string, confirmed = true) =>
-    req<{ episode: Episode }>(`/api/studio/episodes/${eid}/confirm-story`, jsonInit("POST", { confirmed })),
+  confirmStory: (eid: string, confirmed = true, preview_version?: string) =>
+    req<{ episode: Episode }>(`/api/studio/episodes/${eid}/confirm-story`, jsonInit("POST", { confirmed, preview_version })),
   batchGenerate: (eid: string, payload?: { force?: boolean; max_workers?: number }) =>
     req<{ batch: EpisodeBatchStatus }>(
       `/api/studio/episodes/${eid}/batch-generate`,
@@ -1395,7 +1403,7 @@ export const studioApi = {
 
   confirmAndUpscaleEpisode: (
     eid: string,
-    payload?: { force?: boolean; auto_install_model?: boolean }
+    payload?: { force?: boolean; auto_install_model?: boolean; preview_version?: string }
   ) =>
     req<{
       episode: Episode;

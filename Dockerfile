@@ -8,7 +8,7 @@ RUN npm run build
 
 # Stage 2: Runtime (Python + FFmpeg with libass + CJK fonts + OpenCV headless + FastAPI/Uvicorn)
 FROM python:3.12-slim AS runtime
-ARG FILMKIT_VERSION=3.5.0
+ARG FILMKIT_VERSION=3.5.1
 ARG FILMKIT_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="filmkit Studio" \
       org.opencontainers.image.version="${FILMKIT_VERSION}" \

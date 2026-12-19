@@ -2,11 +2,16 @@
 import hashlib
 import json
 import os
+import shutil
+import stat
+import tempfile
 import threading
 import uuid
+from collections import defaultdict, deque
 from pathlib import Path
 
 from .shots import qc_report_path, resolve_shot_asset
+from .dialogue import _collect_dialogue_lines, voice_reference
 
 
 def digest(value):
@@ -22,6 +27,41 @@ def file_digest(path):
         for block in iter(lambda: f.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def file_stamp(path):
+    """识别原地改写以及同路径替换。只有普通文件能作为输入。"""
+    try:
+        info = Path(path).stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class SourceDigests:
+    """一次渲染或复核内共享源文件摘要。产物和跨次审核始终重新校验。"""
+    def __init__(self):
+        self._entries = {}
+
+    def __call__(self, path):
+        return self.snapshot(path)[1]
+
+    def snapshot(self, path):
+        path = Path(path).absolute()
+        stamp = file_stamp(path)
+        if stamp is None:
+            self._entries.pop(path, None)
+            return None, None
+        previous = self._entries.get(path)
+        if previous and previous[0] == stamp:
+            return previous
+        signature = file_digest(path)
+        if not signature or file_stamp(path) != stamp:
+            raise OSError(f"读取期间素材已变化，请重试：{path.name}")
+        self._entries[path] = (stamp, signature)
+        return stamp, signature
 
 
 def read_record(path):
@@ -70,8 +110,9 @@ def _resolve_character_ref(ref, config_path, ext_base=None):
     return resolve_shot_asset(str(ref), config_path)
 
 
-def story_version(cfg, config_path):
+def story_version(cfg, config_path, *, sources=None):
     """与画质、算力地址无关的剧情及本地素材快照。"""
+    sources = sources or SourceDigests()
     fields = ("title", "engine", "shots", "width", "height", "fps", "length", "steps",
               "style", "characters", "voice_refs", "voices", "tts", "tts_model", "lip_sync",
               "reference_images", "candidates", "link_frames", "diffusion", "encoder",
@@ -84,22 +125,27 @@ def story_version(cfg, config_path):
             values = shot.get(key) or []
             for value in values if isinstance(values, list) else [values]:
                 if isinstance(value, (str, Path)) and str(value) and str(value) not in assets:
-                    assets[str(value)] = file_digest(resolve_shot_asset(str(value), config_path))
+                    assets[str(value)] = sources(resolve_shot_asset(str(value), config_path))
+    tracked_voices = set()
     for value in (cfg.get("voice_refs") or {}).values():
         if isinstance(value, (str, Path)) and str(value):
-            assets[str(value)] = file_digest(resolve_shot_asset(str(value), config_path))
+            ref = resolve_shot_asset(str(value), config_path)
+            tracked_voices.add(ref)
+            assets[str(value)] = sources(ref)
+    if cfg.get("redrive_dubbed_lips"):
+        fields += ("redrive_dubbed_lips", "lip_redrive_mode", "adapt_video_to_speech")
     for ref_item in (cfg.get("reference_images") or []):
         raw_path = ref_item.get("path") if isinstance(ref_item, dict) else ref_item
         if isinstance(raw_path, (str, Path)) and str(raw_path).strip():
             sval = str(raw_path)
-            assets[f"reference_image:{sval}"] = file_digest(resolve_shot_asset(sval, config_path))
+            assets[f"reference_image:{sval}"] = sources(resolve_shot_asset(sval, config_path))
     merged_chars = {}
     ext_base = None
     char_file = cfg.get("characters_file")
     if isinstance(char_file, (str, Path)) and str(char_file).strip():
         cf_str = str(char_file)
         cf_path = resolve_shot_asset(cf_str, config_path)
-        assets[cf_str] = file_digest(cf_path)
+        assets[cf_str] = sources(cf_path)
         if cf_path.is_file():
             try:
                 import yaml
@@ -113,40 +159,129 @@ def story_version(cfg, config_path):
                 pass
     if isinstance(cfg.get("characters"), dict):
         merged_chars.update(cfg["characters"])
+    # CLI 会在加载角色表后合并 voices，剧情版本也要跟踪同一份参考音频。
+    voices = {name: spec["voice"] for name, spec in merged_chars.items() if isinstance(spec, dict) and spec.get("voice")}
+    voices.update(cfg.get("voices") or {})
+    voice_cfg = {**cfg, "voices": voices}
+    for speaker in voices:
+        ref = voice_reference(voice_cfg, speaker, config_path)
+        if ref and ref not in tracked_voices and ref.is_file():
+            assets[f"tts_voice:{speaker}"] = sources(ref)
     for cname, cspec in merged_chars.items():
         if not isinstance(cspec, dict):
             continue
         ref_val = cspec.get("reference")
         if isinstance(ref_val, (str, Path)) and str(ref_val).strip():
             ref_path = _resolve_character_ref(ref_val, config_path, ext_base=ext_base)
-            assets[f"character_ref:{cname}:{ref_val}"] = file_digest(ref_path)
+            assets[f"character_ref:{cname}:{ref_val}"] = sources(ref_path)
     return digest(([cfg.get(k) for k in fields], assets))
 
 
-def dialogue_tracks(workdir, cfg, config_path, required, synth):
-    """超分复用审看过的对白，不能因 TTS 随机性而换声或重做口型。"""
-    from .dialogue import _collect_dialogue_lines
+def _dialogue_keys(cfg, mode, lines, config_path, sources):
+    """顺序和并发度不决定音色。只把本句使用的角色、参考音频和表演参数纳入键。"""
+    settings = (mode, cfg.get("tts_model"), cfg.get("tts_base_url"), cfg.get("mandarin_strict_clone", True))
+    voices = cfg.get("voices") or {}
+    speakers = {}
+    keys = []
+    for _, text, speaker, extra in lines:
+        spk_key = speaker or ""
+        if spk_key not in speakers:
+            ref = voice_reference(cfg, speaker, config_path)
+            speakers[spk_key] = (
+                spk_key,
+                voices.get(spk_key) or voices.get("_default"),
+                sources(ref) if ref else None,
+                (cfg.get("voice_ref_texts") or {}).get(spk_key),
+                (cfg.get("voice_rates") or {}).get(spk_key),
+                (cfg.get("voice_pitches") or {}).get(spk_key),
+            )
+        keys.append(digest((settings, speakers[spk_key], text, extra)))
+    return keys
+
+
+def _fill_dialogue(workdir, lines, paths, synth_batch):
+    """先在独立目录生成缺失句子。重排时先暂存所有移动项，防止互相覆盖。"""
+    missing = [i for i, path in enumerate(paths) if path is None]
+    target = workdir / "dialogue"
+    target.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=workdir, prefix=".tts-") as tmp:
+        stage = Path(tmp)
+        if missing:
+            generated = synth_batch([lines[i] for i in missing], stage)
+            for i, path in zip(missing, generated, strict=True):
+                if not path.is_file() or not path.stat().st_size:
+                    raise ValueError(f"第 {i + 1} 句配音生成失败")
+                paths[i] = path
+        moves = []
+        for i, path in enumerate(paths):
+            dest = target / f"d{i:02d}{path.suffix}"
+            if path == dest:
+                continue
+            if not path.is_relative_to(stage):
+                copy = stage / dest.name
+                shutil.copy2(path, copy)
+                path = copy
+            moves.append((path, dest))
+            paths[i] = dest
+        for src, dest in moves:
+            src.replace(dest)
+
+
+def _legacy_dialogue_matches(cfg, mode, lines, config_path, sources, previous):
+    """旧整集清单只记录了 voice_refs 的内容摘要，不能沿用未跟踪的 voices 文件。"""
+    refs = cfg.get("voice_refs") or {}
+    resolved = {k: resolve_shot_asset(v, config_path) for k, v in refs.items() if v}
+    for speaker in {line[2] for line in lines}:
+        path = voice_reference(cfg, speaker, config_path)
+        if path and path != resolved.get(speaker):
+            return False
+    voices = [(k, sources(path)) for k, path in resolved.items()]
+    return previous == digest((mode, lines, voices, cfg.get("voices"), cfg.get("voice_rates"), cfg.get("voice_pitches"),
+                               {k: v for k, v in cfg.items() if k.startswith(("tts_", "voice_ref_text", "mandarin_"))}))
+
+
+def dialogue_tracks(workdir, cfg, config_path, required, synth=None, *, synth_batch=None, sources=None):
+    """超分严格复用审看过的对白。剧情版仅合成变更、缺失或损坏的句子。"""
     mode = (cfg.get("tts") or "edge_tts").strip().lower()
     lines = _collect_dialogue_lines(cfg["shots"])
     if not lines or mode in ("none", "native", "native_h3", "off"):
         return [], []
     meta = workdir / f".{cfg['title']}.dialogue.json"
     record = read_record(meta)
-    voices = [(k, file_digest(resolve_shot_asset(v, config_path))) for k, v in (cfg.get("voice_refs") or {}).items() if v]
-    inputs = digest((mode, lines, voices, cfg.get("voices"), cfg.get("voice_rates"), cfg.get("voice_pitches"),
-                     {k: v for k, v in cfg.items() if k.startswith(("tts_", "voice_ref_text", "mandarin_"))}))
-    if record.get("input") == inputs:
-        saved = record.get("files", [])
-        paths = [workdir / item["path"] for item in saved]
-        if len(paths) == len(lines) and all(
-            item.get("sha256") and file_digest(path) == item["sha256"] for item, path in zip(saved, paths)
-        ):
-            return lines, paths
+    sources = sources or SourceDigests()
+    keys = _dialogue_keys(cfg, mode, lines, config_path, sources)
+    inputs = digest((lines, keys))
+    saved = record.get("files", [])
+    if not isinstance(saved, list) or not all(isinstance(item, dict) for item in saved):
+        saved = []
+    if (len(saved) == len(lines) and all("key" not in item for item in saved)
+            and _legacy_dialogue_matches(cfg, mode, lines, config_path, sources, record.get("input"))):
+        for item, key in zip(saved, keys):
+            item["key"] = key
+        record["input"] = inputs
+
+    by_key = defaultdict(deque)
+    for item in saved:
+        if isinstance(item.get("key"), str):
+            by_key[item["key"]].append(item)
+    paths = []
+    for key in keys:
+        item = by_key[key].popleft() if by_key[key] else {}
+        path = workdir / item["path"] if isinstance(item.get("path"), str) else None
+        if path and not path.resolve().is_relative_to(workdir.resolve()):
+            path = None
+        paths.append(path if path and item.get("sha256") and sources(path) == item["sha256"] else None)
+    if record.get("input") == inputs and [item.get("key") for item in saved] == keys and all(paths):
+        return lines, paths
     if required:
         raise SystemExit("已确认的对白音频已变化，请重新出剧情版并确认")
-    lines, paths = synth()
+    if synth_batch is not None:
+        _fill_dialogue(workdir, lines, paths, synth_batch)
+    else:
+        lines, paths = synth()
     write_record(meta, {"input": inputs, "files": [
-        {"path": os.path.relpath(path, workdir), "sha256": file_digest(path)} for path in paths
+        {"key": key, "path": os.path.relpath(path, workdir), "sha256": sources(path)}
+        for key, path in zip(keys, paths, strict=True)
     ]})
     return lines, paths
 
@@ -176,8 +311,9 @@ def review_cli(cfg, args, workdir, version, upscale):
 
 
 class RenderCache:
-    def __init__(self, cfg, config_path, workdir, ready, force):
+    def __init__(self, cfg, config_path, workdir, ready, force, *, sources=None):
         self.cfg, self.config_path = cfg, config_path
+        self.sources = sources or SourceDigests()
         self.ready, self.force = ready, force
         self.archive = workdir / ".versions" / uuid.uuid4().hex
         self.valid = {}
@@ -190,7 +326,7 @@ class RenderCache:
         if shot.get("clip") or shot.get("image"):
             kind = "clip" if shot.get("clip") else "image"
             path = resolve_shot_asset(shot[kind], self.config_path)
-            inputs = [shared, kind, file_digest(path), shot.get("duration"), shot.get("fx")]
+            inputs = [shared, kind, self.sources(path), shot.get("duration"), shot.get("fx")]
             if kind == "clip":
                 inputs.append(shot.get("start"))
             else:
@@ -208,12 +344,12 @@ class RenderCache:
             "pick", "subtitle", "trim_start", "trim_end", "product_overlay", "product_overlay_pos",
             "transition", "speaker_side", "lip_sync",
         }}
-        sources = [file_digest(p) for p, _ in refs]
+        sources = [self.sources(p) for p, _ in refs]
         for value in [shot.get("first_frame"), shot.get("last_frame"), shot.get("scene_reference"),
                       shot.get("voice_ref") or voice, shot.get("driving_video"), shot.get("inpaint_mask")]:
             for item in value if isinstance(value, list) else [value]:
                 if isinstance(item, (str, Path)) and item:
-                    sources.append(file_digest(resolve_shot_asset(str(item), self.config_path)))
+                    sources.append(self.sources(resolve_shot_asset(str(item), self.config_path)))
         return digest((index, spec, options, sources, previous))
 
     def downstream(self, stage, source, extra=None):

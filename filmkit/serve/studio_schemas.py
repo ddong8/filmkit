@@ -103,6 +103,7 @@ class ContinuityPatchReq(BaseModel):
 
 class ConfirmStoryReq(BaseModel):
     confirmed: bool = True
+    preview_version: str | None = None
 
 
 class BatchUpscaleReq(BaseModel):

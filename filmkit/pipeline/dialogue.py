@@ -10,6 +10,28 @@ import subprocess
 import time
 import sys
 from .common import log, MIN_BYTES
+from .shots import resolve_shot_asset
+
+
+def voice_reference(cfg, speaker, config_path):
+    """TTS 和缓存使用相同的音色文件路径，普通音色名不作为文件处理。"""
+    mode = (cfg.get("tts") or "edge_tts").strip().lower()
+    voices = cfg.get("voices") or {}
+    spk_key = speaker or ""
+    raw = (cfg.get("voice_refs") or {}).get(spk_key)
+    if mode == "cosyvoice":
+        raw = voices.get(spk_key) or voices.get("_default") or raw
+    elif mode == "omnivoice":
+        raw = raw or voices.get(spk_key) or voices.get("_default")
+    elif mode in ("openai_tts", "indextts", "cosyvoice3", "fish_speech"):
+        voice = voices.get(spk_key) or voices.get("_default")
+        if not raw and str(voice).lower().endswith((".wav", ".mp3", ".flac", ".m4a")):
+            raw = voice
+    else:
+        return None
+    if not isinstance(raw, (str, Path)) or not str(raw).strip():
+        return None
+    return resolve_shot_asset(str(raw).strip(), config_path or Path.cwd() / "config.yaml")
 
 
 _REGIONAL_TO_MANDARIN_MAP: tuple[tuple[str, str], ...] = (
@@ -86,27 +108,18 @@ def _synth_omnivoice(cfg, config_path, lines, ddir, ffmpeg):
     - 自动清理首尾死寂并保留 20ms 柔和起音包络，避免首字被裁切。
     """
     if (cfg.get("tts_base_url") or "").strip():
-        return _synth_http_tts(cfg, lines, ddir)
+        return _synth_http_tts(cfg, lines, ddir, config_path=config_path)
 
     py_bin = _resolve_omnivoice_python(cfg)
     if py_bin is None:
         sys.exit("tts: omnivoice 未找到本机 .venv_omnivoice 或 tts_base_url，请配置 OmniVoice 环境或 HTTP 地址")
 
     strict_cn = bool(cfg.get("mandarin_strict_clone", True))
-    voices = cfg.get("voices") or {}
-    voice_refs = cfg.get("voice_refs") or {}
     ref_texts = cfg.get("voice_ref_texts") or {}
-    base = Path(config_path).resolve().parent if config_path else ddir
     items = []
     for i, (idx, line, speaker, extra) in enumerate(lines):
-        ref_p = voice_refs.get(speaker) or voices.get(speaker) or voices.get("_default") or ""
-        ref_abs = ""
-        if isinstance(ref_p, str) and ref_p.strip():
-            p = Path(ref_p.strip())
-            if not p.is_absolute():
-                p = (base / p).resolve()
-            if p.is_file():
-                ref_abs = str(p)
+        ref = voice_reference(cfg, speaker, config_path)
+        ref_abs = str(ref) if ref and ref.is_file() else ""
         clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
         items.append({
             "id": f"d{i:02d}",
@@ -295,21 +308,13 @@ def _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg):
         sys.exit(f"cosyvoice_dir 里找不到 {cli}(请设置 FILMKIT_COSYVOICE_DIR 或安装 CosyVoice)")
     if not venv_py.is_file():
         sys.exit(f"找不到 CosyVoice 独立 venv:{venv_py}")
-    voices = cfg.get("voices") or {}
-    base = Path(config_path).resolve().parent
     strict_cn = bool(cfg.get("mandarin_strict_clone", True))
     items = []
     for i, (idx, line, speaker, extra) in enumerate(lines):
-        ref = None
-        v = voices.get(speaker) or voices.get("_default")
-        if isinstance(v, str) and v:
-            p = Path(v)
-            if not p.is_absolute():
-                p = (base / p).resolve()
-            if p.is_file():
-                ref = str(p)
-            else:
-                log(f"  ! 角色 {speaker or '旁白'} 的参考音频 {v} 不存在,该句用默认音色")
+        path = voice_reference(cfg, speaker, config_path)
+        ref = str(path) if path and path.is_file() else None
+        if path and not ref:
+            log(f"  ! 角色 {speaker or '旁白'} 的参考音频 {path} 不存在,该句用默认音色")
         clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
         base_inst = (extra.get("instruct") or extra.get("acting") or "").strip()
         cn_guard = "请使用标准普通话清晰吐字，仅克隆音色，不带地方口音"
@@ -367,9 +372,7 @@ def _synth_http_tts(cfg, lines, ddir, config_path=None):
     else:
         url = f"{base_url}/v1/audio/speech"
     voices = cfg.get("voices") or {}
-    voice_refs = cfg.get("voice_refs") or {}
     strict_cn = bool(cfg.get("mandarin_strict_clone", True))
-    cfg_base = Path(config_path).resolve().parent if config_path else Path.cwd()
     # 云端网关默认 4 路并发；本地单卡推理服务默认串行避免显存抖动（可通过 tts_concurrency 显式开启并发）
     default_conc = 4 if tts_mode == "openai_tts" else 1
     max_workers = min(len(lines), _resolve_tts_concurrency(cfg, default=default_conc)) if lines else 1
@@ -390,14 +393,8 @@ def _synth_http_tts(cfg, lines, ddir, config_path=None):
         if emo:
             payload["emotion"] = emo
         base_instr = (extra.get("instruct") or extra.get("acting") or "").strip()
-        raw_ref = voice_refs.get(speaker) or (voices.get(speaker) if str(voices.get(speaker) or "").lower().endswith((".wav", ".mp3", ".flac", ".m4a")) else None)
-        ref_path = None
-        if raw_ref:
-            cand_ref = Path(str(raw_ref))
-            if not cand_ref.is_absolute():
-                cand_ref = (cfg_base / cand_ref).resolve()
-            if cand_ref.is_file():
-                ref_path = cand_ref
+        ref = voice_reference(cfg, speaker, config_path)
+        ref_path = ref if ref and ref.is_file() else None
         if strict_cn and ref_path is not None:
             cn_guard = "使用标准普通话清晰吐字，仅克隆参考人音色，不带地方口音"
             payload["instructions"] = f"{cn_guard}；{base_instr}" if base_instr else cn_guard
@@ -652,7 +649,7 @@ def detect_speech_pauses(ffmpeg, audio_path, *, noise_db=-34.0, min_dur=0.20):
     return mids
 
 
-def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
+def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg, *, lines=None):
     """合成各镜对白音频(只合成,不排时间轴)。
 
     口型阶段要先拿到该镜的对白音频去驱动嘴型,而整片混音又要等镜头时长定了才知道
@@ -663,7 +660,8 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
       files = [Path, ...]                                与 lines 一一对应
     无对白返回 ([], [])。
     """
-    lines = _collect_dialogue_lines(shots)
+    if lines is None:
+        lines = _collect_dialogue_lines(shots)
     if not lines:
         return lines, []
 

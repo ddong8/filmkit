@@ -11,12 +11,14 @@
 解释器:worker 子进程需要一个**装有 pyyaml** 的 python(出片链路依赖它)。
 `pick_python()` 优先用当前解释器,缺 pyyaml 时自动找候选(如 anaconda)。
 """
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from filmkit.serve import SERVE_BASE
@@ -73,6 +75,8 @@ class Scheduler:
         self.vram_check = bool(vram_check)               # 调度前探目标实例空闲显存,不够不派
         self.vram_margin_gb = max(0.0, float(vram_margin_gb))
         self._vram_cache = {}                            # host -> (free_gb, ts)
+        self._quantized_cache = {}                       # 只装有量化权重的主机可沿用自动降档
+        self._peak_cache = OrderedDict()                # 只保留配置摘要及预算，避免反复解析长队列 YAML
         self.log = log or (lambda *a, **k: None)
         self._active = {}          # task_id -> {"worker": Worker, "thread": Thread, "host": str}
         self._lock = threading.Lock()
@@ -152,23 +156,16 @@ class Scheduler:
 
     def has_active_comfy_tasks(self):
         """判断当前是否有运行中或排队中的、需要 ComfyUI GPU 算力的任务。"""
-        with self._lock:
-            active_ids = list(self._active.keys())
-        for tid in active_ids:
-            t = self.store.get(tid)
-            if t and self._task_needs_comfy(t):
-                return True
-        for t in self.store.list_tasks(status="queued"):
-            if self._task_needs_comfy(t):
-                return True
-        return False
+        # 先查排队再查运行中，避免漏掉分页过程中刚被其他实例领取的任务。
+        return (any(self._task_needs_comfy(t) for t in self.store.iter_queued()) or
+                any(self._task_needs_comfy(t) for t in self.store.running_configs()))
 
     def rebind_queued_comfy_host(self, new_host):
         """新云算力就绪时，把队列中需要 ComfyUI 且原地址不可达/占位(auto)的排队任务自动切到新地址。"""
         if not new_host or not hasattr(self.store, "update_host"):
             return 0
         updated = 0
-        for t in self.store.list_tasks(status="queued"):
+        for t in self.store.iter_queued():
             if not self._task_needs_comfy(t):
                 continue
             cur_host = (t.get("host") or "").strip()
@@ -202,60 +199,75 @@ class Scheduler:
         return free
 
     def _task_needs_comfy(self, task):
-        """判断任务是否需要连接 ComfyUI(纯 external 外部片段/静态图且无超分/口型时不需要)。"""
-        import yaml
-        try:
-            cfg = yaml.safe_load(task["config_text"]) or {}
-            engine = cfg.get("engine", "h3")
-            shots = cfg.get("shots") or []
-            default_upscale = False
-            do_upscale = bool(cfg.get("upscale", default_upscale))
-            do_lips = bool(cfg.get("lip_sync", False)) and any(s.get("dialogue") for s in shots)
-            if do_upscale or do_lips:
-                return True
-            return any(not (s.get("clip") or s.get("image")) for s in shots)
-        except Exception:
-            return True
+        return self._est_peak(task) > 0
 
     def _slot_key(self, task):
         """需要 ComfyUI 的按 host 互斥;纯本地 external 任务不占用 ComfyUI 槽。"""
-        return task["host"] if self._task_needs_comfy(task) else f"local:{task['id']}"
+        return task["host"].rstrip("/") if self._task_needs_comfy(task) else f"local:{task['id']}"
 
     def _est_peak(self, task):
-        """估算一个任务整片要多少显存(峰值 GB)。解析失败按保守上限算。
-        复用 budget.py 的实测系数(H3 19.5 / 超分 20.3 / 口型 17 / LTX 按分辨率档)。"""
+        return self._estimates(task)[0]
+
+    def _estimates(self, task):
+        """缓存配置对应的显存峰值和可能的量化降档峰值，不缓存原文。"""
         import yaml
+        raw = task.get("config_text")
+        if not isinstance(raw, str):
+            return _budget.LTX_PEAK_DEFAULT, None
+        key = hashlib.sha256(raw.encode()).digest()
+        with self._lock:
+            if key in self._peak_cache:
+                self._peak_cache.move_to_end(key)
+                return self._peak_cache[key]
+        fallback = None
         try:
-            cfg = yaml.safe_load(task["config_text"]) or {}
-            shots = cfg.get("shots") or []
-            engine = cfg.get("engine", "h3")
-            default_upscale = False
-            do_upscale = bool(cfg.get("upscale", default_upscale))
-            do_lips = bool(cfg.get("lip_sync", False)) and any(s.get("dialogue") for s in shots)
-            peaks = [0.0]
-            if any(not (s.get("clip") or s.get("image")) for s in shots):
-                peaks.append(_budget.H3_PEAK_GB if engine == "h3"
-                             else _budget.LTX_PEAK_GB.get(f"{cfg.get('width')}x{cfg.get('height')}",
-                                                          _budget.LTX_PEAK_DEFAULT))
-            if do_upscale:
-                peaks.append(_budget.UPSCALE_PEAK_GB)
-            if do_lips:
-                peaks.append(_budget.LIPS_PEAK_GB)
-            return max(peaks)
+            cfg = yaml.safe_load(raw) or {}
+            peak = _budget.queued_peak_gb(cfg)
+            if peak == _budget.H3_BF16_PEAK_GB:
+                fallback = max(_budget.H3_PEAK_GB, _budget.UPSCALE_PEAK_GB if cfg.get("upscale") else 0)
         except Exception:
-            return _budget.LTX_PEAK_DEFAULT   # 解析不了,按最高档算,宁可暂缓
+            peak = _budget.LTX_PEAK_DEFAULT   # 保留不完整配置原有的保守预算
+        with self._lock:
+            self._peak_cache[key] = (peak, fallback)
+            if len(self._peak_cache) > 4096:
+                self._peak_cache.popitem(last=False)
+        return peak, fallback
+
+    def _only_quantized_h3(self, host):
+        """沿用渲染器的模型选择顺序。无法确认量化回退时，不低估 BF16 预算。"""
+        from filmkit import graphs
+        from filmkit.comfy import ComfyClient, ComfyError
+        now = time.monotonic()
+        cached = self._quantized_cache.get(host)
+        if cached and now - cached[1] < 30:
+            return cached[0]
+        try:
+            options = ComfyClient(host, timeout=3).combo_options("UNETLoader", "unet_name")
+            chosen, _ = graphs.resolve_model("diffusion", None, options)
+            quantized = any(tag in chosen.lower() for tag in ("int8", "fp8")) and not any(
+                "ref2va" in name.lower() and "bf16" in name.lower() for name in options
+            )
+        except (ComfyError, graphs.ModelMissing, OSError, TypeError, ValueError):
+            quantized = False
+        if len(self._quantized_cache) >= 128:
+            self._quantized_cache.pop(next(iter(self._quantized_cache)))
+        self._quantized_cache[host] = (quantized, now)
+        return quantized
 
     def _vram_ok(self, task):
         """显存门:纯 external 任务免探显存直接放行;其余探空闲显存,不够暂缓。"""
-        if not self._task_needs_comfy(task):
-            return True
         if not self.vram_check:
+            return True
+        peak, fallback = self._estimates(task)
+        if not peak:
             return True
         free = self._probe_free_vram(task["host"])
         if free is None:
             return False
-        need = self._est_peak(task) + self.vram_margin_gb
-        return free >= need
+        available = free - self.vram_margin_gb
+        return available >= peak or (
+            fallback is not None and available >= fallback and self._only_quantized_h3(task["host"])
+        )
 
     # ---------- 调度循环 ----------
     def _loop(self):
@@ -276,8 +288,7 @@ class Scheduler:
             busy_slots = {a["slot"] for a in self._active.values()}
         if n_active >= self.workers:
             return
-        queued = self.store.list_tasks(status="queued")
-        for task in queued:
+        for task in self.store.iter_queued():
             if self._stop.is_set() or n_active >= self.workers:
                 break
             slot = self._slot_key(task)
@@ -285,7 +296,9 @@ class Scheduler:
                 continue        # 同 ComfyUI 实例已有任务在跑,跳过
             if not self._vram_ok(task):
                 continue        # 显存不够(或实例不可达),暂缓,下一轮再试
-            if self._stop.is_set() or not self.store.claim(task["id"], root=self.root, slot=slot):
+            if self._stop.is_set() or not self.store.claim(
+                task["id"], root=self.root, slot=slot, expected_host=task["host"]
+            ):
                 continue        # 被别处抢了
             lp = self.store.log_file(task["id"], str(self.root / SERVE_BASE / "logs"))
             self.store.set_log_path(task["id"], lp)

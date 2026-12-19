@@ -21,7 +21,7 @@ from filmkit.serve.scheduler import Scheduler
 from make_film import load_config
 
 
-def migration_and_batches(root):
+def test_migration_and_batches(root):
     db = root / "legacy.db"
     with closing(sqlite3.connect(db)) as conn:
         conn.execute("CREATE TABLE example(id INTEGER PRIMARY KEY)")
@@ -45,7 +45,7 @@ def migration_and_batches(root):
     print("[PASS] 旧库升级备份可读，活跃批量不抢占，异常退出可回收")
 
 
-def stage_cache(root):
+def test_stage_cache(root):
     cfg = {"title": "voice", "shots": [{"dialogue": "甲：你好"}]}
     wav = root / "sample.wav"
     wav.write_bytes(b"voice")
@@ -71,7 +71,7 @@ def stage_cache(root):
     print("[PASS] 已审对白复用与篡改拦截、超分参数仅影响超分、损坏产物隔离")
 
 
-def queue_handoff(root):
+def test_queue_handoff(root):
     a, b = [TaskStore(root / "queue.db") for _ in range(2)]
     task = a.add_task("film", "x", "local", "films/cut")["id"]
     other = a.add_task("film", "y", "local", "films/./cut")["id"]
@@ -100,7 +100,7 @@ def queue_handoff(root):
     print("[PASS] 独占目录、续约、过期接管和迟到写回")
 
 
-def stop_during_render(root):
+def test_stop_during_render(root):
     db = root / "stop.db"
     store = TaskStore(db)
     scheduler = Scheduler(store, root, vram_check=False)
@@ -120,7 +120,10 @@ def stop_during_render(root):
     print("[PASS] 停服等待写回，接班实例可立即领取")
 
 
-def render(root):
+# 此用例要求整份 MP4 逐字节一致。VideoToolbox 可写入随运行变化的 SEI，
+# 即使解码后的每一帧都一致。仅为该用例固定软件编码，保留文件摘要断言。
+@patch.dict("os.environ", FILMKIT_HW_ENCODE="off")
+def test_render(root):
     logs = root / ".filmkit_serve/logs"
     logs.mkdir(parents=True)
     assets = root / "assets"
@@ -178,7 +181,8 @@ def render(root):
     assert not st.media_reviewed(eid, verify_files=True)
     blocked = subprocess.run(cli + ["--upscale"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert blocked.returncode and "--confirm-story" in blocked.stderr, blocked.stderr
-    assert run(3) == a and keep == second.stat().st_mtime_ns
+    assert run(3) == a, "换回相同的片源后成片应逐字节一致"
+    assert keep == second.stat().st_mtime_ns, "未变镜头不应重新编码"
     st.update_shot(shots[0], subtitle="新字幕")
     assert not st.get_episode(eid)["story_confirmed"]
     before = (work / "video/probe_cut_shot01_gen.mp4").stat().st_mtime_ns
@@ -460,11 +464,11 @@ def test_batch_startup_exception_releases_lock_and_non_retryable_scheduler(root)
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
-        migration_and_batches(Path(td))
-        stage_cache(Path(td))
-        queue_handoff(Path(td))
-        stop_during_render(Path(td) / "handoff")
-        render(Path(td))
+        test_migration_and_batches(Path(td))
+        test_stage_cache(Path(td))
+        test_queue_handoff(Path(td))
+        test_stop_during_render(Path(td) / "handoff")
+        test_render(Path(td))
         test_story_version_tracks_ref_images_and_character_portraits(Path(td))
         test_production_cache_key_and_shots_anchor(Path(td))
         test_legacy_migration_1080p_confirm_and_no_n_plus_1(Path(td))

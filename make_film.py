@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from filmkit import graphs, video as vid, characters          # noqa: E402
 from filmkit.comfy import ComfyClient, ComfyError  # noqa: E402
 from filmkit.pipeline.render_cache import (
-    RenderCache, dialogue_tracks, digest, file_digest, lock_output, review_cli, story_version, write_record,
+    RenderCache, SourceDigests, dialogue_tracks, digest, file_digest, lock_output, review_cli, story_version, write_record,
 )
 
 DEFAULTS = {
@@ -165,7 +165,7 @@ from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa
                                        detect_speech_pauses,
                                        _dialogue_subtitle_text)
 from filmkit.pipeline.assemble import assemble                            # noqa: E402
-from filmkit.pipeline.budget import report as budget_report              # noqa: E402
+from filmkit.pipeline.budget import needs_generation, needs_lips, render_route, report as budget_report  # noqa: E402
 
 def _studio_sync_cli(argv: list[str]) -> None:
     ap = argparse.ArgumentParser(prog="make_film.py studio-sync", description="把成片推到线上演播台并登记成剧集")
@@ -191,26 +191,13 @@ def _resolve_cli_shot_engine(
     comfy_ready: bool = True,
 ) -> tuple[str, dict]:
     """CLI make_film.py 单镜级多引擎路由：复用与演播台一致的 engines.resolve_shot_video_engine 决策器。"""
-    from filmkit.serve import engines as _eng
-
-    raw_ov = str(shot.get("engine_override") or "").strip().lower()
-    global_eng = str(cfg.get("video_i2v_engine") or "comfy_h3").strip().lower()
-    if not raw_ov and global_eng not in ("auto", "comfy_wan22", "gemini_omni", "openai_compat"):
-        return "comfy_h3", {}
-
-    cli_st = {
-        "video_i2v_engine": global_eng,
-        "video_api_base_url": str(cfg.get("video_api_base_url") or os.environ.get("VIDEO_API_BASE_URL") or "").strip(),
-        "video_api_key": str(
-            cfg.get("video_api_key")
-            or os.environ.get("VIDEO_API_KEY")
-            or os.environ.get("ARK_API_KEY")
-            or os.environ.get("VOLC_ARK_API_KEY")
-            or ""
-        ).strip(),
+    chosen, cli_st = render_route(cfg, shot, has_cast_refs=has_cast_refs, has_dialogue=has_dialogue,
+                                  comfy_ready=comfy_ready)
+    if not cli_st:
+        return chosen, cli_st
+    cli_st.update({
         "video_api_model": str(cfg.get("video_api_model") or "doubao-seedance-2-5-flash-261115").strip(),
         "volc_seedance_resolution": str(cfg.get("volc_seedance_resolution") or "720p").strip(),
-        "gemini_api_key": str(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or "").strip(),
         "gemini_omni_model": str(cfg.get("gemini_omni_model") or "gemini-omni-1.2-flash").strip(),
         "gemini_omni_task": str(cfg.get("gemini_omni_task") or "auto").strip(),
         "gemini_omni_resolution": str(cfg.get("gemini_omni_resolution") or "720p").strip(),
@@ -218,16 +205,7 @@ def _resolve_cli_shot_engine(
         "vlm_qc_enabled": bool(cfg.get("vlm_qc_enabled", True)),
         "asr_qc_enabled": bool(cfg.get("asr_qc_enabled", True)),
         "face_lock_enabled": bool(cfg.get("face_lock_enabled", False)),
-    }
-    chosen = _eng.resolve_shot_video_engine(
-        shot,
-        {"preset": str(cfg.get("preset_key") or "live_action_drama")},
-        cli_st,
-        has_cast_refs=has_cast_refs,
-        has_dialogue=has_dialogue,
-        comfy_ready=comfy_ready,
-    )
-    cli_st["video_i2v_engine"] = chosen
+    })
     return chosen, cli_st
 
 
@@ -337,6 +315,7 @@ def main():
         cfg["steps"] = max(8, int(cfg.get("steps", 30)) // 2)
         cfg["upscale"] = False
         cfg["lip_sync"] = False
+        cfg["redrive_dubbed_lips"] = False
         cfg["title"] = f"{cfg['title']}_proxy"
         for shot in cfg["shots"]:
             shot["length"] = min(int(shot.get("length", cfg["length"])), 61)
@@ -346,25 +325,17 @@ def main():
     if not args.check:
         workdir.mkdir(parents=True, exist_ok=True)
         _output_guard = lock_output(workdir)  # 保持到 main 返回
-    version = story_version(cfg, args.config)
+    sources = SourceDigests()
+    version = story_version(cfg, args.config, sources=sources)
     review_cli(cfg, args, workdir, version, do_upscale)
     if args.confirm_story:
         log("已确认当前剧情版，可使用 --upscale")
         return
-    do_lips = (bool(cfg.get("lip_sync")) or bool(cfg.get("redrive_dubbed_lips"))) and any(s.get("dialogue") for s in cfg["shots"])
     wanted = parse_shot_filter(args.shots, len(cfg["shots"]))
-    has_comfy_gen = any(
-        (not is_external_shot(cfg["shots"][i - 1]))
-        and _resolve_cli_shot_engine(
-            cfg,
-            cfg["shots"][i - 1],
-            has_cast_refs=bool(cfg["shots"][i - 1].get("cast")),
-            has_dialogue=bool((cfg["shots"][i - 1].get("dialogue") or "").strip()),
-            comfy_ready=True,
-        )[0] in ("comfy_h3", "comfy_wan22")
-        for i in wanted
-    )
-    needs_comfy = do_upscale or do_lips or has_comfy_gen
+    do_lips = needs_lips(cfg)
+    requested_lips = needs_lips(cfg, wanted)
+    has_comfy_gen = needs_generation(cfg, wanted)
+    needs_comfy = do_upscale or requested_lips or has_comfy_gen
 
     log(f"=== {cfg['title']} ({len(cfg['shots'])} 镜) ===")
     client = None
@@ -377,7 +348,7 @@ def main():
         total_vram, free_vram = banner(client)
         try:
             models, ffmpeg, ffprobe = preflight(
-                client, cfg, do_upscale, do_lips, config_path=args.config, wanted=wanted
+                client, cfg, do_upscale, requested_lips, config_path=args.config, wanted=wanted
             )
         except (ComfyError, graphs.ModelMissing, vid.FFmpegError) as e:
             sys.exit(str(e))
@@ -406,7 +377,10 @@ def main():
     # 出片前预估:跑之前就知道 ETA 和显存峰值,别跑到第三镜才 OOM / 等 40 分钟才发现写错
     from filmkit.pipeline.dialogue import _collect_dialogue_lines
     n_lines = len(_collect_dialogue_lines(cfg["shots"]))
-    budget_report(cfg, do_upscale, do_lips, n_lines, total_vram)
+    budget_cfg = dict(cfg, engine="external") if not has_comfy_gen else cfg
+    if has_comfy_gen and models.get("diffusion"):
+        budget_cfg = dict(cfg, diffusion=models["diffusion"])
+    budget_report(budget_cfg, do_upscale, requested_lips, n_lines, total_vram)
 
     if args.check:
         log("=== 预检通过 ===")
@@ -467,24 +441,25 @@ def main():
         log("  ! link_frames 与 reference_images 同开时参考图优先,首尾帧衔接已禁用")
 
     # 对白音频先合成(口型阶段要用它驱动嘴型;合成完也知道每句时长)。整片混音放在拼接前。
-    cache = RenderCache(cfg, args.config, workdir, ready, args.force)
+    cache = RenderCache(cfg, args.config, workdir, ready, args.force, sources=sources)
     reviewed_cli = do_upscale and not (cfg.get("story_confirmed") is True and cfg.get("studio_review") == version)
     dial_lines, dial_files = dialogue_tracks(
         workdir, cfg, args.config, reviewed_cli,
-        lambda: synth_dialogue_audio(cfg, workdir, args.config, shots, ffprobe, ffmpeg),
+        sources=sources,
+        synth_batch=lambda lines, stage: synth_dialogue_audio(
+            cfg, stage, args.config, shots, ffprobe, ffmpeg, lines=lines,
+        )[1],
     )
     audio_sigs = {}
     for line, audio in zip(dial_lines or [], dial_files or []):
-        audio_sigs.setdefault(line[0], []).append(file_digest(audio))
+        audio_sigs.setdefault(line[0], []).append(sources(audio))
     no_lip_audio = set()
     actual_dur = [0.0] * len(shots)
 
     def is_lip(shot):
         if not shot.get("dialogue"):
             return False
-        if do_lips:
-            return True
-        return bool(cfg.get("redrive_dubbed_lips") and dial_lines and client is not None)
+        return do_lips
 
     prev_first = None   # 上一镜尾帧在 ComfyUI input 里的文件名,喂给下一镜 first_frame
     stage = None
@@ -497,7 +472,7 @@ def main():
                 runtime_voice_refs[str(_spk).strip()] = _vp
     want_ref2va = "ref2va_int8" if "int8" in str(cfg.get("diffusion") or "").lower() else "ref2va_bf16"
     has_ref2va_backend = bool(
-        client is not None
+        has_comfy_gen and client is not None
         and cfg.get("engine", "h3") == "h3"
         and graphs.resolve_ref2va_model(client, wanted=want_ref2va)
         and client.has_node("MiniMaxH3ReferenceToVideo")
@@ -864,10 +839,9 @@ def main():
     # 单卡上每次换阶段都要卸一个模型再从盘读另一个,实测生成耗时逐镜递增
     # 74s -> 112s -> 137s(8 镜要付 7 次 21G 重载)。按阶段跑只各加载一次。
     # 语义等价、断点续跑不受影响;stage_major: false 回到按镜顺序。
-    has_any_lips = do_lips or bool(cfg.get("redrive_dubbed_lips") and dial_lines and client is not None)
     if cfg.get("stage_major", True):
         for ph in ("generate", "lips", "upscale"):
-            if ph == "lips" and not has_any_lips:
+            if ph == "lips" and not do_lips:
                 continue
             if ph == "upscale" and not do_upscale:
                 continue

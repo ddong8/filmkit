@@ -4,7 +4,8 @@ from .. import graphs
 from .. import video as vid
 from ..comfy import ComfyClient, ComfyError
 from .common import log, MIN_BYTES
-from .shots import is_external_shot, resolve_shot_asset
+from .shots import resolve_shot_asset
+from .budget import needs_generation
 
 
 def validate_external_shots(cfg, config_path, wanted=None):
@@ -55,7 +56,7 @@ def preflight_external(cfg, config_path, wanted=None):
     ffmpeg = vid.find_ffmpeg(cfg.get("ffmpeg"))
     ffprobe = vid.find_ffprobe(ffmpeg)
     _check_ffmpeg_subtitles(cfg, ffmpeg)
-    log(f"  模式: external/FFmpeg 本地直出 ({cfg['width']}x{cfg['height']} @ {cfg['fps']}fps)")
+    log(f"  模式: 外部素材或云端生成，FFmpeg 合成 ({cfg['width']}x{cfg['height']} @ {cfg['fps']}fps)")
     log(f"  ffmpeg: {ffmpeg}" + ("" if ffprobe else "  (没有 ffprobe,用 ffmpeg 探流,不影响)"))
     return {}, ffmpeg, ffprobe
 
@@ -67,11 +68,7 @@ def preflight(client, cfg, do_upscale, do_lips, config_path=None, wanted=None):
     engine = cfg.get("engine", "h3")
     if engine not in ("external", *graphs.ENGINE_NODES):
         raise SystemExit(f"engine 只能是 {' / '.join(('external', *graphs.ENGINE_NODES))},配置里写的是 {engine!r}。")
-    has_comfy_gen = any(
-        not is_external_shot(s)
-        for idx, s in enumerate(cfg["shots"], 1)
-        if wanted is None or idx in wanted
-    )
+    has_comfy_gen = needs_generation(cfg, wanted)
     needed = (list(graphs.ENGINE_NODES[engine]) if (engine in graphs.ENGINE_NODES and has_comfy_gen) else [])
     if do_upscale:
         needed += list(graphs.FLASHVSR_NODES if graphs.is_flashvsr_upscale(cfg) else graphs.UPSCALE_NODES)
@@ -96,11 +93,13 @@ def preflight(client, cfg, do_upscale, do_lips, config_path=None, wanted=None):
             + "\n  H3 / LTX-2.5 / SeedVR2 都是 ComfyUI 内置的(H3 需 >=0.30,SeedVR2 和 LTX-2.5 需 >=0.33),"
             + hint)
 
-    models, notes = graphs.resolve_all(client, cfg, with_upscale=do_upscale)
+    # 云端生片、本地只处理口型或超分时，不能额外要求安装 H3 / LTX 生成权重。
+    resolve_cfg = cfg if has_comfy_gen else dict(cfg, engine="external")
+    models, notes = graphs.resolve_all(client, resolve_cfg, with_upscale=do_upscale)
     for note in notes:
         log("  ! " + note)
-    if engine == "external":
-        log(f"  生成: 外部视频/静态图直出 ({cfg['width']}x{cfg['height']})")
+    if not has_comfy_gen or engine == "external":
+        log(f"  生成: 外部素材或云端引擎 ({cfg['width']}x{cfg['height']})")
     elif engine == "ltx25":
         log(f"  权重: {models['ltx_diffusion']} + {models['ltx_encoder']}")
         log(f"  latent 上采样: {models['ltx_upsampler']}")

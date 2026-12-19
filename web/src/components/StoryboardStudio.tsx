@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import { UnauthorizedError, type TaskItem } from "../api/client";
 import {
+  candidateUrl,
   studioApi,
   type BgmItem,
   type Character,
@@ -136,8 +137,9 @@ export function StoryboardStudio({
   const characters: Character[] = detail?.characters || [];
   const scenes: SceneAsset[] = detail?.scenes || [];
   const hasEpisodeVideo = Boolean(detail?.has_video);
-  const readyCount = shots.filter((s) => s.shot_type === "comfy" || Boolean(s.active_candidate)).length;
-  const clipCount = shots.filter((s) => s.active_candidate?.kind === "clip").length;
+  const unavailable = shots.filter((s) => s.active_candidate?.revision === "missing");
+  const readyCount = shots.filter((s) => s.shot_type === "comfy" || Boolean(s.active_candidate)).length - unavailable.length;
+  const clipCount = shots.filter((s) => s.active_candidate?.kind === "clip" && s.active_candidate.revision !== "missing").length;
   const missingShots = shots.filter((s) => s.shot_type !== "comfy" && !s.active_candidate);
   const totalDur = shots.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
 
@@ -638,11 +640,15 @@ export function StoryboardStudio({
 
   async function handleConfirmStory() {
     if (!episode) return;
-    const nextVal = !episode.story_confirmed || !episode.media_confirmed;
+    const nextVal = unavailable.length > 0 ? false : (!episode.story_confirmed || !episode.media_confirmed);
     setNotice(null);
     try {
-      await studioApi.confirmStory(episode.id, nextVal);
+      const { episode: updated } = await studioApi.confirmStory(episode.id, nextVal, detail?.preview_version);
       await onRefreshAll();
+      if (nextVal && !updated.media_confirmed) {
+        setNotice({ text: "剧情已确认，部分素材缺失或已变化。请检查分镜并重新复核画面。", ok: false });
+        return;
+      }
       setNotice({
         text: nextVal
           ? "已标记本集剧情确认无误，已解锁「一键 1080P 超分」与超分渲染"
@@ -651,6 +657,7 @@ export function StoryboardStudio({
       });
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
+      await onRefreshAll().catch(() => undefined);
       setNotice({ text: err instanceof Error ? err.message : "操作失败", ok: false });
     }
   }
@@ -688,6 +695,7 @@ export function StoryboardStudio({
       setNotice({ text: `已启动确认剧情后的 1080P 批量超分${wTag}…`, ok: true });
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
+      await onRefreshAll().catch(() => undefined);
       setNotice({ text: err instanceof Error ? err.message : "启动批量超分失败", ok: false });
     }
   }
@@ -700,6 +708,7 @@ export function StoryboardStudio({
       const res = await studioApi.confirmAndUpscaleEpisode(episode.id, {
         force: false,
         auto_install_model: true,
+        preview_version: detail?.preview_version,
       });
       await onRefreshAll();
       const st = await studioApi.getBatchStatus(episode.id);
@@ -709,6 +718,7 @@ export function StoryboardStudio({
       setNotice({ text: `已确认剧情并启动 1080P 防油超分${wTag}${instTag}…`, ok: true });
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
+      await onRefreshAll().catch(() => undefined);
       setNotice({ text: err instanceof Error ? err.message : "一键确认并超分失败", ok: false });
     } finally {
       setConfirmUpBusy(false);
@@ -744,6 +754,7 @@ export function StoryboardStudio({
       onRendered(res.task);
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
+      await onRefreshAll().catch(() => undefined);
       setNotice({ text: err instanceof Error ? err.message : "合成提交失败", ok: false });
     } finally {
       setRenderBusy(false);
@@ -770,7 +781,7 @@ export function StoryboardStudio({
             >
               {episodes.map((ep) => (
                 <option key={ep.id} value={ep.id}>
-                  {ep.title} ({ep.ready_count ?? 0}/{ep.shot_count ?? 0} 镜)
+                  {ep.title} ({ep.id === episode?.id ? readyCount : ep.ready_count ?? 0}/{ep.shot_count ?? 0} 镜)
                 </option>
               ))}
             </select>
@@ -868,14 +879,22 @@ export function StoryboardStudio({
             <button
               type="button"
               onClick={handleConfirmStory}
-              className={`inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-medium transition sm:px-3 ${
+              disabled={unavailable.length > 0 && !episode.story_confirmed}
+              title={unavailable.length > 0 && !episode.story_confirmed ? "存在缺失素材，请先补齐后再确认剧情" : undefined}
+              className={`inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-medium transition disabled:opacity-50 sm:px-3 ${
                 episode.story_confirmed && episode.media_confirmed
                   ? "border-emerald-700 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/50"
                   : "border-amber-700/70 bg-amber-950/30 text-amber-200 hover:border-amber-500"
               }`}
             >
               <Check className="h-3.5 w-3.5 shrink-0" />
-              {episode.story_confirmed ? (episode.media_confirmed ? "已确认剧情" : "复核新画面") : "确认剧情"}
+              {episode.story_confirmed
+                ? unavailable.length > 0
+                  ? "撤销确认（素材缺失）"
+                  : episode.media_confirmed
+                    ? "已确认剧情"
+                    : "复核新画面"
+                : "确认剧情"}
             </button>
           )}
           <button
@@ -897,7 +916,7 @@ export function StoryboardStudio({
           </button>
           <button
             type="button"
-            disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || clipCount === 0}
+            disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || clipCount === 0 || unavailable.length > 0}
             onClick={episode?.media_confirmed ? handleBatchUpscale : handleConfirmAndUpscale}
             className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/40 px-2.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-40 sm:px-3"
           >
@@ -974,7 +993,7 @@ export function StoryboardStudio({
           </button>
           <button
             type="button"
-            disabled={renderBusy || !episode || shots.length === 0}
+            disabled={renderBusy || !episode || shots.length === 0 || unavailable.length > 0}
             onClick={handleRender}
             className="col-span-2 inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow hover:bg-blue-500 disabled:opacity-45 sm:col-span-1 sm:ml-auto"
           >
@@ -1295,6 +1314,15 @@ export function StoryboardStudio({
           <span>
             素材进度 <strong className="text-slate-200">{readyCount}/{shots.length}</strong>
           </span>
+          {unavailable.length > 0 && (
+            <button
+              type="button"
+              className="text-amber-300 underline underline-offset-2"
+              onClick={() => document.getElementById(`shot-card-${unavailable[0].id}`)?.scrollIntoView({ block: "center" })}
+            >
+              {unavailable.length} 镜素材缺失，查看第 {unavailable[0].sort_order} 镜
+            </button>
+          )}
           <span>
             预计总时长 <strong className="text-slate-200">{totalDur.toFixed(1)}s</strong>
           </span>
@@ -1685,7 +1713,7 @@ export function StoryboardStudio({
       <div className="space-y-3">
         {shots.map((shot, idx) => {
           const active = shot.active_candidate;
-          const previewUrl = active ? `/api/assets?path=${encodeURIComponent(active.path)}` : null;
+          const previewUrl = active ? candidateUrl(active) : null;
           const ttsUrl =
             audioMap[shot.id] ||
             (shot.tts_preview_path ? `/api/assets?path=${encodeURIComponent(shot.tts_preview_path)}` : null);
@@ -1848,7 +1876,9 @@ export function StoryboardStudio({
                         ) : (
                           <ImageIcon className="h-7 w-7" />
                         )}
-                        <span className="text-xs">尚未装配画面</span>
+                        <span className="px-2 text-center text-xs">
+                          {active?.revision === "missing" ? "素材缺失，请重新上传或切换候选" : "尚未装配画面"}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -1859,11 +1889,12 @@ export function StoryboardStudio({
                       <span className="shrink-0 text-[11px] text-slate-500">候选({shot.candidates.length}):</span>
                       {shot.candidates.map((cand, cIdx) => {
                         const isPicked = active?.id === cand.id;
-                        const cUrl = `/api/assets?path=${encodeURIComponent(cand.path)}`;
+                        const cUrl = candidateUrl(cand);
                         return (
                           <button
                             key={cand.id}
                             type="button"
+                            disabled={!cUrl}
                             onClick={async () => {
                               await studioApi.pickCandidate(shot.id, cand.id);
                               await onRefreshAll();
@@ -1873,7 +1904,9 @@ export function StoryboardStudio({
                             }`}
                             title={`候选 ${cIdx + 1} (${cand.source})`}
                           >
-                            {cand.kind === "clip" ? (
+                            {!cUrl ? (
+                              <span className="text-[10px] text-amber-300">缺失</span>
+                            ) : cand.kind === "clip" ? (
                               <div className="flex h-full w-full flex-col items-center justify-center bg-slate-900 text-[10px] leading-tight text-blue-300">
                                 <span>MP4 #{cIdx + 1}</span>
                                 {(() => {

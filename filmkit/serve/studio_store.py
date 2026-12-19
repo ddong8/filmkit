@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -440,6 +441,7 @@ class StudioStore:
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
+        self._asset_root = self._data_root().resolve()
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
@@ -566,9 +568,7 @@ class StudioStore:
         ).fetchall()
         for r in missing_reviews:
             eid = r["id"]
-            selection = self._selection(eid, with_hash=True)
-            for item in selection.values():
-                item["files"] = [item.pop("sha256")]
+            selection = self._review_snapshot(self._selection_rows(eid))
             self._conn.execute(
                 "INSERT OR IGNORE INTO episode_reviews(episode_id, selection_json) VALUES (?, ?)",
                 (eid, json.dumps(selection)),
@@ -631,9 +631,14 @@ class StudioStore:
         return self.get_settings()
 
     # ---------- Projects ----------
-    def list_projects(self, user: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    def list_projects(self, user: dict[str, Any] | None = None, *, with_counts=False) -> list[dict[str, Any]]:
+        counts = """
+            , (SELECT COUNT(*) FROM episodes WHERE project_id=p.id) AS episode_count
+            , (SELECT COUNT(*) FROM characters WHERE project_id=p.id) AS character_count
+            , (SELECT COUNT(*) FROM scenes WHERE project_id=p.id) AS scene_count
+        """ if with_counts else ""
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
+            rows = self._conn.execute(f"SELECT p.* {counts} FROM projects p ORDER BY p.created_at DESC").fetchall()
             all_projs = [dict(r) for r in rows]
         if not user or str(user.get("role") or "admin") == "admin":
             return all_projs
@@ -1007,95 +1012,155 @@ class StudioStore:
 
     @staticmethod
     def _active_candidate_from_row(active_candidate_id: str, candidates_json: str) -> dict[str, Any]:
+        if not candidates_json or candidates_json == "[]":
+            return {}
         cands = json.loads(candidates_json or "[]")
         active = next((c for c in cands if c.get("id") == active_candidate_id), None)
         if active is None and cands:
             active = cands[-1]
         return active or {}
 
-    def _selection_from_rows(self, rows: list[sqlite3.Row], *, with_hash: bool = False) -> dict[str, dict[str, Any]]:
-        from filmkit.pipeline.render_cache import file_digest
-        root = self._data_root() if with_hash else None
-        selection: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            active = self._active_candidate_from_row(row["active_candidate_id"], row["candidates_json"])
-            item: dict[str, Any] = {"origin": active.get("origin_id") or active.get("id", "")}
-            if with_hash and root is not None:
-                path = root / str(active.get("path") or "").lstrip("/")
-                item["sha256"] = file_digest(path)
-            selection[row["id"]] = item
-        return selection
+    def _selection_rows(self, eid, *, full=False):
+        columns = "*" if full else "id, sort_order, updated_at, active_candidate_id, candidates_json"
+        return self._conn.execute(
+            f"SELECT {columns} FROM shots WHERE episode_id=? ORDER BY sort_order, id", (eid,)
+        ).fetchall()
 
-    def _selection(self, eid, *, with_hash=False):
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, active_candidate_id, candidates_json FROM shots WHERE episode_id=? ORDER BY sort_order ASC, id ASC",
-                (eid,),
-            ).fetchall()
-        return self._selection_from_rows(rows, with_hash=with_hash)
+    def _candidate_path(self, rel):
+        if not rel:
+            return None
+        try:
+            path = (self._asset_root / rel.lstrip("/")).resolve()
+            return path if path.is_relative_to(self._asset_root) else None
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def candidate_stamp(self, candidate, cache):
+        """一次请求内相同文件只查一次状态。缺失、空文件及无效路径都不可用。"""
+        from filmkit.pipeline.render_cache import file_stamp
+        rel = str(candidate.get("path") or "")
+        if rel not in cache:
+            path = self._candidate_path(rel)
+            try:
+                cache[rel] = file_stamp(path) if path else None
+            except (OSError, ValueError):
+                cache[rel] = None
+        return cache[rel]
 
     @staticmethod
-    def _selection_matches(reviewed: dict[str, Any], current: dict[str, Any], *, verify_files: bool = False) -> bool:
-        return current.keys() == reviewed.keys() and all(
-            item["origin"] == reviewed[sid]["origin"] and
-            (not verify_files or item["sha256"] in reviewed[sid]["files"])
-            for sid, item in current.items()
-        )
+    def candidate_revision(stamp):
+        from filmkit.pipeline.render_cache import digest
+        return digest(stamp)[:16] if stamp else "missing"
 
-    def _batch_media_reviewed_locked(self, episode_ids: list[str]) -> dict[str, bool]:
-        """批量核对多集选用素材与已确认快照是否一致，避免 list_episodes 的 N+1 查询。"""
-        eids = list(dict.fromkeys(eid for eid in episode_ids if eid))
-        if not eids:
-            return {}
-        reviews: dict[str, dict[str, Any]] = {}
-        for i in range(0, len(eids), 400):
-            chunk = eids[i:i + 400]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = self._conn.execute(
-                f"SELECT episode_id, selection_json FROM episode_reviews WHERE episode_id IN ({placeholders})",
-                chunk,
-            ).fetchall()
-            for r in rows:
-                try:
-                    reviews[r["episode_id"]] = json.loads(r["selection_json"])
-                except Exception:
-                    pass
-        if not reviews:
-            return {eid: False for eid in eids}
-        shots_by_eid: dict[str, list[sqlite3.Row]] = {eid: [] for eid in reviews}
-        rev_eids = list(reviews.keys())
-        for i in range(0, len(rev_eids), 400):
-            chunk = rev_eids[i:i + 400]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = self._conn.execute(
-                f"SELECT id, episode_id, active_candidate_id, candidates_json FROM shots "
-                f"WHERE episode_id IN ({placeholders}) ORDER BY episode_id ASC, sort_order ASC, id ASC",
-                chunk,
-            ).fetchall()
-            for r in rows:
-                shots_by_eid[r["episode_id"]].append(r)
-        out: dict[str, bool] = {}
-        for eid in eids:
-            rev = reviews.get(eid)
-            if rev is None:
-                out[eid] = False
-            else:
-                current = self._selection_from_rows(shots_by_eid.get(eid, []), with_hash=False)
-                out[eid] = self._selection_matches(rev, current, verify_files=False)
-        return out
+    @staticmethod
+    def preview_version(shots):
+        """只绑定浏览器展示的分镜和选用素材，不包含未选备份的文件状态。"""
+        from filmkit.pipeline.render_cache import digest
+        ignored = {"updated_at", "tts_preview_path", "candidates", "active_candidate", "active_candidate_id"}
+        return digest({
+            shot["id"]: ({k: v for k, v in shot.items() if k not in ignored},
+                         active.get("id"), active.get("revision"))
+            for shot, active in shots
+        })
 
-    def media_reviewed(self, eid, *, verify_files=False):
+    def _review_snapshot(self, rows, expected_version=None):
+        from filmkit.pipeline.render_cache import SourceDigests
+        sources = SourceDigests()
+        selection = {}
+        preview = []
+        for row in rows:
+            active = self._active_candidate_from_row(row["active_candidate_id"], row["candidates_json"])
+            origin = active.get("origin_id") or active.get("id", "")
+            item = {"origin": origin, "files": [], "stamps": {}}
+            stamp = None
+            path = self._candidate_path(active.get("path"))
+            if path:
+                stamp, signature = sources.snapshot(path)
+                if signature:
+                    item["files"].append(signature)
+                    item["stamps"][active["id"]] = stamp
+            if expected_version is not None:
+                if active:
+                    active["revision"] = self.candidate_revision(stamp)
+                preview.append((self._hydrate_shot(row), active))
+            selection[row["id"]] = item
+        if expected_version is not None and self.preview_version(preview) != expected_version:
+            raise ValueError("预览后分镜或选用素材已变化，请复核新画面后再确认")
+        return selection
+
+    @staticmethod
+    @lru_cache(maxsize=4096)
+    def _preview_digest(path, stamp):
+        """旧审核记录没有文件状态。只在浏览时按当前文件状态复用校验结果。"""
+        from filmkit.pipeline.render_cache import file_digest, file_stamp
+        signature = file_digest(path)
+        if not signature or file_stamp(path) != stamp:
+            raise OSError("读取期间素材已变化")
+        return signature
+
+    def _selection_matches(self, reviewed, selections, *, verify_files=False, sources=None, stamps=None):
+        """浏览时核对文件状态，旧快照和变化文件比对内容。超分前始终校验 SHA-256。"""
+        from filmkit.pipeline.render_cache import SourceDigests
+        if not isinstance(reviewed, dict) or len(reviewed) != len(selections):
+            return False
+        if verify_files and sources is None:
+            sources = SourceDigests()
+        if stamps is None:
+            stamps = {}
+        for row, active in selections:
+            item = reviewed.get(row["id"])
+            if not isinstance(item, dict) or item.get("origin") != (active.get("origin_id") or active.get("id", "")):
+                return False
+            if not active:
+                continue
+            if not active.get("path") or not isinstance(item.get("files"), list) or not item["files"]:
+                return False
+            try:
+                if verify_files:
+                    path = self._candidate_path(active["path"])
+                    signature = sources(path) if path else None
+                else:
+                    stamp = self.candidate_stamp(active, stamps)
+                    if not stamp:
+                        return False
+                    saved = item.get("stamps")
+                    if isinstance(saved, dict) and saved.get(active["id"]) == list(stamp):
+                        continue
+                    path = self._candidate_path(active["path"])
+                    if not path:
+                        return False
+                    signature = self._preview_digest(path, stamp)
+                if not signature or signature not in item["files"]:
+                    return False
+            except (OSError, ValueError):
+                return False
+        return True
+
+    def _selections(self, rows):
+        return [(row, self._active_candidate_from_row(row["active_candidate_id"], row["candidates_json"]))
+                for row in rows]
+
+    @staticmethod
+    def _parse_review(raw):
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+
+    def media_reviewed(self, eid, *, verify_files=False, sources=None):
         with self._lock:
             row = self._conn.execute(
                 "SELECT selection_json FROM episode_reviews JOIN episodes ON episodes.id=episode_id "
                 "WHERE episode_id=? AND story_confirmed=1", (eid,)).fetchone()
             if not row:
                 return False
-            reviewed = json.loads(row[0])
-            current = self._selection(eid, with_hash=verify_files)
-            return self._selection_matches(reviewed, current, verify_files=verify_files)
+            rows = self._selection_rows(eid)
+        return self._selection_matches(self._parse_review(row[0]), self._selections(rows),
+                                       verify_files=verify_files, sources=sources)
 
-    def _hydrate_episode(self, row: sqlite3.Row, *, media_confirmed: bool | None = None) -> dict[str, Any]:
+    def _hydrate_episode(self, row: sqlite3.Row | dict, *, media_confirmed: bool | None = None) -> dict[str, Any]:
         d = dict(row)
         d["duck_bgm"] = bool(d.get("duck_bgm", 1))
         d["story_confirmed"] = bool(d.get("story_confirmed", 0))
@@ -1108,19 +1173,48 @@ class StudioStore:
         d["bpm"] = max(0.0, float(d.get("bpm") or 0.0))
         return d
 
-    def list_episodes(self, project_id: str) -> list[dict[str, Any]]:
+    def list_episodes(self, project_id: str, *, with_stats=False) -> list[dict[str, Any]]:
+        """同一项目只读剧集和精简分镜两次，文件检查和 JSON 解析均在数据库锁外。"""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM episodes WHERE project_id=? ORDER BY created_at DESC", (project_id,)
+                "SELECT e.*, r.selection_json AS _review FROM episodes e "
+                "LEFT JOIN episode_reviews r ON r.episode_id=e.id AND e.story_confirmed=1 "
+                "WHERE e.project_id=? ORDER BY e.created_at DESC", (project_id,)
             ).fetchall()
-            confirmed_ids = [r["id"] for r in rows if r["story_confirmed"]]
-            reviewed_map = self._batch_media_reviewed_locked(confirmed_ids)
-            return [self._hydrate_episode(r, media_confirmed=reviewed_map.get(r["id"], False)) for r in rows]
+            shot_rows = []
+            if rows and (with_stats or any(r["_review"] for r in rows)):
+                query = (
+                    "SELECT s.episode_id, s.id, s.shot_type, s.duration, s.active_candidate_id, s.candidates_json "
+                    "FROM episodes e JOIN shots s ON s.episode_id=e.id WHERE e.project_id=?"
+                )
+                if not with_stats:
+                    query += " AND e.story_confirmed=1"
+                shot_rows = self._conn.execute(query, (project_id,)).fetchall()
+        by_episode = {}
+        for shot in shot_rows:
+            by_episode.setdefault(shot["episode_id"], []).append(shot)
+        episodes = []
+        stamps = {}
+        for row in rows:
+            selections = self._selections(by_episode.get(row["id"], ()))
+            data = dict(row)
+            reviewed = self._parse_review(data.pop("_review"))
+            confirmed = self._selection_matches(reviewed, selections, stamps=stamps)
+            ep = self._hydrate_episode(data, media_confirmed=confirmed)
+            if with_stats:
+                ready = sum(
+                    bool(self.candidate_stamp(active, stamps)) if active else shot["shot_type"] == "comfy"
+                    for shot, active in selections
+                )
+                duration = sum(float(shot["duration"] or 0) for shot, _ in selections)
+                ep.update(shot_count=len(selections), ready_count=ready, total_duration=round(duration, 1))
+            episodes.append(ep)
+        return episodes
 
     def get_episode(self, eid: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM episodes WHERE id=?", (eid,)).fetchone()
-            return self._hydrate_episode(row) if row else None
+        return self._hydrate_episode(row) if row else None
 
     def create_episode(self, project_id: str, title: str, slug: str = "", aspect: str = "vertical",
                        engine: str = "external", story_text: str = "",
@@ -1151,7 +1245,7 @@ class StudioStore:
             self._conn.commit()
         return self.get_episode(eid)
 
-    def update_episode(self, eid: str, **fields) -> dict[str, Any] | None:
+    def update_episode(self, eid: str, *, expected_version: str | None = None, **fields) -> dict[str, Any] | None:
         allowed = {"title", "slug", "aspect", "engine", "transition", "transition_duration",
                    "subtitle_preset", "title_banner", "end_card", "duck_bgm", "bgm_volume",
                    "bgm_path", "story_text", "last_task_id",
@@ -1172,20 +1266,37 @@ class StudioStore:
             updates["export_profile"] = "standard"
         updates["updated_at"] = time.time()
         sql = ", ".join(f"{k}=?" for k in updates)
+        selection = None
+        if updates.get("story_confirmed"):
+            # 大视频逐字节校验期间允许其他页面读写。提交时在同一事务内复查分镜和文件状态。
+            with self._lock:
+                previous = self._conn.execute("SELECT updated_at FROM episodes WHERE id=?", (eid,)).fetchone()
+                if not previous:
+                    return None
+                rows = self._selection_rows(eid, full=expected_version is not None)
+            selection = self._review_snapshot(rows, expected_version)
         with self._lock, self._conn:
-            self._conn.execute(f"UPDATE episodes SET {sql} WHERE id=?", (*updates.values(), eid))
-            if updates.get("story_confirmed"):
-                selection = self._selection(eid, with_hash=True)
-                for item in selection.values():
-                    item["files"] = [item.pop("sha256")]
+            if selection is None:
+                self._conn.execute(f"UPDATE episodes SET {sql} WHERE id=?", (*updates.values(), eid))
+            else:
+                changed = self._conn.execute(
+                    f"UPDATE episodes SET {sql} WHERE id=? AND updated_at=?", (*updates.values(), eid, previous[0])
+                )
+                if changed.rowcount != 1 or self._selection_rows(eid, full=expected_version is not None) != rows:
+                    raise ValueError("复核期间分镜已变化，请刷新后再确认")
+                stamps = {}
+                for row, active in self._selections(rows):
+                    if active and self.candidate_stamp(active, stamps) != selection[row["id"]]["stamps"].get(active["id"]):
+                        raise ValueError("复核期间素材已变化，请刷新后再确认")
                 self._conn.execute("INSERT OR REPLACE INTO episode_reviews VALUES (?,?)",
                                    (eid, json.dumps(selection)))
         return self.get_episode(eid)
 
-    def confirm_episode_story(self, eid: str, confirmed: bool = True) -> dict[str, Any] | None:
+    def confirm_episode_story(self, eid: str, confirmed: bool = True, *, expected_version=None) -> dict[str, Any] | None:
         """打上或撤销「剧情已确认」标记（R-STORY-BEFORE-UPSCALE 硬门槛）。"""
         return self.update_episode(
             eid,
+            expected_version=expected_version,
             story_confirmed=bool(confirmed),
             story_confirmed_at=time.time() if confirmed else 0.0,
         )
@@ -1409,22 +1520,24 @@ class StudioStore:
         })
         shot_type = "clip" if kind == "clip" else "image"
         if derived_from:
-            from filmkit.pipeline.render_cache import file_digest
+            from filmkit.pipeline.render_cache import SourceDigests
             parent = shot.get("active_candidate") or {}
             eid = shot["episode_id"]
             if parent.get("id") != derived_from or not self.media_reviewed(eid):
                 raise ValueError("确认版本已变化，停止回写过期超分片段")
             cands[-1]["origin_id"] = parent.get("origin_id") or derived_from
-            root = self.db_path.parent
-            if root.name == ".filmkit_serve":
-                root = root.parent
+            root = self._data_root()
             reviewed = json.loads(self._conn.execute(
                 "SELECT selection_json FROM episode_reviews WHERE episode_id=?", (eid,)).fetchone()[0])
             files = reviewed[sid]["files"]
-            signature = file_digest(root / path.lstrip("/"))
-            if not signature or file_digest(root / parent["path"].lstrip("/")) not in files:
+            sources = SourceDigests()
+            stamp, signature = sources.snapshot(root / path.lstrip("/"))
+            original = sources(root / parent["path"].lstrip("/"))
+            if not signature or not original or original not in files:
                 raise ValueError("超分源片已变化或产物不存在")
-            files.append(signature)
+            if signature not in files:
+                files.append(signature)
+            reviewed[sid].setdefault("stamps", {})[cid] = stamp
             self._conn.execute("UPDATE episode_reviews SET selection_json=? WHERE episode_id=?",
                                (json.dumps(reviewed), eid))
         self._conn.execute(
@@ -2309,11 +2422,13 @@ class StudioStore:
         # 并且已确认的 external 动态片段（含 clip）同样开放超分入口
         story_confirmed = bool(ep.get("story_confirmed", False))
         has_video_clips = any("clip" in sh for sh in compiled_shots)
+        from filmkit.pipeline.render_cache import SourceDigests, story_version
+        sources = SourceDigests()
         allow_upscale = (
             story_confirmed
             and bool(st.get("upscale_enabled", False))
             and (engine != "external" or has_video_clips)
-            and self.media_reviewed(episode_id, verify_files=True)
+            and self.media_reviewed(episode_id, verify_files=True, sources=sources)
         )
         export_profile = (ep.get("export_profile") or "standard").strip().lower()
         if export_profile not in ("viral_skit", "clean_film", "standard"):
@@ -2478,10 +2593,9 @@ class StudioStore:
             if st.get("gemini_omni_resolution"):
                 cfg["gemini_omni_resolution"] = str(st["gemini_omni_resolution"]).strip()
         if allow_upscale:
-            from filmkit.pipeline.render_cache import story_version
             from make_film import DEFAULTS
             cfg["studio_episode"] = episode_id
             cfg["studio_confirmed_at"] = ep["story_confirmed_at"]
             cfg["studio_selection"] = [[s["id"], s["active_candidate_id"]] for s in shots]
-            cfg["studio_review"] = story_version({**DEFAULTS, **cfg}, root / "configs" / "episode.yaml")
+            cfg["studio_review"] = story_version({**DEFAULTS, **cfg}, root / "configs" / "episode.yaml", sources=sources)
         return cfg, yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)

@@ -114,7 +114,7 @@ jobs:
             echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "extra_tag=ghcr.io/ddong8/filmkit:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=3.5.0-${sha}" >> "$GITHUB_OUTPUT"
+            echo "version=3.5.1-${sha}" >> "$GITHUB_OUTPUT"
             echo "extra_tag=" >> "$GITHUB_OUTPUT"
           fi
 
