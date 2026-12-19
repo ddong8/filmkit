@@ -715,3 +715,32 @@ def register_qc_storage_routes(
         return storage_gc.cleanup_storage(
             srv.root, studio, retention_days=int(body.retention_days), dry_run=bool(body.dry_run),
         )
+
+    @router.post("/storage/backup")
+    def run_storage_backup(request: Request, keep_latest: int = 7):
+        """对 studio.db 与 queue.db 执行在线一致性热备（SQLite Online Backup + quick_check + 自动保留最近 N 份）。"""
+        user = getattr(request.state, "user", None)
+        if not isinstance(user, dict) or str(user.get("role") or "") != "admin":
+            raise HTTPException(status_code=403, detail="仅管理员可执行数据库在线热备")
+        keep = max(1, min(30, int(keep_latest)))
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        bak_dir = srv.root / ".filmkit_serve" / "backups"
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        from filmkit.serve.security import sqlite_online_backup
+        studio_bak = sqlite_online_backup(
+            studio._conn,
+            bak_dir / f"studio_{ts}.db",
+            lock=studio._lock,
+            keep_latest=keep,
+            prune_prefix="studio_",
+        )
+        queue_bak = None
+        if hasattr(srv, "store") and srv.store is not None and hasattr(srv.store, "_conn"):
+            queue_bak = sqlite_online_backup(
+                srv.store._conn,
+                bak_dir / f"queue_{ts}.db",
+                lock=getattr(srv.store, "_lock", None),
+                keep_latest=keep,
+                prune_prefix="queue_",
+            )
+        return {"ok": True, "timestamp": ts, "studio": studio_bak, "queue": queue_bak}

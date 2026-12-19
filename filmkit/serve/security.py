@@ -7,9 +7,12 @@ import ipaddress
 import os
 import re
 import secrets
+import socket
+import sqlite3
 import threading
 import time
 import urllib.parse
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -90,10 +93,24 @@ def validate_colab_binary_setting(raw: str) -> str:
     return val
 
 
-def validate_outbound_url(url: str, *, allow_private: bool = True) -> str:
-    """校验对外 HTTP(S) URL，拦截 file:///gopher:// 等非 HTTP 协议与云元数据地址。
+def _check_resolved_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, host_label: str, *, strict: bool) -> None:
+    if str(ip).lower() in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"安全拦截：禁止访问云元数据地址 ({host_label} -> {ip})")
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        raise ValueError(f"安全拦截：禁止访问链路本地/未指定/多播地址 ({host_label} -> {ip})")
+    if strict and (ip.is_private or ip.is_loopback or ip.is_reserved):
+        raise ValueError(f"安全拦截：禁止访问私网/回环地址 ({host_label} -> {ip})")
 
-    当环境变量 FILMKIT_STRICT_SSRF=1 或 allow_private=False 时，进一步拦截回环与内网地址。
+
+def validate_outbound_url(
+    url: str,
+    *,
+    allow_private: bool = True,
+    resolve_dns: bool | None = None,
+) -> str:
+    """校验对外 HTTP(S) URL，拦截 file:///gopher:// 等非 HTTP 协议、云元数据地址及 DNS 重绑定私网解析。
+
+    当环境变量 FILMKIT_STRICT_SSRF=1 或 allow_private=False 时，进一步拦截回环与内网地址（含 DNS 解析结果）。
     """
     raw = str(url or "").strip()
     if not raw:
@@ -112,13 +129,100 @@ def validate_outbound_url(url: str, *, allow_private: bool = True) -> str:
     except ValueError:
         ip = None
     if ip is not None:
-        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-            raise ValueError(f"安全拦截：禁止访问链路本地/未指定/多播地址 ({host})")
-        if strict and (ip.is_private or ip.is_loopback or ip.is_reserved):
-            raise ValueError(f"安全拦截：禁止访问私网/回环地址 ({host})")
-    elif strict and host in ("localhost", "localhost.localdomain"):
+        _check_resolved_ip(ip, host, strict=strict)
+        return raw
+
+    if strict and host in ("localhost", "localhost.localdomain"):
         raise ValueError("安全拦截：禁止访问 localhost")
+
+    do_dns = resolve_dns if resolve_dns is not None else (
+        strict or os.getenv("FILMKIT_SSRF_DNS_CHECK", "1").strip() not in ("0", "false", "no")
+    )
+    if do_dns:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            if strict and os.getenv("FILMKIT_STRICT_SSRF_FAIL_CLOSED", "").strip() in ("1", "true", "yes"):
+                raise ValueError(f"安全拦截：无法解析域名 ({host})")
+            infos = []
+        for info in infos:
+            addr = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+            except ValueError:
+                continue
+            _check_resolved_ip(resolved_ip, host, strict=strict)
     return raw
+
+
+def sqlite_online_backup(
+    src_conn: sqlite3.Connection,
+    dst_path: Path,
+    *,
+    lock: threading.RLock | threading.Lock | None = None,
+    keep_latest: int = 7,
+    prune_prefix: str = "",
+) -> dict[str, Any]:
+    """基于 SQLite Online Backup API 做一致热备，执行 quick_check 完整性校验并按保留份数滚动裁剪。"""
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(dst.parent, 0o700)
+        except OSError:
+            pass
+    tmp = dst.with_name(f".{dst.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        if os.name == "posix":
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+        if lock is not None:
+            with lock:
+                src_conn.commit()
+                with closing(sqlite3.connect(str(tmp))) as bak:
+                    src_conn.backup(bak)
+                    bak.commit()
+        else:
+            src_conn.commit()
+            with closing(sqlite3.connect(str(tmp))) as bak:
+                src_conn.backup(bak)
+                bak.commit()
+        with closing(sqlite3.connect(str(tmp))) as chk:
+            res = chk.execute("PRAGMA quick_check").fetchone()
+            if not res or str(res[0]).lower() != "ok":
+                raise RuntimeError(f"SQLite 备份完整性校验失败: {res}")
+        os.replace(tmp, dst)
+        if os.name == "posix":
+            try:
+                os.chmod(dst, 0o600)
+            except OSError:
+                pass
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    pruned = 0
+    if prune_prefix and keep_latest > 0:
+        siblings = sorted(
+            (p for p in dst.parent.glob(f"{prune_prefix}*.db") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in siblings[keep_latest:]:
+            try:
+                old.unlink(missing_ok=True)
+                pruned += 1
+            except OSError:
+                pass
+    return {
+        "path": str(dst),
+        "bytes": dst.stat().st_size if dst.is_file() else 0,
+        "quick_check": "ok",
+        "pruned": pruned,
+    }
 
 
 def is_trusted_proxy_ip(client_host: str) -> bool:

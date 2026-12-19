@@ -34,9 +34,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: "pip"
@@ -68,15 +68,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Install web deps, lint, test & verify TypeScript + Vite build
+      - name: Install web deps, audit, test & verify TypeScript + Vite build
         working-directory: web
         run: |
           npm ci
@@ -88,48 +88,60 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: [test, web-check]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Set up QEMU (multi-arch amd64/arm64)
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute tags
+      - name: Compute tags & version metadata
         id: meta
         run: |
           sha="${GITHUB_SHA:0:12}"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "extra_tag=ghcr.io/ddong8/filmkit:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
+            echo "version=3.5.0-${sha}" >> "$GITHUB_OUTPUT"
             echo "extra_tag=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build local image for smoke test
-        uses: docker/build-push-action@v6
+      - name: Build local linux/amd64 image for smoke test
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
+          platforms: linux/amd64
           load: true
           tags: filmkit:smoke
+          build-args: |
+            FILMKIT_VERSION=${{ steps.meta.outputs.version }}
+            FILMKIT_GIT_SHA=${{ steps.meta.outputs.sha }}
           cache-from: type=gha
 
-      - name: Container smoke test (/health, colab-cli, cv2/numpy)
+      - name: Container smoke test (/health version + headers, colab-cli, cv2/numpy)
         run: |
           docker run --rm --entrypoint python filmkit:smoke -c "import cv2, numpy, fastapi, yaml, filmkit.serve.colab_keyring; print('deps ok')"
           docker run --rm --entrypoint colab filmkit:smoke --help >/dev/null
           cid=$(docker run -d -p 18765:8765 filmkit:smoke)
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18765/health | grep -q '"ok"'; then
+            resp=$(curl -fsSi http://127.0.0.1:18765/health 2>/dev/null || true)
+            if echo "$resp" | grep -q '"ok"' && echo "$resp" | grep -q "${{ steps.meta.outputs.sha }}" && echo "$resp" | grep -qi "x-content-type-options: nosniff"; then
               echo "Container /health smoke test PASSED"
+              echo "$resp"
               exit 0
             fi
             sleep 1
@@ -137,15 +149,19 @@ jobs:
           docker logs "$cid"
           exit 1
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
+      - name: Build and push multi-arch image (amd64 + arm64)
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ghcr.io/ddong8/filmkit:latest
             ghcr.io/ddong8/filmkit:${{ steps.meta.outputs.sha }}
             ${{ steps.meta.outputs.extra_tag }}
+          build-args: |
+            FILMKIT_VERSION=${{ steps.meta.outputs.version }}
+            FILMKIT_GIT_SHA=${{ steps.meta.outputs.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

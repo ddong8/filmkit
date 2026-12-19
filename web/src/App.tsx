@@ -22,12 +22,12 @@ import {
   type Project,
   type VoiceOption,
 } from "./api/studio";
-import { ComputeControlBar } from "./components/ComputeControlBar";
 import { LoginModal } from "./components/LoginModal";
-import { StoryboardStudio } from "./components/StoryboardStudio";
-import { TaskDetailPanel } from "./components/TaskDetailPanel";
-import { TaskQueuePanel } from "./components/TaskQueuePanel";
 
+const ComputeControlBar = lazy(() => import("./components/ComputeControlBar").then(m => ({ default: m.ComputeControlBar })));
+const StoryboardStudio = lazy(() => import("./components/StoryboardStudio").then(m => ({ default: m.StoryboardStudio })));
+const TaskDetailPanel = lazy(() => import("./components/TaskDetailPanel").then(m => ({ default: m.TaskDetailPanel })));
+const TaskQueuePanel = lazy(() => import("./components/TaskQueuePanel").then(m => ({ default: m.TaskQueuePanel })));
 const AnalyticsView = lazy(() => import("./components/AnalyticsView").then(m => ({ default: m.AnalyticsView })));
 const CharacterBible = lazy(() => import("./components/CharacterBible").then(m => ({ default: m.CharacterBible })));
 const PublishCenter = lazy(() => import("./components/PublishCenter").then(m => ({ default: m.PublishCenter })));
@@ -180,18 +180,52 @@ export function App() {
   useEffect(() => {
     if (!authenticated || !selectedTaskId) return;
     setLogs([]);
-    const es = new EventSource(`/api/log?id=${encodeURIComponent(selectedTaskId)}`);
-    es.onmessage = (ev) => {
-      if (ev.data === "__DONE__") {
-        es.close();
-        refreshTasks();
-        api.getTask(selectedTaskId).then(setSelectedTask).catch(() => {});
-        return;
-      }
-      setLogs((prev) => (prev.length >= 2000 ? [...prev.slice(-1999), ev.data] : [...prev, ev.data]));
+    let stopped = false;
+    let lastSeq = 0;
+    let retryCount = 0;
+    let es: EventSource | null = null;
+    let timer: number | null = null;
+
+    const connect = () => {
+      if (stopped) return;
+      const qs = `id=${encodeURIComponent(selectedTaskId)}&after=${lastSeq}`;
+      const stream = new EventSource(`/api/log?${qs}`);
+      es = stream;
+      stream.onopen = () => {
+        retryCount = 0;
+      };
+      stream.onmessage = (ev) => {
+        if (stopped) return;
+        if (ev.data === "__DONE__") {
+          stopped = true;
+          stream.close();
+          refreshTasks();
+          api.getTask(selectedTaskId).then(setSelectedTask).catch(() => {});
+          return;
+        }
+        const evId = Number(ev.lastEventId);
+        if (Number.isFinite(evId) && evId > lastSeq) {
+          lastSeq = evId;
+        } else {
+          lastSeq += 1;
+        }
+        setLogs((prev) => (prev.length >= 2000 ? [...prev.slice(-1999), ev.data] : [...prev, ev.data]));
+      };
+      stream.onerror = () => {
+        stream.close();
+        if (stopped || retryCount >= 5) return;
+        const delayMs = Math.min(15000, 1500 * Math.pow(2, retryCount));
+        retryCount += 1;
+        timer = window.setTimeout(connect, delayMs);
+      };
     };
-    es.onerror = () => es.close();
-    return () => es.close();
+
+    connect();
+    return () => {
+      stopped = true;
+      if (timer !== null) window.clearTimeout(timer);
+      if (es) es.close();
+    };
   }, [authenticated, selectedTaskId, refreshTasks]);
 
   async function handleCreateProject() {
@@ -335,10 +369,12 @@ export function App() {
           </div>
 
           <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:w-auto sm:justify-end">
-            <ComputeControlBar
-              authenticated={authenticated}
-              onUnauthorized={handleUnauthorized}
-            />
+            <Suspense fallback={null}>
+              <ComputeControlBar
+                authenticated={authenticated}
+                onUnauthorized={handleUnauthorized}
+              />
+            </Suspense>
 
             <select
               value={activeProjId || ""}

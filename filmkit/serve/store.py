@@ -89,7 +89,14 @@ class TaskStore:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
             if "tenant_id" not in cols:
                 self._conn.execute("ALTER TABLE tasks ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_tenant_created ON tasks(tenant_id, created_at DESC)")
             self._conn.commit()
+
+    def backup_to(self, dst_path: Path, *, keep_latest: int = 7, prune_prefix: str = "") -> dict:
+        from filmkit.serve.security import sqlite_online_backup
+        return sqlite_online_backup(
+            self._conn, Path(dst_path), lock=self._lock, keep_latest=keep_latest, prune_prefix=prune_prefix,
+        )
 
     def close(self):
         with self._lock:

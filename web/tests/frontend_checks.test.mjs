@@ -79,3 +79,16 @@ test("已清理历史零引用死代码组件", () => {
     assert.equal(fs.existsSync(path.join(SRC_ROOT, "components", dead)), false, `应移除死组件: ${dead}`);
   }
 });
+
+test("首屏按需拆包与弱网 SSE 增量断点续传守卫", () => {
+  const appTsx = fs.readFileSync(path.join(SRC_ROOT, "App.tsx"), "utf8");
+  assert.match(appTsx, /const StoryboardStudio = lazy\(/, "StoryboardStudio 必须按需拆包，降低登录页首屏体积");
+  assert.match(appTsx, /after=\$\{lastSeq\}/, "SSE 日志必须携带 after 行号实现断线增量续传");
+  assert.match(appTsx, /ev\.lastEventId/, "SSE 日志必须消费标准 lastEventId 防重复行");
+
+  const studioTsx = fs.readFileSync(path.join(SRC_ROOT, "components/StoryboardStudio.tsx"), "utf8");
+  assert.match(studioTsx, /const MultiTrackTimeline = lazy\(/, "MultiTrackTimeline 必须按需拆包");
+  assert.match(studioTsx, /const CandidateCompareModal = lazy\(/, "CandidateCompareModal 必须按需拆包");
+  assert.match(studioTsx, /const SeriesCompileModal = lazy\(/, "SeriesCompileModal 必须按需拆包");
+  assert.match(studioTsx, /const PropBibleModal = lazy\(/, "PropBibleModal 必须按需拆包");
+});

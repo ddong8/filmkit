@@ -573,6 +573,10 @@ class StudioStore:
                 "INSERT OR IGNORE INTO episode_reviews(episode_id, selection_json) VALUES (?, ?)",
                 (eid, json.dumps(selection)),
             )
+        # 迁移后补建多租户/高频状态查询复合索引
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_projects_tenant_created ON projects(tenant_id, created_at DESC)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_pub_status_agent ON publish_jobs(status, agent_job_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_ep_created ON usage_logs(episode_id, created_at DESC)")
 
     def close(self):
         with self._lock:
@@ -582,21 +586,13 @@ class StudioStore:
             except sqlite3.Error:
                 pass
 
-    def backup_to(self, dst_path: Path) -> Path:
-        """基于 SQLite Online Backup API 做零停机一致性热备份（不阻塞读写）。"""
-        dst = Path(dst_path)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_suffix(dst.suffix + ".tmp")
-        with self._lock:
-            self._conn.commit()
-            dst_conn = sqlite3.connect(str(tmp))
-            try:
-                self._conn.backup(dst_conn)
-                dst_conn.commit()
-            finally:
-                dst_conn.close()
-        tmp.replace(dst)
-        return dst
+    def backup_to(self, dst_path: Path, *, keep_latest: int = 7, prune_prefix: str = "") -> Path:
+        """基于 SQLite Online Backup API 做零停机一致性热备份（含 quick_check 完整性校验与 0600 权限）。"""
+        from filmkit.serve.security import sqlite_online_backup
+        sqlite_online_backup(
+            self._conn, Path(dst_path), lock=self._lock, keep_latest=keep_latest, prune_prefix=prune_prefix,
+        )
+        return Path(dst_path)
 
     def _ensure_default_project(self):
         if self.list_projects():

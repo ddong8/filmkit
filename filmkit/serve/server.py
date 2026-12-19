@@ -3,6 +3,8 @@
 """
 import asyncio
 import base64
+import email.utils
+import gzip
 import hashlib
 import hmac
 import json
@@ -212,9 +214,123 @@ class SaveConfigReq(BaseModel):
     title: str = ""
 
 
+_COMPRESSIBLE_CTYPES = (
+    "application/json",
+    "text/html",
+    "text/css",
+    "text/plain",
+    "application/javascript",
+    "text/javascript",
+    "image/svg+xml",
+)
+
+
+class _SecurityAndGZipMiddleware:
+    """统一注入安全响应头，并对非 SSE / 非二进制媒体的大体积文本响应做透明 GZip 压缩。"""
+
+    def __init__(self, app, *, minimum_size: int = 1024):
+        self.app = app
+        self.minimum_size = minimum_size
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        accepts_gzip = "gzip" in req_headers.get("accept-encoding", "").lower()
+        path = str(scope.get("path") or "")
+        # SSE 长连接与媒体流不做整包缓存压缩，确保零延迟流式推送与 Range 拖动
+        skip_gzip = (not accepts_gzip) or path == "/api/log" or path.endswith(("/video", "/api/film"))
+
+        def _inject_sec_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+            existing = {k.lower() for k, _ in raw_headers}
+            out = list(raw_headers)
+            for hk, hv in (
+                (b"x-content-type-options", b"nosniff"),
+                (b"x-frame-options", b"SAMEORIGIN"),
+                (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                (b"permissions-policy", b"camera=(self), microphone=(self), geolocation=()"),
+            ):
+                if hk not in existing:
+                    out.append((hk, hv))
+            return out
+
+        if skip_gzip:
+            async def send_sec(message):
+                if message["type"] == "http.response.start":
+                    message = {**message, "headers": _inject_sec_headers(message.get("headers") or [])}
+                await send(message)
+
+            await self.app(scope, receive, send_sec)
+            return
+
+        should_gzip = False
+        start_msg: dict[str, Any] = {}
+        body_chunks: list[bytes] = []
+
+        async def send_wrapper(message):
+            nonlocal should_gzip, start_msg
+            if message["type"] == "http.response.start":
+                hdrs = _inject_sec_headers(message.get("headers") or [])
+                hdr_map = {k.lower(): v.decode("latin-1") for k, v in hdrs}
+                ctype = hdr_map.get(b"content-type", "").split(";", 1)[0].strip().lower()
+                has_enc = b"content-encoding" in hdr_map
+                status_code = int(message.get("status", 200))
+                if (
+                    status_code == 200
+                    and not has_enc
+                    and ctype in _COMPRESSIBLE_CTYPES
+                ):
+                    should_gzip = True
+                    start_msg = {**message, "headers": hdrs}
+                    return
+                await send({**message, "headers": hdrs})
+                return
+
+            if message["type"] == "http.response.body":
+                if not should_gzip:
+                    await send(message)
+                    return
+                chunk = message.get("body") or b""
+                if chunk:
+                    body_chunks.append(chunk)
+                if message.get("more_body", False):
+                    return
+                raw = b"".join(body_chunks)
+                hdrs = list(start_msg.get("headers") or [])
+                if len(raw) >= self.minimum_size:
+                    gz = gzip.compress(raw, compresslevel=6)
+                    if len(gz) < len(raw):
+                        hdrs = [(k, v) for k, v in hdrs if k.lower() != b"content-length"]
+                        hdrs.append((b"content-encoding", b"gzip"))
+                        hdrs.append((b"content-length", str(len(gz)).encode("ascii")))
+                        if not any(k.lower() == b"vary" for k, _ in hdrs):
+                            hdrs.append((b"vary", b"Accept-Encoding"))
+                        raw = gz
+                await send({**start_msg, "headers": hdrs})
+                await send({"type": "http.response.body", "body": raw, "more_body": False})
+                return
+
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 def _stream_file_response(request: Request, p: Path, ctype: str, download_name: str | None = None):
-    size = p.stat().st_size
+    st = p.stat()
+    size = st.st_size
+    etag = f'W/"{st.st_mtime_ns:x}-{size:x}"'
+    last_mod = email.utils.formatdate(st.st_mtime, usegmt=True)
     rng = request.headers.get("range")
+    # 非 Range 请求支持 ETag / If-Modified-Since 304 协商缓存，大幅节省移动端重复预览带宽
+    if not rng and download_name is None:
+        inm = (request.headers.get("if-none-match") or "").strip()
+        if inm and (inm == etag or inm == "*"):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Last-Modified": last_mod, "Cache-Control": "private, max-age=300, must-revalidate"},
+            )
     start, end = 0, max(0, size - 1)
     status = 200
     if rng and rng.startswith("bytes=") and size > 0:
@@ -235,7 +351,13 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
             status = 206
 
     length = (end - start + 1) if size > 0 else 0
-    headers = {"Accept-Ranges": "bytes", "Content-Length": str(length)}
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "ETag": etag,
+        "Last-Modified": last_mod,
+        "Cache-Control": "private, max-age=300, must-revalidate",
+    }
     if status == 206:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     if download_name:
@@ -256,7 +378,8 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 影视创作工作台", version="3.4.0")
+    app = FastAPI(title="filmkit AI 影视创作工作台", version="3.5.0")
+    app.add_middleware(_SecurityAndGZipMiddleware, minimum_size=1024)
     login_limiter = LoginRateLimiter()
 
     def resolve_request_user(request: Request) -> dict[str, Any] | None:
@@ -357,18 +480,20 @@ def create_app(srv: "FilmServer") -> FastAPI:
 
     @app.get("/health")
     async def health():
-        """异步真探活：避免同步线程池打满饿死 K8s livenessProbe，同时探测数据卷与队列库。"""
+        """异步真探活：避免同步线程池打满饿死 K8s livenessProbe，同时探测数据卷与队列库并返回构建版本。"""
         def _probe_db():
             srv.store.count()
             return srv.root.is_dir()
 
+        ver = (os.getenv("FILMKIT_VERSION") or "3.5.0").strip()
+        sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         try:
             ok = await asyncio.to_thread(_probe_db)
             if not ok:
-                return JSONResponse({"status": "degraded", "error": "root missing"}, status_code=503)
-            return {"status": "ok"}
+                return JSONResponse({"status": "degraded", "version": ver, "git_sha": sha, "error": "root missing"}, status_code=503)
+            return {"status": "ok", "version": ver, "git_sha": sha}
         except Exception as exc:
-            return JSONResponse({"status": "error", "error": str(exc)[:160]}, status_code=503)
+            return JSONResponse({"status": "error", "version": ver, "git_sha": sha, "error": str(exc)[:160]}, status_code=503)
 
     @app.get("/api/auth/status")
     def auth_status(request: Request):
@@ -521,20 +646,30 @@ def create_app(srv: "FilmServer") -> FastAPI:
         return {"ok": True}
 
     @app.get("/api/log", dependencies=[Depends(require_auth)])
-    async def sse_log(request: Request, id: str = Query("")):
+    async def sse_log(request: Request, id: str = Query(""), after: int = Query(0, ge=0)):
         if not _ID.match(id):
             raise HTTPException(status_code=400, detail="需要合法 id")
         t = await asyncio.to_thread(srv.store.get, id)
         if not t:
             raise HTTPException(status_code=404, detail="没有这个任务")
         _check_task_tenant(request, t)
+        # 支持标准 SSE Last-Event-ID 头或 after 查询参数按行号增量续传，断线重连不重复灌入历史日志
+        raw_last = (request.headers.get("last-event-id") or "").strip()
+        resume_after = after
+        if raw_last.isdigit():
+            resume_after = max(resume_after, int(raw_last))
 
         async def gen():
+            yield "retry: 3000\n\n"
+            seq = 0
             lp = Path(t.get("log_path") or "")
             if lp.is_file():
                 hist = await asyncio.to_thread(lambda: lp.read_text(encoding="utf-8", errors="replace").splitlines())
                 for line in hist:
-                    yield f"data: {line}\n\n"
+                    seq += 1
+                    if seq <= resume_after:
+                        continue
+                    yield f"id: {seq}\ndata: {line}\n\n"
             q = srv.hub.subscribe(id)
             last_ping = time.time()
             try:
@@ -545,7 +680,8 @@ def create_app(srv: "FilmServer") -> FastAPI:
                     while True:
                         try:
                             line = q.get_nowait()
-                            yield f"data: {line}\n\n"
+                            seq += 1
+                            yield f"id: {seq}\ndata: {line}\n\n"
                             sent = True
                         except queue.Empty:
                             break

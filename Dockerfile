@@ -8,12 +8,19 @@ RUN npm run build
 
 # Stage 2: Runtime (Python + FFmpeg with libass + CJK fonts + OpenCV headless + FastAPI/Uvicorn)
 FROM python:3.12-slim AS runtime
+ARG FILMKIT_VERSION=3.5.0
+ARG FILMKIT_GIT_SHA=unknown
+LABEL org.opencontainers.image.title="filmkit Studio" \
+      org.opencontainers.image.version="${FILMKIT_VERSION}" \
+      org.opencontainers.image.revision="${FILMKIT_GIT_SHA}"
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/app \
     PYTHON_KEYRING_BACKEND=filmkit.serve.colab_keyring.FileKeyring \
     FILMKIT_ROOT=/data/filmkit \
-    FILMKIT_COLAB_CLI_DIR=/data/filmkit/.filmkit_serve/colab-cli
+    FILMKIT_COLAB_CLI_DIR=/data/filmkit/.filmkit_serve/colab-cli \
+    FILMKIT_VERSION=${FILMKIT_VERSION} \
+    FILMKIT_GIT_SHA=${FILMKIT_GIT_SHA}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \

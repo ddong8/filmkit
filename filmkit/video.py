@@ -5,6 +5,7 @@ Windows 的坑集中在两处,这里统一绕开:
     这样 `subtitles=` 滤镜和 concat 列表都不用处理盘符冒号转义。
   * 字体按平台给默认值(Windows 微软雅黑 / macOS 苹方 / Linux Noto CJK)。
 """
+import os
 import platform
 import re
 import shutil
@@ -39,6 +40,102 @@ def default_font():
 
 _FFMPEG_CACHE: dict[str, str] = {}
 _SUBTITLES_FILTER_CACHE: dict[str, bool] = {}
+_HW_ENCODER_CACHE: dict[tuple[str, str], str | None] = {}
+
+
+def detect_hw_h264_encoder(ffmpeg, *, mode: str | None = None) -> str | None:
+    """探测本机可用的硬件 H.264 编码器（macOS VideoToolbox / NVIDIA NVENC），实测 1 帧通过才启用并缓存。
+
+    通过环境变量 FILMKIT_HW_ENCODE 控制：auto/1（默认自动探测）、off/0（强制软编 libx264）、
+    videotoolbox / nvenc（指定硬件编码器）。
+    """
+    eff_mode = (mode if mode is not None else os.environ.get("FILMKIT_HW_ENCODE", "auto")).strip().lower()
+    if eff_mode in ("off", "0", "false", "no", "none", "cpu", "libx264"):
+        return None
+    key = (str(ffmpeg), eff_mode)
+    if key in _HW_ENCODER_CACHE:
+        return _HW_ENCODER_CACHE[key]
+
+    if eff_mode in ("videotoolbox", "h264_videotoolbox"):
+        candidates = ["h264_videotoolbox"]
+    elif eff_mode in ("nvenc", "h264_nvenc"):
+        candidates = ["h264_nvenc"]
+    else:
+        sys_name = platform.system()
+        candidates = ["h264_videotoolbox"] if sys_name == "Darwin" else ["h264_nvenc"]
+
+    chosen: str | None = None
+    try:
+        enc_proc = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-encoders"],
+            capture_output=True, text=True, errors="replace", timeout=8,
+        )
+        enc_txt = enc_proc.stdout or ""
+    except Exception:
+        enc_txt = ""
+
+    for enc in candidates:
+        if enc not in enc_txt:
+            continue
+        try:
+            probe = subprocess.run(
+                [
+                    str(ffmpeg), "-hide_banner", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:r=24:d=0.1",
+                    "-frames:v", "1", "-c:v", enc, "-pix_fmt", "yuv420p", "-f", "null", "-",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=10,
+            )
+            if probe.returncode == 0:
+                chosen = enc
+                break
+        except Exception:
+            continue
+    _HW_ENCODER_CACHE[key] = chosen
+    return chosen
+
+
+def h264_encode_args(
+    ffmpeg,
+    *,
+    crf: int = 18,
+    preset: str = "medium",
+    threads: int = 1,
+    hw_encoder: str | None = None,
+    use_hw: bool = True,
+) -> list[str]:
+    """构造 H.264 视频编码参数，自动适配硬件编码器并在未命中时回退 libx264。"""
+    enc = hw_encoder if hw_encoder is not None else (detect_hw_h264_encoder(ffmpeg) if use_hw else None)
+    if enc == "h264_videotoolbox":
+        # VideoToolbox 质量档位 1-100（越高越清晰），crf 14->72, 18->64, 22->56
+        q_val = max(45, min(85, 100 - int(crf) * 2))
+        return ["-c:v", "h264_videotoolbox", "-q:v", str(q_val), "-allow_sw", "1", "-pix_fmt", "yuv420p"]
+    if enc == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", str(int(crf)), "-preset", "p4", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-crf", str(int(crf)), "-preset", str(preset), "-threads", str(threads), "-pix_fmt", "yuv420p"]
+
+
+def run_h264_encode(
+    ffmpeg,
+    prefix_args: list,
+    suffix_args: list,
+    *,
+    crf: int = 18,
+    preset: str = "medium",
+    threads: int = 1,
+    cwd=None,
+    timeout=None,
+):
+    """优先使用硬件 H.264 编码执行 FFmpeg；若遇特殊分辨率/滤镜不兼容则透明回退 libx264 绝不失败。"""
+    hw = detect_hw_h264_encoder(ffmpeg)
+    if hw:
+        hw_cmd = list(prefix_args) + h264_encode_args(ffmpeg, crf=crf, preset=preset, threads=threads, hw_encoder=hw) + list(suffix_args)
+        try:
+            return run(hw_cmd, cwd=cwd, timeout=timeout)
+        except FFmpegError:
+            pass
+    sw_cmd = list(prefix_args) + h264_encode_args(ffmpeg, crf=crf, preset=preset, threads=threads, hw_encoder="", use_hw=False) + list(suffix_args)
+    return run(sw_cmd, cwd=cwd, timeout=timeout)
 
 
 def has_subtitles_filter(ffmpeg):
@@ -943,16 +1040,21 @@ def concat_video_xfade(
             overlaps.append(0.0)
             adjusted.append(d_cur)
 
-    run([
-        ffmpeg, "-y", "-v", "error",
-        *inputs,
-        "-filter_complex", ";".join(chains),
-        "-map", cur_label,
-        "-an",
-        "-c:v", "libx264", "-crf", str(int(crf)), "-preset", str(preset),
-        "-threads", str(max(1, int(threads))), "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart", out_name,
-    ], cwd=workdir)
+    run_h264_encode(
+        ffmpeg,
+        [
+            ffmpeg, "-y", "-v", "error",
+            *inputs,
+            "-filter_complex", ";".join(chains),
+            "-map", cur_label,
+            "-an",
+        ],
+        ["-movflags", "+faststart", out_name],
+        crf=int(crf),
+        preset=str(preset),
+        threads=max(1, int(threads)),
+        cwd=workdir,
+    )
     return out_name, adjusted, overlaps
 
 
@@ -1998,15 +2100,21 @@ def trim_clip_dead_air(ffmpeg, src, dst, *, ffprobe=None, lead_max=0.22, tail_ke
         return src, total, False
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    run([
-        ffmpeg, "-y", "-v", "error",
-        "-i", str(src),
-        "-ss", f"{trim_start:.3f}", "-t", f"{span:.3f}",
-        "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
-        "-threads", str(threads), "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
-        "-movflags", "+faststart", str(dst),
-    ])
+    run_h264_encode(
+        ffmpeg,
+        [
+            ffmpeg, "-y", "-v", "error",
+            "-i", str(src),
+            "-ss", f"{trim_start:.3f}", "-t", f"{span:.3f}",
+        ],
+        [
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+            "-movflags", "+faststart", str(dst),
+        ],
+        crf=crf,
+        preset=preset,
+        threads=threads,
+    )
     new_dur = probe_duration(dst, ffmpeg, ffprobe)
     if new_dur <= 0.5:
         return src, total, False
@@ -2579,10 +2687,15 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     # 代价是慢(2520x1440 约 10 分钟/40 秒片)。机器没这毛病就在配置里调大 encode_threads。
     if strip_metadata:
         args += ["-map_metadata", "-1"]
-    args += ["-c:v", "libx264", "-crf", str(crf), "-preset", preset,
-             "-threads", str(threads), "-pix_fmt", "yuv420p",
-             "-movflags", "+faststart", out_name]
-    run(args, cwd=workdir)
+    run_h264_encode(
+        ffmpeg,
+        args,
+        ["-movflags", "+faststart", out_name],
+        crf=crf,
+        preset=preset,
+        threads=threads,
+        cwd=workdir,
+    )
     return Path(workdir) / out_name
 
 
@@ -2637,13 +2750,22 @@ def split_by_frames(ffmpeg, src, workdir, prefix, seg_frames, fps, crf=12, threa
         if n <= 0:
             break
         name = f"{prefix}_seg{i:02d}.mp4"
-        run([ffmpeg, "-y", "-v", "error",
-             "-ss", f"{seg_start / actual_fps:.6f}", "-i", str(src),
-             "-frames:v", str(n),
-             "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
-             "-c:a", "aac", "-b:a", "192k",
-             "-threads", str(threads), "-pix_fmt", "yuv420p",
-             "-movflags", "+faststart", name], cwd=workdir)
+        run_h264_encode(
+            ffmpeg,
+            [
+                ffmpeg, "-y", "-v", "error",
+                "-ss", f"{seg_start / actual_fps:.6f}", "-i", str(src),
+                "-frames:v", str(n),
+            ],
+            [
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart", name,
+            ],
+            crf=crf,
+            preset="veryfast",
+            threads=threads,
+            cwd=workdir,
+        )
         names.append(name)
     return names, total
 

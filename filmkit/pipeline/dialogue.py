@@ -332,9 +332,21 @@ def _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg):
     return [ddir / f"d{i:02d}.wav" for i in range(len(items))]
 
 
+def _resolve_tts_concurrency(cfg: dict, *, default: int = 4) -> int:
+    raw = cfg.get("tts_concurrency")
+    if raw is None or raw == "":
+        raw = os.environ.get("FILMKIT_TTS_CONCURRENCY", "")
+    try:
+        val = int(raw) if str(raw).strip() else int(default)
+    except (TypeError, ValueError):
+        val = int(default)
+    return max(1, min(8, val))
+
+
 def _synth_http_tts(cfg, lines, ddir, config_path=None):
     """统一 HTTP TTS 网关:支持 OmniVoice、IndexTTS 2/2.5、CosyVoice 3、Fish Speech / OpenAudio S1 及 OpenAI /v1/audio/speech。"""
     import base64
+    from concurrent.futures import ThreadPoolExecutor
     import urllib.request
     tts_mode = (cfg.get("tts") or "openai_tts").strip().lower()
     base_url = (cfg.get("tts_base_url") or "").strip().rstrip("/")
@@ -358,8 +370,12 @@ def _synth_http_tts(cfg, lines, ddir, config_path=None):
     voice_refs = cfg.get("voice_refs") or {}
     strict_cn = bool(cfg.get("mandarin_strict_clone", True))
     cfg_base = Path(config_path).resolve().parent if config_path else Path.cwd()
-    files = []
-    for i, (idx, line, speaker, extra) in enumerate(lines):
+    # 云端网关默认 4 路并发；本地单卡推理服务默认串行避免显存抖动（可通过 tts_concurrency 显式开启并发）
+    default_conc = 4 if tts_mode == "openai_tts" else 1
+    max_workers = min(len(lines), _resolve_tts_concurrency(cfg, default=default_conc)) if lines else 1
+
+    def _synth_one(item):
+        i, (_idx, line, speaker, extra) = item
         mp3 = ddir / f"d{i:02d}.mp3"
         voice = voices.get(speaker) or voices.get("_default") or "alloy"
         clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
@@ -397,7 +413,14 @@ def _synth_http_tts(cfg, lines, ddir, config_path=None):
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=180) as resp:
             mp3.write_bytes(resp.read())
-        files.append(mp3)
+        return mp3
+
+    indexed = list(enumerate(lines))
+    if max_workers <= 1:
+        files = [_synth_one(it) for it in indexed]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            files = list(pool.map(_synth_one, indexed))
     # 批量配音结束后主动通知同机 IndexTTS 释放显存，让后续 ComfyUI/InfiniteTalk 独享 GPU
     if tts_mode == "indextts" and base_url:
         root_url = base_url
@@ -471,7 +494,9 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
     - 24kHz PCM 封装 WAV 后用 ffmpeg 精准裁去首尾死寂并升采样至 48kHz
     """
     import base64
+    from concurrent.futures import ThreadPoolExecutor
     import hashlib
+    import threading
     import urllib.request
     import wave
 
@@ -487,9 +512,9 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
     req_headers = {"Content-Type": "application/json", "User-Agent": "filmkit/1.0"}
     if proxy_secret:
         req_headers["X-Proxy-Secret"] = proxy_secret
-    url = f"{api_base}/v1beta/models/{model}:generateContent?key={api_key}"
     voices = cfg.get("voices") or {}
     cache_file = ddir / ".gemini_tts_cache.json"
+    cache_lock = threading.Lock()
     cache = {}
     if cache_file.is_file():
         try:
@@ -498,9 +523,11 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
             cache = {}
 
     strict_cn = bool(cfg.get("mandarin_strict_clone", True))
-    files = []
-    log(f"  Gemini 情感演技配音 ({model}) 合成 {len(lines)} 句…")
-    for i, (idx, line, speaker, extra) in enumerate(lines):
+    max_workers = min(len(lines), _resolve_tts_concurrency(cfg, default=4)) if lines else 1
+    log(f"  Gemini 情感演技配音 ({model}) 合成 {len(lines)} 句（并发 {max_workers}）…")
+
+    def _synth_one_gemini(item):
+        i, (idx, line, speaker, extra) = item
         wav_out = ddir / f"d{i:02d}.wav"
         voice = _resolve_gemini_voice(voices.get(speaker) or voices.get("_default"), speaker)
         clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
@@ -510,9 +537,10 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
         else:
             prompt = f"Speak in an expressive cinematic standard Mainland Mandarin Chinese drama voice with natural breath and pacing: {clean_line}"
         sig = hashlib.sha256(f"{model}|{voice}|{prompt}".encode("utf-8")).hexdigest()[:16]
-        if wav_out.is_file() and wav_out.stat().st_size > 4096 and cache.get(wav_out.name) == sig:
-            files.append(wav_out)
-            continue
+        with cache_lock:
+            cached_sig = cache.get(wav_out.name)
+        if wav_out.is_file() and wav_out.stat().st_size > 4096 and cached_sig == sig:
+            return wav_out
 
         pcm = b""
         last_err = None
@@ -562,7 +590,7 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
                 last_err = f"{try_model}: {e}"
             time.sleep(1.0 * (att_i + 1))
         if len(pcm) <= 2048:
-            sys.exit(f"Gemini TTS 第 {idx} 镜合成失败: {last_err or '返回空音频'}")
+            raise RuntimeError(f"Gemini TTS 第 {idx} 镜合成失败: {last_err or '返回空音频'}")
 
         raw_wav = ddir / f"d{i:02d}.raw.wav"
         with wave.open(str(raw_wav), "wb") as wf:
@@ -584,9 +612,22 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
             raw_wav.unlink(missing_ok=True)
         except Exception:
             raw_wav.replace(wav_out)
-        cache[wav_out.name] = sig
-        cache_file.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
-        files.append(wav_out)
+        with cache_lock:
+            cache[wav_out.name] = sig
+            tmp_c = cache_file.with_suffix(f".{os.getpid()}.tmp")
+            tmp_c.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp_c, cache_file)
+        return wav_out
+
+    indexed = list(enumerate(lines))
+    try:
+        if max_workers <= 1:
+            files = [_synth_one_gemini(it) for it in indexed]
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                files = list(pool.map(_synth_one_gemini, indexed))
+    except RuntimeError as exc:
+        sys.exit(str(exc))
     return files
 
 
@@ -656,20 +697,26 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
             v = voices.get(speaker or "")
             return v if isinstance(v, str) and v else _default_voice(speaker)
 
+        edge_conc = _resolve_tts_concurrency(cfg, default=4)
+
         async def synth_all():
-            files = []
-            for i, (idx, line, speaker, extra) in enumerate(lines):
+            sem = asyncio.Semaphore(edge_conc)
+
+            async def _one(i, item):
+                _idx, line, speaker, extra = item
                 mp3 = ddir / f"d{i:02d}.mp3"
                 rate = extra.get("rate") or voice_rates.get(speaker or "") or "+0%"
                 pitch = extra.get("pitch") or voice_pitches.get(speaker or "") or "+0Hz"
                 clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
-                comm = edge_tts.Communicate(clean_line, voice_for(speaker), rate=rate, pitch=pitch)
-                with open(mp3, "wb") as f:
-                    async for chunk in comm.stream():
-                        if chunk["type"] == "audio":
-                            f.write(chunk["data"])
-                files.append(mp3)
-            return files
+                async with sem:
+                    comm = edge_tts.Communicate(clean_line, voice_for(speaker), rate=rate, pitch=pitch)
+                    with open(mp3, "wb") as f:
+                        async for chunk in comm.stream():
+                            if chunk["type"] == "audio":
+                                f.write(chunk["data"])
+                return mp3
+
+            return list(await asyncio.gather(*(_one(i, item) for i, item in enumerate(lines))))
 
         files = asyncio.run(synth_all())
 

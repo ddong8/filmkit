@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -42,13 +42,26 @@ import {
   type SceneAsset,
   type Shot,
 } from "../api/studio";
-import { EpisodeQcPanel } from "./studio/EpisodeQcPanel";
-import { CandidateCompareModal } from "./studio/CandidateCompareModal";
-import { ContinuityBiblePanel } from "./studio/ContinuityBiblePanel";
-import { MultiTrackTimeline } from "./studio/MultiTrackTimeline";
 import { AdaptiveVideo } from "./studio/AdaptiveVideo";
-import { SeriesCompileModal } from "./studio/SeriesCompileModal";
-import { PropBibleModal } from "./studio/PropBibleModal";
+import {
+  AUDIO_BRIDGE_OPTIONS,
+  CAMERA_ANGLE_OPTIONS,
+  EMOTION_OPTIONS,
+  MOTION_OPTIONS,
+  SHOT_SCALE_OPTIONS,
+  SPEAKER_SIDE_OPTIONS,
+  TRANSITION_OPTIONS,
+  VOICE_SPACE_OPTIONS,
+  parseQcBadge,
+  qcBadgeTone,
+} from "./studio/studioConstants";
+
+const EpisodeQcPanel = lazy(() => import("./studio/EpisodeQcPanel").then(m => ({ default: m.EpisodeQcPanel })));
+const CandidateCompareModal = lazy(() => import("./studio/CandidateCompareModal").then(m => ({ default: m.CandidateCompareModal })));
+const ContinuityBiblePanel = lazy(() => import("./studio/ContinuityBiblePanel").then(m => ({ default: m.ContinuityBiblePanel })));
+const MultiTrackTimeline = lazy(() => import("./studio/MultiTrackTimeline").then(m => ({ default: m.MultiTrackTimeline })));
+const SeriesCompileModal = lazy(() => import("./studio/SeriesCompileModal").then(m => ({ default: m.SeriesCompileModal })));
+const PropBibleModal = lazy(() => import("./studio/PropBibleModal").then(m => ({ default: m.PropBibleModal })));
 
 interface Props {
   project: Project;
@@ -61,102 +74,6 @@ interface Props {
   onRefreshAll: () => Promise<void>;
   onRendered: (task: TaskItem) => void;
   onUnauthorized: () => void;
-}
-
-const MOTION_OPTIONS = [
-  ["zoom_in", "缓慢推进"],
-  ["zoom_in_handheld", "有机手持呼吸"],
-  ["shock_zoom", "高潮震屏急推"],
-  ["zoom_out", "缓慢拉远"],
-  ["pan_left", "向左平移"],
-  ["pan_right", "向右平移"],
-  ["static", "静止画面"],
-] as const;
-
-const SHOT_SCALE_OPTIONS = [
-  ["", "自动景别"],
-  ["wide", "全景 (Wide)"],
-  ["medium", "中景 (Medium)"],
-  ["ots", "过肩 (OTS)"],
-  ["closeup", "近景 (Close-up)"],
-  ["extreme_closeup", "特写 (ECU)"],
-] as const;
-
-const CAMERA_ANGLE_OPTIONS = [
-  ["", "自动机位"],
-  ["eye_level", "平视 (Eye-level)"],
-  ["low_angle", "仰拍 (Low-angle)"],
-  ["high_angle", "俯拍 (High-angle)"],
-  ["dutch", "倾斜 (Dutch)"],
-] as const;
-
-const TRANSITION_OPTIONS = [
-  ["", "跟随本集默认"],
-  ["cut", "硬切 (Cut)"],
-  ["dissolve", "真叠化 (Dissolve)"],
-  ["dip_black", "黑场短切 (Dip Black)"],
-  ["flash", "闪白冲击 (Flash)"],
-  ["whip_flash", "甩镜闪切 (Whip)"],
-  ["fade", "淡入淡出 (Fade)"],
-  ["smoothleft", "平滑左推"],
-  ["wipeleft", "左推擦除"],
-] as const;
-
-const VOICE_SPACE_OPTIONS = [
-  ["", "默认声场"],
-  ["indoor_room", "室内自然房间"],
-  ["warm_living_room", "温馨家庭客厅"],
-  ["car_interior", "车厢私密对话"],
-  ["outdoor_street", "室外街景空间"],
-  ["hall_reverb", "大厅微混响"],
-  ["phone_call", "电话/微信语音"],
-  ["close_whisper", "贴耳低语"],
-  ["behind_door_ghost", "隔门低闷/悬疑"],
-  ["cemetery_outdoor", "荒野空旷户外"],
-  ["dry", "纯净干声"],
-] as const;
-
-const SPEAKER_SIDE_OPTIONS = [
-  ["", "自动（单人全幅）"],
-  ["left", "双人同框·左侧说话"],
-  ["right", "双人同框·右侧说话"],
-  ["center", "居中说话人"],
-] as const;
-
-const EMOTION_OPTIONS = [
-  ["", "自动三幕弧线"],
-  ["setup", "铺垫日常 (Setup)"],
-  ["tension", "冲突升温 (Tension)"],
-  ["pause", "留白骤停 (Pause)"],
-  ["twist", "反转揭晓 (Twist)"],
-  ["climax", "情绪高潮 (Climax)"],
-  ["heal", "温情收尾 (Heal)"],
-] as const;
-
-const AUDIO_BRIDGE_OPTIONS = [
-  ["", "跟随全局设置"],
-  ["jcut", "J-Cut 声前导"],
-  ["lcut", "L-Cut 声延尾"],
-  ["jlcut", "J+L 双向桥接"],
-  ["none", "干净硬切无桥接"],
-] as const;
-
-function parseQcBadge(source?: string): { score: number; retries: number; failed: boolean } | null {
-  if (!source) return null;
-  const m = source.match(/\+qc(\d+(?:\.\d+)?)(?:r(\d+))?/i);
-  if (!m) return null;
-  const score = Number(m[1]);
-  if (Number.isNaN(score)) return null;
-  // 标签末尾带 ! 表示重抽用完仍未通过质检（含人脸不像、表情呆滞、ASR 吞字）
-  const failed = /\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|asr\d+(?:\.\d+)?)!/i.test(source);
-  return { score, retries: m[2] ? Number(m[2]) : 0, failed };
-}
-
-function qcBadgeTone(score: number, failed = false): string {
-  if (failed) return "border-red-700/80 bg-red-950/60 text-red-300";
-  if (score >= 8.0) return "border-emerald-700/80 bg-emerald-950/60 text-emerald-300";
-  if (score >= 7.0) return "border-amber-700/80 bg-amber-950/50 text-amber-300";
-  return "border-red-700/80 bg-red-950/60 text-red-300";
 }
 
 export function StoryboardStudio({
@@ -1330,11 +1247,13 @@ export function StoryboardStudio({
           </div>
         )}
 
-        <ContinuityBiblePanel
-          projectId={project.id}
-          episodeId={episode?.id || null}
-          onUnauthorized={onUnauthorized}
-        />
+        <Suspense fallback={null}>
+          <ContinuityBiblePanel
+            projectId={project.id}
+            episodeId={episode?.id || null}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
 
         {showAiBgm && episode && (
           <div className="mt-2.5 grid grid-cols-1 gap-2 rounded-lg border border-blue-900/50 bg-slate-950/90 p-3 [&>*]:min-w-0 sm:grid-cols-12">
@@ -1584,11 +1503,13 @@ export function StoryboardStudio({
 
       {/* 多轨可视化时间轴编辑器（画轨缩略图 + 真实人声波形 + 字幕轨 + BGM/SFX + BPM拍点） */}
       {showTimeline && episode && (
-        <MultiTrackTimeline
-          episodeId={episode.id}
-          onUnauthorized={onUnauthorized}
-          onChanged={onRefreshAll}
-        />
+        <Suspense fallback={<div className="rounded-xl border border-slate-800 bg-slate-900 p-4 text-xs text-slate-400">正在加载多轨时间轴…</div>}>
+          <MultiTrackTimeline
+            episodeId={episode.id}
+            onUnauthorized={onUnauthorized}
+            onChanged={onRefreshAll}
+          />
+        </Suspense>
       )}
 
       {/* 可折叠 AI 剧本拆镜与全局画风面板 */}
@@ -1661,7 +1582,9 @@ export function StoryboardStudio({
 
       {/* 剧集可视化质检接触表与 ASR 语音体检 */}
       {episode && shots.length > 0 && (
-        <EpisodeQcPanel episodeId={episode.id} onUnauthorized={onUnauthorized} />
+        <Suspense fallback={null}>
+          <EpisodeQcPanel episodeId={episode.id} onUnauthorized={onUnauthorized} />
+        </Suspense>
       )}
 
       {/* 可视化时间轴概览条 + 电影分镜多样性体检 */}
@@ -2580,28 +2503,40 @@ export function StoryboardStudio({
         </button>
       )}
 
-      <CandidateCompareModal
-        shot={compareShot}
-        onClose={() => setCompareShot(null)}
-        onPick={async (sid, cid) => {
-          await studioApi.pickCandidate(sid, cid);
-          await onRefreshAll();
-        }}
-      />
+      {compareShot && (
+        <Suspense fallback={null}>
+          <CandidateCompareModal
+            shot={compareShot}
+            onClose={() => setCompareShot(null)}
+            onPick={async (sid, cid) => {
+              await studioApi.pickCandidate(sid, cid);
+              await onRefreshAll();
+            }}
+          />
+        </Suspense>
+      )}
 
-      <SeriesCompileModal
-        project={project}
-        open={showCompileModal}
-        onClose={() => setShowCompileModal(false)}
-        onUnauthorized={onUnauthorized}
-      />
+      {showCompileModal && (
+        <Suspense fallback={null}>
+          <SeriesCompileModal
+            project={project}
+            open={showCompileModal}
+            onClose={() => setShowCompileModal(false)}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
+      )}
 
-      <PropBibleModal
-        project={project}
-        open={showPropModal}
-        onClose={() => setShowPropModal(false)}
-        onUnauthorized={onUnauthorized}
-      />
+      {showPropModal && (
+        <Suspense fallback={null}>
+          <PropBibleModal
+            project={project}
+            open={showPropModal}
+            onClose={() => setShowPropModal(false)}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -82,7 +82,7 @@
 
 ### T-PUBLISH-CENTER 多平台分发中心与本机代理
 - 定义: 多平台分发由两部分组成：1) Studio 侧差异化包装器（`filmkit/publish/packager.py`，抽 3 张封面、LLM 差异化文案、FFmpeg `-c copy` 生成各平台独立 SHA-256 视频、打包可下载 ZIP、落库 `publish_jobs` 防重发）；2) Mac 本机代理（`filmkit/publish/agent.py` + `adapters.py`，用本机 Chrome/Playwright 或 `biliup` / YouTube 官方 API 上传，登录态严格留在本地、遇扫码/验证码主动暂停等待用户亲自处理）。
-- 代码: `filmkit/publish/packager.py#dedup_remux_video`, `filmkit/publish/agent.py#create_publisher_app`, `filmkit/serve/studio_api.py#prepare_episode_publish`, `filmkit/serve/studio_api.py#dispatch_publish_job`
+- 代码: `filmkit/publish/packager.py#dedup_remux_video`, `filmkit/publish/agent.py#create_publisher_app`, `filmkit/serve/routes_publish.py#prepare_episode_publish`, `filmkit/serve/routes_publish.py#dispatch_publish_job`
 - 测试: `scripts/test_v6_publish_center.py#test_publish_center_e2e_with_real_agent`
 
 ## 2. 关键流程
