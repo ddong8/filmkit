@@ -163,8 +163,10 @@ def inpaint_video_wan_vace(
     if not models.get("wan_vace"):
         raise RuntimeError("ComfyUI 缺少 Wan VACE 模型权重（wan2.1_vace_14B_fp8_e4m3fn.safetensors），请先在 GPU 节点下载")
 
-    vid_ref = client.upload(src_video)
-    mask_ref = client.upload(mask_png)
+    vid_up = client.upload(src_video)
+    vid_ref = vid_up["name"] if isinstance(vid_up, dict) else str(vid_up)
+    mask_up = client.upload(mask_png)
+    mask_ref = mask_up["name"] if isinstance(mask_up, dict) else str(mask_up)
     seed = random.randint(1, 2**31 - 1)
     g = graphs.wan_vace_inpaint_graph(
         {"fps": fps, "gen_crf": 18},
@@ -188,7 +190,7 @@ def inpaint_video_wan_vace(
     if not outs:
         raise RuntimeError("Wan VACE 局部重绘完成但未返回视频输出")
     out_video.parent.mkdir(parents=True, exist_ok=True)
-    client.download(outs[0], out_video)
+    client.download(outs[-1], out_video)
     return out_video, "wan_vace:inpaint"
 
 
@@ -237,8 +239,10 @@ def drive_performance_liveportrait(
         except Exception:
             vace_models = None
 
-    src_ref = client.upload(source_image)
-    drv_ref = client.upload(driving_video)
+    src_up = client.upload(source_image)
+    src_ref = src_up["name"] if isinstance(src_up, dict) else str(src_up)
+    drv_up = client.upload(driving_video)
+    drv_ref = drv_up["name"] if isinstance(drv_up, dict) else str(drv_up)
     seed = random.randint(1, 2**31 - 1)
     g = graphs.liveportrait_driving_graph(
         {"fps": fps, "width": w or 768, "height": h or 1280, "length": int(round(dur * 16)) + 1, "gen_crf": 18},
@@ -263,5 +267,5 @@ def drive_performance_liveportrait(
     if not outs:
         raise RuntimeError("LivePortrait 表演驱动完成但未返回视频输出")
     out_video.parent.mkdir(parents=True, exist_ok=True)
-    client.download(outs[0], out_video)
+    client.download(outs[-1], out_video)
     return out_video, ("liveportrait+vace" if actually_vace else "liveportrait:driving")

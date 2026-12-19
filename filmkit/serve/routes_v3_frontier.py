@@ -61,7 +61,7 @@ def _pick_comfy_host(srv: Any, studio: Any, capability: str = "") -> str:
         urls = gpu_pool.select_cluster_worker_urls(studio, capability="", max_nodes=1)
     if urls:
         return urls[0]
-    st_c = srv.compute.status() if hasattr(srv, "compute") else {}
+    st_c = srv.compute.get_status() if hasattr(srv, "compute") and srv.compute is not None else {}
     if st_c.get("status") == "ready" and st_c.get("comfy_url"):
         return str(st_c["comfy_url"]).strip()
     return str(studio.get_settings().get("comfy_host") or "").strip()

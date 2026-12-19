@@ -199,6 +199,7 @@ export function PerformanceDriveModal({
                 src={`/api/assets?path=${encodeURIComponent(drivingPath)}`}
                 controls
                 playsInline
+                preload="metadata"
                 className="mx-auto max-h-52 w-full rounded-lg border border-slate-800 bg-black object-contain"
               />
             </div>

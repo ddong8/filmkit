@@ -71,9 +71,12 @@ print(urllib.request.urlopen(req, timeout=60).read().decode())
 
 
 def _stream_file_to_pod(pod: str, src: Path, dst: str) -> bool:
-    """使用 stdin 原子流式写入到 Pod（内容 sha256 一致时跳过），彻底避免 kubectl cp 的 CAP_CHOWN 失败。"""
+    """使用 stdin 原子流式写入到 Pod（内容 sha256 一致时跳过），参数经位置参数传递彻底杜绝 shell 注入。"""
     local_sha = _sha256(src)
-    remote_sha = _kubectl("exec", pod, "--", "sh", "-c", f"[ -f '{dst}' ] && sha256sum '{dst}' | cut -d' ' -f1 || true")
+    remote_sha = _kubectl(
+        "exec", pod, "--",
+        "sh", "-c", '[ -f "$1" ] && sha256sum "$1" | cut -d" " -f1 || true', "_", dst,
+    )
     if remote_sha == local_sha:
         return False
     with open(src, "rb") as fh:
@@ -81,7 +84,7 @@ def _stream_file_to_pod(pod: str, src: Path, dst: str) -> bool:
             [
                 "kubectl", "--kubeconfig", str(KUBECONFIG), "-n", NAMESPACE,
                 "exec", "-i", pod, "--",
-                "sh", "-c", f'cat > "{dst}.part" && mv -f "{dst}.part" "{dst}"',
+                "sh", "-c", 'cat > "$1.part" && mv -f "$1.part" "$1"', "_", dst,
             ],
             stdin=fh,
             check=True,

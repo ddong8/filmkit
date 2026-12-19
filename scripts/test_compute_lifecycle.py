@@ -68,6 +68,8 @@ class _MockCloudServer:
                 if path == "/health":
                     if self.headers.get("Authorization") != f"Bearer {parent.token}":
                         return self._send(401, {"error": "unauthorized"})
+                    if parent.shutdown_called.is_set():
+                        return self._send(503, {"error": "runtime unassigned"})
                     parent.health_hits += 1
                     return self._send(200, {
                         "ok": True,
@@ -262,6 +264,10 @@ def main():
     finally:
         cloud.close()
     print("ALL COMPUTE LIFECYCLE TESTS PASSED!")
+
+
+def test_suite():
+    main()
 
 
 if __name__ == "__main__":

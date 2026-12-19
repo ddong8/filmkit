@@ -5,6 +5,7 @@
 - 退出码 0 = 成功;收到取消 = canceled;其它 = failed(取 tail 末尾做错误摘要)
 """
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -37,11 +38,16 @@ def _child_env():
 
 
 def _kill_tree(proc):
-    """终止子进程及其子进程树。Windows 上 terminate 只杀直接进程,
-    make_film 会再起 ffmpeg 等,所以要整树杀。"""
+    """终止子进程及其完整子进程树（Windows 用 taskkill /F /T，POSIX 用进程组 os.killpg 防孤儿 ffmpeg）。"""
     try:
         if proc.poll() is None:
-            proc.terminate()
+            if os.name == "nt":
+                proc.terminate()
+            else:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
@@ -49,7 +55,10 @@ def _kill_tree(proc):
                     subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                                    capture_output=True, timeout=8)
                 else:
-                    proc.kill()
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
                 proc.wait(timeout=5)
     except (subprocess.SubprocessError, OSError, ValueError):
         pass
@@ -73,6 +82,7 @@ class Worker:
         self.cancel_event = threading.Event()
         self._proc = None
         self.renew_lease = None
+        self.on_pid = None
         self.stop_event = None
         self._reader = None
         self._tail = deque(maxlen=200)
@@ -117,8 +127,9 @@ class Worker:
         cfg = yaml.safe_load(task["config_text"])
         if isinstance(cfg, dict) and cfg.get("upscale") and cfg.get("studio_episode"):
             db = self.root / ".filmkit_serve" / "studio.db"
-            conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+            conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0)
             try:
+                conn.execute("PRAGMA busy_timeout=15000")
                 current = conn.execute(
                     "SELECT 1 FROM episodes WHERE id=? AND story_confirmed=1 AND story_confirmed_at=?",
                     (cfg["studio_episode"], cfg.get("studio_confirmed_at"))).fetchone()
@@ -134,13 +145,36 @@ class Worker:
         script_path = self.root / "make_film.py"
         if not script_path.is_file():
             script_path = Path(__file__).resolve().parents[2] / "make_film.py"
+        # 运行期安全注入 tts_api_key，避免明文写入 YAML 配置与前端回显
+        child_env = _child_env()
+        try:
+            db = self.root / ".filmkit_serve" / "studio.db"
+            if db.is_file() and not child_env.get("FILMKIT_TTS_API_KEY"):
+                sconn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+                try:
+                    sconn.execute("PRAGMA busy_timeout=5000")
+                    row_k = sconn.execute("SELECT value FROM settings WHERE key='tts_api_key'").fetchone()
+                    if row_k and row_k[0]:
+                        val_k = str(row_k[0]).strip().strip('"')
+                        if val_k:
+                            child_env["FILMKIT_TTS_API_KEY"] = val_k
+                finally:
+                    sconn.close()
+        except Exception:
+            pass
         cmd = [self.python, str(script_path),
                str(config_path), "--host", task["host"], "--workdir", task["workdir"]]
         self._emit("$ " + " ".join(cmd))
+        popen_kw = {"start_new_session": True} if os.name != "nt" else {}
         self._proc = subprocess.Popen(
-            cmd, cwd=str(self.root), env=_child_env(),
+            cmd, cwd=str(self.root), env=child_env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace")
+            text=True, encoding="utf-8", errors="replace", **popen_kw)
+        if self.on_pid and self._proc.pid:
+            try:
+                self.on_pid(self._proc.pid)
+            except Exception:
+                pass
         self._reader = threading.Thread(target=self._pump, daemon=True)
         self._reader.start()
 

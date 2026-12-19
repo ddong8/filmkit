@@ -151,5 +151,9 @@ shots:
     print("ALL WEB WORKBENCH TESTS PASSED")
 
 
+def test_suite():
+    main()
+
+
 if __name__ == "__main__":
     main()

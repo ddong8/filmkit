@@ -117,6 +117,7 @@ export const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
     return (
       <video
         ref={innerRef}
+        preload={rest.preload ?? "metadata"}
         {...rest}
         onError={(e) => {
           if (hlsUrl && !useFallback) {

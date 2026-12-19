@@ -118,6 +118,7 @@ export function TaskDetailPanel({ task, logs, onAction }: Props) {
             key={task.id}
             controls
             playsInline
+            preload="metadata"
             src={`/api/film?id=${encodeURIComponent(task.id)}#t=0.1`}
             className="max-h-[65dvh] w-full rounded-lg bg-black lg:max-h-96"
           />

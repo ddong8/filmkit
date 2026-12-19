@@ -150,8 +150,9 @@ class ComfyClient:
                            ("overwrite", "true" if overwrite else "false")):
             parts.append((f"--{boundary}\r\n"
                           f'Content-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n').encode())
+        safe_fname = path.name.replace("\\", "_").replace('"', "_")
         parts.append((f"--{boundary}\r\n"
-                      f'Content-Disposition: form-data; name="image"; filename="{path.name}"\r\n'
+                      f'Content-Disposition: form-data; name="image"; filename="{safe_fname}"\r\n'
                       f"Content-Type: {mime}\r\n\r\n").encode())
         parts.append(raw_bytes)
         parts.append(f"\r\n--{boundary}--\r\n".encode())
@@ -194,8 +195,12 @@ class ComfyClient:
                     status = getattr(resp, "status", 200) or 200
                     expected_len = resp.headers.get("Content-Length")
                     expected_int = int(expected_len) if expected_len and str(expected_len).isdigit() else None
-                    # 服务端返回 206 才续写，返回 200 则从头覆盖
-                    mode = "ab" if (existing > 0 and status == 206) else "wb"
+                    # 校验 Content-Range 起始字节确实等于 existing 才续写，防止网关返回偏移错位写坏文件
+                    mode = "wb"
+                    if existing > 0 and status == 206:
+                        cr = str(resp.headers.get("Content-Range") or "")
+                        if cr.startswith(f"bytes {existing}-"):
+                            mode = "ab"
                     got = 0
                     with open(tmp, mode) as fh:
                         while True:
@@ -217,12 +222,15 @@ class ComfyClient:
                 detail = e.read().decode("utf-8", "replace")
                 if e.code in (408, 429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530):
                     if attempt + 1 >= attempts:
+                        tmp.unlink(missing_ok=True)
                         raise ComfyUnreachable(f"GET /view -> HTTP {e.code} (网关/隧道瞬断)") from None
                     time.sleep(min(10.0, 1.5 * (2 ** attempt)))
                     continue
+                tmp.unlink(missing_ok=True)
                 raise ComfyError(f"GET /view -> HTTP {e.code}\n{detail[:4000]}") from None
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ComfyUnreachable) as e:
                 if attempt + 1 >= attempts:
+                    tmp.unlink(missing_ok=True)
                     if isinstance(e, ComfyUnreachable):
                         raise
                     raise ComfyUnreachable(f"GET /view 下载连接中断: {e}") from None

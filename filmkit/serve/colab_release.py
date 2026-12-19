@@ -81,10 +81,8 @@ def release_colab(
         try:
             log(f"[colab] 第 {attempt} 次下发停机：{_post_shutdown(control_url, control_token)}")
         except Exception as e:
-            if _health(control_url, control_token) is None:
-                log(f"[colab] 控制通道已连不上（{e}），机器已释放")
-                return True
-            log(f"[colab] 下发停机失败：{e}")
+            # 异常时不可仅凭 1 次 /health 失败即判释放，必须同样经历连续 2 次防抖核验
+            log(f"[colab] 下发停机异常（{e}），进入连续两次健康检查核实")
         deadline = time.time() + verify_sec
         gone = 0
         while time.time() < deadline:

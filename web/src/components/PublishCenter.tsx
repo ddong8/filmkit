@@ -98,20 +98,35 @@ export function PublishCenter({
     loadAll();
   }, [loadAll]);
 
-  // 有进行中的分发任务时自动轮询本机代理状态
+  // 有进行中的分发任务时自动轮询本机代理状态（依赖稳定 ID 串避免每 3s 重建定时器）
+  const activeJobIdsKey = (overview?.jobs || [])
+    .filter((j) => ACTIVE_STATES.has(j.status))
+    .map((j) => j.id)
+    .sort()
+    .join(",");
+
   useEffect(() => {
-    const runningJobs = (overview?.jobs || []).filter((j) => ACTIVE_STATES.has(j.status));
-    if (runningJobs.length === 0) return;
+    if (!activeJobIdsKey) return;
+    let cancelled = false;
+    let inflight = false;
+    const ids = activeJobIdsKey.split(",").filter(Boolean);
     const timer = setInterval(async () => {
+      if (cancelled || inflight || document.hidden) return;
+      inflight = true;
       try {
-        await Promise.all(runningJobs.map((j) => studioApi.syncPublishJob(j.id)));
-        await loadAll();
+        await Promise.all(ids.map((jid) => studioApi.syncPublishJob(jid)));
+        if (!cancelled) await loadAll();
       } catch {
         // ignore transient poll errors
+      } finally {
+        inflight = false;
       }
     }, 3000);
-    return () => clearInterval(timer);
-  }, [overview?.jobs, loadAll]);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeJobIdsKey, loadAll]);
 
   function togglePlatform(pid: string) {
     setSelectedPlatforms((prev) =>

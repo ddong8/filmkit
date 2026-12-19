@@ -44,8 +44,11 @@ def _dir_size(path: Path) -> int:
     return total
 
 
-def _collect_referenced_paths(studio: Any, root: Path) -> set[Path]:
-    """收集数据库中所有项目/剧集/角色/场景/分镜正在引用的文件路径，绝不误删。"""
+def _collect_referenced_paths(studio: Any, root: Path, *, strict: bool = False) -> set[Path]:
+    """收集数据库中所有项目/剧集/角色/场景/分镜正在引用的文件路径，绝不误删。
+
+    strict=True 时（真实清理路径）禁止吞噬数据库异常，避免因锁超时返回空引用集导致误删活跃素材。
+    """
     refs: set[Path] = set()
     if studio is None:
         return refs
@@ -70,24 +73,17 @@ def _collect_referenced_paths(studio: Any, root: Path) -> set[Path]:
                     for cand in sh.get("candidates") or []:
                         if cand.get("path"):
                             refs.add((root / str(cand["path"]).lstrip("/")).resolve())
-    except Exception:
-        pass
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"扫描数据库活跃引用失败，已中止清理以防误删: {exc}") from exc
     return refs
 
 
-def inspect_storage(root: Path, studio: Any = None, *, retention_days: int = 7) -> dict[str, Any]:
-    """统计磁盘水位、各目录占用与可安全回收项（零写操作）。"""
-    root = Path(root).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    du = shutil.disk_usage(root)
-    used_pct = round((du.used / du.total) * 100.0, 1) if du.total > 0 else 0.0
+def _scan_reclaim_items(root: Path, referenced: set[Path], *, retention_days: int) -> list[dict[str, Any]]:
     cutoff = time.time() - max(0, int(retention_days)) * 86400.0
-    referenced = _collect_referenced_paths(studio, root)
-
     reclaim_items: list[dict[str, Any]] = []
     seen_dirs: set[Path] = set()
 
-    # 1) films/ 下的临时工作目录与过期日志
     films_dir = root / "films"
     if films_dir.is_dir():
         for film_sub in sorted(films_dir.iterdir()):
@@ -110,7 +106,6 @@ def inspect_storage(root: Path, studio: Any = None, *, retention_days: int = 7) 
                     if retention_days <= 0 or mtime <= cutoff:
                         if not any(child.name.endswith(s) for s in PROTECTED_FILE_SUFFIXES):
                             reclaim_items.append({"path": rel.as_posix(), "kind": "temp_file", "bytes": child.stat().st_size})
-        # 扫描 films/*/video/*_qcr*.mp4 等重抽残留临时文件
         for qcr in films_dir.rglob("*_qcr*.mp4"):
             if not qcr.is_file():
                 continue
@@ -122,7 +117,6 @@ def inspect_storage(root: Path, studio: Any = None, *, retention_days: int = 7) 
             if retention_days <= 0 or qcr.stat().st_mtime <= cutoff:
                 reclaim_items.append({"path": rel.as_posix(), "kind": "qc_temp", "bytes": qcr.stat().st_size})
 
-    # 2) assets/ 下可按需重建的过期预览接触表与表情连拍缓存图
     assets_dir = root / "assets"
     if assets_dir.is_dir():
         for p in assets_dir.rglob("*.jpg"):
@@ -134,6 +128,17 @@ def inspect_storage(root: Path, studio: Any = None, *, retention_days: int = 7) 
             if any(p.name.startswith(pref) for pref in STALE_PREVIEW_PREFIXES):
                 if retention_days <= 0 or p.stat().st_mtime <= cutoff:
                     reclaim_items.append({"path": rel.as_posix(), "kind": "preview_cache", "bytes": p.stat().st_size})
+    return reclaim_items
+
+
+def inspect_storage(root: Path, studio: Any = None, *, retention_days: int = 7) -> dict[str, Any]:
+    """统计磁盘水位、各目录占用与可安全回收项（零写操作）。"""
+    root = Path(root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    du = shutil.disk_usage(root)
+    used_pct = round((du.used / du.total) * 100.0, 1) if du.total > 0 else 0.0
+    referenced = _collect_referenced_paths(studio, root, strict=False)
+    reclaim_items = _scan_reclaim_items(root, referenced, retention_days=retention_days)
 
     # 3) 根目录各子目录占用
     breakdown: dict[str, float] = {}
@@ -164,17 +169,18 @@ def inspect_storage(root: Path, studio: Any = None, *, retention_days: int = 7) 
 
 
 def cleanup_storage(root: Path, studio: Any = None, *, retention_days: int = 7, dry_run: bool = True) -> dict[str, Any]:
-    """执行安全缓存清理（默认 dry_run=True 只预览；dry_run=False 时逐项二次校验保护清单后删除）。"""
+    """执行安全缓存清理（默认 dry_run=True 只预览；dry_run=False 时严格校验库引用且不截断清理全量候选）。"""
     root = Path(root).resolve()
-    info = inspect_storage(root, studio, retention_days=retention_days)
     if dry_run:
+        info = inspect_storage(root, studio, retention_days=retention_days)
         return {"dry_run": True, "deleted_count": 0, "freed_mb": 0.0, **info}
 
-    referenced = _collect_referenced_paths(studio, root)
+    referenced = _collect_referenced_paths(studio, root, strict=True)
+    all_items = _scan_reclaim_items(root, referenced, retention_days=retention_days)
     deleted = 0
     freed = 0
     errors: list[str] = []
-    for item in info["items"]:
+    for item in all_items:
         rel = Path(item["path"])
         if _is_protected_path(rel.parts):
             continue

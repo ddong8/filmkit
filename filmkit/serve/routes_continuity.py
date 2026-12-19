@@ -181,8 +181,9 @@ def _extract_continuity_via_llm(
         llm_key = (st.get("llm_api_key") or "").strip()
         llm_base = (st.get("llm_base_url") or "").strip()
         if provider == "openai_compat" and llm_base and llm_key:
-            url = _eng._resolve_endpoint(llm_base, "/chat/completions")
-            model = (st.get("llm_model") or "gpt-4o-mini").strip()
+            from filmkit.serve.security import validate_outbound_url
+            url = validate_outbound_url(_eng._resolve_endpoint(llm_base, "/chat/completions"))
+            model = (st.get("llm_model") or "gemini-flash-latest").strip()
             payload = {
                 "model": model,
                 "temperature": 0.2,
@@ -207,7 +208,7 @@ def _extract_continuity_via_llm(
             g_key = llm_key or os.environ.get("GEMINI_API_KEY", "").strip()
             if not g_key:
                 return None
-            model = (st.get("gemini_model") or "gemini-2.5-flash").strip()
+            model = (st.get("gemini_model") or "gemini-flash-latest").strip()
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={g_key}"
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],

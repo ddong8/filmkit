@@ -286,8 +286,8 @@ def register_series_workflow_routes(
             {
                 "id": c["id"],
                 "name": c["name"],
-                "portrait_path": c.get("portrait_path") or "",
-                "voice_anchor": c.get("voice_anchor") or c.get("voice") or "",
+                "portrait_path": c.get("reference_path") or "",
+                "voice_anchor": c.get("voice_ref_path") or c.get("voice") or "",
                 "lora_trigger": c.get("lora_trigger") or "",
                 "lora_path": c.get("lora_path") or "",
             }
@@ -489,12 +489,28 @@ def register_series_workflow_routes(
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
+        # R-STORY-BEFORE-UPSCALE 硬门槛：一键确认并超分前，必须已有可审看的动态分镜或剧情成片
+        shots_now = studio.list_shots(eid)
+        has_playable_clips = any(
+            (cand.get("kind") in ("clip", "video") or str(cand.get("path") or "").lower().endswith((".mp4", ".mov", ".webm")))
+            for s in shots_now
+            for cand in (s.get("candidates") or [])
+            if cand.get("id") == s.get("active_candidate_id")
+        )
+        proj_now = studio.get_project(ep["project_id"])
+        has_story_film = False
+        if proj_now:
+            from filmkit.publish.packager import resolve_episode_video
+            last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") and hasattr(srv, "store") else None
+            has_story_film = resolve_episode_video(srv.root, proj_now, ep, last_task) is not None
+        if not has_playable_clips and not has_story_film:
+            raise HTTPException(status_code=400, detail="请先生成并审看动态剧情分镜或剧情版成片，再执行确认剧情与 1080P 超分")
         ep = studio.confirm_episode_story(eid, confirmed=True) or ep
 
         installed_models: dict[str, Any] | None = None
-        if req.auto_install_model and hasattr(srv, "compute"):
+        if req.auto_install_model and hasattr(srv, "compute") and srv.compute is not None:
             try:
-                c_state = srv.compute.status() or {}
+                c_state = srv.compute.get_status() or {}
                 cur_models = [str(m).lower() for m in (c_state.get("models") or [])]
                 if c_state.get("status") == "ready" and not any("seedvr2" in m for m in cur_models):
                     installed_models = srv.compute.install_models("seedvr2_fp16")

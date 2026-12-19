@@ -354,29 +354,32 @@ def register_qc_storage_routes(
         overlays: list[tuple[float, float, str]] = []
         cur_t = 0.0
         scene_anchors: dict[str, tuple[Path, str]] = {}
+        has_any_scene_id = any(str(s_it.get("scene_id") or "").strip() for s_it, *_ in norm_entries)
 
         for idx, (s, seg, sig, rp) in enumerate(norm_entries, 1):
             final_seg = seg
             if use_color_match:
-                sc_key = str(s.get("scene_id") or "").strip()
-                if sc_key not in scene_anchors:
-                    scene_anchors[sc_key] = (seg, sig)
-                else:
-                    anchor_p, anchor_sig = scene_anchors[sc_key]
-                    cm_seg = cache_dir / f"cm_{idx:02d}_{anchor_sig[:8]}_{sig[:8]}.mp4"
-                    cm_skip = cache_dir / f"cm_{idx:02d}_{anchor_sig[:8]}_{sig[:8]}.skip"
-                    if cm_seg.is_file() and cm_seg.stat().st_size > 8192:
-                        final_seg = cm_seg
-                        color_matched_segments += 1
-                    elif not cm_skip.is_file():
-                        matched_p, did_cm = vid.match_scene_color_anchor(
-                            ff, anchor_p, seg, cm_seg, ffprobe=fp, strength=0.45, crf=16, preset="fast", threads=4,
-                        )
-                        if did_cm and matched_p.is_file():
-                            final_seg = matched_p
+                raw_sc = str(s.get("scene_id") or "").strip()
+                sc_key = raw_sc if has_any_scene_id else "_default"
+                if sc_key:
+                    if sc_key not in scene_anchors:
+                        scene_anchors[sc_key] = (seg, sig)
+                    else:
+                        anchor_p, anchor_sig = scene_anchors[sc_key]
+                        cm_seg = cache_dir / f"cm_{idx:02d}_{anchor_sig[:8]}_{sig[:8]}.mp4"
+                        cm_skip = cache_dir / f"cm_{idx:02d}_{anchor_sig[:8]}_{sig[:8]}.skip"
+                        if cm_seg.is_file() and cm_seg.stat().st_size > 8192:
+                            final_seg = cm_seg
                             color_matched_segments += 1
-                        else:
-                            cm_skip.write_text("ok", encoding="utf-8")
+                        elif not cm_skip.is_file():
+                            matched_p, did_cm = vid.match_scene_color_anchor(
+                                ff, anchor_p, seg, cm_seg, ffprobe=fp, strength=0.45, crf=16, preset="fast", threads=4,
+                            )
+                            if did_cm and matched_p.is_file():
+                                final_seg = matched_p
+                                color_matched_segments += 1
+                            else:
+                                cm_skip.write_text("ok", encoding="utf-8")
 
             dur = float(vid.probe_duration(final_seg, ff, fp) or 4.0)
             raw_sub = (s.get("subtitle") or s.get("dialogue") or "").strip()
@@ -544,11 +547,16 @@ def register_qc_storage_routes(
                 shot_transitions=shot_transitions if has_custom_tr else None,
             )
 
+        has_any_speech = any((s.get("dialogue") or "").strip() for s in shots)
+        is_mv_no_speech = proj_preset == "music_video_rhythm" and not has_any_speech
+        rt_tone = str(st.get("room_tone") or "auto").strip()
+        will_build_rt = (not is_mv_no_speech) and bool(rt_tone) and rt_tone.lower() not in ("none", "off", "false", "0")
+
         shot_audio_bridges = [str(s.get("audio_bridge") or "") for s in shots] + ([""] if end_card_start is not None else [])
         lip_flags = [bool(s.get("lip_sync", True)) for s in shots] + ([True] if end_card_start is not None else [])
         native_audio = vid.concat_audio(
             ff, cache_dir, segments, durations, f"_aud_{cat_sig}.m4a", fp,
-            room_tone=True, jcut_sec=float(st.get("audio_jcut_sec", 0.10) or 0.0),
+            room_tone=not will_build_rt, jcut_sec=float(st.get("audio_jcut_sec", 0.10) or 0.0),
             lcut_sec=float(st.get("audio_lcut_sec", 0.14) or 0.0),
             shot_audio_bridges=shot_audio_bridges,
             lip_sync_flags=lip_flags,
@@ -600,9 +608,6 @@ def register_qc_storage_routes(
             outro_badge=outro_badge,
         )
 
-        has_any_speech = any((s.get("dialogue") or "").strip() for s in shots)
-        is_mv_no_speech = proj_preset == "music_video_rhythm" and not has_any_speech
-
         bgm_rel = ep.get("bgm_path") or proj.get("bgm_path") or ""
         bgm_abs = (srv.root / bgm_rel.lstrip("/")).resolve() if bgm_rel else None
         bgm_str = str(bgm_abs) if (bgm_abs and bgm_abs.is_file()) else None
@@ -612,18 +617,19 @@ def register_qc_storage_routes(
         eff_duck_bgm = False if is_mv_no_speech else bool(ep.get("duck_bgm", True))
         bgm_flt = vid.build_emotion_bgm_filter(durations[: len(shots)], [s.get("emotion") or "" for s in shots], auto_arc=not is_mv_no_speech)
 
-        rt_tone = str(st.get("room_tone") or "warm_indoor").strip()
         rt_str = None
-        if not is_mv_no_speech and rt_tone and rt_tone != "none":
-            rt_p = cache_dir / f"_rt_{rt_tone}.m4a"
-            sfx_mod.build_continuous_room_tone(ff, rt_p, tone=("warm_indoor" if rt_tone == "auto" else rt_tone), total_sec=total + 2.0)
+        if will_build_rt:
+            resolved_rt = sfx_mod.infer_room_tone_for_episode(shots, preset=proj_preset, explicit_tone=rt_tone) or "warm_indoor"
+            rt_p = cache_dir / f"_rt_{resolved_rt}.m4a"
+            sfx_mod.build_continuous_room_tone(ff, rt_p, tone=resolved_rt, total_sec=total + 2.0)
             if rt_p.is_file():
                 rt_str = str(rt_p)
 
         from filmkit.serve import engines as _eng
-        eff_mastering = str(st.get("film_mastering") or "cinema_35mm").strip()
+        eff_mastering = str(st.get("film_mastering") or "auto").strip()
         if eff_mastering == "auto":
-            eff_mastering = str((_eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or "cinema_35mm")
+            fallback_m = "cinema_35mm" if proj_preset == "suspense_anime" else "natural_doc"
+            eff_mastering = str((_eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or fallback_m)
 
         out_name = f"{slug}_final.mp4"
         out_mp4 = vid.finalize(
@@ -647,6 +653,15 @@ def register_qc_storage_routes(
 
         final_dst = film_dir / out_name
         shutil.copy2(out_mp4, final_dst)
+        # 清理本次瞬态快封字幕与过量历史中间拼接缓存，防止 PVC 长期膨胀
+        try:
+            ass_path.unlink(missing_ok=True)
+            for pat in ("_cat_*.mp4", "_aud_*.m4a", "_sfx_*.m4a", f"{slug}_fast_*.ass"):
+                stale = sorted(cache_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)
+                for old_f in stale[3:]:
+                    old_f.unlink(missing_ok=True)
+        except OSError:
+            pass
         cdn_synced = False
         if bool(st.get("cdn_auto_upload", False)):
             try:
@@ -684,8 +699,11 @@ def register_qc_storage_routes(
         }
 
     @router.get("/storage/health")
-    def get_storage_health(retention_days: int = 7):
-        """查看演播台磁盘容量水位、各目录占用与可安全回收临时缓存体积。"""
+    def get_storage_health(request: Request, retention_days: int = 7):
+        """查看演播台磁盘容量水位、各目录占用与可安全回收临时缓存体积（仅管理员可查宿主机路径与存储详情）。"""
+        user = getattr(request.state, "user", None)
+        if not isinstance(user, dict) or str(user.get("role") or "") != "admin":
+            raise HTTPException(status_code=403, detail="仅管理员可查看服务器存储健康详情")
         return storage_gc.inspect_storage(srv.root, studio, retention_days=retention_days)
 
     @router.post("/storage/cleanup")

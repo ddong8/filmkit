@@ -219,7 +219,8 @@ def register_admin_routes(router: APIRouter, srv: Any, studio: Any) -> None:
 
     # ---------- Permanent GPU Cluster Pool ----------
     @router.get("/gpu-nodes")
-    def list_gpu_nodes():
+    def list_gpu_nodes(request: Request):
+        _require_admin(request)
         mon = getattr(srv, "gpu_monitor", None)
         return {
             "nodes": studio.list_gpu_nodes(enabled_only=False, mask_token=True),
@@ -253,7 +254,8 @@ def register_admin_routes(router: APIRouter, srv: Any, studio: Any) -> None:
         return {"ok": True}
 
     @router.post("/gpu-nodes/probe")
-    def probe_gpu_nodes():
+    def probe_gpu_nodes(request: Request):
+        _require_admin(request)
         nodes = gpu_pool.probe_all_gpu_nodes(studio)
         online_cnt = sum(1 for n in nodes if n.get("status") == "online")
         return {"nodes": nodes, "online_count": online_cnt, "total_count": len(nodes)}

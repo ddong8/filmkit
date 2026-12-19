@@ -1,0 +1,9 @@
+# filmkit 核心运行时依赖（版本锁定下限与大版本上限，保障构建可复现）
+PyYAML>=6.0.2,<7.0
+edge-tts>=7.0.0,<8.0
+fastapi>=0.115.0,<1.0
+uvicorn[standard]>=0.32.0,<1.0
+python-multipart>=0.0.12,<1.0
+google-colab-cli>=0.8.0,<2.0
+numpy>=2.0.0,<3.0
+opencv-python-headless>=4.10.0,<6.0

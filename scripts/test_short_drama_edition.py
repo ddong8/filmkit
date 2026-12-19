@@ -173,5 +173,9 @@ def main():
             srv.stop()
 
 
+def test_suite():
+    main()
+
+
 if __name__ == "__main__":
     main()

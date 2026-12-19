@@ -37,17 +37,31 @@ def default_font():
     return DEFAULT_FONTS.get(platform.system(), DEFAULT_FONT)
 
 
+_FFMPEG_CACHE: dict[str, str] = {}
+_SUBTITLES_FILTER_CACHE: dict[str, bool] = {}
+
+
 def has_subtitles_filter(ffmpeg):
-    """检查 ffmpeg 是否编入了 libass(subtitles 滤镜)。Homebrew 默认 ffmpeg 已移除 libass,需 ffmpeg-full。"""
-    proc = subprocess.run([ffmpeg, "-hide_banner", "-filters"],
+    """检查 ffmpeg 是否编入了 libass(subtitles 滤镜)，进程内缓存避免重复 fork。"""
+    key = str(ffmpeg)
+    if key in _SUBTITLES_FILTER_CACHE:
+        return _SUBTITLES_FILTER_CACHE[key]
+    proc = subprocess.run([key, "-hide_banner", "-filters"],
                           capture_output=True, text=True, errors="replace")
-    return " subtitles " in (proc.stdout or "")
+    ok = " subtitles " in (proc.stdout or "")
+    _SUBTITLES_FILTER_CACHE[key] = ok
+    return ok
 
 
 def find_ffmpeg(explicit=None):
+    cache_key = str(explicit or "__auto__")
+    cached = _FFMPEG_CACHE.get(cache_key)
+    if cached and Path(cached).is_file():
+        return cached
     if explicit:
         found = shutil.which(explicit) or (explicit if Path(explicit).is_file() else None)
         if found:
+            _FFMPEG_CACHE[cache_key] = found
             return found
         raise FFmpegError(f"找不到指定的 ffmpeg: {explicit}")
     candidates = []
@@ -61,8 +75,10 @@ def find_ffmpeg(explicit=None):
     # 优先选带 subtitles(libass) 滤镜的构建(例如 macOS 的 ffmpeg-full)
     for cand in candidates:
         if has_subtitles_filter(cand):
+            _FFMPEG_CACHE[cache_key] = cand
             return cand
     if candidates:
+        _FFMPEG_CACHE[cache_key] = candidates[0]
         return candidates[0]
     raise FFmpegError("找不到 ffmpeg。装一个:" + FFMPEG_HINTS.get(platform.system(), "见 ffmpeg.org")
                       + "\n或在配置里写 ffmpeg: /路径/到/ffmpeg")
@@ -687,8 +703,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def escape_filter_path(path):
-    """滤镜参数里的路径:反斜杠转正斜杠,再转义冒号和单引号(Windows 盘符必须这么处理)。"""
-    return str(path).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+    """滤镜参数里的路径:反斜杠转正斜杠,再转义冒号、单引号及 FFmpeg 滤镜特殊符号。"""
+    s = str(path).replace("\\", "/")
+    for ch in (":", "'", "[", "]", ",", ";", "="):
+        s = s.replace(ch, "\\" + ch)
+    return s
 
 
 def build_subtitle_filter(srt_name, style, fontsdir=None):
@@ -830,17 +849,24 @@ def make_dialogue_track(ffmpeg, workdir, items, out_name, total=None):
 
 
 def write_concat_list(workdir, segments, list_name):
-    """concat demuxer 的列表文件。路径相对**列表文件所在目录**解析,所以写相对名最稳。"""
+    """concat demuxer 的列表文件。路径相对列表文件所在目录解析,并转义文件名中的单引号。"""
+    def _esc(p):
+        return Path(p).as_posix().replace("'", r"'\''")
     (Path(workdir) / list_name).write_text(
-        "".join(f"file '{Path(s).as_posix()}'\n" for s in segments), encoding="utf-8")
+        "".join(f"file '{_esc(s)}'\n" for s in segments), encoding="utf-8")
     return list_name
 
 
 def concat_video(ffmpeg, workdir, segments, out_name):
-    """按 concat demuxer 拼视频轨。"""
-    list_name = write_concat_list(workdir, segments, "_list.txt")
-    run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", list_name,
-         "-an", "-c:v", "copy", "-movflags", "+faststart", out_name], cwd=workdir)
+    """按 concat demuxer 拼视频轨（使用唯一临时清单文件防多线程并行超分竞态覆盖）。"""
+    import uuid as _uuid
+    list_name = f"._list_{_uuid.uuid4().hex[:10]}.txt"
+    write_concat_list(workdir, segments, list_name)
+    try:
+        run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", list_name,
+             "-an", "-c:v", "copy", "-movflags", "+faststart", out_name], cwd=workdir)
+    finally:
+        (Path(workdir) / list_name).unlink(missing_ok=True)
     return list_name
 
 
@@ -2538,9 +2564,15 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
         args += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
     else:
         args += ["-an"]
-    # apad 会把人声/BGM 补成无限长,必须用 -t 把成片硬切到总时长,否则输出无限长。
-    if total:
-        args += ["-t", f"{float(total):.3f}"]
+    # apad 会把人声/BGM 补成无限长,若 total 未传则主动探测输入视频时长截断,防止无限输出写满磁盘。
+    eff_total = total
+    if not eff_total and (bgm or room_tone_audio or dialogue_audio):
+        try:
+            eff_total = probe_duration(Path(workdir) / video_name, ffmpeg)
+        except Exception:
+            eff_total = None
+    if eff_total and float(eff_total) > 0:
+        args += ["-t", f"{float(eff_total):.3f}"]
     # -threads 默认 1:x264 多线程在高分辨率下会段错误(0xc0000005)。同一台机器上
     # PyAV 自带的 libx264 和 WinGet 装的 ffmpeg 两个独立构建都复现:1890x1080 多线程
     # 必崩、单线程 5/5 通过,1344x768 多线程则正常 —— 是线程竞态,与具体构建无关。
@@ -2554,37 +2586,59 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     return Path(workdir) / out_name
 
 
+def _probe_video_fps(src, ffmpeg, ffprobe=None):
+    fp = ffprobe or find_ffprobe(ffmpeg)
+    if fp:
+        try:
+            proc = subprocess.run(
+                [str(fp), "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+                 "-of", "default=noprint_wrappers=1:nokey=1", str(src)],
+                capture_output=True, text=True, errors="replace", timeout=15,
+            )
+            for ln in (proc.stdout or "").splitlines():
+                ln = ln.strip()
+                if "/" in ln:
+                    num, den = ln.split("/", 1)
+                    if float(den) > 0:
+                        val = float(num) / float(den)
+                        if 5.0 <= val <= 120.0:
+                            return val
+                elif ln:
+                    val = float(ln)
+                    if 5.0 <= val <= 120.0:
+                        return val
+        except Exception:
+            pass
+    return None
+
+
 def split_by_frames(ffmpeg, src, workdir, prefix, seg_frames, fps, crf=12, threads=1):
-    """把视频按帧数切成若干段(只切画面,丢音轨),返回相对 workdir 的段文件名列表。
-
-    为什么要切:超分的 VAEDecodeTiled 虽然分块解码,最后仍要把整段结果拼成一个
-    **连续张量**搬到 CPU,大小只由「总帧数 x 目标分辨率」决定,分块救不了。实测
-    481 帧超到 1080 需要 11.13 GB 连续内存,32G 机器直接 DefaultCPUAllocator 失败。
-    切成 ~121 帧一段后峰值降到四分之一。
-
-    ⚠ 段里**必须保留音轨**:超分图开 keep_native_audio 时,CreateVideo 的 audio 输入
-    接的是 GetVideoComponents 的音频槽 —— 输入没音轨,这个槽是空的,写出来的 mp4 就是
-    残片(表现为"缺 moov",而且重试多少次都一样,因为输入没变)。这是实测踩出来的:
-    最初版本图省事切段时加了 -an,结果第 1 段连跑 3 次全残。
-
-    段内音频用 aac 重编码;拼完之后再从原片**整体**接回音轨(见 mux_audio_from),
-    所以最终成片的音频全程没有被切过,不会在接缝处爆音。
-
-    crf 12 是近乎无损:这些段是喂给超分模型的中间产物,压缩痕迹会被它放大,
-    所以宁可文件大一点。
-    """
-    # 输入在 workdir 之外,必须用绝对路径:run() 是 cwd=workdir 跑的,相对路径会找不到。
-    # (盘符冒号只在 subtitles= 滤镜里是问题,-i 的参数不受影响)
+    """把视频按真实帧率与帧数切成若干段（保音轨，防非 24fps 丢帧与尾段过短崩坏），返回相对 workdir 的段文件名列表。"""
     src = Path(src).resolve()
-    total = int(round(probe_duration(src, ffmpeg) * fps))
+    actual_fps = _probe_video_fps(src, ffmpeg) or float(fps or 24)
+    dur = float(probe_duration(src, ffmpeg) or 0.0)
+    total = max(1, int(round(dur * actual_fps)))
+    # 构建分段边界：若最后一段不足 16 帧且前面已有段，则并入上一段，避免 1~15 帧送入时序超分崩坏
+    ranges = []
+    start = 0
+    while start < total:
+        end = min(total, start + seg_frames)
+        if ranges and (end - start) < 16:
+            prev_s, _ = ranges[-1]
+            ranges[-1] = (prev_s, end)
+            break
+        ranges.append((start, end))
+        start = end
+
     names = []
-    for i, start in enumerate(range(0, total, seg_frames)):
-        n = min(seg_frames, total - start)
+    for i, (seg_start, seg_end) in enumerate(ranges):
+        n = seg_end - seg_start
         if n <= 0:
             break
         name = f"{prefix}_seg{i:02d}.mp4"
         run([ffmpeg, "-y", "-v", "error",
-             "-ss", f"{start / fps:.6f}", "-i", str(src),
+             "-ss", f"{seg_start / actual_fps:.6f}", "-i", str(src),
              "-frames:v", str(n),
              "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
              "-c:a", "aac", "-b:a", "192k",

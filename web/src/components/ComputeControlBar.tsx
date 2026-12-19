@@ -89,9 +89,16 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
 
   useEffect(() => {
     if (!authenticated) return;
+    let inflight = false;
     const active = state && state.status !== "offline" && state.status !== "error";
     const interval = active || open ? 3000 : 12000;
-    const t = setInterval(fetchStatus, interval);
+    const t = setInterval(() => {
+      if (document.hidden || inflight) return;
+      inflight = true;
+      fetchStatus().finally(() => {
+        inflight = false;
+      });
+    }, interval);
     return () => clearInterval(t);
   }, [authenticated, state?.status, open, fetchStatus]);
 

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import threading
 import uuid
 from pathlib import Path
 
@@ -181,6 +182,7 @@ class RenderCache:
         self.archive = workdir / ".versions" / uuid.uuid4().hex
         self.valid = {}
         self.keys = {}
+        self._lock = threading.RLock()
 
     def generation(self, index, shot, refs, audio, previous, voice):
         cfg = self.cfg
@@ -221,7 +223,9 @@ class RenderCache:
         else:
             keys += ("color_correction",)
         options = {k: v for k, v in self.cfg.items() if k.startswith(stage + "_") or k in keys}
-        return digest((stage, self.valid.get(source), options, extra))
+        with self._lock:
+            src_sig = self.valid.get(source)
+        return digest((stage, src_sig, options, extra))
 
     @staticmethod
     def record(path):
@@ -229,24 +233,28 @@ class RenderCache:
 
     def check(self, path, key, *, selected=True, required=False):
         meta = self.record(path)
-        record = read_record(meta)
-        self.keys[path] = key
+        with self._lock:
+            record = read_record(meta)
+            self.keys[path] = key
         if not (selected and self.force) and record.get("input") == key and self.ready(path):
             actual = file_digest(path)
             if actual == record.get("output"):
-                self.valid[path] = actual
+                with self._lock:
+                    self.valid[path] = actual
                 return True
         if required and selected:
             raise SystemExit(f"{path.name} 与已确认版本不一致，请重新出剧情版并确认")
         if selected:
-            for old in (path, meta, qc_report_path(path)):
-                if old.is_file():
-                    self.archive.mkdir(parents=True, exist_ok=True)
-                    old.replace(self.archive / old.name)
+            with self._lock:
+                for old in (path, meta, qc_report_path(path)):
+                    if old.is_file():
+                        self.archive.mkdir(parents=True, exist_ok=True)
+                        old.replace(self.archive / old.name)
         return False
 
     def commit(self, path):
         if self.ready(path):
             signature = file_digest(path)
-            write_record(self.record(path), {"input": self.keys[path], "output": signature})
-            self.valid[path] = signature
+            with self._lock:
+                write_record(self.record(path), {"input": self.keys[path], "output": signature})
+                self.valid[path] = signature

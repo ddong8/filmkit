@@ -350,7 +350,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
     "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
-    "film_mastering": "cinema_35mm",         # 整片电影胶片母带封装：luminous_portrait | cinema_35mm | natural_doc | clean_digital | none
+    "film_mastering": "auto",                # 整片电影胶片母带封装：auto（真人预设走无暗角自然收口，悬疑漫剧走 cinema_35mm）| luminous_portrait | cinema_35mm | natural_doc | clean_digital | none
     "room_tone": "auto",                     # 同场景连续底噪：auto | warm_indoor | office_ac | street_distant | night_quiet | rain_window | hall_air | none
     "room_tone_volume": 0.06,                # 连续底噪音量（0.0~0.25，极轻隐形黏合切镜）
     "subtitle_karaoke": True,                # 词级卡点渐亮字幕（纯净电影模式自动克制，短剧竖屏自动开启）
@@ -623,7 +623,7 @@ class StudioStore:
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         allowed = set(DEFAULT_SETTINGS.keys())
-        with self._lock:
+        with self._lock, self._conn:
             for k, v in patch.items():
                 if k not in allowed:
                     continue
@@ -632,7 +632,6 @@ class StudioStore:
                     "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
                     (k, json.dumps(v, ensure_ascii=False)),
                 )
-            self._conn.commit()
         return self.get_settings()
 
     # ---------- Projects ----------
@@ -769,7 +768,7 @@ class StudioStore:
         return "\n".join(lines)
 
     def delete_project(self, pid: str) -> bool:
-        with self._lock:
+        with self._lock, self._conn:
             eps = self._conn.execute("SELECT id FROM episodes WHERE project_id=?", (pid,)).fetchall()
             for e in eps:
                 self._conn.execute("DELETE FROM shots WHERE episode_id=?", (e["id"],))
@@ -778,7 +777,6 @@ class StudioStore:
             self._conn.execute("DELETE FROM scenes WHERE project_id=?", (pid,))
             self._conn.execute("DELETE FROM props WHERE project_id=?", (pid,))
             cur = self._conn.execute("DELETE FROM projects WHERE id=?", (pid,))
-            self._conn.commit()
             return cur.rowcount > 0
 
     # ---------- Characters ----------
@@ -1248,7 +1246,7 @@ class StudioStore:
 
     def replace_episode_shots(self, episode_id: str, shots_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
         now = time.time()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM shots WHERE episode_id=?", (episode_id,))
             # 覆盖分镜意味着剧情发生变更，自动重置「剧情已确认」标记
             self._conn.execute(
@@ -1293,7 +1291,6 @@ class StudioStore:
                         now,
                     ),
                 )
-            self._conn.commit()
         return self.list_shots(episode_id)
 
     def _invalidate_story_confirmed_locked(self, episode_id: str, now: float | None = None) -> None:
@@ -1442,23 +1439,21 @@ class StudioStore:
 
     def reorder_shots(self, episode_id: str, shot_ids: list[str]) -> list[dict[str, Any]]:
         now = time.time()
-        with self._lock:
+        with self._lock, self._conn:
             for idx, sid in enumerate(shot_ids, 1):
                 self._conn.execute(
                     "UPDATE shots SET sort_order=?, updated_at=? WHERE id=? AND episode_id=?",
                     (idx, now, sid, episode_id),
                 )
             self._invalidate_story_confirmed_locked(episode_id, now)
-            self._conn.commit()
         return self.list_shots(episode_id)
 
     def delete_shot(self, sid: str) -> bool:
-        with self._lock:
+        with self._lock, self._conn:
             ep_row = self._conn.execute("SELECT episode_id FROM shots WHERE id=?", (sid,)).fetchone()
             cur = self._conn.execute("DELETE FROM shots WHERE id=?", (sid,))
             if cur.rowcount > 0 and ep_row:
                 self._invalidate_story_confirmed_locked(ep_row["episode_id"])
-            self._conn.commit()
             return cur.rowcount > 0
 
     # ---------- 命令行脚本出的成片自动登记成剧集 ----------
@@ -1475,15 +1470,24 @@ class StudioStore:
         note: str = "",
         shots_meta: list[dict[str, Any]] | None = None,
         characters_meta: list[dict[str, Any]] | None = None,
+        tenant_id: str = "default",
+        owner_id: str = "",
     ) -> dict[str, Any]:
         """把已放到 films/<项目>_<剧集>/ 下的成片登记成演播台剧集（已存在就更新）：
         - 若传入 shots_meta，自动拆分成全部真实分镜卡片（含每镜台词、景别、机位、动作提示词与单镜视频候选）；
         - 若传入 characters_meta，自动补全项目角色圣经（姓名、外貌、声纹锚点），方便后续一键续拍；
         - 若未传 shots_meta，保持向后兼容登记 1 条整片镜头；清掉 last_task_id 让整片播放直出最新母带。
         """
-        proj = next((p for p in self.list_projects() if p["slug"] == project_slug), None)
+        t_id = (tenant_id or "default").strip() or "default"
+        proj = next(
+            (p for p in self.list_projects() if p["slug"] == project_slug and str(p.get("tenant_id") or "default") == t_id),
+            None,
+        )
         if not proj:
-            proj = self.create_project(project_name or project_slug, slug=project_slug, aspect=aspect)
+            proj = self.create_project(
+                project_name or project_slug, slug=project_slug, aspect=aspect,
+                tenant_id=t_id, owner_id=owner_id,
+            )
 
         if characters_meta:
             existing_chars = {c["name"]: c for c in self.list_characters(proj["id"])}
@@ -1498,11 +1502,15 @@ class StudioStore:
                         look=str(cm.get("look") or ""),
                         voice=str(cm.get("voice") or ""),
                     )
-                    if cm.get("voice_anchor") or cm.get("portrait_path"):
-                        self.update_character(
-                            ch["id"],
-                            **{k: str(cm[k]) for k in ("voice_anchor", "portrait_path") if cm.get(k)},
-                        )
+                    ref_img = str(cm.get("reference_path") or cm.get("portrait_path") or "").strip()
+                    ref_aud = str(cm.get("voice_ref_path") or cm.get("voice_anchor") or "").strip()
+                    if ref_img or ref_aud:
+                        patch_c = {}
+                        if ref_img:
+                            patch_c["reference_path"] = ref_img
+                        if ref_aud:
+                            patch_c["voice_ref_path"] = ref_aud
+                        self.update_character(ch["id"], **patch_c)
                     existing_chars[cname] = ch
 
         ep = next((e for e in self.list_episodes(proj["id"]) if e["slug"] == episode_slug), None)
@@ -1879,6 +1887,8 @@ class StudioStore:
                 v = str(fields[k]).strip()
                 if k in ("comfy_url", "control_url"):
                     v = v.rstrip("/")
+                    if v and not v.startswith(("http://", "https://")):
+                        raise ValueError(f"{k} 必须以 http:// 或 https:// 开头")
                 updates[k] = v
         if fields.get("control_token"):
             updates["control_token"] = str(fields["control_token"]).strip()
@@ -2316,9 +2326,10 @@ class StudioStore:
         is_viral_skit = export_profile == "viral_skit"
 
         is_mv_no_speech = proj_preset == "music_video_rhythm" and spoken_shots_total == 0
-        raw_mastering = str(st.get("film_mastering") or "cinema_35mm").strip()
+        raw_mastering = str(st.get("film_mastering") or "auto").strip()
         if raw_mastering == "auto":
-            raw_mastering = str((eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or "cinema_35mm")
+            fallback_m = "cinema_35mm" if proj_preset == "suspense_anime" else "natural_doc"
+            raw_mastering = str((eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or fallback_m)
         eff_bgm_vol = float(ep.get("bgm_volume") if ep.get("bgm_volume") is not None else 0.32)
         if is_mv_no_speech:
             eff_bgm_vol = max(eff_bgm_vol, 0.78)
@@ -2433,13 +2444,10 @@ class StudioStore:
         elif effective_tts == "gemini_tts":
             cfg["tts"] = "gemini_tts"
             cfg["tts_model"] = st.get("tts_model") or "gemini-3.1-flash-tts-preview"
-            if st.get("tts_api_key"):
-                cfg["tts_api_key"] = st["tts_api_key"]
+            # 安全规则：绝不把明文 tts_api_key 写入可回显/落盘的 YAML，由 worker 运行期经环境变量安全注入
         elif effective_tts in ("openai_tts", "indextts", "cosyvoice3", "fish_speech") and st.get("tts_base_url"):
             cfg["tts"] = effective_tts
             cfg["tts_base_url"] = st["tts_base_url"]
-            if st.get("tts_api_key"):
-                cfg["tts_api_key"] = st["tts_api_key"]
             cfg["tts_model"] = st.get("tts_model") or (
                 "indextts-2.5" if effective_tts == "indextts"
                 else "cosyvoice-3.0" if effective_tts == "cosyvoice3"
@@ -2449,8 +2457,6 @@ class StudioStore:
             cfg["tts"] = "omnivoice"
             if st.get("tts_base_url"):
                 cfg["tts_base_url"] = st["tts_base_url"]
-            if st.get("tts_api_key"):
-                cfg["tts_api_key"] = st["tts_api_key"]
         elif effective_tts == "cosyvoice":
             cfg["tts"] = "cosyvoice"
         if char_map and engine != "external":

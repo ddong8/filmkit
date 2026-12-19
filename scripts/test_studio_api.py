@@ -197,5 +197,9 @@ def main():
     print("ALL STUDIO API TESTS PASSED")
 
 
+def test_suite():
+    main()
+
+
 if __name__ == "__main__":
     main()

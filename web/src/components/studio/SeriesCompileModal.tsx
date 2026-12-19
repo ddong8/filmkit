@@ -331,6 +331,7 @@ export function SeriesCompileModal({ project, open, onClose, onUnauthorized }: P
                             src={activeComp.video_url}
                             controls
                             playsInline
+                            preload="metadata"
                             className="aspect-[9/16] max-h-64 w-full object-contain"
                           />
                         </div>

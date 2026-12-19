@@ -6,13 +6,14 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Runtime (Python + FFmpeg with libass + CJK fonts + FastAPI/Uvicorn)
+# Stage 2: Runtime (Python + FFmpeg with libass + CJK fonts + OpenCV headless + FastAPI/Uvicorn)
 FROM python:3.12-slim AS runtime
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/app \
     PYTHON_KEYRING_BACKEND=filmkit.serve.colab_keyring.FileKeyring \
-    FILMKIT_ROOT=/data/filmkit
+    FILMKIT_ROOT=/data/filmkit \
+    FILMKIT_COLAB_CLI_DIR=/data/filmkit/.filmkit_serve/colab-cli
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
@@ -20,28 +21,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         fontconfig \
         ca-certificates \
         curl \
+        libglib2.0-0 \
     && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY . /app
+
+# 先安装依赖以最大化利用 Docker 层缓存（修改业务代码不再击穿 pip install 层）
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+# 仅复制运行必需文件（核心库已解耦 scripts/gen_storyboard，不再把历史脚本与前端源码打进镜像）
+COPY make_film.py /app/make_film.py
+COPY filmkit/ /app/filmkit/
+COPY scripts/setup_permanent_gpu.sh /app/scripts/setup_permanent_gpu.sh
+COPY scripts/gen_storyboard.py /app/scripts/gen_storyboard.py
 COPY --from=web-builder /src/filmkit/serve/web_dist /app/filmkit/serve/web_dist
 
-RUN pip install --no-cache-dir \
-        pyyaml \
-        edge-tts \
-        fastapi \
-        "uvicorn[standard]" \
-        python-multipart
+# 创建非 root 运行用户，同时为 /root 与 /home/filmkit 补建 colab-cli 数据卷软链接
+RUN groupadd --gid 1000 filmkit \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash filmkit \
+    && mkdir -p /root/.config /home/filmkit/.config /data/filmkit/assets /data/filmkit/configs /data/filmkit/films /data/filmkit/.filmkit_serve/colab-cli \
+    && ln -s /data/filmkit/.filmkit_serve/colab-cli /root/.config/colab-cli \
+    && ln -s /data/filmkit/.filmkit_serve/colab-cli /home/filmkit/.config/colab-cli \
+    && chown -R 1000:1000 /app /home/filmkit /data/filmkit
 
-# 官方 Colab 命令行工具：演播台「启动算力」直接申请 GPU，不需要浏览器。
-# 一次性 OAuth 授权的令牌通过 FileKeyring 持久化在数据卷（/data/filmkit/.filmkit_serve/colab-cli/keyring.json），
-# 镜像里仅建软链接与占位目录，不含任何凭证；运行时启动前也会自动补建软链接指向的目标目录。
-RUN pip install --no-cache-dir google-colab-cli \
-    && mkdir -p /root/.config /data/filmkit/.filmkit_serve/colab-cli \
-    && ln -s /data/filmkit/.filmkit_serve/colab-cli /root/.config/colab-cli
-
-RUN mkdir -p /data/filmkit/assets /data/filmkit/configs /data/filmkit/films /data/filmkit/.filmkit_serve
+USER 1000:1000
 WORKDIR /data/filmkit
 VOLUME ["/data/filmkit"]
 

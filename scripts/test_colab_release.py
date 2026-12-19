@@ -89,5 +89,9 @@ def main():
     print("ALL_COLAB_RELEASE_TESTS_PASSED")
 
 
+def test_suite():
+    main()
+
+
 if __name__ == "__main__":
     main()

@@ -1,24 +1,20 @@
-# filmkit 模型清单(manifest)
-# `python make_film.py setup` 按这份清单校验本机权重是否齐备。
+# filmkit 模型清单 (manifest)
+# `python make_film.py setup` 按这份清单校验本机或远端权重是否齐备。
 #
 # 字段:
 #   dir        ComfyUI models/ 下的子目录
 #   files      该功能需要的文件(任一命中即可,量化档位不同时文件名不同)
 #   source     下载来源 {repo, kind: modelscope|hf|manual}
 #   script     已有的批量下载脚本(有就优先用它)
-#
-# kind=modelscope 走 https://modelscope.cn/models/{repo}/resolve/master/{path}
-# kind=hf 走 https://huggingface.co/{repo}/resolve/main/{path}
-# kind=manual 表示来源需人工确认(清单里给了 hint)
 
 defaults:
-  root: "F:/ComfyUI/models"   # setup 会优先问 ComfyUI 要真实路径,这个只是兜底
+  root: ""   # 优先向 ComfyUI API 查询真实路径，或通过环境变量 COMFY_MODELS_DIR 指定
 
 groups:
 
-  # ---------- 画面生成:MiniMax H3(默认引擎,带原生音频) ----------
+  # ---------- 画面生成:MiniMax H3(默认主力引擎,支持 fl2va 首尾帧与 ref2va 多图声纹锁) ----------
   h3:
-    label: 画面生成 MiniMax H3
+    label: 画面生成 MiniMax H3 (FL2VA + Ref2VA)
     engine: h3
     files:
       - dir: diffusion_models
@@ -29,6 +25,12 @@ groups:
           - minimax_h3_fl2va_pruned_int8_convrot.safetensors   # 21.0G 24G 卡轻量版
           - minimax_h3_fl2va_int8_convrot.safetensors          # 34.0G
           - minimax_h3_fl2va_pruned_fp8_scaled.safetensors
+      - dir: diffusion_models
+        name: minimax_h3_ref2va_pruned_bf16.safetensors
+        size_gb: 40.2
+        optional: true
+        alternatives:
+          - minimax_h3_ref2va_pruned_int8_convrot.safetensors  # 21.0G 24G 卡轻量版
       - dir: text_encoders
         name: qwen3vl_32b_minimax_h3_int8_convrot.safetensors
         size_gb: 27.1
@@ -100,23 +102,23 @@ groups:
         name: gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors
         size_gb: 15.4
       - dir: text_encoders
-        name: gemma4_e2b_it_bf16.safetensors     # prompt enhancer 伴侣
+        name: gemma4_e2b_it_bf16.safetensors
       - dir: vae
         name: ltx-2.5-video-vae-bf16.safetensors
       - dir: vae
         name: ltx-2.5-audio-vae-bf16.safetensors
       - dir: latent_upscale_models
         name: ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors
-        optional: true                            # 两阶段放大才需要
+        optional: true
     source:
       repo: Lightricks/LTX-2.5
       kind: hf
-      note: HF gated 仓库,需先在 huggingface.co 接受 LTX-2 Community License
-    script: null   # hf download Lightricks/LTX-2.5 --include "diffusion_models/*" "text_encoders/*" "vae/*" --local-dir <models>
+      note: HF gated 仓库,需先接受 LTX-2 Community License
+    script: null
 
-  # ---------- 口型:InfiniteTalk V2V(真人/拟人动物通吃) ----------
+  # ---------- 口型重驱动:LatentSync 1.6 / MuseTalk 1.5 / InfiniteTalk V2V ----------
   lips:
-    label: 口型 InfiniteTalk V2V
+    label: 口型 InfiniteTalk V2V (多人空间隔离)
     feature: lip_sync
     files:
       - dir: diffusion_models
@@ -129,14 +131,11 @@ groups:
         name: Wan2_1-InfiniteTalk-Multi_fp8_e4m3fn_scaled_KJ.safetensors
         size_gb: 2.6
         optional: true
-        note: 多人同框精准说话人隔离(配合 ref_target_masks + 静音轨，防止非说话人跟着张嘴)
       - dir: vae
         name: Wan2_1_VAE_bf16.safetensors
       - dir: clip_vision
         name: clip_vision_h.safetensors
         size_gb: 1.2
-        note: 必须 HF transformers 格式(Comfy-Org/Wan_2.1_ComfyUI_repackaged);
-              Kijai open-clip 格式 CLIPVisionLoader 不认
       - dir: text_encoders
         name: umt5-xxl-enc-bf16.safetensors
         size_gb: 10.8
@@ -146,28 +145,42 @@ groups:
       - dir: wav2vec2
         name: wav2vec2-chinese-base_fp16.safetensors
         size_gb: 0.2
-      # MelBandRoformer 声码分离:filmkit 的 20 节点 API 图已砍掉该步骤
-      # (干净 TTS 人声不需要),保留则更稳,可下可不下
       - dir: diffusion_models
         name: MelBandRoformer_fp16.safetensors
         optional: true
     source:
-      repo: Kijai/WanVideo_comfy_fp8_scaled   # 主仓;VAE/clip_vision/umt5/lightx2v 在 Kijai/WanVideo_comfy
+      repo: Kijai/WanVideo_comfy_fp8_scaled
       kind: modelscope
     script: scripts/download_infinitetalk_ms.py
 
-  # ---------- 超分:SeedVR2 ----------
+  latentsync:
+    label: 局部口型重驱动 LatentSync 1.6
+    feature: lip_sync
+    files:
+      - dir: latentsync
+        name: latentsync_unet.pt
+        optional: true
+      - dir: latentsync
+        name: whisper/tiny.pt
+        optional: true
+    source:
+      repo: ByteDance/LatentSync-1.6
+      kind: hf
+    script: null
+
+  # ---------- 超分:SeedVR2 7B FP16 首选（24G 卡自动退 INT8/3B）----------
   upscale:
-    label: 超分 SeedVR2
+    label: 超分 SeedVR2 (7B FP16 首选)
     feature: upscale
     files:
       - dir: diffusion_models
-        name: seedvr2_7b_int8_convrot.safetensors
-        size_gb: 8
+        name: seedvr2_7b_fp16.safetensors
+        size_gb: 16.5
         alternatives:
+          - seedvr2_7b_sharp_fp16.safetensors
+          - seedvr2_7b_int8_convrot.safetensors
           - seedvr2_7b_sharp_int8_convrot.safetensors
           - seedvr2_3b_int8_convrot.safetensors
-          - seedvr2_7b_fp16.safetensors      # 16.5G,48G 卡才跑得动
       - dir: vae
         name: ema_vae_fp16.safetensors
     source:
@@ -175,21 +188,38 @@ groups:
       kind: modelscope
     script: scripts/download_models.py --models seedvr2
 
-  # ---------- 配音:CosyVoice2(独立 venv,不在 ComfyUI models 里) ----------
-  cosyvoice:
-    label: 配音 CosyVoice2-0.5B
-    feature: tts
-    location: cosyvoice        # 在 <cosyvoice_dir>/pretrained_models 下查,不在 ComfyUI models
+  flashvsr:
+    label: 极速时序超分 FlashVSR 1.1
+    feature: upscale
     files:
-      - dir: ""          # 相对 cosyvoice_dir/pretrained_models
-        name: CosyVoice2-0.5B
-        is_dir: true
-        size_gb: 4.6
+      - dir: FlashVSR
+        name: FlashVSR1_1.safetensors
+        optional: true
+      - dir: FlashVSR
+        name: Wan2.1_VAE.safetensors
+        optional: true
     source:
-      repo: FunAudioLLM/CosyVoice2-0.5B
+      repo: 1038lab/FlashVSR
+      kind: hf
+    script: null
+
+  # ---------- 普通话语音克隆:CosyVoice 3 / OmniVoice / IndexTTS-2 ----------
+  cosyvoice:
+    label: 配音 CosyVoice 3 (0.5B 普通话音色克隆)
+    feature: tts
+    location: cosyvoice
+    files:
+      - dir: ""
+        name: Fun-CosyVoice3-0.5B-2512
+        is_dir: true
+        size_gb: 4.8
+        alternatives:
+          - CosyVoice2-0.5B
+    source:
+      repo: FunAudioLLM/Fun-CosyVoice3-0.5B-2512
       kind: modelscope
-      note: 装在独立 venv(D:/dev/1229/CosyVoice),setup 检查 <cosyvoice_dir>/pretrained_models/CosyVoice2-0.5B
-    script: "modelscope download --model FunAudioLLM/CosyVoice2-0.5B"
+      note: 通过环境变量 FILMKIT_COSYVOICE_DIR 指定安装目录，或通过 HTTP TTS 网关接入 CosyVoice3/OmniVoice/IndexTTS-2
+    script: "modelscope download --model FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
 
   # ---------- 备用:Z-Image Turbo 文生图 ----------
   zimage:
@@ -204,29 +234,15 @@ groups:
       kind: hf
     script: null
 
-  # ---------- 备用:SDXL 类 VAE(H3 参考图流程的 ae.safetensors) ----------
-  sdxl_vae:
-    label: 通用 VAE (ae.safetensors)
-    feature: misc
-    files:
-      - dir: vae
-        name: ae.safetensors
-        optional: true
-    source:
-      repo: null
-      kind: manual
-      note: ComfyUI 自带或从 openai/consistency 系列仓库取
-
-# 运行时依赖(非模型文件,setup 一并检查)
 runtime:
   comfyui:
-    min_version: "0.33"            # LTX-2.5 / SeedVR2 需要
+    min_version: "0.33"
     ports: [8188, 8189, 8000]
-  ffmpeg: true                     # ffmpeg + ffprobe 都要在 PATH
+  ffmpeg: true
   cosyvoice_venv:
-    path: "D:/dev/1229/CosyVoice"
+    path: ""
     cli: cosyvoice_tts.py
-    note: 独立 venv(torch 2.3.1+cu121,与 ComfyUI 的 2.12 隔离)
+    note: 通过环境变量 FILMKIT_COSYVOICE_DIR 指定（推荐使用 HTTP TTS 网关统一接入 CosyVoice 3 / OmniVoice / IndexTTS-2）
   plugin:
     name: ComfyUI-WanVideoWrapper (Kijai)
-    node_check: WanVideoModelLoader   # 有这个节点=插件已加载
+    node_check: WanVideoModelLoader

@@ -50,8 +50,12 @@ def sanitize_mandarin_dialogue_text(text: str, *, strict_mandarin: bool = True) 
     if not s:
         return ""
     s = re.sub(r"\s+", " ", s)
-    # 清除常见舞台括号说明，避免被 TTS 直接念出
-    s = re.sub(r"[（(][^（）()]{1,18}(?:笑|哭|叹气|停顿|低声|压低声音|冷笑|轻声|语气)[^（）()]{0,12}[）)]", "", s)
+    # 清除常见舞台括号说明与方言口音标注，避免被 TTS/H3 念出或诱发方言口音
+    s = re.sub(
+        r"[（(][^（）()]{0,18}(?:笑|哭|叹气|停顿|低声|压低声音|冷笑|轻声|语气|口音|方言|腔|东北话|四川话|河南话|陕西话|广东话|上海话|粤语|闽南语|台湾腔|京片子)[^（）()]{0,12}[）)]",
+        "",
+        s,
+    )
     if strict_mandarin:
         for src, dst in _REGIONAL_TO_MANDARIN_MAP:
             if src in s:
@@ -276,15 +280,24 @@ def _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg):
     相对配置文件目录。extra.instruct 是自然语言情绪指令。
     """
     import subprocess
-    cosy_dir = Path(cfg.get("cosyvoice_dir", "D:/dev/1229/CosyVoice"))
+    cosy_dir = Path(
+        cfg.get("cosyvoice_dir")
+        or os.environ.get("FILMKIT_COSYVOICE_DIR")
+        or (Path.home() / ".filmkit" / "CosyVoice")
+    )
     cli = cosy_dir / "cosyvoice_tts.py"
-    venv_py = cosy_dir / ".venv" / "Scripts" / "python.exe"
+    venv_py = (
+        cosy_dir / ".venv" / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else cosy_dir / ".venv" / "bin" / "python"
+    )
     if not cli.is_file():
-        sys.exit(f"cosyvoice_dir 里找不到 {cli}(CosyVoice 没装?)")
+        sys.exit(f"cosyvoice_dir 里找不到 {cli}(请设置 FILMKIT_COSYVOICE_DIR 或安装 CosyVoice)")
     if not venv_py.is_file():
         sys.exit(f"找不到 CosyVoice 独立 venv:{venv_py}")
     voices = cfg.get("voices") or {}
     base = Path(config_path).resolve().parent
+    strict_cn = bool(cfg.get("mandarin_strict_clone", True))
     items = []
     for i, (idx, line, speaker, extra) in enumerate(lines):
         ref = None
@@ -297,8 +310,12 @@ def _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg):
                 ref = str(p)
             else:
                 log(f"  ! 角色 {speaker or '旁白'} 的参考音频 {v} 不存在,该句用默认音色")
-        items.append({"id": f"d{i:02d}", "text": line, "ref": ref,
-                      "instruct": extra.get("instruct", "")})
+        clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
+        base_inst = (extra.get("instruct") or extra.get("acting") or "").strip()
+        cn_guard = "请使用标准普通话清晰吐字，仅克隆音色，不带地方口音"
+        final_inst = (f"{cn_guard}；{base_inst}" if base_inst else cn_guard) if strict_cn else base_inst
+        items.append({"id": f"d{i:02d}", "text": clean_line, "ref": ref,
+                      "instruct": final_inst})
     batch = ddir / "items.json"
     batch.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
     log(f"  CosyVoice2 合成 {len(items)} 句(模型只加载一次)…")
@@ -315,14 +332,20 @@ def _synth_cosyvoice(cfg, config_path, lines, ddir, ffprobe, ffmpeg):
     return [ddir / f"d{i:02d}.wav" for i in range(len(items))]
 
 
-def _synth_http_tts(cfg, lines, ddir):
-    """统一 HTTP TTS 网关:支持 IndexTTS 2/2.5、CosyVoice 3、Fish Speech / OpenAudio S1 及 OpenAI /v1/audio/speech。"""
+def _synth_http_tts(cfg, lines, ddir, config_path=None):
+    """统一 HTTP TTS 网关:支持 OmniVoice、IndexTTS 2/2.5、CosyVoice 3、Fish Speech / OpenAudio S1 及 OpenAI /v1/audio/speech。"""
     import base64
     import urllib.request
-    tts_mode = (cfg.get("tts") or "openai_tts").strip()
+    tts_mode = (cfg.get("tts") or "openai_tts").strip().lower()
     base_url = (cfg.get("tts_base_url") or "").strip().rstrip("/")
-    api_key = (cfg.get("tts_api_key") or "").strip()
-    model = (cfg.get("tts_model") or ("indextts-2.5" if tts_mode == "indextts" else "cosyvoice-3.0" if tts_mode == "cosyvoice3" else "fish-speech-s1")).strip()
+    api_key = (cfg.get("tts_api_key") or os.environ.get("FILMKIT_TTS_API_KEY") or "").strip()
+    default_models = {
+        "indextts": "indextts-2.5",
+        "cosyvoice3": "cosyvoice-3.0",
+        "omnivoice": "omnivoice",
+        "openai_tts": "tts-1",
+    }
+    model = (cfg.get("tts_model") or default_models.get(tts_mode, "fish-speech-s1")).strip()
     if not base_url:
         sys.exit(f"tts: {tts_mode} 需要在配置中提供 tts_base_url")
     if base_url.endswith(("/audio/speech", "/tts", "/synthesize", "/inference")):
@@ -334,6 +357,7 @@ def _synth_http_tts(cfg, lines, ddir):
     voices = cfg.get("voices") or {}
     voice_refs = cfg.get("voice_refs") or {}
     strict_cn = bool(cfg.get("mandarin_strict_clone", True))
+    cfg_base = Path(config_path).resolve().parent if config_path else Path.cwd()
     files = []
     for i, (idx, line, speaker, extra) in enumerate(lines):
         mp3 = ddir / f"d{i:02d}.mp3"
@@ -350,16 +374,23 @@ def _synth_http_tts(cfg, lines, ddir):
         if emo:
             payload["emotion"] = emo
         base_instr = (extra.get("instruct") or extra.get("acting") or "").strip()
-        if strict_cn and voice_refs.get(speaker):
+        raw_ref = voice_refs.get(speaker) or (voices.get(speaker) if str(voices.get(speaker) or "").lower().endswith((".wav", ".mp3", ".flac", ".m4a")) else None)
+        ref_path = None
+        if raw_ref:
+            cand_ref = Path(str(raw_ref))
+            if not cand_ref.is_absolute():
+                cand_ref = (cfg_base / cand_ref).resolve()
+            if cand_ref.is_file():
+                ref_path = cand_ref
+        if strict_cn and ref_path is not None:
             cn_guard = "使用标准普通话清晰吐字，仅克隆参考人音色，不带地方口音"
             payload["instructions"] = f"{cn_guard}；{base_instr}" if base_instr else cn_guard
         elif base_instr:
             payload["instructions"] = base_instr
         if extra.get("target_duration"):
             payload["target_duration"] = float(extra["target_duration"])
-        ref_file = voice_refs.get(speaker)
-        if ref_file and Path(ref_file).is_file():
-            payload["reference_audio_b64"] = base64.b64encode(Path(ref_file).read_bytes()).decode("ascii")
+        if ref_path is not None:
+            payload["reference_audio_b64"] = base64.b64encode(ref_path.read_bytes()).decode("ascii")
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -425,7 +456,7 @@ def _resolve_gemini_api_key(cfg):
     key = (cfg.get("tts_api_key") or "").strip() or os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
     if not key:
         try:
-            from scripts import gen_storyboard as gs
+            from filmkit import storyboard as gs
             if gs.SECRET_FILE.is_file():
                 key = gs.SECRET_FILE.read_text(encoding="utf-8").strip()
         except Exception:
@@ -466,16 +497,18 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
         except Exception:
             cache = {}
 
+    strict_cn = bool(cfg.get("mandarin_strict_clone", True))
     files = []
     log(f"  Gemini 情感演技配音 ({model}) 合成 {len(lines)} 句…")
     for i, (idx, line, speaker, extra) in enumerate(lines):
         wav_out = ddir / f"d{i:02d}.wav"
         voice = _resolve_gemini_voice(voices.get(speaker) or voices.get("_default"), speaker)
+        clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
         acting = (extra.get("acting") or extra.get("instruct") or "").strip()
         if acting:
-            prompt = f"Speak {acting}: {line}"
+            prompt = f"Speak in standard Mainland Mandarin Chinese (zero regional accent), {acting}: {clean_line}"
         else:
-            prompt = f"Speak in an expressive cinematic Mandarin drama voice with natural breath and pacing: {line}"
+            prompt = f"Speak in an expressive cinematic standard Mainland Mandarin Chinese drama voice with natural breath and pacing: {clean_line}"
         sig = hashlib.sha256(f"{model}|{voice}|{prompt}".encode("utf-8")).hexdigest()[:16]
         if wav_out.is_file() and wav_out.stat().st_size > 4096 and cache.get(wav_out.name) == sig:
             files.append(wav_out)
@@ -487,14 +520,10 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
         for fb in ("gemini-2.5-pro-preview-tts", "gemini-2.5-flash-preview-tts"):
             if fb not in fallback_models:
                 fallback_models.append(fb)
-        # 逐级重试策略（容错级别也保留角色表演指导，绝不退化成与角色无关的通用「悬疑腔」）：
-        # 0: 首选模型 + 完整导演表演指导
-        # 1: 首选模型 + 精简表演指导（截短到 80 字，规避偶发 finishReason=OTHER 空音频）
-        # 2: 切换 gemini-2.5-pro-preview-tts + 完整表演指导
-        # 3: 切换 gemini-2.5-flash-preview-tts + 精简表演指导
+        # 逐级重试策略（容错级别也保留角色表演指导与标准普通话约束）
         short_prompt = (
-            f"Speak {acting[:80]}: {line}" if acting
-            else f"Speak in a natural expressive standard Mandarin voice: {line}"
+            f"Speak in standard Mainland Mandarin Chinese, {acting[:80]}: {clean_line}" if acting
+            else f"Speak in a natural expressive standard Mainland Mandarin Chinese voice: {clean_line}"
         )
         attempts = [
             (fallback_models[0], prompt),
@@ -612,7 +641,7 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
     elif tts_mode == "gemini_tts":
         files = _synth_gemini_tts(cfg, lines, ddir, ffmpeg)
     elif tts_mode in ("openai_tts", "indextts", "cosyvoice3", "fish_speech"):
-        files = _synth_http_tts(cfg, lines, ddir)
+        files = _synth_http_tts(cfg, lines, ddir, config_path=config_path)
     else:
         try:
             import edge_tts
@@ -621,6 +650,7 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
         voices = cfg.get("voices") or {}
         voice_rates = cfg.get("voice_rates") or {}
         voice_pitches = cfg.get("voice_pitches") or {}
+        strict_cn = bool(cfg.get("mandarin_strict_clone", True))
 
         def voice_for(speaker):
             v = voices.get(speaker or "")
@@ -632,7 +662,8 @@ def synth_dialogue_audio(cfg, workdir, config_path, shots, ffprobe, ffmpeg):
                 mp3 = ddir / f"d{i:02d}.mp3"
                 rate = extra.get("rate") or voice_rates.get(speaker or "") or "+0%"
                 pitch = extra.get("pitch") or voice_pitches.get(speaker or "") or "+0Hz"
-                comm = edge_tts.Communicate(line, voice_for(speaker), rate=rate, pitch=pitch)
+                clean_line = sanitize_mandarin_dialogue_text(line, strict_mandarin=strict_cn) or line
+                comm = edge_tts.Communicate(clean_line, voice_for(speaker), rate=rate, pitch=pitch)
                 with open(mp3, "wb") as f:
                     async for chunk in comm.stream():
                         if chunk["type"] == "audio":

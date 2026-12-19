@@ -26,6 +26,16 @@ from pydantic import BaseModel, Field
 from filmkit.serve.compute import ColabComputeManager
 from filmkit.serve.gpu_pool import GpuPoolMonitor
 from filmkit.serve.scheduler import Scheduler
+from filmkit.serve.security import (
+    LoginRateLimiter,
+    derive_session_hmac_key,
+    is_https_request,
+    is_path_under,
+    is_trusted_proxy_ip,
+    safe_resolve_under,
+    save_upload_streaming,
+    validate_outbound_url,
+)
 from filmkit.serve.store import TaskStore
 from filmkit.serve.studio_api import create_studio_router
 from filmkit.serve.studio_store import StudioStore
@@ -153,6 +163,8 @@ class SSEHub:
             s = self._subs.get(task_id)
             if s:
                 s.discard(q)
+                if not s:
+                    self._subs.pop(task_id, None)
 
     def publish(self, task_id: str, text: str):
         with self._lock:
@@ -209,12 +221,15 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
         spec = rng[6:].split(",")[0].strip()
         if "-" in spec:
             lo, hi = spec.split("-", 1)
-            if lo:
-                start = max(0, int(lo))
-            elif hi:
-                start = max(0, size - int(hi))
-            if hi and lo:
-                end = min(size - 1, int(hi))
+            try:
+                if lo:
+                    start = max(0, int(lo))
+                elif hi:
+                    start = max(0, size - int(hi))
+                if hi and lo:
+                    end = min(size - 1, int(hi))
+            except ValueError:
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
             if start > end or start >= size:
                 return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
             status = 206
@@ -241,10 +256,11 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 漫剧工作台", version="3.0.0")
+    app = FastAPI(title="filmkit AI 影视创作工作台", version="3.4.0")
+    login_limiter = LoginRateLimiter()
 
     def resolve_request_user(request: Request) -> dict[str, Any] | None:
-        """解析当前请求身份：支持 SSO 受信反代头、Bearer 超级口令、多用户签名 Cookie 及兼容旧单口令模式。"""
+        """解析当前请求身份：支持受信反代 SSO 头、Bearer 超级口令、多用户签名 Cookie 及兼容旧单口令模式。"""
         default_admin = {
             "id": "root",
             "username": "admin",
@@ -252,8 +268,12 @@ def create_app(srv: "FilmServer") -> FastAPI:
             "role": "admin",
             "tenant_id": "default",
         }
-        # 1) 可选受信 SSO 网关反代头（如 Authelia / Authentik / Nginx SSO，默认关闭，须显式开启环境变量）
-        if os.getenv("FILMKIT_TRUST_SSO_HEADER", "").strip() in ("1", "true", "yes"):
+        # 1) 可选受信 SSO 网关反代头（默认关闭；开启后须同时验证客户端来源位于受信反代网段）
+        client_host = request.client.host if request.client else ""
+        if (
+            os.getenv("FILMKIT_TRUST_SSO_HEADER", "").strip() in ("1", "true", "yes")
+            and is_trusted_proxy_ip(client_host)
+        ):
             sso_user = (request.headers.get("x-filmkit-user") or "").strip().lower()
             if sso_user:
                 found = srv.studio.get_user_by_username(sso_user)
@@ -306,9 +326,49 @@ def create_app(srv: "FilmServer") -> FastAPI:
     async def _http_err(_req: Request, exc: HTTPException):
         return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
 
+    def _check_task_tenant(request: Request, task: dict[str, Any] | None) -> None:
+        if not task:
+            return
+        user = getattr(request.state, "user", None)
+        if not isinstance(user, dict) or str(user.get("role") or "admin") == "admin":
+            return
+        u_tid = str(user.get("tenant_id") or "default")
+        t_tid = str(task.get("tenant_id") or "default")
+        if t_tid != u_tid:
+            raise HTTPException(status_code=403, detail="无权访问其他租户的渲染任务")
+
+    def _safe_task_workdir(raw_wd: str, fallback_title: str) -> str:
+        safe_title = _safe_slug(fallback_title, fallback="film")
+        rel = (raw_wd or "").strip() or f"films/{safe_title}"
+        try:
+            resolved = safe_resolve_under(srv.root, rel)
+            return resolved.relative_to(srv.root).as_posix()
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"非法 workdir（必须位于项目数据目录内）：{rel}")
+
+    def _safe_task_host(raw_host: str) -> str:
+        h = (raw_host or "").strip() or "local"
+        if h.lower() in ("local", "auto", "external"):
+            return h
+        try:
+            return validate_outbound_url(h)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=f"非法任务算力地址: {ve}")
+
     @app.get("/health")
-    def health():
-        return {"status": "ok"}
+    async def health():
+        """异步真探活：避免同步线程池打满饿死 K8s livenessProbe，同时探测数据卷与队列库。"""
+        def _probe_db():
+            srv.store.count()
+            return srv.root.is_dir()
+
+        try:
+            ok = await asyncio.to_thread(_probe_db)
+            if not ok:
+                return JSONResponse({"status": "degraded", "error": "root missing"}, status_code=503)
+            return {"status": "ok"}
+        except Exception as exc:
+            return JSONResponse({"status": "error", "error": str(exc)[:160]}, status_code=503)
 
     @app.get("/api/auth/status")
     def auth_status(request: Request):
@@ -330,10 +390,14 @@ def create_app(srv: "FilmServer") -> FastAPI:
         return {"user": user, "multi_user_enabled": bool(srv.studio.list_users())}
 
     @app.post("/api/login")
-    def login(body: LoginReq):
+    def login(request: Request, body: LoginReq):
         has_users = bool(srv.studio.list_users())
         if not srv.auth_password and not has_users:
             return {"ok": True, "auth_required": False}
+        client_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
+            request.client.host if request.client else "unknown"
+        )
+        login_limiter.check(client_ip)
         uname = (body.username or "").strip().lower()
         user_obj: dict[str, Any] | None = None
         if uname:
@@ -343,12 +407,15 @@ def create_app(srv: "FilmServer") -> FastAPI:
                 if uname == "admin" and srv.auth_password and hmac.compare_digest(body.password, srv.auth_password):
                     user_obj = {"id": "root", "username": "admin", "display_name": "超级管理员", "role": "admin", "tenant_id": "default"}
                 else:
+                    login_limiter.record_failure(client_ip)
                     raise HTTPException(status_code=401, detail="用户名或密码错误")
         else:
             if srv.auth_password and hmac.compare_digest(body.password, srv.auth_password):
                 user_obj = {"id": "root", "username": "admin", "display_name": "超级管理员", "role": "admin", "tenant_id": "default"}
             else:
+                login_limiter.record_failure(client_ip)
                 raise HTTPException(status_code=401, detail="口令错误（团队账号请同时填写用户名）")
+        login_limiter.record_success(client_ip)
         resp = JSONResponse({"ok": True, "user": user_obj})
         resp.set_cookie(
             "filmkit_session",
@@ -356,6 +423,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
             max_age=_SESSION_TTL,
             path="/",
             httponly=True,
+            secure=is_https_request(request),
             samesite="lax",
         )
         return resp
@@ -367,60 +435,75 @@ def create_app(srv: "FilmServer") -> FastAPI:
         return resp
 
     @app.get("/api/tasks", dependencies=[Depends(require_auth)])
-    def list_tasks():
-        return {"tasks": [srv.public_task(t) for t in srv.store.list_tasks()]}
+    def list_tasks(request: Request):
+        user = getattr(request.state, "user", None)
+        tid_filter = None if (not isinstance(user, dict) or str(user.get("role") or "admin") == "admin") else str(user.get("tenant_id") or "default")
+        return {"tasks": [srv.public_task(t) for t in srv.store.list_tasks(tenant_id=tid_filter)]}
 
     @app.get("/api/task", dependencies=[Depends(require_auth)])
-    def get_task(id: str = Query("")):
+    def get_task(request: Request, id: str = Query("")):
         if not _ID.match(id):
             raise HTTPException(status_code=400, detail="需要合法 id")
         t = srv.store.get(id)
         if not t:
             raise HTTPException(status_code=404, detail="没有这个任务")
+        _check_task_tenant(request, t)
         out = srv.public_task(t)
         out["config_text"] = t["config_text"]
         return out
 
     @app.post("/api/tasks", status_code=201, dependencies=[Depends(require_auth)])
-    def submit_task(body: SubmitTaskReq):
+    def submit_task(request: Request, body: SubmitTaskReq):
         if not body.config_text.strip():
             raise HTTPException(status_code=400, detail="config 不能空")
         docs, err = _split_configs(body.config_text)
         if err:
             raise HTTPException(status_code=400, detail=err)
-        host = body.host.strip() or "local"
+        host = _safe_task_host(body.host)
+        user = getattr(request.state, "user", None)
+        u_tenant = str(user.get("tenant_id") or "default") if isinstance(user, dict) else "default"
         if len(docs) == 1:
-            title = docs[0][0]
-            wd = body.workdir.strip() or f"films/{title}"
-            task = srv.scheduler.submit(title, body.config_text, host, wd, body.priority)
+            title = _safe_slug(docs[0][0], fallback="film")
+            wd = _safe_task_workdir(body.workdir, title)
+            task = srv.scheduler.submit(title, body.config_text, host, wd, body.priority, tenant_id=u_tenant)
             return {"task": srv.public_task(task)}
         created, failed = srv.scheduler.submit_many([
-            {"title": t, "config_text": _doc_config_text(d), "host": host,
-             "workdir": body.workdir.strip() or f"films/{t}", "priority": body.priority}
+            {"title": _safe_slug(t, fallback="film"), "config_text": _doc_config_text(d), "host": host,
+             "workdir": _safe_task_workdir(body.workdir, t), "priority": body.priority, "tenant_id": u_tenant}
             for t, d in docs
-        ])
+        ], tenant_id=u_tenant)
         return {"tasks": [srv.public_task(t) for t in created], "failed": failed,
                 "created": len(created), "total": len(docs)}
 
     @app.post("/api/tasks/batch", status_code=201, dependencies=[Depends(require_auth)])
-    def submit_batch(body: SubmitBatchReq):
+    def submit_batch(request: Request, body: SubmitBatchReq):
         if not body.items:
             raise HTTPException(status_code=400, detail="items 必须是非空数组")
-        created, failed = srv.scheduler.submit_many(body.items)
+        user = getattr(request.state, "user", None)
+        u_tenant = str(user.get("tenant_id") or "default") if isinstance(user, dict) else "default"
+        safe_items = []
+        for it in body.items:
+            title = _safe_slug(str(it.get("title") or ""), fallback="")
+            wd = _safe_task_workdir(str(it.get("workdir") or ""), title or "film") if it.get("workdir") else (f"films/{title}" if title else "")
+            host = _safe_task_host(str(it.get("host") or "http://127.0.0.1:8188"))
+            safe_items.append({**it, "title": title, "workdir": wd, "host": host, "tenant_id": u_tenant})
+        created, failed = srv.scheduler.submit_many(safe_items, tenant_id=u_tenant)
         return {"tasks": [srv.public_task(t) for t in created], "failed": failed,
                 "created": len(created), "total": len(body.items)}
 
     @app.post("/api/cancel", dependencies=[Depends(require_auth)])
-    def cancel_task(id: str = Query("")):
+    def cancel_task(request: Request, id: str = Query("")):
         if not _ID.match(id):
             raise HTTPException(status_code=400, detail="需要合法 id")
+        _check_task_tenant(request, srv.store.get(id))
         t = srv.scheduler.cancel(id)
         return {"task": srv.public_task(t) if t else None, "error": None if t else "没有这个任务"}
 
     @app.post("/api/retry", dependencies=[Depends(require_auth)])
-    def retry_task(id: str = Query("")):
+    def retry_task(request: Request, id: str = Query("")):
         if not _ID.match(id):
             raise HTTPException(status_code=400, detail="需要合法 id")
+        _check_task_tenant(request, srv.store.get(id))
         ok = srv.store.retry(id)
         if not ok:
             raise HTTPException(status_code=404, detail="没有这个任务或状态不符")
@@ -428,9 +511,10 @@ def create_app(srv: "FilmServer") -> FastAPI:
 
     @app.delete("/api/delete", dependencies=[Depends(require_auth)])
     @app.post("/api/delete", dependencies=[Depends(require_auth)])
-    def delete_task(id: str = Query("")):
+    def delete_task(request: Request, id: str = Query("")):
         if not _ID.match(id):
             raise HTTPException(status_code=400, detail="需要合法 id")
+        _check_task_tenant(request, srv.store.get(id))
         ok = srv.store.delete(id)
         if not ok:
             raise HTTPException(status_code=404, detail="没有这个任务或状态不符")
@@ -440,14 +524,16 @@ def create_app(srv: "FilmServer") -> FastAPI:
     async def sse_log(request: Request, id: str = Query("")):
         if not _ID.match(id):
             raise HTTPException(status_code=400, detail="需要合法 id")
-        t = srv.store.get(id)
+        t = await asyncio.to_thread(srv.store.get, id)
         if not t:
             raise HTTPException(status_code=404, detail="没有这个任务")
+        _check_task_tenant(request, t)
 
         async def gen():
             lp = Path(t.get("log_path") or "")
             if lp.is_file():
-                for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
+                hist = await asyncio.to_thread(lambda: lp.read_text(encoding="utf-8", errors="replace").splitlines())
+                for line in hist:
                     yield f"data: {line}\n\n"
             q = srv.hub.subscribe(id)
             last_ping = time.time()
@@ -463,7 +549,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
                             sent = True
                         except queue.Empty:
                             break
-                    cur = srv.store.get(id)
+                    cur = await asyncio.to_thread(srv.store.get, id)
                     if cur and cur["status"] in ("succeeded", "failed", "canceled"):
                         yield "data: __DONE__\n\n"
                         break
@@ -485,20 +571,21 @@ def create_app(srv: "FilmServer") -> FastAPI:
         if not _ID.match(id):
             raise HTTPException(status_code=400, detail="需要合法 id")
         t = srv.store.get(id)
+        _check_task_tenant(request, t)
         out = t.get("final_output") if t else None
         if not out:
             raise HTTPException(status_code=404, detail="这个任务没有成片")
         p = (srv.root / out).resolve()
-        if not str(p).startswith(str(srv.root)) or not p.is_file():
+        if not is_path_under(p, srv.root) or not p.is_file():
             raise HTTPException(status_code=404, detail="成片不存在")
         return _stream_file_response(request, p, "video/mp4", download_name=p.name if download == 1 else None)
 
     @app.get("/api/configs", dependencies=[Depends(require_auth)])
     def configs(file: str = Query("")):
-        cfg_dir = srv.root / "configs"
+        cfg_dir = (srv.root / "configs").resolve()
         if file:
             p = (cfg_dir / file).resolve()
-            if not str(p).startswith(str(cfg_dir)) or not p.is_file():
+            if not is_path_under(p, cfg_dir) or not p.is_file():
                 raise HTTPException(status_code=404, detail="没有这个配置")
             text = p.read_text(encoding="utf-8")
             title = ""
@@ -521,7 +608,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
         cfg_dir = (srv.root / "configs").resolve()
         cfg_dir.mkdir(parents=True, exist_ok=True)
         target = (cfg_dir / f"{title}.yaml").resolve()
-        if not str(target).startswith(str(cfg_dir)):
+        if not is_path_under(target, cfg_dir):
             raise HTTPException(status_code=400, detail="非法文件名")
         target.write_text(body.config_text, encoding="utf-8")
         return {"file": target.name}
@@ -529,7 +616,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
     @app.post("/api/storyboard/generate", dependencies=[Depends(require_auth)])
     def storyboard_generate(body: StoryboardGenReq):
         import yaml
-        from scripts import gen_storyboard as gs
+        from filmkit import storyboard as gs
 
         story = (body.story_text or body.topic).strip()
         if not story:
@@ -547,7 +634,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
         chars = {}
         if body.characters_file.strip():
             cp = (srv.root / body.characters_file.strip()).resolve()
-            if str(cp).startswith(str(srv.root)) and cp.is_file():
+            if is_path_under(cp, srv.root) and cp.is_file():
                 chars = gs._load_characters_summary(cp)
 
         prompt = gs._build_prompt(story, num_shots, chars, engine, aspect)
@@ -588,33 +675,21 @@ def create_app(srv: "FilmServer") -> FastAPI:
         fname = _safe_slug(Path(filename).name, fallback="asset.bin")
         assets_root = (srv.root / "assets").resolve()
         target_dir = (assets_root / safe_title).resolve()
-        if not str(target_dir).startswith(str(assets_root)):
+        if not is_path_under(target_dir, assets_root):
             raise HTTPException(status_code=400, detail="非法目录")
         target_dir.mkdir(parents=True, exist_ok=True)
         target = (target_dir / fname).resolve()
-        if not str(target).startswith(str(target_dir)):
+        if not is_path_under(target, target_dir):
             raise HTTPException(status_code=400, detail="非法文件名")
 
-        ctype = (request.headers.get("content-type") or "").lower()
-        if "multipart/form-data" in ctype:
-            form = await request.form()
-            up = form.get("file")
-            if up is None or not hasattr(up, "read"):
-                raise HTTPException(status_code=400, detail="缺少上传文件字段 file")
-            data = await up.read()
-        else:
-            data = await request.body()
-
-        if not data or len(data) > _MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=400, detail=f"文件大小须在 1B ~ {_MAX_UPLOAD_BYTES // (1024 * 1024)}MB 之间")
-        target.write_bytes(data)
+        size = await save_upload_streaming(request, target, max_bytes=_MAX_UPLOAD_BYTES)
         rel_from_cfg = f"../assets/{safe_title}/{fname}"
         rel_from_root = f"assets/{safe_title}/{fname}"
         return {
             "path": rel_from_cfg,
             "root_path": rel_from_root,
             "url": f"/api/assets?path={rel_from_root}",
-            "size": target.stat().st_size,
+            "size": size,
         }
 
     @app.get("/api/assets", dependencies=[Depends(require_auth)])
@@ -626,11 +701,11 @@ def create_app(srv: "FilmServer") -> FastAPI:
         if not p.is_file():
             p = (srv.root / rel).resolve()
         allowed = (
-            str((srv.root / "assets").resolve()),
-            str((srv.root / "references").resolve()),
-            str((srv.root / "films").resolve()),
+            (srv.root / "assets").resolve(),
+            (srv.root / "references").resolve(),
+            (srv.root / "films").resolve(),
         )
-        if not any(str(p).startswith(base) for base in allowed) or not p.is_file():
+        if not is_path_under(p, *allowed) or not p.is_file():
             raise HTTPException(status_code=404, detail="素材不存在")
         ctype = _CTYPES.get(p.suffix.lower()) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
         return _stream_file_response(request, p, ctype)
@@ -662,19 +737,7 @@ class FilmServer:
         self.auth_password = _resolve_auth_password(auth_password)
         base = self.root / ".filmkit_serve"
         base.mkdir(parents=True, exist_ok=True)
-        sec_file = base / ".session_secret"
-        if self.auth_password:
-            seed = self.auth_password
-        elif sec_file.is_file():
-            seed = sec_file.read_text(encoding="utf-8").strip() or secrets.token_hex(24)
-        else:
-            seed = secrets.token_hex(24)
-            try:
-                sec_file.write_text(seed, encoding="utf-8")
-                os.chmod(sec_file, 0o600)
-            except OSError:
-                pass
-        self._hmac_key = hashlib.sha256(seed.encode("utf-8")).digest()
+        self._hmac_key = derive_session_hmac_key(self.root, self.auth_password)
         self.store = TaskStore(base / db_name)
         self.studio = StudioStore(base / "studio.db")
         self.hub = SSEHub()

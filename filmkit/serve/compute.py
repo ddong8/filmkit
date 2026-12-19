@@ -20,101 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-# 允许下载的模型清单 (支持 2 元组 (repo, remote_rel) 或 3 元组 (repo, remote_rel, local_rel))
-MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
-    "infinitetalk": [
-        # Wan 2.1 14B I2V 底座 (本地保存为大写 480P 对齐 filmkit/graphs.py)
-        ("Kijai/WanVideo_comfy_fp8_scaled", "I2V/Wan2_1-I2V-14B-480p_fp8_e4m3fn_scaled_KJ.safetensors", "diffusion_models/Wan2_1-I2V-14B-480P_fp8_e4m3fn_scaled_KJ.safetensors"),
-        # InfiniteTalk 单人 + 多人空间隔离双权重
-        ("Kijai/WanVideo_comfy_fp8_scaled", "InfiniteTalk/Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors", "diffusion_models/Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors"),
-        ("Kijai/WanVideo_comfy_fp8_scaled", "InfiniteTalk/Wan2_1-InfiniteTalk-Multi_fp8_e4m3fn_scaled_KJ.safetensors", "diffusion_models/Wan2_1-InfiniteTalk-Multi_fp8_e4m3fn_scaled_KJ.safetensors"),
-        # VAE / 标准 HF 格式 CLIP Vision / T5 / LightX2V 4步蒸馏 LoRA / 中文 wav2vec2
-        ("Kijai/WanVideo_comfy", "Wan2_1_VAE_bf16.safetensors", "vae/Wan2_1_VAE_bf16.safetensors"),
-        ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/clip_vision/clip_vision_h.safetensors", "clip_vision/clip_vision_h.safetensors"),
-        ("Kijai/WanVideo_comfy", "umt5-xxl-enc-bf16.safetensors", "text_encoders/umt5-xxl-enc-bf16.safetensors"),
-        ("Kijai/WanVideo_comfy", "Lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors", "loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"),
-        ("Kijai/wav2vec2_safetensors", "wav2vec2-chinese-base_fp16.safetensors", "wav2vec2/wav2vec2-chinese-base_fp16.safetensors"),
-    ],
-    "h3": [
-        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
-    ],
-    "h3_ref2va": [
-        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
-    ],
-    # 高精旗舰档（A100 80G / H100 80G / G4 96G 推荐）：
-    # pruned_bf16（40.23GB）是纯无量化 16-bit BF16（Comfy-Org 仅把 AdaLN 调制改为等价查表，画质等同 66GB 全量 BF16），
-    # 搭配 8-bit 旋转量化 Qwen3-VL 32B（27.14GB）与 FP16 Video VAE + FP32 Audio VAE，原生 768P 画质与中文语义理解最佳
-    "h3_bf16": [
-        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
-    ],
-    "h3_ref2va_bf16": [
-        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
-        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
-    ],
-    "flashvsr": [
-        ("1038lab/FlashVSR", "FlashVSR1_1.safetensors", "FlashVSR/FlashVSR1_1.safetensors"),
-        ("1038lab/FlashVSR", "Wan2.1_VAE.safetensors", "FlashVSR/Wan2.1_VAE.safetensors"),
-        ("1038lab/FlashVSR", "LQ_proj_in.safetensors", "FlashVSR/LQ_proj_in.safetensors"),
-        ("1038lab/FlashVSR", "TCDecoder.safetensors", "FlashVSR/TCDecoder.safetensors"),
-        ("1038lab/FlashVSR", "Prompt.safetensors", "FlashVSR/Prompt.safetensors"),
-    ],
-    "seedvr2": [
-        ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
-        ("Comfy-Org/SeedVR2", "vae/ema_vae_fp16.safetensors"),
-    ],
-    "seedvr2_fp16": [
-        ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_fp16.safetensors"),
-        ("Comfy-Org/SeedVR2", "vae/ema_vae_fp16.safetensors"),
-    ],
-    "seedvr2_sharp_fp16": [
-        ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_sharp_fp16.safetensors"),
-        ("Comfy-Org/SeedVR2", "vae/ema_vae_fp16.safetensors"),
-    ],
-    "wan22_i2v": [
-        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"),
-        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"),
-        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
-        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan_2.1_vae.safetensors"),
-    ],
-    # 嘴部局部像素级口型重驱动（不碰头姿/背景，配合 OmniVoice 克隆声使用）
-    "latentsync": [
-        ("ByteDance/LatentSync-1.6", "latentsync_unet.pt", "latentsync/latentsync_unet.pt"),
-        ("ByteDance/LatentSync-1.6", "whisper/tiny.pt", "latentsync/whisper/tiny.pt"),
-    ],
-    "musetalk": [
-        ("TMElyralab/MuseTalk", "musetalkV15/unet.pth", "musetalk/musetalkV15/unet.pth"),
-        ("TMElyralab/MuseTalk", "musetalkV15/musetalk.json", "musetalk/musetalkV15/musetalk.json"),
-    ],
-}
-
-
-def resolve_bundle_items(model_keys: list[str]) -> list[tuple[str, str, str]]:
-    """将模型套餐解析并去重为 [(repo, remote_rel, local_rel), ...]。"""
-    seen: set[str] = set()
-    resolved: list[tuple[str, str, str]] = []
-    for k in model_keys:
-        for entry in MODEL_BUNDLES.get(k, []):
-            if len(entry) == 3:
-                repo, remote_rel, local_rel = entry
-            else:
-                repo, remote_rel = entry[0], entry[1]
-                local_rel = remote_rel[len("split_files/"):] if remote_rel.startswith("split_files/") else remote_rel
-            if local_rel in seen:
-                continue
-            seen.add(local_rel)
-            resolved.append((repo, remote_rel, local_rel))
-    return resolved
+from filmkit.serve.compute_models import MODEL_BUNDLES, resolve_bundle_items
 
 
 def resolve_colab_mcp_cmd(configured: str = "") -> list[str]:
@@ -417,8 +323,8 @@ class ColabComputeManager:
         try:
             from filmkit.serve.colab_keyring import ensure_colab_config_dir
             ensure_colab_config_dir()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._append_log(f"初始化 Colab 配置目录异常: {exc}", "warn")
         self._restore_persisted()
 
     # ---------- 持久化 & 日志 ----------
@@ -434,10 +340,11 @@ class ColabComputeManager:
     def _save_persisted(self):
         with self._lock:
             st = self._state
-            if st["status"] in ("ready", "booting", "stopping", "connecting", "awaiting_gpu") and (
+            if st["status"] in ("ready", "booting", "stopping", "stopping_unverified", "connecting", "awaiting_gpu") and (
                 st["comfy_url"] or st["control_url"] or st.get("cli_session")
             ):
                 data = {
+                    "status": st["status"],
                     "provider": st["provider"],
                     "gpu": st["gpu"],
                     "vram_total_gb": st["vram_total_gb"],
@@ -455,7 +362,18 @@ class ColabComputeManager:
                     "cli_session": st.get("cli_session") or "",
                 }
                 self._state_file.parent.mkdir(parents=True, exist_ok=True)
-                self._state_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp = self._state_file.with_name(f".{self._state_file.name}.{os.getpid()}.tmp")
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(data, fh, ensure_ascii=False, indent=2)
+                    os.replace(tmp, self._state_file)
+                    os.chmod(self._state_file, 0o600)
+                except OSError:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             else:
                 try:
                     if self._state_file.exists():
@@ -511,7 +429,7 @@ class ColabComputeManager:
         self._watchdog_thread.start()
 
     def shutdown_local(self):
-        """仅停止本地守护线程，不主动误杀正在出片的云端实例（重启后自动恢复接管）。"""
+        """仅停止本地守护线程与本地 SSH 转发进程，不主动误杀正在出片的云端实例（重启后自动恢复接管）。"""
         self._stop_watchdog.set()
         self._cancel_boot.set()
         self._check_gpu_now.set()
@@ -520,6 +438,7 @@ class ColabComputeManager:
         if self._mcp:
             self._mcp.close()
             self._mcp = None
+        self._stop_ssh_tunnel()
 
     # ---------- 对外 API ----------
     def get_status(self) -> dict[str, Any]:
@@ -761,7 +680,7 @@ class ColabComputeManager:
                 "    res = list(ex.map(one, items))\n"
                 "print('FILMKIT_HOT_INSTALL:' + json.dumps(res, ensure_ascii=False))\n"
             )
-            stdout = cli.exec_python(cli_session, dl_code, timeout=int(timeout))
+            stdout = cli.exec_code(cli_session, dl_code, overall_timeout=int(timeout))
             parsed = _parse_marker_json(stdout or "", "FILMKIT_HOT_INSTALL:")
             installed = list(parsed) if isinstance(parsed, list) else []
             via = "colab_cli"
@@ -902,7 +821,11 @@ class ColabComputeManager:
                         stopped_via.append("control_channel")
                         if release_verified is None or cli_session:
                             release_verified = True
+                    elif release_verified is None:
+                        release_verified = False
                 except Exception as e:
+                    if release_verified is None:
+                        release_verified = False
                     self._append_log(f"云端控制通道关闭回退: {e}", "warn")
 
             # 保险 2: 通过仍在线的本地 colab-mcp 执行释放单元格
@@ -943,26 +866,37 @@ class ColabComputeManager:
                 pass
 
         with self._lock:
-            self._state.update({
-                "status": "offline",
-                "stage": f"已关闭并释放 ({reason_label})",
-                "gpu": "",
-                "vram_total_gb": 0.0,
-                "vram_free_gb": 0.0,
-                "gpu_util": 0,
-                "comfy_url": "",
-                "comfy_worker_urls": [],
-                "tts_url": "",
-                "control_url": "",
-                "control_token": "",
-                "started_at": 0.0,
-                "ready_at": 0.0,
-                "last_active_at": 0.0,
-                "last_colab_keepalive_at": 0.0,
-                "colab_keepalive_count": 0,
-                "error": "" if release_verified is not False else "没能确认 Colab 已释放，可能仍在计费",
-                "cli_session": "" if release_verified is not False else cli_session,
-            })
+            if release_verified is False:
+                # 核实释放失败时保留 stopping_unverified 态与连接/会话凭证，绝不删 compute_state.json，允许用户在 UI 再次重试停表
+                self._state.update({
+                    "status": "stopping_unverified",
+                    "stage": "停表未核实（可能仍在计费，请重试停止或前往 Colab 手动断开）",
+                    "error": "没能确认 Colab 已释放，可能仍在计费",
+                    "control_url": control_url,
+                    "control_token": control_token,
+                    "cli_session": cli_session,
+                })
+            else:
+                self._state.update({
+                    "status": "offline",
+                    "stage": f"已关闭并释放 ({reason_label})",
+                    "gpu": "",
+                    "vram_total_gb": 0.0,
+                    "vram_free_gb": 0.0,
+                    "gpu_util": 0,
+                    "comfy_url": "",
+                    "comfy_worker_urls": [],
+                    "tts_url": "",
+                    "control_url": "",
+                    "control_token": "",
+                    "started_at": 0.0,
+                    "ready_at": 0.0,
+                    "last_active_at": 0.0,
+                    "last_colab_keepalive_at": 0.0,
+                    "colab_keepalive_count": 0,
+                    "error": "",
+                    "cli_session": "",
+                })
             self._last_colab_keepalive_at = 0.0
         self._restore_fallback_tts(old_tts_url)
         self._save_persisted()
@@ -1075,8 +1009,8 @@ class ColabComputeManager:
                         f"({attached.get('endpoint')}) -> 会话 {name}"
                     )
                     reused_existing = True
-        except Exception:
-            pass
+        except Exception as exc:
+            self._append_log(f"检查既有 Colab 会话 {name} 异常（将继续谨慎申请，避免忽略错误）: {exc}", "warn")
         if not reused_existing:
             self._set_stage("connecting", f"正在通过 Colab 命令行申请 GPU（优先顺序 {gpu_order}）…")
             got = cli.new(name, gpu_order, high_mem=high_mem, cancelled=self._cancel_boot.is_set)
@@ -1162,6 +1096,8 @@ class ColabComputeManager:
         self._mcp = mcp
         mcp.start(timeout=25.0)
         if self._cancel_boot.is_set():
+            mcp.close()
+            self._mcp = None
             return
 
         self._set_stage("connecting", "正在打开 Chrome 中的 Google Colab 并等待连接…")
@@ -1516,6 +1452,25 @@ class ColabComputeManager:
                     if self._try_heal_colab_tunnels(cli_sess):
                         self._missed_health = 0
                         return
+                    # 隧道重建失败时，先用 Colab CLI 尝试安全释放并核实，避免隧道抖动导致云端卡无人看管持续计费
+                    self._append_log(f"隧道重建失败，尝试通过 Colab CLI 释放会话 {cli_sess} 以防空转计费…", "warn")
+                    from filmkit.serve.colab_cli import ColabCli
+                    st_cfg = self.studio.get_settings() if self.studio else {}
+                    cli = ColabCli(st_cfg.get("compute_colab_cli_bin", ""), log=self._append_log)
+                    released = False
+                    try:
+                        released = cli.stop(cli_sess, verify_sec=30)
+                    except Exception as se:
+                        self._append_log(f"看门狗兜底停表失败: {se}", "error")
+                    if not released:
+                        with self._lock:
+                            self._state.update({
+                                "status": "stopping_unverified",
+                                "stage": "云端心跳与隧道失联且停表未核实，请立即重试停止或前往 Colab 手动断开",
+                                "error": f"Colab 会话 {cli_sess} 失联且未能确认释放，可能仍在计费",
+                            })
+                        self._save_persisted()
+                        return
                 if prov == "ssh_gpu" and self._driver is None:
                     if self._try_heal_ssh_tunnel():
                         self._missed_health = 0
@@ -1672,6 +1627,8 @@ class ColabComputeManager:
             raise RuntimeError("请先在「设置 → 云算力」填写常驻 GPU 的 SSH 主机地址（compute_ssh_host）")
         port = int(st_cfg.get("compute_ssh_port") or 22)
         user = str(st_cfg.get("compute_ssh_user") or "root").strip() or "root"
+        if host.startswith("-") or user.startswith("-"):
+            raise RuntimeError("非法 SSH 主机或用户名（不得以 '-' 开头）")
         key_path = str(st_cfg.get("compute_ssh_key_path") or "").strip()
         rem_comfy = int(st_cfg.get("compute_ssh_remote_comfy_port") or 8188)
         rem_ctrl = int(st_cfg.get("compute_ssh_remote_ctrl_port") or 0)
@@ -1693,7 +1650,7 @@ class ColabComputeManager:
             cmd += ["-L", f"127.0.0.1:{local_ctrl}:127.0.0.1:{rem_ctrl}"]
         if key_path:
             cmd += ["-i", os.path.expanduser(key_path)]
-        cmd.append(f"{user}@{host}")
+        cmd += ["--", f"{user}@{host}"]
         self._ssh_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self._ssh_local_comfy_port = local_comfy
         self._ssh_local_ctrl_port = local_ctrl

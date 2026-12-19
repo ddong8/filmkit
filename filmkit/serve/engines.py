@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from scripts import gen_storyboard as gs
+from filmkit import storyboard as gs
 
 CURATED_VOICES = [
     {"id": "Orus", "label": "Orus (Gemini棚录·沉稳冷峻青年男)", "gender": "male"},
@@ -36,7 +36,7 @@ CURATED_VOICES = [
     {"id": "zh-CN-YunxiaNeural", "label": "云夏 (edge·正太/少年感)", "gender": "male"},
     {"id": "zh-CN-XiaoxiaoNeural", "label": "晓晓 (edge·青年女·自然通用)", "gender": "female"},
     {"id": "zh-CN-XiaoyiNeural", "label": "晓伊 (edge·少女·灵动/情绪强)", "gender": "female"},
-    {"id": "zh-CN-liaoning-XiaobeiNeural", "label": "晓北 (edge·东北女声·喜剧)", "gender": "female"},
+    {"id": "zh-CN-XiaochenNeural", "label": "晓辰 (edge·普通话女声·自然松弛)", "gender": "female"},
 ]
 
 
@@ -173,7 +173,12 @@ async def synth_preview_tts(
         if "tts" not in model.lower():
             model = "gemini-3.1-flash-tts-preview"
         g_voice = _resolve_gemini_voice(voice, "")
-        prompt = f"Speak {emotion.strip()}: {clean}" if (emotion or "").strip() else f"Speak in an expressive cinematic Mandarin drama voice: {clean}"
+        emo_s = (emotion or "").strip()
+        prompt = (
+            f"Speak in standard Mainland Mandarin Chinese (zero regional accent), {emo_s}: {clean}"
+            if emo_s
+            else f"Speak in an expressive cinematic standard Mainland Mandarin Chinese drama voice (zero regional accent): {clean}"
+        )
         api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
         url = f"{api_base}/v1beta/models/{model}:generateContent?key={api_key}"
         body = {
@@ -187,23 +192,27 @@ async def synth_preview_tts(
         proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
         if proxy_secret:
             headers["X-Proxy-Secret"] = proxy_secret
-        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        pcm = b""
-        for p in ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []:
-            inl = p.get("inlineData") or p.get("inline_data")
-            if inl and inl.get("data"):
-                pcm = base64.b64decode(inl["data"])
-                break
-        if len(pcm) <= 2048:
-            raise RuntimeError("Gemini TTS 返回空音频")
-        raw_wav = out_path.with_suffix(".raw.wav")
-        with wave.open(str(raw_wav), "wb") as wf:
-            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(pcm)
-        ffmpeg = vid.find_ffmpeg(None)
-        vid.run([ffmpeg, "-y", "-v", "error", "-i", str(raw_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(out_path)])
-        raw_wav.unlink(missing_ok=True)
+
+        def _call_gemini_tts() -> None:
+            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            pcm = b""
+            for p in ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []:
+                inl = p.get("inlineData") or p.get("inline_data")
+                if inl and inl.get("data"):
+                    pcm = base64.b64decode(inl["data"])
+                    break
+            if len(pcm) <= 2048:
+                raise RuntimeError("Gemini TTS 返回空音频")
+            raw_wav = out_path.with_suffix(".raw.wav")
+            with wave.open(str(raw_wav), "wb") as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(pcm)
+            ffmpeg = vid.find_ffmpeg(None)
+            vid.run([ffmpeg, "-y", "-v", "error", "-i", str(raw_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(out_path)])
+            raw_wav.unlink(missing_ok=True)
+
+        await asyncio.to_thread(_call_gemini_tts)
         return out_path, f"gemini_tts:{model}:{g_voice}"
 
     if tts_engine in ("indextts", "cosyvoice3", "fish_speech", "openai_tts", "omnivoice") and (st.get("tts_base_url") or "").strip():
@@ -232,6 +241,9 @@ async def synth_preview_tts(
             payload["emotion"] = emotion
         if voice_ref_path and voice_ref_path.is_file():
             payload["reference_audio_b64"] = base64.b64encode(voice_ref_path.read_bytes()).decode("ascii")
+            if strict_cn:
+                cn_guard = "使用标准普通话清晰吐字，仅克隆参考人音色，不带地方口音"
+                payload["instructions"] = f"{cn_guard}；{emotion}" if emotion else cn_guard
             if voice_ref_text:
                 payload["reference_text"] = sanitize_mandarin_dialogue_text(voice_ref_text, strict_mandarin=strict_cn)
         headers = {"Content-Type": "application/json"}
@@ -1043,7 +1055,8 @@ def build_h3_multimodal_prompt(
     audio_tag = f"<Audio {int(voice_ref_index)}>"
     ref_header = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
     voice_header = (
-        f"Voice identity reference: The primary on-camera speaker (S1) strictly preserves the exact vocal timbre, pitch, and natural cadence of {audio_tag}.\n\n"
+        f"Voice identity reference: The primary on-camera speaker (S1) clones ONLY the vocal timbre and pitch of {audio_tag}, "
+        f"speaking strictly in standard Mainland Mandarin Chinese with accurate four tones and zero regional dialect or accent.\n\n"
         if has_voice_ref else ""
     )
     # 若用户或脚本已手写完整官方三段式 H3 Prompt，完整保留，仅补齐首帧/声纹引用头
@@ -1055,9 +1068,12 @@ def build_h3_multimodal_prompt(
             out = ref_header + out
         return out
 
+    from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
+
     composed_visual = compose_shot_prompt(style, raw_visual, shot_scale, camera_angle)
     cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with organic handheld cinema breathing.")
-    speaker, line = _split_dialogue_speaker(dialogue)
+    speaker, raw_line = _split_dialogue_speaker(dialogue)
+    line = sanitize_mandarin_dialogue_text(raw_line, strict_mandarin=True) if raw_line else ""
 
     desc_parts = [f"[Shot 1] {composed_visual}.", cam_hint]
     if line:
@@ -1153,13 +1169,9 @@ def upscale_clip_via_flashvsr(
     }
     prefix = f"filmkit_fvsr_{uuid.uuid4().hex[:8]}"
     graph = graphs.flashvsr_graph(cfg, uploaded, prefix)
-    pid = client.submit(graph)
-    entry = client.wait(pid, timeout=1800)
-    outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
-    if not outs:
-        raise RuntimeError("ComfyUI FlashVSR 超分已完成但未产出视频文件。")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    client.download(outs[0], out_path)
+    from filmkit.pipeline.shots import run_graph
+    run_graph(client, graph, out_path, timeout=1800, label="studio FlashVSR", ffmpeg=ffmpeg)
     if bool(settings.get("upscale_matte_blend", True)):
         try:
             vid.blend_upscale_matte(ffmpeg, clip_path, out_path, out_path, ffprobe=ffprobe)
@@ -1674,12 +1686,20 @@ def _animate_via_openai_compat(
         mime = mimetypes.guess_type(str(image_path))[0] or "image/png"
         b64_img = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
         image_data_url = f"data:{mime};base64,{b64_img}"
+    from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
+
     ratio = {"vertical": "9:16", "square": "1:1", "landscape": "16:9"}.get(aspect, "9:16")
-    _, spoken_line = _split_dialogue_speaker(dialogue)
+    _, raw_spoken = _split_dialogue_speaker(dialogue)
+    spoken_line = sanitize_mandarin_dialogue_text(raw_spoken, strict_mandarin=True) if raw_spoken else ""
+    eff_prompt = prompt
+    if spoken_line and spoken_line not in eff_prompt:
+        eff_prompt = f"{eff_prompt.rstrip('. ')}. Spoken dialogue in standard Mainland Mandarin Chinese: \"{spoken_line}\""
+    if (sfx or "").strip() and sfx.strip() not in eff_prompt:
+        eff_prompt = f"{eff_prompt.rstrip('. ')}. Ambient & SFX: {sfx.strip()}"
     has_audio = bool(spoken_line or (sfx or "").strip() or (multi_shot_segments and len(multi_shot_segments) >= 2))
     url = _resolve_endpoint(base_url, "/videos/generations")
     payload = build_kling_multishot_payload(
-        model, prompt, ratio, duration,
+        model, eff_prompt, ratio, duration,
         image_data_url=image_data_url,
         multi_shot_segments=multi_shot_segments,
         has_audio=has_audio,
@@ -1855,8 +1875,10 @@ def _animate_via_comfy_wan22(
         "gen_crf": 18,
     }
     models, _ = graphs.resolve_wan22_models(client, cfg)
-    first_ref = client.upload(image_path) if (image_path and image_path.is_file()) else None
-    last_ref = client.upload(last_frame_path) if (last_frame_path and last_frame_path.is_file()) else None
+    first_up = client.upload(image_path) if (image_path and image_path.is_file()) else None
+    first_ref = first_up["name"] if isinstance(first_up, dict) else (str(first_up) if first_up else None)
+    last_up = client.upload(last_frame_path) if (last_frame_path and last_frame_path.is_file()) else None
+    last_ref = last_up["name"] if isinstance(last_up, dict) else (str(last_up) if last_up else None)
 
     lora_entries: list[dict[str, Any]] = []
     triggers: list[str] = []
@@ -1888,7 +1910,7 @@ def _animate_via_comfy_wan22(
     if not outs:
         raise RuntimeError("Wan 2.2 生成完成但 ComfyUI 未返回视频文件")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    client.download(outs[0], out_path)
+    client.download(outs[-1], out_path)
     tag = f"comfy_wan22:{models.get('wan_mode', 'single')}"
     if lora_entries:
         tag += f"+lora({len(lora_entries)})"
@@ -2081,10 +2103,13 @@ def lipsync_shot_video(
 
 
 def probe_comfyui(host: str) -> dict[str, Any]:
+    from filmkit.serve.security import validate_outbound_url
+
     url = (host or "").strip().rstrip("/")
     if not url:
         return {"ok": False, "error": "地址为空"}
     try:
+        validate_outbound_url(url)
         with urllib.request.urlopen(f"{url}/system_stats", timeout=4) as r:
             stats = json.loads(r.read().decode("utf-8"))
         devs = stats.get("devices") or []

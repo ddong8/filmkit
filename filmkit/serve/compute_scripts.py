@@ -95,7 +95,7 @@ VOICE_ALIASES: dict[str, str] = {
     "achernar": "voice_08.wav",
     "zh-cn-xiaoxiaoneural": "voice_09.wav",
     "zh-cn-xiaoyineural": "voice_03.wav",
-    "zh-cn-liaoning-xiaobeineural": "voice_09.wav",
+    "zh-cn-xiaochenneural": "voice_09.wav",
     "alloy": "voice_11.wav",
     "nova": "voice_11.wav",
     "shimmer": "voice_03.wav",
@@ -1226,7 +1226,10 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
         return
 
     def _auth_ok(self):
-        return self.headers.get("Authorization") == f"Bearer {{CONTROL_TOKEN}}"
+        import hmac as _hmac
+        got = (self.headers.get("Authorization") or "").encode("utf-8")
+        exp = f"Bearer {{CONTROL_TOKEN}}".encode("utf-8")
+        return _hmac.compare_digest(got, exp)
 
     def _json(self, code, data):
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")

@@ -258,5 +258,9 @@ def main():
     print("ALL MODEL UPGRADE TESTS PASSED!")
 
 
+def test_suite():
+    main()
+
+
 if __name__ == "__main__":
     main()

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   Clapperboard,
@@ -79,8 +79,13 @@ export function App() {
     }
   }, [handleUnauthorized]);
 
+  const loadSeqRef = useRef(0);
+  const epSeqRef = useRef(0);
+  const tasksBusyRef = useRef(false);
+
   const loadStudio = useCallback(
     async (preferProjId?: string | null, preferEpId?: string | null) => {
+      const seq = ++loadSeqRef.current;
       try {
         const [{ projects: plist }, { voices: vlist }, presetRes, settingsRes] = await Promise.all([
           studioApi.listProjects(),
@@ -88,6 +93,7 @@ export function App() {
           studioApi.listPresets().catch(() => ({ presets: {} as Record<string, PresetInfo> })),
           studioApi.getSettings().catch(() => null),
         ]);
+        if (seq !== loadSeqRef.current) return;
         setProjects(plist);
         setVoices(vlist);
         if (settingsRes?.settings?.video_i2v_engine) {
@@ -110,6 +116,7 @@ export function App() {
           return;
         }
         const { episodes: elist } = await studioApi.listEpisodes(pid);
+        if (seq !== loadSeqRef.current) return;
         setEpisodes(elist);
         const eid =
           (preferEpId && elist.some((e) => e.id === preferEpId) ? preferEpId : null) ||
@@ -118,7 +125,9 @@ export function App() {
           null;
         setActiveEpId(eid);
         if (eid) {
+          const epSeq = ++epSeqRef.current;
           const det = await studioApi.getEpisode(eid);
+          if (seq !== loadSeqRef.current || epSeq !== epSeqRef.current) return;
           setEpDetail(det);
         } else {
           setEpDetail(null);
@@ -145,7 +154,13 @@ export function App() {
     if (!authenticated) return;
     loadStudio();
     refreshTasks();
-    const timer = setInterval(refreshTasks, 4000);
+    const timer = setInterval(() => {
+      if (document.hidden || tasksBusyRef.current) return;
+      tasksBusyRef.current = true;
+      refreshTasks().finally(() => {
+        tasksBusyRef.current = false;
+      });
+    }, 4000);
     return () => clearInterval(timer);
   }, [authenticated]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -173,7 +188,7 @@ export function App() {
         api.getTask(selectedTaskId).then(setSelectedTask).catch(() => {});
         return;
       }
-      setLogs((prev) => [...prev, ev.data]);
+      setLogs((prev) => (prev.length >= 2000 ? [...prev.slice(-1999), ev.data] : [...prev, ev.data]));
     };
     es.onerror = () => es.close();
     return () => es.close();
@@ -250,8 +265,11 @@ export function App() {
 
   async function handleSelectEpisode(eid: string) {
     setActiveEpId(eid);
+    const seq = ++epSeqRef.current;
     try {
-      setEpDetail(await studioApi.getEpisode(eid));
+      const det = await studioApi.getEpisode(eid);
+      if (seq !== epSeqRef.current) return;
+      setEpDetail(det);
     } catch (err) {
       if (err instanceof UnauthorizedError) handleUnauthorized();
     }
@@ -304,7 +322,7 @@ export function App() {
       )}
 
       {/* 顶部栏 */}
-      <header className="border-b border-slate-800 bg-slate-900/95 px-3 py-2.5 md:sticky md:top-0 md:z-20 md:px-5 md:backdrop-blur">
+      <header className="border-b border-slate-800 bg-slate-900/95 px-3 py-2.5 lg:sticky lg:top-0 lg:z-20 lg:px-5 lg:backdrop-blur">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
@@ -312,7 +330,7 @@ export function App() {
             </div>
             <div className="min-w-0">
               <h1 className="truncate text-sm font-bold leading-tight text-slate-100">filmkit Studio</h1>
-              <p className="hidden text-[11px] text-slate-400 sm:block">AI 漫剧创作与多引擎生产平台</p>
+              <p className="hidden text-[11px] text-slate-400 sm:block">AI 影视创作与多引擎生产工作台</p>
             </div>
           </div>
 
@@ -488,8 +506,8 @@ export function App() {
         )}
       </header>
 
-      {/* 移动端吸顶导航 */}
-      <nav className="sticky top-0 z-10 grid grid-cols-6 gap-1 border-b border-slate-800 bg-slate-900/95 p-1 backdrop-blur lg:hidden">
+      {/* 移动端与平板吸顶导航 */}
+      <nav className="sticky top-0 z-20 grid grid-cols-6 gap-1 border-b border-slate-800 bg-slate-900/95 p-1 backdrop-blur lg:hidden">
         {navItems.map(({ key, shortLabel, icon: Icon, badge }) => (
           <button
             key={key}

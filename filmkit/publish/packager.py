@@ -746,7 +746,7 @@ def generate_platform_copy(
         if provider == "openai_compat" and settings.get("llm_base_url") and settings.get("llm_api_key"):
             _, parsed = engines._call_openai_compat_storyboard(prompt, settings)
         else:
-            from scripts import gen_storyboard as gs
+            from filmkit import storyboard as gs
             key = gs._api_key()
             if key:
                 explicit_model = (settings.get("gemini_model") or "").strip() or None
@@ -843,20 +843,32 @@ def build_publish_zip(
                 "video_sha256": job.get("video_sha256") or "",
                 "files": {"copy": f"{folder}/copy.txt"},
             }
+            allowed_roots = ((root / "films").resolve(), (root / "assets").resolve())
+
+            def _safe_bundle_file(raw_rel: str) -> Path | None:
+                if not raw_rel:
+                    return None
+                cand = Path(raw_rel)
+                if cand.is_absolute():
+                    resolved = cand.resolve()
+                else:
+                    resolved = (root / raw_rel.lstrip("/\\")).resolve()
+                if not any(resolved.is_relative_to(base) for base in allowed_roots):
+                    return None
+                return resolved if resolved.is_file() else None
+
             vrel = (job.get("video_path") or "").strip()
-            if vrel:
-                vabs = Path(vrel) if Path(vrel).is_absolute() else (root / vrel.lstrip("/")).resolve()
-                if vabs.is_file():
-                    arc_v = f"{folder}/{vabs.name}"
-                    zf.write(vabs, arc_v)
-                    entry["files"]["video"] = arc_v
+            vabs = _safe_bundle_file(vrel)
+            if vabs is not None:
+                arc_v = f"{folder}/{vabs.name}"
+                zf.write(vabs, arc_v)
+                entry["files"]["video"] = arc_v
             crel = (job.get("cover_path") or "").strip()
-            if crel:
-                cabs = Path(crel) if Path(crel).is_absolute() else (root / crel.lstrip("/")).resolve()
-                if cabs.is_file():
-                    arc_c = f"{folder}/{cabs.name}"
-                    zf.write(cabs, arc_c)
-                    entry["files"]["cover"] = arc_c
+            cabs = _safe_bundle_file(crel)
+            if cabs is not None:
+                arc_c = f"{folder}/{cabs.name}"
+                zf.write(cabs, arc_c)
+                entry["files"]["cover"] = arc_c
             manifest.append(entry)
         zf.writestr("manifest.json", json.dumps({"platforms": manifest}, ensure_ascii=False, indent=2).encode("utf-8"))
     return zip_path

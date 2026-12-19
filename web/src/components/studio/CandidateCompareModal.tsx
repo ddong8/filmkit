@@ -88,7 +88,7 @@ export function CandidateCompareModal({ shot, onClose, onPick }: Props) {
 
                 <div className="overflow-hidden rounded-lg border border-slate-800 bg-black">
                   {cand.kind === "clip" ? (
-                    <video src={url} controls playsInline className="max-h-72 w-full object-contain" />
+                    <video src={url} controls playsInline preload="metadata" className="max-h-72 w-full object-contain" />
                   ) : (
                     <img src={url} alt="" className="max-h-72 w-full object-contain" />
                   )}

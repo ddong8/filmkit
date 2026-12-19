@@ -12,6 +12,7 @@ import hmac
 import json
 import mimetypes
 import os
+import posixpath
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,16 +21,20 @@ from pathlib import Path
 from typing import Any
 
 from filmkit import video as vid
+from filmkit.serve.security import validate_outbound_url
 
 _FORBIDDEN_PREFIXES = ("filmkit-backups", "backups")
 
 
 def sanitize_cdn_prefix(prefix: str) -> str:
-    clean = (prefix or "filmkit-cdn").strip().strip("/") or "filmkit-cdn"
-    top = clean.split("/", 1)[0].lower()
-    if top in _FORBIDDEN_PREFIXES:
-        raise ValueError(f"安全红线：CDN 分发前缀禁止指向备份目录 ({clean})，请使用 filmkit-cdn 等独立前缀")
-    return clean
+    raw = (prefix or "filmkit-cdn").strip().replace("\\", "/")
+    norm = posixpath.normpath(raw).strip("/")
+    if not norm or norm == "." or norm.startswith("..") or "/../" in f"/{norm}/":
+        raise ValueError(f"安全红线：非法 CDN 分发前缀 ({prefix})")
+    parts = [p.lower() for p in norm.split("/") if p]
+    if not parts or any(p in _FORBIDDEN_PREFIXES for p in parts):
+        raise ValueError(f"安全红线：CDN 分发前缀禁止指向备份目录 ({norm})，请使用 filmkit-cdn 等独立前缀")
+    return norm
 
 
 @dataclass
@@ -176,22 +181,58 @@ def s3_head_bucket(cfg: S3Config, timeout: float = 6.0) -> tuple[bool, str]:
         return False, str(e)[:160]
 
 
+def _sha256_file_streaming(local_path: Path) -> str:
+    h = hashlib.sha256()
+    with open(local_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def s3_put_file(cfg: S3Config, local_path: Path, object_key: str, *, timeout: float = 120.0) -> str:
-    clean_key = object_key.lstrip("/")
-    if clean_key.lower().startswith("filmkit-backups/"):
+    import http.client
+
+    validate_outbound_url(cfg.endpoint)
+    clean_key = posixpath.normpath(object_key.replace("\\", "/")).lstrip("/")
+    if clean_key.startswith("..") or any(p.lower() in _FORBIDDEN_PREFIXES for p in clean_key.split("/")):
         raise ValueError("安全红线：禁止写入 filmkit-backups/ 目录")
-    data = Path(local_path).read_bytes()
-    payload_hash = hashlib.sha256(data).hexdigest()
-    ctype = mimetypes.guess_type(str(local_path))[0] or (
-        "application/vnd.apple.mpegurl" if local_path.suffix == ".m3u8"
-        else ("video/mp2t" if local_path.suffix == ".ts" else "application/octet-stream")
+    lp = Path(local_path)
+    file_size = lp.stat().st_size
+    payload_hash = _sha256_file_streaming(lp)
+    ctype = mimetypes.guess_type(str(lp))[0] or (
+        "application/vnd.apple.mpegurl" if lp.suffix == ".m3u8"
+        else ("video/mp2t" if lp.suffix == ".ts" else "application/octet-stream")
     )
     canonical_uri = f"/{urllib.parse.quote(cfg.bucket, safe='')}/{urllib.parse.quote(clean_key, safe='/')}"
     headers = _sigv4_headers(cfg, "PUT", canonical_uri, payload_hash, content_type=ctype)
-    req = urllib.request.Request(f"{cfg.endpoint}{canonical_uri}", data=data, headers=headers, method="PUT")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    headers["Content-Length"] = str(file_size)
+
+    # 小文件直接 PUT，大文件流式分块发送避免整片 MP4 驻留 RAM
+    if file_size <= 8 * 1024 * 1024:
+        data = lp.read_bytes()
+        req = urllib.request.Request(f"{cfg.endpoint}{canonical_uri}", data=data, headers=headers, method="PUT")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if not (200 <= int(resp.status) < 300):
+                raise RuntimeError(f"S3 PUT failed: HTTP {resp.status}")
+        return clean_key
+
+    parsed = urllib.parse.urlparse(cfg.endpoint)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme.lower() == "https" else http.client.HTTPConnection
+    conn = conn_cls(parsed.hostname or "", parsed.port, timeout=timeout)
+    try:
+        conn.putrequest("PUT", canonical_uri)
+        for hk, hv in headers.items():
+            conn.putheader(hk, hv)
+        conn.endheaders()
+        with open(lp, "rb") as fh:
+            for chunk in iter(lambda: fh.read(512 * 1024), b""):
+                conn.send(chunk)
+        resp = conn.getresponse()
+        resp.read()
         if not (200 <= int(resp.status) < 300):
             raise RuntimeError(f"S3 PUT failed: HTTP {resp.status}")
+    finally:
+        conn.close()
     return clean_key
 
 
@@ -287,11 +328,42 @@ def sync_episode_to_cdn(
     uploaded.append(mp4_key)
 
     hls_dir: Path = hls_info["hls_dir"]
-    for name in ["master.m3u8", "index.m3u8", *hls_info["segments"]]:
+    for name in hls_info["segments"]:
         p = hls_dir / name
         if p.is_file():
             k = s3_put_file(cfg, p, f"{base_key}/hls/{name}")
             uploaded.append(k)
+
+    # 私有 S3/MinIO 桶无 public_base_url 时，将 m3u8 内的相对分片重写为预签名 URL，确保私有桶 HLS 可直接播放
+    index_src = hls_dir / "index.m3u8"
+    master_src = hls_dir / "master.m3u8"
+    if not cfg.public_base_url and index_src.is_file() and master_src.is_file():
+        signed_idx_lines = []
+        for line in index_src.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and s.endswith(".ts"):
+                signed_idx_lines.append(s3_presign_get_url(cfg, f"{base_key}/hls/{s}", expires_sec=86400))
+            else:
+                signed_idx_lines.append(line)
+        signed_idx = hls_dir / "index.signed.m3u8"
+        signed_idx.write_text("\n".join(signed_idx_lines) + "\n", encoding="utf-8")
+        uploaded.append(s3_put_file(cfg, signed_idx, f"{base_key}/hls/index.m3u8"))
+        signed_idx.unlink(missing_ok=True)
+
+        idx_presigned = s3_presign_get_url(cfg, f"{base_key}/hls/index.m3u8", expires_sec=86400)
+        signed_master_lines = [
+            idx_presigned if line.strip() == "index.m3u8" else line
+            for line in master_src.read_text(encoding="utf-8").splitlines()
+        ]
+        signed_master = hls_dir / "master.signed.m3u8"
+        signed_master.write_text("\n".join(signed_master_lines) + "\n", encoding="utf-8")
+        uploaded.append(s3_put_file(cfg, signed_master, f"{base_key}/hls/master.m3u8"))
+        signed_master.unlink(missing_ok=True)
+    else:
+        for name in ("index.m3u8", "master.m3u8"):
+            p = hls_dir / name
+            if p.is_file():
+                uploaded.append(s3_put_file(cfg, p, f"{base_key}/hls/{name}"))
 
     manifest = {
         "slug": slug,

@@ -53,7 +53,7 @@ export function AnalyticsView({ onUnauthorized }: Props) {
   }
 
   const kpis = [
-    { label: "漫剧系列", value: data.inventory.projects, icon: Layers, accent: "text-blue-400" },
+    { label: "影视项目", value: data.inventory.projects, icon: Layers, accent: "text-blue-400" },
     { label: "剧集总数", value: data.inventory.episodes, icon: Film, accent: "text-indigo-400" },
     { label: "分镜卡片", value: data.inventory.shots, icon: Sparkles, accent: "text-amber-400" },
     { label: "角色资产", value: data.inventory.characters, icon: Users, accent: "text-cyan-400" },

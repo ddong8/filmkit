@@ -53,7 +53,8 @@ def test_studio_sync_stdin_stream() -> None:
             stdin_cmds.append(list(cmd))
             assert kw.get("stdin") is not None, "应通过 stdin 流式传输而不是 kubectl cp"
             assert "cp" not in cmd, f"不应再调用 kubectl cp: {cmd}"
-            assert "cat >" in cmd[-1] and "mv -f" in cmd[-1], f"应原子写 .part 再 mv: {cmd[-1]}"
+            cmd_joined = " ".join(str(x) for x in cmd)
+            assert "cat >" in cmd_joined and "mv -f" in cmd_joined, f"应原子写 .part 再 mv: {cmd}"
             return mock.MagicMock(returncode=0)
 
         with mock.patch.object(studio_sync, "_kubectl", side_effect=fake_kubectl), \

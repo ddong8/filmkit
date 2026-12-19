@@ -17,15 +17,17 @@ metadata:
   name: filmkit-studio
   namespace: filmkit
   annotations:
-    # 上传大视频片段与 SSE 日志流必须关闭代理缓冲并放大上传体积上限
+    # 上传大视频片段与 SSE 日志流必须关闭代理缓冲、启用 HTTP/1.1 并放大上传体积上限
     nginx.ingress.kubernetes.io/proxy-body-size: "512m"
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-    # 企业团队 SSO（可选）：接入 oauth2-proxy / OIDC 时取消下方三行注释
+    # 企业团队 SSO（可选）：须在 Deployment 启用 FILMKIT_TRUST_SSO_HEADER=1 与 FILMKIT_TRUSTED_PROXY_CIDRS，
+    # 并由网关透传 x-filmkit-user / x-filmkit-role / x-filmkit-tenant 请求头（与 server.py 对齐）
     # nginx.ingress.kubernetes.io/auth-url: "https://auth.example.com/oauth2/auth"
     # nginx.ingress.kubernetes.io/auth-signin: "https://auth.example.com/oauth2/start?rd=$escaped_request_uri"
-    # nginx.ingress.kubernetes.io/auth-response-headers: "X-Auth-Request-User,X-Auth-Request-Email"
+    # nginx.ingress.kubernetes.io/auth-response-headers: "x-filmkit-user,x-filmkit-role,x-filmkit-tenant"
 spec:
   ingressClassName: nginx
   tls:

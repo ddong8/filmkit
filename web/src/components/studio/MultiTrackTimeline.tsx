@@ -194,13 +194,30 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
     setDirty(true);
   };
 
-  // 左右手柄拖拽裁切（鼠标 + 触屏 Pointer Events）
+  const trimCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      trimCleanupRef.current?.();
+      trimCleanupRef.current = null;
+    };
+  }, []);
+
+  // 左右手柄拖拽裁切（鼠标 + 触屏 Pointer Events，含 pointercancel 与卸载清理）
   const startTrimDrag = (
-    e: React.PointerEvent,
+    e: React.PointerEvent<HTMLDivElement>,
     clip: TimelineClip,
     edge: "left" | "right"
   ) => {
     e.stopPropagation();
+    trimCleanupRef.current?.();
+    const targetEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      targetEl.setPointerCapture(pointerId);
+    } catch {
+      // ignore if unsupported
+    }
     const startX = e.clientX;
     const initTs = clip.trim_start;
     const initTe = clip.trim_end;
@@ -221,12 +238,25 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
         updateClipField(clip.shot_id, { duration: nextDur });
       }
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      try {
+        if (targetEl.hasPointerCapture(pointerId)) {
+          targetEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      if (trimCleanupRef.current === cleanup) {
+        trimCleanupRef.current = null;
+      }
     };
+    trimCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   };
 
   const handleSave = async (withRepack: boolean) => {
@@ -590,11 +620,11 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                   {(selectedClip.keyframes || []).length === 0 ? (
                     <div className="text-slate-500">暂无关键帧，点击上方预设或「加点」即可为本镜添加缩放/平移/透明度动画。</div>
                   ) : (
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       {(selectedClip.keyframes || []).map((kf, idx) => (
-                        <div key={idx} className="grid grid-cols-6 items-center gap-1.5">
-                          <label className="text-slate-400">
-                            t
+                        <div key={idx} className="grid grid-cols-2 items-center gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
+                          <label className="flex min-w-0 items-center gap-1 text-slate-400">
+                            <span className="shrink-0">t</span>
                             <input
                               type="number"
                               step={0.05}
@@ -606,11 +636,11 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                                 next[idx] = { ...kf, t: Math.max(0, Math.min(1, Number(e.target.value) || 0)) };
                                 updateClipField(selectedClip.shot_id, { keyframes: next });
                               }}
-                              className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                              className="w-full min-w-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-100"
                             />
                           </label>
-                          <label className="text-slate-400">
-                            缩
+                          <label className="flex min-w-0 items-center gap-1 text-slate-400">
+                            <span className="shrink-0">缩</span>
                             <input
                               type="number"
                               step={0.05}
@@ -622,11 +652,11 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                                 next[idx] = { ...kf, scale: Math.max(1, Math.min(2.4, Number(e.target.value) || 1)) };
                                 updateClipField(selectedClip.shot_id, { keyframes: next });
                               }}
-                              className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                              className="w-full min-w-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-100"
                             />
                           </label>
-                          <label className="text-slate-400">
-                            X
+                          <label className="flex min-w-0 items-center gap-1 text-slate-400">
+                            <span className="shrink-0">X</span>
                             <input
                               type="number"
                               step={0.02}
@@ -638,11 +668,11 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                                 next[idx] = { ...kf, x: Math.max(-0.4, Math.min(0.4, Number(e.target.value) || 0)) };
                                 updateClipField(selectedClip.shot_id, { keyframes: next });
                               }}
-                              className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                              className="w-full min-w-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-100"
                             />
                           </label>
-                          <label className="text-slate-400">
-                            Y
+                          <label className="flex min-w-0 items-center gap-1 text-slate-400">
+                            <span className="shrink-0">Y</span>
                             <input
                               type="number"
                               step={0.02}
@@ -654,7 +684,7 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                                 next[idx] = { ...kf, y: Math.max(-0.4, Math.min(0.4, Number(e.target.value) || 0)) };
                                 updateClipField(selectedClip.shot_id, { keyframes: next });
                               }}
-                              className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                              className="w-full min-w-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-100"
                             />
                           </label>
                           <select
@@ -895,14 +925,14 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                     {/* 左裁切手柄 */}
                     <div
                       onPointerDown={(e) => startTrimDrag(e, c, "left")}
-                      title="向左/向右拖拽裁剪片头"
-                      className="absolute bottom-0 left-0 top-0 z-20 w-2 cursor-ew-resize bg-blue-500/0 hover:bg-blue-400/80"
+                      aria-label="拖拽裁剪片头"
+                      className="absolute bottom-0 left-0 top-0 z-20 w-3.5 touch-none cursor-ew-resize bg-blue-500/0 hover:bg-blue-400/80"
                     />
                     {/* 右裁切手柄 */}
                     <div
                       onPointerDown={(e) => startTrimDrag(e, c, "right")}
-                      title="向左/向右拖拽裁剪片尾"
-                      className="absolute bottom-0 right-0 top-0 z-20 w-2 cursor-ew-resize bg-blue-500/0 hover:bg-blue-400/80"
+                      aria-label="拖拽裁剪片尾"
+                      className="absolute bottom-0 right-0 top-0 z-20 w-3.5 touch-none cursor-ew-resize bg-blue-500/0 hover:bg-blue-400/80"
                     />
                   </div>
                 );

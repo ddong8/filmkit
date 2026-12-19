@@ -5,11 +5,19 @@ from pathlib import Path
 from .common import log, MIN_BYTES
 
 def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
-             dialogue_track=None, subtitle_pauses=None):
+             dialogue_track=None, subtitle_pauses=None, kept_shot_indices=None):
     """拼接 + 混音 + 烧字幕 + 可选商业追更片尾卡。segments 是相对 workdir 的路径。"""
     segments = list(segments)
     durations = [float(d) for d in durations]
-    raw_shots = cfg.get("shots") or []
+    all_raw_shots = cfg.get("shots") or []
+    # 按 kept_shot_indices（1-based 镜号）对齐每个保留镜头的原始元数据，消除跳镜/失败镜导致的下标错位
+    if kept_shot_indices and len(kept_shot_indices) == len(segments):
+        raw_shots = [
+            all_raw_shots[idx - 1] if (1 <= int(idx) <= len(all_raw_shots) and isinstance(all_raw_shots[idx - 1], dict)) else {}
+            for idx in kept_shot_indices
+        ]
+    else:
+        raw_shots = all_raw_shots
     cleanup_extra = []
     # 保留原始音轨来源与原长，供真语音 L-Cut 提前切画时延续说话人完整尾音
     audio_segments = list(segments)
@@ -244,6 +252,29 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
                 shifted_subs.append((max(0.0, st_s - sh), max(0.1, ed_s - sh), txt))
             subtitles = shifted_subs
+            if subtitle_pauses and len(subtitle_pauses) == len(subtitles):
+                new_pauses = []
+                for p_list, (st_s, _, _) in zip(subtitle_pauses, subtitles):
+                    idx_s = 0
+                    for j, o_st in enumerate(old_starts):
+                        if st_s >= o_st - 0.05:
+                            idx_s = j
+                    sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
+                    new_pauses.append([max(0.0, float(pt) - sh) for pt in (p_list or [])])
+                subtitle_pauses = new_pauses
+            if overlays:
+                shifted_ov = []
+                for ov_s, ov_e, ov_t in overlays:
+                    idx_s = 0
+                    for j, o_st in enumerate(old_starts):
+                        if ov_s >= o_st - 0.05:
+                            idx_s = j
+                    sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
+                    shifted_ov.append((max(0.0, ov_s - sh), max(0.2, ov_e - sh), ov_t))
+                overlays = shifted_ov
+            new_total_preview = sum(adjusted_durs)
+            if outro_badge_text and new_total_preview >= 3.0:
+                outro_badge = (max(0.0, new_total_preview - 2.3), max(0.4, new_total_preview - 0.1), outro_badge_text)
             if subtitle_filter:
                 if sub_preset and sub_preset != "classic_srt" and sub_preset in vid.SUBTITLE_PRESETS:
                     ass_name = f"{cfg['title']}.ass"
@@ -264,6 +295,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 else:
                     vid.write_srt(workdir / f"{cfg['title']}.srt", subtitles, strip_speaker=strip_speaker)
         durations = adjusted_durs
+        # 同步扣除 xfade 重叠量到音频时间轴，防止音频比叠化后的画面逐镜漂移
+        audio_durations = [max(0.1, float(ad) - float(ov)) for ad, ov in zip(audio_durations, xfade_overlaps)]
         total = sum(durations)
         transition = None
     else:
@@ -321,11 +354,14 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         shot_emotions.append(sh.get("emotion") or "")
 
     mode = cfg.get("audio_mode", "mix")
+    # 先决定是否生成独立连续 Room Tone 轨，避免 concat_audio 与 finalize 双层叠加底噪
+    room_tone_setting = str(cfg.get("room_tone", "auto") or "none").strip()
+    will_build_room_tone = mode in ("mix", "native") and room_tone_setting.lower() not in ("none", "off", "false", "0", "")
     native = None
     if mode in ("mix", "native"):
         native = vid.concat_audio(
             ffmpeg, workdir, segments, durations, "_cat_audio.m4a", ffprobe,
-            room_tone=bool(cfg.get("natural_audio_glue", False)),
+            room_tone=bool(cfg.get("natural_audio_glue", False)) and not will_build_room_tone,
             jcut_sec=jcut_sec,
             lcut_sec=lcut_sec,
             shot_audio_bridges=shot_audio_bridges if any(shot_audio_bridges) else None,

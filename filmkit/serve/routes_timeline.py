@@ -367,8 +367,11 @@ def register_timeline_routes(router: APIRouter, srv: Any, studio: Any) -> None:
         if ep_patch:
             studio.update_episode(eid, **ep_patch)
 
+        ep_shot_ids = {s["id"] for s in studio.list_shots(eid)}
         updated_cnt = 0
         for item in body.clips:
+            if item.shot_id not in ep_shot_ids:
+                raise HTTPException(status_code=403, detail=f"分镜 {item.shot_id} 不属于当前剧集")
             fields: dict[str, Any] = {}
             if item.trim_start is not None:
                 fields["trim_start"] = max(0.0, float(item.trim_start))

@@ -309,12 +309,21 @@ export function StoryboardStudio({
 
   useEffect(() => {
     if (!episode?.id || !serverBatch?.running) return;
+    let cancelled = false;
+    let inflight = false;
+    let consecutiveErrors = 0;
+    const epId = episode.id;
     const timer = setInterval(async () => {
+      if (cancelled || inflight || document.hidden) return;
+      inflight = true;
       try {
-        const res = await studioApi.getBatchStatus(episode.id);
+        const res = await studioApi.getBatchStatus(epId);
+        if (cancelled) return;
+        consecutiveErrors = 0;
         setServerBatch(res.batch);
         if (!res.batch.running) {
           await onRefreshAll();
+          if (cancelled) return;
           const modeName =
             res.batch.mode === "upscale"
               ? "1080P 批量超分"
@@ -329,20 +338,39 @@ export function StoryboardStudio({
           });
         }
       } catch {
-        clearInterval(timer);
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5 && !cancelled) {
+          clearInterval(timer);
+          setServerBatch((prev) => (prev ? { ...prev, running: false, interrupted: true } : prev));
+          setNotice({ text: "批量进度轮询连续多次网络异常，已暂停轮询，可刷新或重新查看状态", ok: false });
+        }
+      } finally {
+        inflight = false;
       }
     }, 2500);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [episode?.id, serverBatch?.running, onRefreshAll]);
 
   useEffect(() => {
     if (!project.id || !projectBatch?.running) return;
+    let cancelled = false;
+    let inflight = false;
+    let consecutiveErrors = 0;
+    const pid = project.id;
     const timer = setInterval(async () => {
+      if (cancelled || inflight || document.hidden) return;
+      inflight = true;
       try {
-        const res = await studioApi.getProjectBatchAnimateStatus(project.id);
+        const res = await studioApi.getProjectBatchAnimateStatus(pid);
+        if (cancelled) return;
+        consecutiveErrors = 0;
         setProjectBatch(res.batch);
         if (!res.batch.running) {
           await onRefreshAll();
+          if (cancelled) return;
           setNotice({
             text: `全项目多集连跑结束：完成 ${res.batch.done_episodes}/${res.batch.total_episodes} 集，成功 ${res.batch.succeeded}/${res.batch.total_shots} 镜${
               res.batch.failed ? `，失败 ${res.batch.failed}` : ""
@@ -351,10 +379,20 @@ export function StoryboardStudio({
           });
         }
       } catch {
-        clearInterval(timer);
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5 && !cancelled) {
+          clearInterval(timer);
+          setProjectBatch((prev) => (prev ? { ...prev, running: false, interrupted: true } : prev));
+          setNotice({ text: "跨集连跑进度轮询连续异常，已暂停轮询，请检查网络后刷新", ok: false });
+        }
+      } finally {
+        inflight = false;
       }
     }, 3000);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [project.id, projectBatch?.running, onRefreshAll]);
 
   useEffect(() => {
@@ -807,11 +845,11 @@ export function StoryboardStudio({
       {/* 顶部剧集控制条 */}
       <div className="min-w-0 space-y-2.5 rounded-xl border border-slate-800 bg-slate-900 p-3.5 md:p-4">
         <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
-          <div className="flex w-full min-w-0 items-center gap-2 sm:min-w-[260px] sm:flex-1">
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:min-w-[260px] sm:flex-1">
             <select
               value={activeEpisodeId || ""}
               onChange={(e) => onSelectEpisode(e.target.value)}
-              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium text-slate-100 sm:max-w-xs"
+              className="min-w-[140px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium text-slate-100 sm:max-w-xs"
             >
               {episodes.map((ep) => (
                 <option key={ep.id} value={ep.id}>
@@ -1184,7 +1222,7 @@ export function StoryboardStudio({
               </button>
             </div>
 
-            <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs sm:col-span-2 lg:col-span-2">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs sm:col-span-2 lg:col-span-2">
               <label
                 className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-slate-300"
                 title="对白说话时自动压低背景音乐音量（FFmpeg sidechaincompress）"
@@ -1806,6 +1844,7 @@ export function StoryboardStudio({
                 <label className="inline-flex items-center gap-1 text-xs text-slate-400">
                   时长
                   <input
+                    key={`dur-${shot.id}-${shot.duration}`}
                     type="number"
                     step="0.5"
                     min="1"
@@ -1815,7 +1854,7 @@ export function StoryboardStudio({
                       const v = Number(e.target.value);
                       if (v > 0 && v !== shot.duration) handlePatchShot(shot.id, { duration: v });
                     }}
-                    className="w-14 rounded-md border border-slate-700 bg-slate-950 px-1.5 py-1 text-center text-xs text-slate-100"
+                    className="w-16 rounded-md border border-slate-700 bg-slate-950 px-1.5 py-1 text-center text-xs text-slate-100"
                   />
                   s
                 </label>
@@ -1868,6 +1907,7 @@ export function StoryboardStudio({
                           key={previewUrl}
                           controls
                           playsInline
+                          preload="metadata"
                           src={previewUrl}
                           className="h-full w-full object-contain"
                         />
@@ -2333,13 +2373,13 @@ export function StoryboardStudio({
                                     : [...(shot.cast || []), c.name];
                                   handlePatchShot(shot.id, { cast: next });
                                 }}
-                                className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
                                   selected
                                     ? "border-blue-500 bg-blue-600/25 text-blue-200"
                                     : "border-slate-700 bg-slate-900 text-slate-400 hover:border-slate-500"
                                 }`}
                               >
-                                {selected ? "✓ " : "+ "}
+                                {selected ? <Check className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0" />}
                                 {c.name}
                               </button>
                             );
@@ -2455,6 +2495,7 @@ export function StoryboardStudio({
                       <div>
                         <label className="mb-1 block text-[11px] text-slate-400">表演情绪与动作指导</label>
                         <input
+                          key={`act-${shot.id}-${shot.acting || ""}`}
                           defaultValue={shot.acting || ""}
                           onBlur={(e) => {
                             if (e.target.value !== (shot.acting || "")) {
@@ -2468,6 +2509,7 @@ export function StoryboardStudio({
                       <div>
                         <label className="mb-1 block text-[11px] text-slate-400">环境音效 SFX</label>
                         <input
+                          key={`sfx-${shot.id}-${shot.sfx || ""}`}
                           defaultValue={shot.sfx || ""}
                           onBlur={(e) => {
                             if (e.target.value !== (shot.sfx || "")) {
@@ -2481,6 +2523,7 @@ export function StoryboardStudio({
                       <div>
                         <label className="mb-1 block text-[11px] text-slate-400">画面贴条/花字</label>
                         <input
+                          key={`ov-${shot.id}-${shot.overlay_text || ""}`}
                           defaultValue={shot.overlay_text || ""}
                           onBlur={(e) => {
                             if (e.target.value !== (shot.overlay_text || "")) {

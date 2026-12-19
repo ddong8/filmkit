@@ -108,6 +108,7 @@ def run_setup(host=None):
 
     # ---- 2. ComfyUI ----
     client = None
+    root = None
     print("ComfyUI:")
     try:
         client = ComfyClient.discover(host)

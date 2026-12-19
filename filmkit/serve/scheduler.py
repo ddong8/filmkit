@@ -33,8 +33,8 @@ _FALLBACK_PYTHONS = [
 
 def _has_yaml(py):
     try:
-        subprocess.run([py, "-c", "import yaml"], capture_output=True, timeout=15)
-        return True
+        res = subprocess.run([py, "-c", "import yaml"], capture_output=True, timeout=15)
+        return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -87,21 +87,23 @@ class Scheduler:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def stop(self):
+    def stop(self, timeout=15.0):
         self._stop.set()
         if self._thread:
-            self._thread.join()
-        # 先停止派发并等待所有执行线程写回，再由 FilmServer 关闭队列库。
+            self._thread.join(timeout=5.0)
+        # 先停止派发并等待所有执行线程在有限超时内写回，避免阻塞 SIGTERM
         with self._lock:
             threads = [item["thread"] for item in self._active.values()]
+        deadline = time.monotonic() + max(1.0, float(timeout))
         for thread in threads:
-            thread.join()
+            left = max(0.1, deadline - time.monotonic())
+            thread.join(timeout=left)
 
     # ---------- 对外 ----------
-    def submit(self, title, config_text, host, workdir, priority=0):
-        return self.store.add_task(title, config_text, host, workdir, priority)
+    def submit(self, title, config_text, host, workdir, priority=0, tenant_id="default"):
+        return self.store.add_task(title, config_text, host, workdir, priority, tenant_id=tenant_id)
 
-    def submit_many(self, items):
+    def submit_many(self, items, tenant_id="default"):
         """批量入队。items=[{title, config_text, host, workdir, priority}, ...]。
         返回 (created, failed):failed 带原因,一份坏不拖累其余(部分成功)。"""
         created, failed = [], []
@@ -115,7 +117,7 @@ class Scheduler:
                 failed.append({"index": i, "title": title or f"#{i}",
                                "error": "title 和 config 都不能空"})
                 continue
-            task = self.store.add_task(title, config_text, host, workdir, priority)
+            task = self.store.add_task(title, config_text, host, workdir, priority, tenant_id=str(it.get("tenant_id") or tenant_id))
             created.append(task)
         return created, failed
 
@@ -296,6 +298,7 @@ class Scheduler:
         worker = Worker(task, self.root, self._broadcast, python=self.python)
         attempt = task["attempts"]
         worker.renew_lease = lambda: self.store.renew(tid, attempt)
+        worker.on_pid = lambda pid: self.store.set_running_pid(tid, pid)
         worker.stop_event = self._stop
         self.store.set_running_pid(tid, None)
 

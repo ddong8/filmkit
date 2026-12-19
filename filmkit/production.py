@@ -44,7 +44,7 @@ from filmkit.comfy import ComfyClient, ComfyUnreachable
 from filmkit.pipeline.render_cache import RenderCache, digest, file_digest, lock_output, read_record, write_record
 
 ROOT = Path(__file__).resolve().parent.parent
-KUBECONFIG = Path.home() / ".kube" / "config-nas.yaml"
+KUBECONFIG = Path(os.environ.get("FILMKIT_KUBECONFIG") or (Path.home() / ".kube" / "config-nas.yaml"))
 STORY_CONFIRMED_MARK = ".story_confirmed.json"
 
 DEFAULT_H3_CFG = {
@@ -93,8 +93,9 @@ def load_gemini_credentials() -> tuple[str, str, str]:
     return api_base, proxy_secret, api_key
 
 
-def upload_minio(src: Path, *, user_prefix: str = "videos/u/24cd0015-8db4-43d0-acfc-b31cb4301b5c") -> str:
+def upload_minio(src: Path, *, user_prefix: str = "") -> str:
     """把成片推到 k3s-nas 上 memento 的 MinIO（内容寻址，重复上传同一文件得到同一地址）。"""
+    user_prefix = (user_prefix or os.environ.get("FILMKIT_MINIO_USER_PREFIX") or "videos/u/default").strip().strip("/")
     kcfg = str(KUBECONFIG)
     pod = subprocess.check_output(
         ["kubectl", "--kubeconfig", kcfg, "-n", "memento", "get", "pod", "-l", "app=minio", "-o", "jsonpath={.items[0].metadata.name}"],
@@ -683,7 +684,14 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
                 return spec.bgm_file
             except Exception as exc:
                 log(f"[BGM] Lyria {lm} 失败: {exc}")
-    sfx_mod.build_cinematic_bgm(ff, spec.bgm_file, mood="suspense", total_sec=total + 6.0)
+    bp = (spec.bgm_prompt or "").lower()
+    fallback_mood = (
+        "warm" if any(k in bp for k in ("warm", "family", "heartwarming", "piano", "温馨", "温情", "感动", "治愈"))
+        else "comedy" if any(k in bp for k in ("comedy", "playful", "skit", "upbeat", "喜剧", "轻松", "搞笑", "爆梗"))
+        else "epic" if any(k in bp for k in ("epic", "battle", "war", "orchestral", "史诗", "热血", "战斗"))
+        else "drama"
+    )
+    sfx_mod.build_cinematic_bgm(ff, spec.bgm_file, mood=fallback_mood, total_sec=total + 6.0)
     return spec.bgm_file if spec.bgm_file.is_file() else None
 
 

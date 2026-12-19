@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "filmkit"
+version = "3.4.0"
+description = "配置驱动的多引擎 AI 影视短片与爆梗视频生产流水线及演播台"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML>=6.0.2,<7.0",
+    "edge-tts>=7.0.0,<8.0",
+    "fastapi>=0.115.0,<1.0",
+    "uvicorn[standard]>=0.32.0,<1.0",
+    "python-multipart>=0.0.12,<1.0",
+    "google-colab-cli>=0.8.0,<2.0",
+    "numpy>=2.0.0,<3.0",
+    "opencv-python-headless>=4.10.0,<6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<10.0",
+    "pytest-xdist>=3.6.0,<4.0",
+    "ruff>=0.8.0,<1.0",
+]
+publisher = [
+    "playwright>=1.49.0,<2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["scripts"]
+python_files = ["test_*.py"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 140
+exclude = [".venv*", "web", "films", "assets", "checkpoints", "scripts/experiments"]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

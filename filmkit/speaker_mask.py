@@ -205,7 +205,7 @@ def detect_persons_and_speaker(
     timeout: int = 45,
 ) -> dict[str, Any]:
     """调用 Gemini Vision 识别画面内全部人物的 2D 框，并锁定正在说话的那一位。"""
-    from scripts import gen_storyboard as gs
+    from filmkit import storyboard as gs
 
     image_path = Path(image_path)
     if not image_path.is_file():

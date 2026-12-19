@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -367,12 +368,16 @@ def inspect_episode_qc(
             "motion_strip_url": f"/api/studio/shots/{s['id']}/motion-strip" if is_vid else "",
         })
 
+    def _atomic_write_json(path: Path, payload: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
     if cache_dirty:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(asr_cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_json(cache_file, asr_cache)
     if bio_dirty:
-        extra_cache_file.parent.mkdir(parents=True, exist_ok=True)
-        extra_cache_file.write_text(json.dumps(bio_cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_json(extra_cache_file, bio_cache)
 
     sheet_rel = build_episode_contact_sheet(root, proj, ep, shots, force=rebuild_sheet)
     sheet_url = f"/api/assets?path={sheet_rel}&t={int(time.time())}" if sheet_rel else ""

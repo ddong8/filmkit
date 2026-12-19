@@ -10,10 +10,16 @@ keyring.backends.fail.Keyring，导致无法保存或读取 OAuth 令牌。
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import threading
 from pathlib import Path
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows 无 fcntl
+    _fcntl = None  # type: ignore[assignment]
 
 try:
     from keyring.backend import KeyringBackend as _KeyringBase
@@ -98,8 +104,27 @@ class FileKeyring(_KeyringBase):
         except OSError:
             pass
 
-    def get_password(self, service: str, username: str) -> str | None:
+    @contextmanager
+    def _file_lock(self):
+        """跨进程互斥文件锁，防止 filmkit 进程与 colab CLI 子进程并发刷新 OAuth 令牌覆盖丢失。"""
+        lock_p = self._path().with_suffix(".lock")
+        lock_p.parent.mkdir(parents=True, exist_ok=True)
         with _LOCK:
+            if _fcntl is None:
+                yield
+                return
+            fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def get_password(self, service: str, username: str) -> str | None:
+        with self._file_lock():
             svc = self._load().get(service)
             if isinstance(svc, dict):
                 val = svc.get(username)
@@ -107,7 +132,7 @@ class FileKeyring(_KeyringBase):
             return None
 
     def set_password(self, service: str, username: str, password: str) -> None:
-        with _LOCK:
+        with self._file_lock():
             data = self._load()
             svc = data.get(service)
             if not isinstance(svc, dict):
@@ -117,7 +142,7 @@ class FileKeyring(_KeyringBase):
             self._save(data)
 
     def delete_password(self, service: str, username: str) -> None:
-        with _LOCK:
+        with self._file_lock():
             data = self._load()
             svc = data.get(service)
             if isinstance(svc, dict) and username in svc:

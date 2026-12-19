@@ -27,11 +27,9 @@ metadata:
     app: filmkit-studio
 spec:
   replicas: 1
+  # ReadWriteOnce PVC + 本地 SQLite WAL 严禁使用 RollingUpdate(maxSurge=1)，避免多节点 Multi-Attach 死锁或双写脑裂
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+    type: Recreate
   selector:
     matchLabels:
       app: filmkit-studio
@@ -40,24 +38,42 @@ spec:
       labels:
         app: filmkit-studio
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: studio
-          image: registry.example.com/filmkit/studio:latest
-          imagePullPolicy: Always
+          # 生产部署建议替换为精确 commit SHA 或发布 tag（切勿使用浮动 latest）
+          image: ghcr.io/ddong8/filmkit:v3.4.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: http
               containerPort: 8765
           env:
+            - name: FILMKIT_ROOT
+              value: /data/filmkit
             - name: FILMKIT_WEB_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: filmkit-secrets
                   key: FILMKIT_WEB_PASSWORD
+                  optional: true
             - name: GEMINI_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: filmkit-secrets
                   key: GEMINI_API_KEY
+                  optional: true
           resources:
             requests:
               cpu: "500m"
@@ -65,6 +81,12 @@ spec:
             limits:
               cpu: "4"
               memory: "8Gi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /health
@@ -79,6 +101,10 @@ spec:
             initialDelaySeconds: 15
             periodSeconds: 20
             timeoutSeconds: 3
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           volumeMounts:
             - name: data
               mountPath: /data/filmkit

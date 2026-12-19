@@ -208,7 +208,7 @@ def _resolve_cli_shot_engine(
             or os.environ.get("VOLC_ARK_API_KEY")
             or ""
         ).strip(),
-        "video_api_model": str(cfg.get("video_api_model") or "doubao-seedance-1-5-pro-251215").strip(),
+        "video_api_model": str(cfg.get("video_api_model") or "doubao-seedance-2-5-flash-261115").strip(),
         "volc_seedance_resolution": str(cfg.get("volc_seedance_resolution") or "720p").strip(),
         "gemini_api_key": str(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or "").strip(),
         "gemini_omni_model": str(cfg.get("gemini_omni_model") or "gemini-omni-1.2-flash").strip(),
@@ -351,7 +351,7 @@ def main():
     if args.confirm_story:
         log("已确认当前剧情版，可使用 --upscale")
         return
-    do_lips = bool(cfg.get("lip_sync")) and any(s.get("dialogue") for s in cfg["shots"])
+    do_lips = (bool(cfg.get("lip_sync")) or bool(cfg.get("redrive_dubbed_lips"))) and any(s.get("dialogue") for s in cfg["shots"])
     wanted = parse_shot_filter(args.shots, len(cfg["shots"]))
     has_comfy_gen = any(
         (not is_external_shot(cfg["shots"][i - 1]))
@@ -361,7 +361,7 @@ def main():
             has_cast_refs=bool(cfg["shots"][i - 1].get("cast")),
             has_dialogue=bool((cfg["shots"][i - 1].get("dialogue") or "").strip()),
             comfy_ready=True,
-        )[0] == "comfy_h3"
+        )[0] in ("comfy_h3", "comfy_wan22")
         for i in wanted
     )
     needs_comfy = do_upscale or do_lips or has_comfy_gen
@@ -652,8 +652,10 @@ def main():
                             has_dialogue=bool(shot_dial),
                             comfy_ready=bool(client is not None),
                         )
-                        if cli_eng in ("gemini_omni", "openai_compat"):
+                        if cli_eng in ("gemini_omni", "openai_compat", "comfy_wan22"):
                             from filmkit.serve import engines as _eng
+                            if cli_eng == "comfy_wan22" and client is not None:
+                                cli_st["comfy_host"] = client.host
                             shot_ff_local = None
                             if shot.get("first_frame"):
                                 _ffp = resolve_shot_asset(shot["first_frame"], args.config)
@@ -719,18 +721,25 @@ def main():
                                         uploaded[lf_path] = client.upload(lf_path)["name"]
                                     shot_last_frame = uploaded[lf_path]
                             shot_voice_refs = None
+                            shot_voice_local = None
                             shot_run = shot
                             use_models = models
                             raw_vrefs = shot.get("voice_ref")
                             spk_nm = _shot_speaker(shot)
-                            if not raw_vrefs and has_ref2va_backend and spk_nm and spk_nm in runtime_voice_refs:
-                                raw_vrefs = str(runtime_voice_refs[spk_nm])
+                            if not raw_vrefs and spk_nm and spk_nm in runtime_voice_refs:
+                                vp_anchor = Path(runtime_voice_refs[spk_nm])
+                                if vp_anchor.is_file():
+                                    shot_voice_local = vp_anchor
+                                if has_ref2va_backend:
+                                    raw_vrefs = str(vp_anchor)
                             if raw_vrefs and (has_ref2va_backend or shot.get("voice_ref")):
                                 vref_list = [raw_vrefs] if isinstance(raw_vrefs, (str, Path)) else list(raw_vrefs)
                                 up_vrefs = []
                                 for vr in vref_list:
                                     vp = resolve_shot_asset(str(vr), args.config)
                                     if vp.is_file():
+                                        if shot_voice_local is None:
+                                            shot_voice_local = vp
                                         if vp not in uploaded:
                                             uploaded[vp] = client.upload(vp)["name"]
                                         up_vrefs.append(uploaded[vp])
@@ -746,7 +755,8 @@ def main():
                                               ref_audio_names=shot_voice_refs,
                                               last_frame=shot_last_frame,
                                               first_frame_local=shot_first_local,
-                                              ref_local_items=per_shot_local_refs[index - 1])
+                                              ref_local_items=per_shot_local_refs[index - 1],
+                                              voice_ref_local=shot_voice_local)
                             else:
                                 # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
                                 # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
@@ -763,7 +773,8 @@ def main():
                                                   ref_audio_names=shot_voice_refs,
                                                   last_frame=shot_last_frame,
                                                   first_frame_local=shot_first_local,
-                                                  ref_local_items=per_shot_local_refs[index - 1])
+                                                  ref_local_items=per_shot_local_refs[index - 1],
+                                                  voice_ref_local=shot_voice_local)
                                     cache.commit(cand)
                                 chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
                                 if chosen in cache.valid:
@@ -1030,7 +1041,8 @@ def main():
 
     try:
         out = assemble(cfg, workdir, ffmpeg, ffprobe, segments, kept_durations, subtitles,
-                       dialogue_track=dialogue_track, subtitle_pauses=subtitle_pauses)
+                       dialogue_track=dialogue_track, subtitle_pauses=subtitle_pauses,
+                       kept_shot_indices=kept_shot_indices)
     except vid.FFmpegError as e:
         sys.exit(str(e))
     log(f"成片 -> {out}  ({out.stat().st_size // 1024 // 1024}M)")

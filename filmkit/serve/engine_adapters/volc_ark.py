@@ -253,7 +253,7 @@ def animate_via_volc_ark(
 
     base_url = (settings.get("video_api_base_url") or "").strip().rstrip("/")
     api_key = (settings.get("video_api_key") or "").strip()
-    model = (settings.get("video_api_model") or "doubao-seedance-2-0-mini-260615").strip()
+    model = (settings.get("video_api_model") or "doubao-seedance-2-5-flash-261115").strip()
     if not base_url or not api_key:
         raise RuntimeError("尚未配置火山方舟 Ark Base URL 或 API Key，请先在「系统设置」填写。")
 

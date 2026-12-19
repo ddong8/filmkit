@@ -264,20 +264,8 @@ OUT_DIR = Path("/data/filmkit/films/divorce_acquirer_ep01_v3/clips_h3")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 def _shutdown():
-    if ctrl_url and ctrl_tok:
-        for _ in range(3):
-            try:
-                req = urllib.request.Request(
-                    f"{ctrl_url}/shutdown", data=b"{}",
-                    headers={"Authorization": f"Bearer {ctrl_tok}", "Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    print(f"[v3-shutdown] Control channel -> HTTP {r.status} {r.read().decode()}", flush=True)
-                    return
-            except Exception as e:
-                print(f"[v3-shutdown] retry note: {e}", flush=True)
-                time.sleep(2)
+    from filmkit.serve.colab_release import release_colab
+    return release_colab(ctrl_url, ctrl_tok, log=lambda m: print(f"[v3-shutdown] {m}", flush=True))
 
 def _probe_res(mp4: Path) -> str:
     r = subprocess.run(["ffmpeg", "-i", str(mp4)], capture_output=True, text=True)

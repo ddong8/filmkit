@@ -13,10 +13,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
+from filmkit.serve.security import validate_outbound_url
+
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _open_url(url: str, timeout: float):
+    validate_outbound_url(url)
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if host in ("127.0.0.1", "localhost", "::1"):
         return _DIRECT_OPENER.open(url, timeout=timeout)
@@ -173,8 +176,9 @@ class GpuPoolMonitor:
         while not self._stop_evt.is_set():
             try:
                 self.probe_once()
-            except Exception:
-                pass
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = str(exc)[:200]
             if self._stop_evt.wait(self.interval_sec):
                 break
 

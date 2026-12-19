@@ -20,18 +20,18 @@ def ticker(label):
 
 
 def _perturb_seed(graph, delta):
-    """重试时把所有 seed 输入偏移 delta,绕过 ComfyUI 的 prompt 缓存。
+    """重试时把所有 seed 与 noise_seed 输入偏移 delta,绕过 ComfyUI 的 prompt 缓存。
 
-    ComfyUI 对相同 graph(含 seed)会命中缓存秒回上次的结果——若上次产物是
-    「缺 moov」的残片,不扰动 seed 的重跑会一直拿到同一个坏文件。扰动 seed 让
-    graph hash 变化,强制真正重新采样。
+    ComfyUI 对相同 graph(含 seed/noise_seed)会命中缓存秒回上次的结果——H3/LTX-2.5/Wan 2.2
+    的采样节点键名多为 noise_seed,必须与 seed 一并扰动,确保真正重新采样。
     """
     import copy
     g = copy.deepcopy(graph)
     for node in g.values():
         inputs = node.get("inputs", {})
-        if isinstance(inputs.get("seed"), int):
-            inputs["seed"] += delta
+        for sk in ("seed", "noise_seed"):
+            if isinstance(inputs.get(sk), int):
+                inputs[sk] += delta
     return g
 
 
@@ -84,27 +84,22 @@ def run_graph(client, graph, dest, timeout, label, ffmpeg=None):
             prompt_id = client.submit(g)
             entry = client.wait(prompt_id, timeout=timeout,
                                 on_tick=ticker(label + (f" 重试{attempt}" if attempt else "")))
+            videos = client.outputs(entry, kinds=("videos", "gifs", "images"))
+            if not videos:
+                raise ComfyError(f"{label} 跑完了但没有产物(SaveVideo 没输出?)")
+            for wait_s in (0, 3, 6, 12):
+                if wait_s:
+                    time.sleep(wait_s)
+                client.download(videos[-1], dest)
+                if vid.mp4_valid(dest, ffmpeg):
+                    return dest
+                log(f"    {label}: 产物还没写完({wait_s + 3}s 后再取)…")
         except ComfyUnreachable:
-            # 后端崩了/在重启 —— 这不是本镜的问题,等它回来重试同一次,
-            # 不消耗上面那 3 次「产物残缺」的预算。最多重连 3 轮,避免无限循环。
+            # 后端崩了/在重启或下载瞬间隧道断连 —— 等它回来重试同一次,不消耗残缺预算
             reconnects += 1
             if reconnects > 3 or not wait_for_backend(client, label):
                 raise
             continue
-        videos = client.outputs(entry, kinds=("videos", "gifs", "images"))
-        if not videos:
-            raise ComfyError(f"{label} 跑完了但没有产物(SaveVideo 没输出?)")
-        # 先重试**下载**再考虑重跑:ComfyUI 标记任务完成的时刻,mp4 的 moov 可能还没
-        # 落盘(流式写,moov 在末尾)。这是个几秒级的竞态,不是采样的问题 —— 拿扰动
-        # seed 重跑一遍 4 分钟的超分去治它,既慢又治不好(实测连挂 3 次,而同一个
-        # 产物几分钟后手工取下来完全有效)。所以这里先隔几秒重取几次。
-        for wait_s in (0, 3, 6, 12):
-            if wait_s:
-                time.sleep(wait_s)
-            client.download(videos[-1], dest)   # 下载也是网络调用,可能撞上后端刚崩
-            if vid.mp4_valid(dest, ffmpeg):
-                return dest
-            log(f"    {label}: 产物还没写完({wait_s + 3}s 后再取)…")
         # 重取多次仍不完整,才认为是真的采样/写出坏了,扰动 seed 重跑
         log(f"    ! {label}: 重取多次产物仍缺 moov,扰动 seed 重跑…")
         attempt += 1
@@ -212,7 +207,7 @@ def collect_qc_failures(clips) -> list[dict]:
 def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None,
                   first_frame=None, ffmpeg=None, ref_audio_names=None,
                   last_frame=None, first_frame_local=None, vlm_qc_caller=None,
-                  asr_qc_caller=None, ref_local_items=None):
+                  asr_qc_caller=None, ref_local_items=None, voice_ref_local=None):
     import shutil
     from . import audio_sync as audio_sync_mod, face_lock as face_lock_mod, vlm_qc as vlm_qc_mod
 
@@ -318,6 +313,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                     settings=eff_cfg,
                     ffmpeg=ffmpeg,
                     asr_caller=asr_qc_caller,
+                    voice_anchor_path=Path(voice_ref_local) if voice_ref_local else None,
                     log=log,
                 )
                 if do_asr_qc

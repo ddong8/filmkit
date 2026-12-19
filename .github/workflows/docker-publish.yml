@@ -3,14 +3,21 @@ name: Build & Publish Filmkit Image
 on:
   push:
     branches: [master, main]
+    tags: ["v*"]
     paths:
       - "Dockerfile"
       - ".dockerignore"
+      - "requirements.txt"
+      - "pyproject.toml"
+      - "BUSINESS_BLUEPRINT.md"
       - "make_film.py"
       - "filmkit/**"
       - "scripts/**"
       - "web/**"
+      - "deploy/**"
       - ".github/workflows/docker-publish.yml"
+  pull_request:
+    branches: [master, main]
   workflow_dispatch:
 
 concurrency:
@@ -22,8 +29,7 @@ permissions:
   packages: write
 
 jobs:
-  # 测试不过不出镜像。脚本式测试逐个跑（filmkit 不用 pytest）；test_h3_ep01_samples 要真实 Colab、
-  # test_lips 要真实 ComfyUI，属实机测试，不在这里跑。依赖和 Dockerfile 运行时一致。
+  # 质量与业务红线门禁：语法/静态检查 + 业务蓝图自动核对 + 全量离线测试（含 google-colab-cli 与 OpenCV）
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -33,25 +39,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
 
-      - name: Install ffmpeg and fonts
+      - name: Install ffmpeg, fonts and runtime libs
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk fontconfig
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk fontconfig libglib2.0-0
 
-      - name: Install Python deps (same as Dockerfile)
-        run: pip install pyyaml edge-tts fastapi "uvicorn[standard]" python-multipart
-
-      - name: Run offline tests
+      - name: Install Python deps (aligned with Dockerfile + dev tools)
         run: |
-          fail=0
-          for f in scripts/test_*.py; do
-            case "$f" in *test_h3_ep01_samples.py|*test_lips.py) continue;; esac
-            echo "::group::$f"
-            if python -I "$f"; then echo "PASS $f"; else echo "::error::FAIL $f"; fail=1; fi
-            echo "::endgroup::"
-          done
-          exit $fail
+          pip install -r requirements.txt
+          pip install "pytest>=8.3.0,<10.0" "pytest-xdist>=3.6.0,<4.0" "ruff>=0.8.0,<1.0"
+
+      - name: Static syntax & lint checks
+        run: |
+          python -m compileall -q make_film.py filmkit
+          ruff check make_film.py filmkit
+
+      - name: Verify BUSINESS_BLUEPRINT rules
+        run: python scripts/check_business_blueprint.py
+
+      - name: Run offline test suite in parallel (pytest-xdist)
+        run: |
+          pytest -n auto --ignore=scripts/test_h3_ep01_samples.py --ignore=scripts/test_lips.py --ignore=scripts/experiments scripts
 
   web-check:
     runs-on: ubuntu-latest
@@ -65,13 +76,16 @@ jobs:
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Install web deps & verify TypeScript + Vite build
+      - name: Install web deps, lint, test & verify TypeScript + Vite build
         working-directory: web
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=high
+          npm test
           npm run build
 
   build-and-push:
+    if: github.event_name != 'pull_request'
     needs: [test, web-check]
     runs-on: ubuntu-latest
     steps:
@@ -87,9 +101,41 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute short SHA tag
+      - name: Compute tags
         id: meta
-        run: echo "sha=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+        run: |
+          sha="${GITHUB_SHA:0:12}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "extra_tag=ghcr.io/ddong8/filmkit:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "extra_tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build local image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: filmkit:smoke
+          cache-from: type=gha
+
+      - name: Container smoke test (/health, colab-cli, cv2/numpy)
+        run: |
+          docker run --rm --entrypoint python filmkit:smoke -c "import cv2, numpy, fastapi, yaml, filmkit.serve.colab_keyring; print('deps ok')"
+          docker run --rm --entrypoint colab filmkit:smoke --help >/dev/null
+          cid=$(docker run -d -p 18765:8765 filmkit:smoke)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18765/health | grep -q '"ok"'; then
+              echo "Container /health smoke test PASSED"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$cid"
+          exit 1
 
       - name: Build and push image
         uses: docker/build-push-action@v6
@@ -100,5 +146,6 @@ jobs:
           tags: |
             ghcr.io/ddong8/filmkit:latest
             ghcr.io/ddong8/filmkit:${{ steps.meta.outputs.sha }}
+            ${{ steps.meta.outputs.extra_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

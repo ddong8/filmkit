@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import struct
@@ -138,7 +139,11 @@ def prepare_lora_dataset(
     toml_path = ds_dir / "dataset.toml"
     toml_path.write_text(dataset_toml, encoding="utf-8")
 
-    output_name = f"{proj['slug']}_{char['id']}_{bm}_lora"
+    from filmkit.serve.security import sanitize_shell_comment
+
+    safe_char_name = sanitize_shell_comment(char.get("name", char["id"]))
+    safe_trig = sanitize_shell_comment(trig)
+    output_name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{proj['slug']}_{char['id']}_{bm}_lora")
     model_flag = (
         "--dit \"$MODEL_DIR/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors\" --task ti2v-5B"
         if bm == "wan22"
@@ -147,7 +152,7 @@ def prepare_lora_dataset(
     vae_name = "wan2.2_vae.safetensors" if bm == "wan22" else "wan_2.1_vae.safetensors"
     train_script = f"""#!/usr/bin/env bash
 # filmkit 单角色专属身份 LoRA 一键训练脚本（基于 kohya-ss/musubi-tuner）
-# 角色: {char.get('name', char['id'])} | 触发词: {trig} | 样本数: {len(prepared_files)} 张
+# 角色: {safe_char_name} | 触发词: {safe_trig} | 样本数: {len(prepared_files)} 张
 set -euo pipefail
 MUSUBI_DIR="${{MUSUBI_DIR:-$HOME/filmkit-gpu/musubi-tuner}}"
 MODEL_DIR="${{MODEL_DIR:-/data2/filmkit_models}}"
@@ -226,22 +231,29 @@ def try_remote_ssh_train(
     timeout: int = 3600,
 ) -> tuple[bool, str]:
     """当常驻 GPU 节点配置了 SSH 主机时，自动同步训练集、远端执行 train_lora.sh 并将产出的 .safetensors 拉回本地。"""
-    if not ssh_host.strip():
-        return False, "未配置远端 GPU SSH 主机"
+    safe_host = ssh_host.strip()
+    safe_user = (ssh_user or "root").strip()
+    if not safe_host or safe_host.startswith("-") or safe_user.startswith("-"):
+        return False, "非法 SSH 主机或用户名（不得以 '-' 开头）"
+    if not re.match(r"^[A-Za-z0-9._:-]+$", safe_host) or not re.match(r"^[A-Za-z0-9._-]+$", safe_user):
+        return False, "SSH 主机或用户名包含非法字符"
     if not shutil.which("ssh") or not shutil.which("scp"):
         return False, "当前环境缺少 ssh/scp 命令"
+    host_check = os.getenv("FILMKIT_SSH_STRICT_HOST_KEY", "accept-new").strip() or "accept-new"
     key_args = ["-i", ssh_key_path] if ssh_key_path.strip() else []
+    dest = f"{safe_user}@{safe_host}"
     base_ssh = [
-        "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-        "-p", str(int(ssh_port or 22)), *key_args, f"{ssh_user or 'root'}@{ssh_host}",
+        "ssh", "-o", "BatchMode=yes", "-o", f"StrictHostKeyChecking={host_check}",
+        "-p", str(int(ssh_port or 22)), *key_args, "--", dest,
     ]
     remote_dir = f"/tmp/filmkit_lora_{int(time.time())}"
+    safe_out_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(output_lora_name).name)
     try:
         subprocess.run([*base_ssh, f"mkdir -p {remote_dir}"], check=True, timeout=30, capture_output=True)
         scp_cmd = [
-            "scp", "-r", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-            "-P", str(int(ssh_port or 22)), *key_args,
-            str(dataset_dir) + "/.", f"{ssh_user or 'root'}@{ssh_host}:{remote_dir}/",
+            "scp", "-r", "-o", "BatchMode=yes", "-o", f"StrictHostKeyChecking={host_check}",
+            "-P", str(int(ssh_port or 22)), *key_args, "--",
+            str(dataset_dir) + "/.", f"{dest}:{remote_dir}/",
         ]
         subprocess.run(scp_cmd, check=True, timeout=120, capture_output=True)
         # 在远端重写 dataset.toml 内 image_directory/cache_directory 为远端路径后执行
@@ -255,9 +267,9 @@ def try_remote_ssh_train(
             return False, (proc.stderr or proc.stdout or "远端训练脚本非零退出")[-800:]
         local_lora_dst.parent.mkdir(parents=True, exist_ok=True)
         scp_back = [
-            "scp", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-            "-P", str(int(ssh_port or 22)), *key_args,
-            f"{ssh_user or 'root'}@{ssh_host}:/data2/filmkit_models/loras/{output_lora_name}",
+            "scp", "-o", "BatchMode=yes", "-o", f"StrictHostKeyChecking={host_check}",
+            "-P", str(int(ssh_port or 22)), *key_args, "--",
+            f"{dest}:/data2/filmkit_models/loras/{safe_out_name}",
             str(local_lora_dst),
         ]
         subprocess.run(scp_back, check=True, timeout=180, capture_output=True)

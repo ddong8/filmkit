@@ -508,7 +508,7 @@ def generate_lyria_bgm(prompt: str, out_path: Path, *, api_key: str = "",
     key = (api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
     if not key:
         try:
-            from scripts import gen_storyboard as gs
+            from filmkit import storyboard as gs
             if gs.SECRET_FILE.is_file():
                 key = gs.SECRET_FILE.read_text(encoding="utf-8").strip()
         except Exception:

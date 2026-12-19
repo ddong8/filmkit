@@ -1,4 +1,6 @@
 """FastAPI APIRouter: 商业级 AI 漫剧工作室接口 (/api/studio/*)。"""
+import asyncio
+import hmac
 import json as _json
 import os
 import re
@@ -63,19 +65,37 @@ from filmkit.serve.studio_schemas import (
 
 async def _read_upload(request: Request) -> tuple[bytes, str]:
     ctype = (request.headers.get("content-type") or "").lower()
+    buf = bytearray()
     if "multipart/form-data" in ctype:
         form = await request.form()
         up = form.get("file")
         if up is None or not hasattr(up, "read"):
             raise HTTPException(status_code=400, detail="缺少上传文件字段 file")
-        data = await up.read()
         fname = getattr(up, "filename", "") or "upload.bin"
+        try:
+            while True:
+                chunk = await up.read(1024 * 1024)
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) > _MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="文件大小超过 500MB 上限")
+                buf.extend(chunk)
+        finally:
+            try:
+                await up.close()
+            except Exception:
+                pass
     else:
-        data = await request.body()
         fname = request.query_params.get("filename") or "upload.bin"
-    if not data or len(data) > _MAX_UPLOAD_BYTES:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > _MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="文件大小超过 500MB 上限")
+            buf.extend(chunk)
+    if not buf:
         raise HTTPException(status_code=400, detail="文件大小须在 1B ~ 500MB 之间")
-    return data, fname
+    return bytes(buf), fname
 
 
 def _safe_suffix(filename: str, default: str = ".png") -> str:
@@ -294,9 +314,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             ctrl_url = str(st_cur.get("face_lock_control_url") or st_cur.get("_compute_control_url") or "").strip()
             ctrl_tok = str(st_cur.get("face_lock_control_token") or st_cur.get("_compute_control_token") or "").strip()
             if not ctrl_url and hasattr(srv, "compute") and srv.compute is not None:
-                c_st = srv.compute.status()
+                c_st = srv.compute.get_status()
                 ctrl_url = str(c_st.get("control_url") or "").strip()
-                ctrl_tok = str(c_st.get("control_token") or "").strip()
+                with srv.compute._lock:
+                    ctrl_tok = str(srv.compute._state.get("control_token") or "").strip()
             remote_ok = False
             if ctrl_url and ctrl_tok:
                 try:
@@ -338,9 +359,19 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         }
 
     @router.get("/analytics")
-    def get_analytics(limit: int = Query(default=40, ge=5, le=200)):
+    def get_analytics(request: Request, limit: int = Query(default=40, ge=5, le=200)):
+        user = getattr(request.state, "user", None)
+        is_admin = not isinstance(user, dict) or str(user.get("role") or "admin") == "admin"
+        tenant_id = None if is_admin else str(user.get("tenant_id") or "default")
         summary = studio.get_usage_summary(limit=limit)
-        tasks = srv.store.list_tasks() if hasattr(srv, "store") else []
+        if not is_admin:
+            allowed_pids = {p["id"] for p in studio.list_projects(user=user)}
+            summary = dict(summary)
+            summary["recent"] = [
+                r for r in (summary.get("recent") or [])
+                if not r.get("project_id") or r.get("project_id") in allowed_pids
+            ]
+        tasks = srv.store.list_tasks(tenant_id=tenant_id) if hasattr(srv, "store") else []
         task_stats = {
             "total": len(tasks),
             "done": sum(1 for t in tasks if t.get("status") in ("succeeded", "done")),
@@ -436,7 +467,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     @router.get("/settings")
     def get_settings():
         st = studio.get_settings()
-        from scripts import gen_storyboard as gs
+        from filmkit import storyboard as gs
         gemini_key_set = bool(
             (gs.SECRET_FILE.is_file() and gs.SECRET_FILE.read_text(encoding="utf-8").strip())
             or __import__("os").getenv("GEMINI_API_KEY")
@@ -472,15 +503,42 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 raise HTTPException(status_code=400, detail=str(e))
         if "qc_fail_policy" in patch:
             patch["qc_fail_policy"] = normalize_qc_fail_policy(patch["qc_fail_policy"])
+        from filmkit.serve.security import validate_colab_binary_setting, validate_outbound_url
+
+        for bin_key in ("compute_colab_mcp_bin", "compute_colab_cli_bin"):
+            if bin_key in patch and patch[bin_key]:
+                try:
+                    patch[bin_key] = validate_colab_binary_setting(str(patch[bin_key]))
+                except ValueError as e:
+                    raise HTTPException(status_code=400, detail=str(e))
+        for url_key in ("llm_base_url", "openai_image_base_url", "tts_base_url", "video_api_base_url", "comfy_host", "publish_agent_url", "cdn_s3_endpoint"):
+            if url_key in patch and str(patch[url_key] or "").strip():
+                try:
+                    validate_outbound_url(str(patch[url_key]))
+                except ValueError as e:
+                    raise HTTPException(status_code=400, detail=f"{url_key}: {e}")
         studio.update_settings(patch)
         return get_settings()
 
     @router.post("/engines/probe-comfy")
-    def probe_comfy(body: ComfyProbeReq):
+    def probe_comfy(request: Request, body: ComfyProbeReq):
+        from filmkit.serve.security import validate_outbound_url
+        _require_admin_user(request)
+        try:
+            validate_outbound_url(body.host)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         return engines.probe_comfyui(body.host)
 
     @router.post("/engines/list-models")
-    def list_gateway_models(body: ListGatewayModelsReq):
+    def list_gateway_models(request: Request, body: ListGatewayModelsReq):
+        from filmkit.serve.security import validate_outbound_url
+
+        _require_admin_user(request)
+        try:
+            validate_outbound_url(body.base_url)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         st = studio.get_settings()
         api_key = (body.api_key or "").strip()
         if not api_key and body.scope:
@@ -503,7 +561,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"compute": srv.compute.get_status()}
 
     @router.get("/compute/account")
-    def get_compute_account(refresh: bool = False):
+    def get_compute_account(request: Request, refresh: bool = False):
+        _require_admin_user(request)
         st_cfg = studio.get_settings()
         return {
             "account": srv.compute.get_account_overview(force=bool(refresh)),
@@ -525,14 +584,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         }
 
     @router.post("/compute/sessions/stop")
-    def stop_compute_session(body: ComputeStopSessionReq):
+    def stop_compute_session(request: Request, body: ComputeStopSessionReq):
+        _require_admin_user(request)
         try:
             return srv.compute.stop_cloud_session(name=body.name, endpoint=body.endpoint)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
     @router.post("/compute/start")
-    def start_compute(body: ComputeStartReq | None = None):
+    def start_compute(request: Request, body: ComputeStartReq | None = None):
+        _require_admin_user(request)
         try:
             models = body.models if body else None
             gpus = body.gpus if body else None
@@ -541,29 +602,41 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(status_code=400, detail=str(e))
 
     @router.post("/compute/install-models")
-    def install_compute_models(body: ComputeInstallModelsReq):
+    def install_compute_models(request: Request, body: ComputeInstallModelsReq):
         """在已启动的热卡上免重启按需补装权重（如剧情确认后补装 SeedVR2 7B FP16）。"""
+        _require_admin_user(request)
         try:
             return srv.compute.install_models(body.models)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
     @router.post("/compute/stop")
-    def stop_compute():
+    def stop_compute(request: Request):
+        _require_admin_user(request)
         return {"compute": srv.compute.stop(reason="manual")}
 
     @router.post("/compute/check-gpu")
-    def check_compute_gpu():
+    def check_compute_gpu(request: Request):
+        _require_admin_user(request)
         return {"compute": srv.compute.trigger_gpu_check()}
 
     @router.post("/compute/extend")
-    def extend_compute_idle(body: ComputeExtendReq | None = None):
+    def extend_compute_idle(request: Request, body: ComputeExtendReq | None = None):
+        _require_admin_user(request)
         mins = max(1, min(240, int(body.minutes if body else 15)))
         return {"compute": srv.compute.extend_idle(minutes=mins)}
 
     @router.post("/compute/bind")
-    def bind_compute_manual(body: ComputeBindReq):
+    def bind_compute_manual(request: Request, body: ComputeBindReq):
+        from filmkit.serve.security import validate_outbound_url
+
+        _require_admin_user(request)
         try:
+            validate_outbound_url(body.comfy_url)
+            if body.control_url:
+                validate_outbound_url(body.control_url)
+            if body.tts_url:
+                validate_outbound_url(body.tts_url)
             return {
                 "compute": srv.compute.bind_manual(
                     body.comfy_url, body.control_url, body.control_token,
@@ -773,6 +846,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             anchor_p = cand_a
                             break
                 if anchor_p is not None:
+                    from filmkit import video as vid
+
                     ff = vid.find_ffmpeg(None)
                     _, harmonized = vid.harmonize_portrait_to_anchor(ff, anchor_p, target, target, strength=0.55)
             except Exception:
@@ -1136,7 +1211,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         seen: set[Path] = set()
         for nm in ordered_names:
             ch = chars.get(nm)
-            rel_img = (ch.get("ref_image_path") or "").strip() if ch else ""
+            rel_img = (ch.get("reference_path") or ch.get("ref_image_path") or "").strip() if ch else ""
             if not rel_img:
                 continue
             cand = (srv.root / rel_img.lstrip("/")).resolve()
@@ -1524,7 +1599,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     text, voice, target, rate=rate, pitch=pitch, settings=st,
                     voice_ref_path=voice_ref_abs, voice_ref_text=c_info.get("voice_ref_text") or "",
                 )
-                audio_sec = float(vid.probe_duration(target, ffmpeg, ffprobe))
+                audio_sec = float(await asyncio.to_thread(vid.probe_duration, target, ffmpeg, ffprobe))
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"第 {s['sort_order']} 镜配音失败: {e}")
             # 开头 0.2s 缓冲 + 人声 + 尾部 0.45s 呼吸留白，至少 2.0s
@@ -1596,9 +1671,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     try:
                         srv.compute.start()
                         compute_started = True
-                    except Exception:
-                        pass
-        task = srv.scheduler.submit(cfg["title"], yaml_text, host, f"films/{cfg['title']}", priority=0)
+                    except Exception as exc:
+                        srv.log(f"  ! 自动启动云算力失败: {exc}")
+        proj_for_task = studio.get_project(ep["project_id"]) or {}
+        task = srv.scheduler.submit(
+            cfg["title"], yaml_text, host, f"films/{cfg['title']}", priority=0,
+            tenant_id=str(proj_for_task.get("tenant_id") or "default"),
+        )
         studio.update_episode(eid, last_task_id=task["id"])
         studio.record_usage(
             action="render_submit", engine=cfg.get("engine", "external"),
@@ -1632,22 +1711,28 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return FileResponse(path=str(cand), media_type="video/mp4", filename=cand.name)
 
     @router.post("/films/register")
-    def register_film(body: RegisterFilmReq):
+    def register_film(request: Request, body: RegisterFilmReq):
         """命令行脚本出片后统一走这一步登记成剧集，并在后台压在线观看版。"""
+        from filmkit.serve.security import is_path_under
         from filmkit.serve.stream_copy import ensure_stream_copy
 
         rel = body.rel_path.lstrip("/")
         abs_path = (srv.root / rel).resolve()
-        if not str(abs_path).startswith(str((srv.root / "films").resolve()) + "/") or not abs_path.is_file():
+        if not is_path_under(abs_path, (srv.root / "films").resolve()) or not abs_path.is_file():
             raise HTTPException(status_code=400, detail=f"成片不在 films/ 下或不存在: {rel}")
         if body.aspect not in ("vertical", "landscape"):
             raise HTTPException(status_code=400, detail="aspect 只能是 vertical 或 landscape")
+        user = getattr(request.state, "user", None)
+        u_tid = str(user.get("tenant_id") or "default") if isinstance(user, dict) else "default"
+        u_uid = str(user.get("id") or "") if isinstance(user, dict) else ""
         res = studio.register_external_film(
             project_slug=make_slug(body.project_slug, "proj"), episode_slug=make_slug(body.episode_slug, "ep"),
             title=body.title, rel_path=rel, duration=body.duration, aspect=body.aspect,
             project_name=body.project_name, note=body.note,
             shots_meta=body.shots or None,
             characters_meta=body.characters or None,
+            tenant_id=u_tid,
+            owner_id=u_uid,
         )
         ensure_stream_copy(abs_path)
         return res
@@ -2327,6 +2412,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                         shot_q.put(s)
                     w2_disabled = threading.Event()
                     h3_done_ev = threading.Event()
+                    aux_inflight = {"count": 0}
+                    aux_cond = threading.Condition()
 
                     def _h3_worker(wi: int, host_url: str):
                         if wi > 0:
@@ -2337,8 +2424,17 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             try:
                                 s = shot_q.get_nowait()
                             except _q.Empty:
+                                if wi == 0:
+                                    # 等待仍在运行的副 worker 结束或 OOM 放回任务，杜绝回退丢镜竞态
+                                    with aux_cond:
+                                        if aux_inflight["count"] > 0:
+                                            aux_cond.wait(timeout=1.0)
+                                            continue
                                 h3_done_ev.set()
                                 return
+                            if wi > 0:
+                                with aux_cond:
+                                    aux_inflight["count"] += 1
                             with batch_lock:
                                 state["current_shot"] = s["sort_order"]
                                 state["updated_at"] = time.time()
@@ -2357,9 +2453,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 with batch_lock:
                                     state["failed"] += 1
                                     state["done"] += 1
-                                    state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
+                                    if len(state["errors"]) < 100:
+                                        state["errors"].append(f"#{s['sort_order']}: {str(e)[:120]}")
                                     state["updated_at"] = time.time()
                                     _persist_batch("episode", eid, state)
+                            finally:
+                                if wi > 0:
+                                    with aux_cond:
+                                        aux_inflight["count"] = max(0, aux_inflight["count"] - 1)
+                                        aux_cond.notify_all()
 
                     with ThreadPoolExecutor(max_workers=len(active_hosts)) as pool:
                         futs = [pool.submit(_h3_worker, wi, h) for wi, h in enumerate(active_hosts)]
@@ -2784,8 +2886,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             if not studio.media_reviewed(eid):
                                 raise ValueError("剧情或素材已变化，停止超分")
                             _, sr_tag = engines.upscale_clip_via_seedvr2(raw_abs, st_cfg, sr_abs, client=sr_client)
-                            base_src = (src_tag or "clip").split("+")[0]
-                            studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=f"{base_src}+{sr_tag}",
+                            # 保留源候选已有的 +qc/+asr/+fl 质检与锁脸标签，避免覆盖丢状态
+                            src_clean = (src_tag or "clip").strip()
+                            new_src = src_clean if sr_tag in src_clean else f"{src_clean}+{sr_tag}"
+                            studio.add_shot_candidate(s["id"], path=sr_rel, kind="clip", source=new_src,
                                                       derived_from=s["active_candidate_id"])
                             studio.record_usage(
                                 action="shot_upscale", engine=sr_tag.split(":")[0], model=sr_tag, target_id=s["id"],
@@ -2875,8 +2979,20 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             return hb
         return None
 
+    def _require_publish_agent_or_admin(request: Request) -> None:
+        user = getattr(request.state, "user", None)
+        if isinstance(user, dict) and str(user.get("role") or "") == "admin":
+            return
+        st_cfg = studio.get_settings()
+        exp_tok = (st_cfg.get("publish_agent_token") or "").strip()
+        got_tok = (request.headers.get("x-publish-agent-token") or "").strip()
+        if exp_tok and got_tok and hmac.compare_digest(got_tok, exp_tok):
+            return
+        raise HTTPException(status_code=403, detail="仅管理员或授权本机分发代理可执行此操作")
+
     @router.post("/publish/agent/heartbeat")
-    def publish_agent_heartbeat(body: PublishAgentHeartbeatReq):
+    def publish_agent_heartbeat(request: Request, body: PublishAgentHeartbeatReq):
+        _require_publish_agent_or_admin(request)
         now = time.time()
         claim_tag = f"pull:{body.agent_id}:"
         # 代理重启后，原来认领、还没跑完的任务不会再有人回报：标成失败，用户可重新推送
@@ -2895,7 +3011,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"ok": True, "logins": logins}
 
     @router.post("/publish/agent/claim")
-    def publish_agent_claim(body: PublishAgentClaimReq):
+    def publish_agent_claim(request: Request, body: PublishAgentClaimReq):
+        _require_publish_agent_or_admin(request)
         claim_tag = f"pull:{body.agent_id}:{uuid.uuid4().hex[:8]}"
         j = studio.claim_publish_job(claim_tag, platforms=body.platforms)
         if not j:
@@ -2922,7 +3039,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         }}
 
     @router.post("/publish/agent/report")
-    def publish_agent_report(body: PublishAgentReportReq):
+    def publish_agent_report(request: Request, body: PublishAgentReportReq):
+        _require_publish_agent_or_admin(request)
         j = studio.get_publish_job(body.job_id)
         if not j:
             raise HTTPException(status_code=404, detail="发布任务不存在")
@@ -3164,7 +3282,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
 
     @router.patch("/publish/jobs/{jid}")
     def patch_publish_job(jid: str, body: PublishJobPatchReq):
-        j = studio.update_publish_job(jid, **body.model_dump())
+        from filmkit.serve.security import is_path_under
+
+        patch = body.model_dump()
+        if patch.get("cover_path"):
+            raw_cov = str(patch["cover_path"]).strip()
+            cabs = Path(raw_cov).resolve() if Path(raw_cov).is_absolute() else (srv.root / raw_cov.lstrip("/\\")).resolve()
+            if not is_path_under(cabs, (srv.root / "films").resolve(), (srv.root / "assets").resolve()):
+                raise HTTPException(status_code=400, detail="封面路径必须位于项目 films/ 或 assets/ 目录内")
+            patch["cover_path"] = cabs.relative_to(srv.root).as_posix()
+        j = studio.update_publish_job(jid, **patch)
         if not j:
             raise HTTPException(status_code=404, detail="发布任务不存在")
         return {"job": j}
@@ -3225,10 +3352,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         cabs = (srv.root / crel).resolve() if crel else None
 
         from urllib.parse import quote
+        from filmkit.serve.security import is_trusted_proxy_ip, validate_outbound_url
 
-        pub_asset_base = (request.headers.get("x-public-asset-base") or "").strip().rstrip("/")
-        pub_asset_auth = (request.headers.get("x-public-asset-auth") or "").strip()
+        client_host = request.client.host if request.client else ""
+        pub_asset_base = (request.headers.get("x-public-asset-base") or "").strip().rstrip("/") if is_trusted_proxy_ip(client_host) else ""
+        pub_asset_auth = (request.headers.get("x-public-asset-auth") or "").strip() if is_trusted_proxy_ip(client_host) else ""
         if pub_asset_base:
+            validate_outbound_url(pub_asset_base)
             asset_base = pub_asset_base
             dl_headers: dict[str, str] = {"Authorization": pub_asset_auth} if pub_asset_auth else {}
             local_vpath = ""
@@ -3236,7 +3366,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         else:
             base_url = str(request.base_url).rstrip("/")
             asset_base = f"{base_url}/api/assets"
-            dl_headers = {"Authorization": f"Bearer {srv.auth_password}"} if srv.auth_password else {}
+            # 不向外发全局超级口令 srv.auth_password；改发独立短期签名会话令牌（仅 viewer 只读权限）
+            dl_tok = srv.make_session_token({"id": "pub_dl", "username": "publisher", "role": "viewer", "tenant_id": "default"}) if srv.auth_password else ""
+            dl_headers = {"Cookie": f"filmkit_session={dl_tok}"} if dl_tok else {}
             local_vpath = str(vabs)
             local_cpath = str(cabs) if (cabs and cabs.is_file()) else ""
         payload = {
@@ -3395,9 +3527,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     tmp.write_text(_json.dumps(cur, ensure_ascii=False), encoding="utf-8")
                     os.replace(tmp, resume_file)
                     last = cur
-            except Exception:
-                pass
-            time.sleep(5)
+            except Exception as exc:
+                if "closed database" in str(exc).lower():
+                    return
+                log_fn = getattr(srv, "log", None)
+                if callable(log_fn):
+                    log_fn(f"  ! 批量续跑同步循环异常: {exc}")
+            for _ in range(10):
+                if getattr(srv, "_stopping", False):
+                    return
+                time.sleep(0.5)
 
     def _resume_after_restart(entries: dict[str, dict[str, Any]], wait_sec: float) -> None:
         time.sleep(wait_sec)  # 等云算力状态从持久化文件接回来

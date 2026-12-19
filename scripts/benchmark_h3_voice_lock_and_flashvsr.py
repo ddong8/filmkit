@@ -214,12 +214,8 @@ print("FILMKIT_READY:" + json.dumps({{"comfy_url": c_url, "control_url": ctrl_ur
 
 
 def _shutdown_colab(ctrl_url: str, token: str):
-    try:
-        req = urllib.request.Request(f"{ctrl_url}/shutdown", data=b"{}", headers={"Authorization": f"Bearer {token}"}, method="POST")
-        with urllib.request.urlopen(req, timeout=20) as r:
-            print(f"[colab] SHUTDOWN HTTP {r.status}: {r.read().decode(errors='replace')}", flush=True)
-    except Exception as e:
-        print(f"[colab] SHUTDOWN WARN: {e}", flush=True)
+    from filmkit.serve.colab_release import release_colab
+    return release_colab(ctrl_url, token, log=lambda m: print(m, flush=True))
 
 
 def run_ab_benchmark():

@@ -269,6 +269,8 @@ def compute_face_identity_similarity(
                 "min_sim": float(min_sim),
                 "method": "perceptual_fallback",
                 "advisory": True,
+                "degraded": True,
+                "degraded_reason": "当前环境未安装 insightface/FaceFusion 且未连接远端 GPU 控制端，已降级为灰度感知参考值（非 512 维 ArcFace 硬门禁）",
             }
     return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "fallback_skip"}
 
@@ -581,9 +583,11 @@ def build_qc_strip(
         for p in panels:
             cmd += ["-i", str(p)]
         n = len(panels)
-        scale_parts = [f"[{i}:v]scale=320:-2:force_original_aspect_ratio=decrease,pad=320:ceil(ih/2)*2:(ow-iw)/2:0[v{i}]" for i in range(n)]
-        # 统一各格高度（以第 0 格为基准），避免首帧图和视频尺寸略有差异导致 hstack 报错
-        scale_parts = [f"[{i}:v]scale=320:568:force_original_aspect_ratio=decrease,pad=320:568:(ow-iw)/2:(oh-ih)/2:black[v{i}]" for i in range(n)]
+        # 按源视频横竖屏自适应质检格尺寸，避免横屏 16:9 强塞竖框缩成 320x180 丢失细节
+        cw, ch = vid.probe_resolution(clip_path, ff, fp)
+        is_landscape = cw > 0 and ch > 0 and cw > ch
+        pw, ph = (480, 270) if is_landscape else (320, 568)
+        scale_parts = [f"[{i}:v]scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:black[v{i}]" for i in range(n)]
         fc = ";".join(scale_parts) + ";" + "".join(f"[v{i}]" for i in range(n)) + f"hstack=inputs={n}[out]"
         cmd += ["-filter_complex", fc, "-map", "[out]", "-q:v", "4", str(out_jpg)]
         subprocess.run(cmd, check=True, timeout=30)
@@ -867,14 +871,21 @@ def evaluate_shot_clip(
         except Exception as exc:
             if log:
                 log(f"  [vlm-qc] 在线质检异常已安全跳过: {str(exc)[:180]}")
-            return {
-                "passed": True,
-                "skipped": True,
-                "overall_score": 10.0,
-                "issues": [],
-                "fix_hint": "",
+            # VLM 异常降级时不得吞掉前面已失败的生物特征人脸硬门禁
+            face_ok = True if (not face_id_res or face_id_res.get("passed", True)) else False
+            out_err = {
+                "passed": face_ok,
+                "skipped": face_ok,
+                "degraded": True,
+                "degraded_reason": f"vlm_error: {str(exc)[:120]}",
+                "overall_score": 10.0 if face_ok else 0.0,
+                "issues": [] if face_ok else [_face_issue_text(face_id_res)],
+                "fix_hint": "" if face_ok else "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait.",
                 "reason": f"error: {str(exc)[:160]}",
             }
+            if face_id_res:
+                out_err["face_id"] = face_id_res
+            return out_err
 
 
 def build_reroll_prompt(original_prompt: str, fix_hint: str = "") -> str:

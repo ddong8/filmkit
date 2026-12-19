@@ -103,6 +103,9 @@ def _download_media(
     cancelled: Callable[[], bool] | None = None,
 ) -> Path:
     """下载到 dst；断了接着 .part 续传（Range），每过约 10% 回调一次进度。"""
+    from filmkit.serve.security import validate_outbound_url
+
+    validate_outbound_url(url)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".part")
     have = tmp.stat().st_size if tmp.is_file() else 0
@@ -210,8 +213,13 @@ def execute_publish_job(
         left = (total - done) / speed if speed > 0 else 0
         _log(f"拉取成片 {done * 100 // total}%（{done // mb}/{total // mb} MB，{speed / mb:.1f} MB/s，约剩 {int(left // 60)} 分 {int(left % 60)} 秒）")
 
+    from filmkit.serve.security import validate_safe_id
+
     try:
-        job_dir = staging_root / jid
+        safe_jid = validate_safe_id(jid, field_name="job_id")
+        job_dir = (staging_root / safe_jid).resolve()
+        if not job_dir.is_relative_to(Path(staging_root).resolve()):
+            raise ValueError("非法任务暂存目录")
         job_dir.mkdir(parents=True, exist_ok=True)
         vpath: Path | None = None
         want_sha = str(getattr(body, "video_sha256", "") or "").lower()
@@ -340,11 +348,18 @@ def create_publisher_app(
         raise HTTPException(status_code=401, detail="本机分发代理鉴权失败，请核对 publish_agent_token")
 
     @app.get("/health")
-    def health():
+    def health(request: Request):
         import importlib.util
-        return {
+        auth = (request.headers.get("authorization") or "").strip()
+        authed = (not token) or (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), token))
+        base_info: dict[str, Any] = {
             "ok": True,
             "service": "filmkit-publisher",
+        }
+        if not authed:
+            return base_info
+        return {
+            **base_info,
             "playwright": bool(importlib.util.find_spec("playwright")),
             "biliup": bool(find_biliup_binary()),
             "chrome": bool(find_chrome_binary()),
@@ -398,7 +413,13 @@ def create_publisher_app(
             raise HTTPException(status_code=400, detail=f"不支持的平台: {body.platform}")
         if not body.video_path and not body.video_url:
             raise HTTPException(status_code=400, detail="必须提供 video_path 或 video_url")
-        jid = (body.job_id or "").strip() or f"pub_{uuid.uuid4().hex[:10]}"
+        from filmkit.serve.security import validate_safe_id
+
+        raw_jid = (body.job_id or "").strip() or f"pub_{uuid.uuid4().hex[:10]}"
+        try:
+            jid = validate_safe_id(raw_jid, field_name="job_id")
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
         now = time.time()
         state: dict[str, Any] = {
             "id": jid,
@@ -415,6 +436,14 @@ def create_publisher_app(
         }
         ev = threading.Event()
         with lock:
+            if len(jobs) >= 200:
+                terminal_ids = sorted(
+                    (k for k, v in jobs.items() if v.get("status") not in ("queued", "downloading", "uploading", "waiting_confirm")),
+                    key=lambda k: float(jobs[k].get("updated_at") or 0.0),
+                )
+                for old_id in terminal_ids[: max(1, len(jobs) - 180)]:
+                    jobs.pop(old_id, None)
+                    confirm_events.pop(old_id, None)
             jobs[jid] = state
             confirm_events[jid] = ev
 
@@ -447,15 +476,17 @@ def run_publisher_agent(host: str = "127.0.0.1", port: int = 8776, *, with_tunne
     app = create_publisher_app(token=tok)
     tunnel_proc = None
     tunnel_url = ""
+    tunnel_fh = None
     if with_tunnel:
         if not shutil.which("cloudflared"):
             print("  ! 未找到 cloudflared，跳过隧道（仅本地监听）", flush=True)
         else:
-            log_file = Path("/tmp/filmkit_publisher_tunnel.log")
-            fh = open(log_file, "w")
+            log_file = _STAGING_ROOT / "publisher_tunnel.log"
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            tunnel_fh = open(log_file, "w", encoding="utf-8")
             tunnel_proc = subprocess.Popen(
                 ["cloudflared", "tunnel", "--url", f"http://{host}:{port}", "--no-autoupdate"],
-                stdout=fh,
+                stdout=tunnel_fh,
                 stderr=subprocess.STDOUT,
             )
             for _ in range(25):
@@ -465,17 +496,22 @@ def run_publisher_agent(host: str = "127.0.0.1", port: int = 8776, *, with_tunne
                     tunnel_url = m.group(0)
                     break
                 time.sleep(1.0)
-    print(f"=== filmkit 本机多平台分发代理已启动 ===", flush=True)
+    masked_tok = f"{tok[:4]}...{tok[-4:]}" if len(tok) > 10 else "***"
+    print("=== filmkit 本机多平台分发代理已启动 ===", flush=True)
     print(f"  本地地址: http://{host}:{port}", flush=True)
     if tunnel_url:
         print(f"  加密隧道: {tunnel_url}  (填到线上演播台「引擎设置 -> 本机分发代理地址」)", flush=True)
-    print(f"  鉴权 Token 文件: {_TOKEN_FILE}", flush=True)
-    print(f"  Bearer Token: {tok}", flush=True)
+    print(f"  鉴权 Token 文件: {_TOKEN_FILE} (摘要: {masked_tok})", flush=True)
     try:
         uvicorn.run(app, host=host, port=port, log_level="info")
     finally:
         if tunnel_proc:
             tunnel_proc.terminate()
+        if tunnel_fh:
+            try:
+                tunnel_fh.close()
+            except OSError:
+                pass
 
 
 _TERMINAL = ("published", "draft_saved", "failed", "needs_publish_mode")

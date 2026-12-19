@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at  REAL NOT NULL,
     started_at  REAL,
     finished_at REAL,
-    attempts    INTEGER NOT NULL DEFAULT 0
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    tenant_id   TEXT NOT NULL DEFAULT 'default'
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority, created_at);
 CREATE TABLE IF NOT EXISTS render_leases (
@@ -85,6 +86,9 @@ class TaskStore:
         self._conn.execute("PRAGMA cache_size=-16000")
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "tenant_id" not in cols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
             self._conn.commit()
 
     def close(self):
@@ -96,19 +100,19 @@ class TaskStore:
                 pass
 
     # ---------- 建 / 查 ----------
-    def add_task(self, title, config_text, host, workdir, priority=0):
+    def add_task(self, title, config_text, host, workdir, priority=0, tenant_id="default"):
         now = time.time()
         tid = uuid.uuid4().hex[:12]
         row = {
             "id": tid, "title": title, "config_text": config_text, "host": host,
             "workdir": workdir, "priority": int(priority), "status": "queued",
-            "created_at": now, "updated_at": now,
+            "created_at": now, "updated_at": now, "tenant_id": str(tenant_id or "default"),
         }
         with self._lock:
             self._conn.execute(
                 "INSERT INTO tasks(id,title,config_text,host,workdir,priority,status,"
-                "created_at,updated_at) VALUES(:id,:title,:config_text,:host,:workdir,"
-                ":priority,:status,:created_at,:updated_at)", row)
+                "created_at,updated_at,tenant_id) VALUES(:id,:title,:config_text,:host,:workdir,"
+                ":priority,:status,:created_at,:updated_at,:tenant_id)", row)
             self._conn.commit()
         return self.get(tid)
 
@@ -118,13 +122,19 @@ class TaskStore:
             row = cur.fetchone()
         return dict(row) if row else None
 
-    def list_tasks(self, status=None, limit=200):
-        """按 状态(可选)过滤;同状态内 优先级高在前、先提交在前。"""
+    def list_tasks(self, status=None, limit=200, tenant_id=None):
+        """按 状态(可选)与租户(可选)过滤;同状态内 优先级高在前、先提交在前。"""
         q = "SELECT * FROM tasks"
+        where = []
         args = []
         if status:
-            q += " WHERE status=?"
+            where.append("status=?")
             args.append(status)
+        if tenant_id:
+            where.append("tenant_id=?")
+            args.append(str(tenant_id))
+        if where:
+            q += " WHERE " + " AND ".join(where)
         q += " ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END," \
              " priority DESC, created_at ASC LIMIT ?"
         args.append(int(limit))
