@@ -174,6 +174,116 @@ SFX_RECIPES: dict[str, list[str]] = {
         "[s0][s1]amix=inputs=2:duration=longest:normalize=0,aformat=sample_rates=48000:channel_layouts=stereo[out]",
         "-map", "[out]",
     ],
+    # 狙击枪金属拉栓上膛 + 保险咔哒锁闭（双节机械钢感）
+    "bolt_rack": [
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.22:amplitude=0.55",
+        "-f", "lavfi", "-i", "sine=frequency=2900:duration=0.09",
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.18:amplitude=0.65",
+        "-f", "lavfi", "-i", "sine=frequency=1950:duration=0.08",
+        "-f", "lavfi", "-i", "sine=frequency=3400:duration=0.05",
+        "-filter_complex",
+        "[0:a]bandpass=f=3200:w=2200,afade=t=in:st=0:d=0.015,afade=t=out:st=0.08:d=0.13[pull];"
+        "[1:a]volume=0.45,afade=t=out:st=0.01:d=0.08,adelay=140|140[clack1];"
+        "[2:a]bandpass=f=2600:w=1800,afade=t=in:st=0:d=0.01,afade=t=out:st=0.05:d=0.12,adelay=340|340[push];"
+        "[3:a]volume=0.60,afade=t=out:st=0.01:d=0.07,adelay=470|470[lock];"
+        "[4:a]volume=0.50,afade=t=out:st=0.006:d=0.04,adelay=760|760[safety];"
+        "[pull][clack1][push][lock][safety]amix=inputs=5:duration=longest:normalize=0,"
+        "aecho=0.8:0.4:35:0.22,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 大口径狙击步枪开火（超音速爆裂 + 次低频枪口冲击波 + 雨夜山谷回响）
+    "sniper_shot": [
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.35:amplitude=0.95",
+        "-f", "lavfi", "-i", "sine=frequency=58:duration=0.48",
+        "-f", "lavfi", "-i", "anoisesrc=color=brown:duration=1.35:amplitude=0.85",
+        "-filter_complex",
+        "[0:a]highpass=f=420,afade=t=in:st=0:d=0.003,afade=t=out:st=0.025:d=0.30:curve=exp[crack];"
+        "[1:a]volume=0.95,afade=t=in:st=0:d=0.004,afade=t=out:st=0.05:d=0.42:curve=exp[thump];"
+        "[2:a]lowpass=f=900,afade=t=in:st=0:d=0.01,afade=t=out:st=0.10:d=1.22:curve=exp[tail];"
+        "[crack][thump][tail]amix=inputs=3:duration=longest:normalize=0,"
+        "aecho=0.85:0.65:85|195|360:0.42|0.26|0.14,alimiter=limit=0.92,"
+        "aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 战术突击步枪短点射（3 发清脆枪声 + 弹壳落地）
+    "rifle_burst": [
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.14:amplitude=0.85",
+        "-f", "lavfi", "-i", "sine=frequency=78:duration=0.12",
+        "-f", "lavfi", "-i", "sine=frequency=4600:duration=0.06",
+        "-filter_complex",
+        "[0:a]highpass=f=500,afade=t=in:st=0:d=0.002,afade=t=out:st=0.015:d=0.12:curve=exp[c0];"
+        "[1:a]volume=0.8,afade=t=out:st=0.012:d=0.10:curve=exp[b0];"
+        "[c0][b0]amix=inputs=2:normalize=0,asplit=3[r1][r2][r3];"
+        "[r2]adelay=110|110[r2d];[r3]adelay=220|220[r3d];"
+        "[2:a]volume=0.25,afade=t=out:st=0.008:d=0.05,adelay=480|480[shell];"
+        "[r1][r2d][r3d][shell]amix=inputs=4:duration=longest:normalize=0,"
+        "aecho=0.8:0.5:70|150:0.32|0.18,alimiter=limit=0.92,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 弹丸破空击断木质战旗杆 + 火花爆溅
+    "banner_snap": [
+        "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=0.18:amplitude=0.65",
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.28:amplitude=0.85",
+        "-f", "lavfi", "-i", "sine=frequency=135:duration=0.24",
+        "-filter_complex",
+        "[0:a]bandpass=f=1800:w=1600,afade=t=in:st=0:d=0.02,afade=t=out:st=0.05:d=0.12[whip];"
+        "[1:a]bandpass=f=1450:w=1900,afade=t=in:st=0:d=0.004,afade=t=out:st=0.03:d=0.24:curve=exp,adelay=90|90[snap];"
+        "[2:a]volume=0.75,afade=t=out:st=0.02:d=0.21:curve=exp,adelay=90|90[wood];"
+        "[whip][snap][wood]amix=inputs=3:duration=longest:normalize=0,"
+        "aecho=0.8:0.45:55:0.25,alimiter=limit=0.92,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 钢刀出鞘清脆鸣响
+    "sword_draw": [
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.55:amplitude=0.45",
+        "-f", "lavfi", "-i", "sine=frequency=3150:duration=0.65",
+        "-f", "lavfi", "-i", "sine=frequency=4720:duration=0.50",
+        "-filter_complex",
+        "[0:a]bandpass=f=4200:w=2400,afade=t=in:st=0:d=0.08,afade=t=out:st=0.22:d=0.32[scrape];"
+        "[1:a]volume=0.28,afade=t=in:st=0:d=0.04,afade=t=out:st=0.14:d=0.50:curve=exp,adelay=80|80[ring1];"
+        "[2:a]volume=0.18,afade=t=in:st=0:d=0.04,afade=t=out:st=0.10:d=0.38:curve=exp,adelay=110|110[ring2];"
+        "[scrape][ring1][ring2]amix=inputs=3:duration=longest:normalize=0,"
+        "aecho=0.75:0.5:45:0.25,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 铁甲/兵器沉重金属撞击
+    "armor_clang": [
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.22:amplitude=0.65",
+        "-f", "lavfi", "-i", "sine=frequency=620:duration=0.55",
+        "-f", "lavfi", "-i", "sine=frequency=1180:duration=0.42",
+        "-filter_complex",
+        "[0:a]bandpass=f=2400:w=2000,afade=t=out:st=0.015:d=0.20:curve=exp[hit];"
+        "[1:a]volume=0.50,afade=t=out:st=0.02:d=0.52:curve=exp[m1];"
+        "[2:a]volume=0.32,afade=t=out:st=0.015:d=0.38:curve=exp[m2];"
+        "[hit][m1][m2]amix=inputs=3:duration=longest:normalize=0,aecho=0.8:0.5:50:0.28,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 暴雨夜霹雳惊雷（闪电划破夜空 + 低频闷雷滚过）
+    "thunder_crack": [
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.45:amplitude=0.85",
+        "-f", "lavfi", "-i", "anoisesrc=color=brown:duration=2.4:amplitude=0.90",
+        "-f", "lavfi", "-i", "sine=frequency=44:duration=1.6",
+        "-filter_complex",
+        "[0:a]bandpass=f=1200:w=1800,afade=t=in:st=0:d=0.01,afade=t=out:st=0.06:d=0.38:curve=exp[snap];"
+        "[1:a]lowpass=f=320,afade=t=in:st=0:d=0.08,afade=t=out:st=0.45:d=1.90:curve=exp,adelay=60|60[roll];"
+        "[2:a]volume=0.65,afade=t=in:st=0:d=0.04,afade=t=out:st=0.30:d=1.25:curve=exp,adelay=40|40[sub];"
+        "[snap][roll][sub]amix=inputs=3:duration=longest:normalize=0,"
+        "aecho=0.85:0.65:140|310:0.42|0.24,alimiter=limit=0.92,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 古战场低沉号角起势
+    "battle_horn": [
+        "-f", "lavfi", "-i", "sine=frequency=110.0:duration=2.2",
+        "-f", "lavfi", "-i", "sine=frequency=165.0:duration=2.2",
+        "-f", "lavfi", "-i", "sine=frequency=220.0:duration=2.0",
+        "-filter_complex",
+        "[0:a]volume=0.55,afade=t=in:st=0:d=0.35,afade=t=out:st=1.45:d=0.75[h0];"
+        "[1:a]volume=0.35,afade=t=in:st=0:d=0.40,afade=t=out:st=1.40:d=0.80[h1];"
+        "[2:a]volume=0.22,afade=t=in:st=0:d=0.45,afade=t=out:st=1.30:d=0.70[h2];"
+        "[h0][h1][h2]amix=inputs=3:duration=longest:normalize=0,"
+        "lowpass=f=900,aecho=0.8:0.6:120|260:0.38|0.22,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
 }
 
 
@@ -194,6 +304,23 @@ _SFX_ALIASES: dict[str, str] = {
     "knock": "knock_3",
     "door": "door_open",
     "paper": "paper_rustle",
+    "bolt": "bolt_rack",
+    "reload": "bolt_rack",
+    "chamber": "bolt_rack",
+    "sniper": "sniper_shot",
+    "gunshot": "sniper_shot",
+    "rifle": "rifle_burst",
+    "wood_snap": "banner_snap",
+    "wood_snap_impact": "banner_snap",
+    "flag_snap": "banner_snap",
+    "sword": "sword_draw",
+    "blade": "sword_draw",
+    "clang": "armor_clang",
+    "armor": "armor_clang",
+    "thunder": "thunder_crack",
+    "lightning": "thunder_crack",
+    "horn": "battle_horn",
+    "war_horn": "battle_horn",
 }
 
 
@@ -832,3 +959,61 @@ def generate_remote_foley(
         }
     except Exception as exc:
         return {"applied": False, "reason": f"remote_error:{str(exc)[:140]}"}
+
+
+def build_foley_track(
+    ffmpeg: str,
+    cues: list[dict],
+    total_sec: float,
+    out_path: Path,
+    sfx_dir: Path,
+) -> Path | None:
+    """将整集精确毫秒级动作音效（Foley）事件表合成为单条 48kHz 立体声时间轴音轨，直接叠入成片混音。
+
+    每条 cue 支持：
+      - name / type: 音效名称或别名（如 bolt_rack / sniper_shot / banner_snap / thunder_crack / sub_impact）
+      - file: 可选自定义 wav/mp3 文件路径（优先于内置合成）
+      - time_sec: 在全片时间轴上的触发时刻（秒）
+      - gain: 音量系数（默认 0.85，范围 0.05..2.0）
+    """
+    dur = max(0.5, float(total_sec or 0.0))
+    resolved: list[tuple[Path, int, float]] = []
+    for c in cues or []:
+        if not isinstance(c, dict):
+            continue
+        custom_file = str(c.get("file") or "").strip()
+        name = str(c.get("type") or c.get("name") or "").strip()
+        wav_p: Path | None = None
+        if custom_file and Path(custom_file).is_file():
+            wav_p = Path(custom_file)
+        elif name:
+            wav_p = ensure_sfx(ffmpeg, name, sfx_dir)
+        if not wav_p or not wav_p.is_file():
+            continue
+        t_sec = max(0.0, min(dur - 0.05, float(c.get("time_sec", 0.0))))
+        gain = max(0.05, min(2.0, float(c.get("gain", 0.85))))
+        resolved.append((wav_p, int(round(t_sec * 1000.0)), gain))
+
+    if not resolved:
+        return None
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={dur:.3f}"]
+    chains: list[str] = ["[0:a]aformat=sample_rates=48000:channel_layouts=stereo[base]"]
+    mix_labels = ["[base]"]
+    for idx, (wav_p, delay_ms, gain) in enumerate(resolved, 1):
+        cmd += ["-i", str(wav_p)]
+        lbl = f"[c{idx}]"
+        chains.append(
+            f"[{idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"volume={gain:.3f},adelay={delay_ms}|{delay_ms}{lbl}"
+        )
+        mix_labels.append(lbl)
+    chains.append(
+        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,"
+        f"atrim=0:{dur:.3f},alimiter=limit=0.94,aformat=sample_rates=48000:channel_layouts=stereo[out]"
+    )
+    cmd += ["-filter_complex", ";".join(chains), "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_p)]
+    vid.run(cmd)
+    return out_p if out_p.is_file() and out_p.stat().st_size > 1024 else None

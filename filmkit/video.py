@@ -1175,6 +1175,26 @@ def build_film_mastering_filter(mode="cinema_35mm"):
             "eq=saturation=1.02:contrast=1.01,"
             "unsharp=3:3:0.20:3:3:0.0"
         )
+    if m in ("rain_night_epic", "epic_action", "iron_song", "storm_epic"):
+        # 暴雨夜史诗动作母带：暗部冷青石影调 + 高光火光微暖分离 + 柔和防油高光滚落 + 细腻 35mm 单色微颗粒 + 极轻光学暗角
+        return (
+            "curves=master='0/0.010 0.14/0.135 0.54/0.545 0.78/0.758 0.92/0.878 1/0.952'"
+            ":r='0/0 0.25/0.242 0.72/0.735 1/1'"
+            ":b='0/0.012 0.25/0.262 0.75/0.738 1/0.985',"
+            "eq=contrast=1.02:saturation=0.985,"
+            "noise=c0s=2.0:c0f=t+u:c1s=0:c2s=0,"
+            "vignette=PI/9.5"
+        )
+    if m in ("historical_drama", "costume_cinema", "costume"):
+        # 古装院线质感母带：温润暗金中调 + 哑光高光滚落 + 细腻胶片颗粒（零油光）
+        return (
+            "curves=master='0/0.008 0.16/0.155 0.56/0.565 0.80/0.775 0.93/0.885 1/0.955'"
+            ":r='0/0 0.50/0.510 1/1'"
+            ":b='0/0 0.50/0.488 1/0.985',"
+            "eq=saturation=0.975,"
+            "noise=c0s=1.9:c0f=t+u:c1s=0:c2s=0,"
+            "vignette=PI/10.5"
+        )
     if m in ("cinema_35mm", "35mm", "film_35mm", "arri"):
         return (
             "curves=master='0/0.012 0.12/0.125 0.56/0.56 0.80/0.775 0.93/0.885 1/0.955',"
@@ -1200,6 +1220,138 @@ def resolve_film_finish_filter(film_finish):
     if isinstance(film_finish, str):
         return build_film_mastering_filter(film_finish)
     return build_film_mastering_filter("cinematic")
+
+
+def _probe_motion_energies(ffmpeg: str, src: Path, *, sample_fps: float = 6.0) -> list[tuple[float, float]]:
+    """用纯 FFmpeg 抽取 32x32 灰度流并计算相邻帧 L1 运动能量，零外部依赖（单镜耗时 <80ms）。"""
+    fps = max(2.0, min(12.0, float(sample_fps or 6.0)))
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-v", "error", "-i", str(src),
+            "-vf", f"fps={fps:.2f},scale=32:32,format=gray",
+            "-f", "rawvideo", "pipe:1",
+        ],
+        capture_output=True, timeout=25,
+    )
+    frame_bytes = 32 * 32
+    raw = proc.stdout or b""
+    n_frames = len(raw) // frame_bytes
+    if proc.returncode != 0 or n_frames < 3:
+        return []
+    out: list[tuple[float, float]] = []
+    prev = raw[:frame_bytes]
+    for i in range(1, n_frames):
+        cur = raw[i * frame_bytes:(i + 1) * frame_bytes]
+        diff = sum(abs(a - b) for a, b in zip(prev, cur)) / float(frame_bytes)
+        out.append((i / fps, diff))
+        prev = cur
+    return out
+
+
+def trim_shot_dead_air(
+    ffmpeg,
+    ffprobe,
+    src,
+    dst,
+    *,
+    is_spoken: bool = False,
+    speech_start: float | None = None,
+    speech_end: float | None = None,
+    max_head_trim: float = 0.45,
+    max_tail_trim: float = 0.75,
+    min_duration: float = 1.6,
+    speech_lead_pad: float = 0.16,
+    speech_tail_pad: float = 0.22,
+    explicit_head: float | None = None,
+    explicit_tail: float | None = None,
+    crf: int = 16,
+    preset: str = "medium",
+    threads: int = 4,
+):
+    """自动裁切单镜起幅与尾幅的僵硬静止废帧（Cut-on-Action）：
+    - 有台词镜头：严格围绕人声区间 [speech_start - lead_pad, speech_end + tail_pad] 裁边，绝不切丢任何一个字；
+    - 无台词视觉/动作镜头：基于 32x32 灰度帧差运动能量识别首尾停滞段，安全裁掉僵直起落幅；
+    - 始终保证裁后时长 >= min_duration，裁切总量 < 0.08s 时原样拷贝避免无意义重编。
+    返回 (dst_path, new_duration, info_dict)。
+    """
+    import shutil
+
+    src_p = Path(src)
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    orig_dur = float(probe_duration(src_p, ffmpeg, ffprobe) or 0.0)
+    min_dur = max(0.5, float(min_duration or 1.6))
+    if orig_dur <= min_dur + 0.10:
+        if src_p.resolve() != dst_p.resolve():
+            shutil.copy2(src_p, dst_p)
+        return dst_p, orig_dur, {"trimmed": False, "orig_dur": round(orig_dur, 3), "new_dur": round(orig_dur, 3), "head_cut": 0.0, "tail_cut": 0.0}
+
+    head_cut = 0.0
+    tail_cut = 0.0
+    mode = "none"
+    if explicit_head is not None or explicit_tail is not None:
+        head_cut = max(0.0, float(explicit_head or 0.0))
+        tail_cut = max(0.0, float(explicit_tail or 0.0))
+        mode = "explicit"
+    elif is_spoken and speech_start is not None and speech_end is not None and speech_end > speech_start + 0.15:
+        head_cut = min(max(0.0, float(max_head_trim)), max(0.0, float(speech_start) - float(speech_lead_pad)))
+        tail_cut = min(max(0.0, float(max_tail_trim)), max(0.0, orig_dur - (float(speech_end) + float(speech_tail_pad))))
+        mode = "speech_window"
+    elif not is_spoken:
+        energies = _probe_motion_energies(ffmpeg, src_p, sample_fps=6.0)
+        if len(energies) >= 6:
+            vals = [e for _, e in energies]
+            peak = max(vals)
+            # 只有存在清晰运动起伏时才裁剪首尾静止停顿段
+            if peak >= 1.2:
+                thresh = max(0.75, peak * 0.22)
+                first_active = next((t for t, e in energies if e >= thresh), 0.0)
+                last_active = next((t for t, e in reversed(energies) if e >= thresh), orig_dur)
+                head_cut = min(min(0.35, max(0.0, float(max_head_trim))), max(0.0, first_active - 0.12))
+                tail_cut = min(min(0.60, max(0.0, float(max_tail_trim))), max(0.0, orig_dur - (last_active + 0.18)))
+                mode = "motion_energy"
+
+    # 严格约束剩余时长 >= min_dur
+    max_total_cut = max(0.0, orig_dur - min_dur)
+    if head_cut + tail_cut > max_total_cut:
+        scale = max_total_cut / max(1e-6, head_cut + tail_cut)
+        head_cut *= scale
+        tail_cut *= scale
+
+    if head_cut + tail_cut < 0.08:
+        if src_p.resolve() != dst_p.resolve():
+            shutil.copy2(src_p, dst_p)
+        return dst_p, orig_dur, {
+            "trimmed": False, "mode": mode, "orig_dur": round(orig_dur, 3),
+            "new_dur": round(orig_dur, 3), "head_cut": 0.0, "tail_cut": 0.0,
+        }
+
+    keep_dur = max(min_dur, orig_dur - head_cut - tail_cut)
+    tmp_p = dst_p.with_suffix(".trim.mp4") if src_p.resolve() == dst_p.resolve() else dst_p
+    cmd = [
+        ffmpeg, "-y", "-v", "error",
+        "-ss", f"{head_cut:.3f}", "-i", str(src_p),
+        "-t", f"{keep_dur:.3f}",
+        "-c:v", "libx264", "-crf", str(int(crf)), "-preset", str(preset),
+        "-threads", str(max(1, int(threads))), "-pix_fmt", "yuv420p",
+    ]
+    if has_audio(src_p, ffmpeg, ffprobe):
+        cmd += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-movflags", "+faststart", str(tmp_p)]
+    run(cmd)
+    if tmp_p != dst_p:
+        tmp_p.replace(dst_p)
+    new_dur = float(probe_duration(dst_p, ffmpeg, ffprobe) or keep_dur)
+    return dst_p, new_dur, {
+        "trimmed": True,
+        "mode": mode,
+        "orig_dur": round(orig_dur, 3),
+        "new_dur": round(new_dur, 3),
+        "head_cut": round(head_cut, 3),
+        "tail_cut": round(tail_cut, 3),
+    }
 
 
 def adapt_clip_duration_to_speech(
@@ -2616,6 +2768,10 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
                 # 克隆配音覆盖原生说话片时深度抑制原片 300–3400Hz 人声频段，仅保留柔和低频环境氛围防双重叠音
                 chain += ",lowpass=f=280,equalizer=f=1200:t=q:w=0.6:g=-24"
             chain += f",volume={native_volume}"
+            if fade_start is not None and vfade_dur > 0.1:
+                na_fade = min(float(fade_out), max(0.35, vfade_dur))
+                na_st = max(0.0, float(total) - na_fade)
+                chain += f",afade=t=out:st={na_st:.3f}:d={na_fade:.2f}"
             if do_duck and duck_source == "native":
                 if total:
                     chain += ",apad"
@@ -2627,7 +2783,12 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
                 chains.append(f"{chain}[na]")
             labels.append("[na]")
         elif kind == "sfx":
-            chains.append(f"[{index}:a]{stereo_fmt},volume=0.95[sfx]")
+            sfx_chain = f"[{index}:a]{stereo_fmt},volume=0.95"
+            if fade_start is not None:
+                sfx_fade = min(fade_out, 0.9)
+                sfx_st = max(0.0, float(total) - sfx_fade)
+                sfx_chain += f",afade=t=out:st={sfx_st:.3f}:d={sfx_fade:.2f}"
+            chains.append(f"{sfx_chain}[sfx]")
             labels.append("[sfx]")
         elif kind == "room_tone":
             rt_vol = max(0.0, min(0.35, float(room_tone_volume if room_tone_volume is not None else 0.06)))

@@ -1434,6 +1434,7 @@ def _animate_via_comfy_h3(
             if not do_vlm_qc and not do_asr_qc:
                 best_tmp = cand_file
                 break
+            _req_events = settings.get("must_show_events") or None
             qc = (
                 vlm_qc_mod.evaluate_shot_clip(
                     cand_file,
@@ -1441,6 +1442,7 @@ def _animate_via_comfy_h3(
                     ref_face_paths=[Path(it[0]) for it in (char_ref_items or []) if it and it[0]],
                     prompt_context=prompt,
                     preset=preset,
+                    must_show_events=_req_events,
                     settings=settings,
                 )
                 if do_vlm_qc

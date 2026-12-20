@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -152,18 +153,56 @@ def infer_duration_sec(shot: dict[str, Any]) -> float:
     return round(length / 24.0, 2)
 
 
+def is_no_face_shot(shot: dict[str, Any]) -> bool:
+    """判定镜头是否为无脸道具/动作微距插入镜（避免人物皮肤/眼神词汇污染导致 H3 擅自切到人脸）。"""
+    if bool(shot.get("no_face")):
+        return True
+    line = str(shot.get("line") or shot.get("dialogue") or "").strip()
+    return (
+        infer_shot_scale(shot) == "extreme_closeup"
+        and not str(shot.get("speaker") or "").strip()
+        and not str(shot.get("arcface_ref") or "").strip()
+        and not line
+    )
+
+
+_HUMAN_SKIN_PAREN_RE = re.compile(
+    r"\([^)]*(?:skin|facial|face|forehead|oily|plastic smoothing|beauty filter|expression)[^)]*\)",
+    re.IGNORECASE,
+)
+_HUMAN_SKIN_CLAUSE_RE = re.compile(
+    r"(?:^|,\s*)[^,]*(?:\bskin\b|\bfacial\b|\bforehead\b|\bplastic smoothing\b|\bbeauty filter\b|\bmicro-expressions?\b)[^,]*",
+    re.IGNORECASE,
+)
+
+
+def strip_human_skin_clauses(text: str) -> str:
+    """从通用影调描述中剔除皮肤/面部/表情词汇，供无脸道具微距镜保持纯物镜语义。"""
+    s = _HUMAN_SKIN_PAREN_RE.sub("", str(text or ""))
+    s = _HUMAN_SKIN_CLAUSE_RE.sub("", s)
+    s = re.sub(r"\s*,\s*,+", ", ", s)
+    s = re.sub(r"\s{2,}", " ", s).strip(" ,.;")
+    return s
+
+
 def compile_shot_cinematography(shot: dict[str, Any]) -> str:
     """将单镜结构化电影语言（景别/机位/运镜/视线/服装/场景）编译为可直接拼进 H3/Wan/Gemini 的专业摄影指令。"""
     scale = infer_shot_scale(shot)
     angle = infer_camera_angle(shot)
     move = str(shot.get("camera_move") or shot.get("motion") or "dolly_in").strip().lower()
-    eyeline = infer_eyeline(shot)
+    no_face = is_no_face_shot(shot)
+    eyeline = "" if no_face else infer_eyeline(shot)
 
     lens_default, scale_desc = SHOT_SCALE_LENS.get(scale, SHOT_SCALE_LENS["medium"])
+    if no_face and scale == "extreme_closeup":
+        scale_desc = (
+            "tactile cinematic macro insert extreme close-up highlighting hands, mechanical props, "
+            "metal/wood/stone textures or decisive physical action (strictly zero garbled text)"
+        )
     lens_str = f"{shot['lens_mm']}mm cinema prime lens" if shot.get("lens_mm") else lens_default
     angle_desc = CAMERA_ANGLE_DIRECTIVES.get(angle, CAMERA_ANGLE_DIRECTIVES["eye_level"])
     move_desc = CAMERA_MOVE_DIRECTIVES.get(move, CAMERA_MOVE_DIRECTIVES["static"])
-    eye_desc = EYELINE_DIRECTIVES.get(eyeline, "")
+    eye_desc = EYELINE_DIRECTIVES.get(eyeline, "") if eyeline else ""
 
     parts = [
         f"ARRI Alexa 35 cinematography shot on {lens_str}",
@@ -180,6 +219,54 @@ def compile_shot_cinematography(shot: dict[str, Any]) -> str:
     if shot.get("outfit"):
         parts.append(f"wardrobe styling: {str(shot['outfit']).strip()}")
     return ", ".join(p for p in parts if p)
+
+
+_EXPLOSIVE_ACTION_KWS = (
+    "muzzle flash", "muzzle", "recoil", "fires", "trigger", "gunshot", "explode", "explosion",
+    "banner snaps", "snaps in sparks", "shatter", "slash", "impact", "horse falls", "dismount",
+    "枪口焰", "开火", "后坐力", "断旗", "炸裂", "爆炸", "中弹", "落马", "拔刀", "劈砍",
+)
+
+
+def audit_action_causality(shots: list[dict[str, Any]]) -> dict[str, Any]:
+    """审计动作短剧的物理动作因果与「台词+爆点动作过载」风险：
+    当单镜时长 >= 4.0s 且同时塞入长台词（>=10 字）与高难度爆发物理动作（开火/枪口焰/断旗/爆炸）时，
+    单一视频模型极易只顾对口型而漏演物理爆点；建议拆分为 1.5-2.4s 纯无声动作爆点短镜 + 反应镜。
+    """
+    overloaded: list[dict[str, Any]] = []
+    fast_action_beats = 0
+    recs: list[str] = []
+    for i, s in enumerate(shots):
+        idx = int(s.get("idx") or (i + 1))
+        line = str(s.get("line") or s.get("dialogue") or "").strip()
+        clean_chars = re.sub(r"[\s，。！？、；：,.!?;:\"'（）()《》\-—…]+", "", line)
+        dur = infer_duration_sec(s)
+        events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
+        blob = " ".join([
+            str(s.get("action") or s.get("prompt") or ""),
+            *events,
+        ]).lower()
+        has_explosive = bool(events) or (
+            bool(s.get("weapon_action")) and any(k in blob for k in _EXPLOSIVE_ACTION_KWS)
+        )
+        if not line and dur <= 3.2 and (has_explosive or bool(s.get("weapon_action")) or infer_shot_scale(s) == "extreme_closeup"):
+            fast_action_beats += 1
+        if has_explosive and len(clean_chars) >= 10 and dur >= 4.0:
+            overloaded.append({
+                "idx": idx,
+                "duration": dur,
+                "dialogue_chars": len(clean_chars),
+                "must_show_events": events,
+            })
+            recs.append(
+                f"镜{idx}（{dur:.1f}s）同时塞入 {len(clean_chars)} 字台词与爆发物理动作，建议拆为「对白镜 + 1.5-2.2s 无台词纯动作爆点短镜」或缩短台词"
+            )
+    return {
+        "passed": len(overloaded) == 0,
+        "overloaded_shots": overloaded,
+        "fast_action_beats": fast_action_beats,
+        "recommendations": recs,
+    }
 
 
 def audit_storyboard_diversity(
@@ -253,6 +340,7 @@ def audit_storyboard_diversity(
         issues.append("缺少 2-3.5 秒快切反应镜或动作/道具大特写插镜（extreme_closeup）")
         score -= 8
 
+    action_audit = audit_action_causality(shots)
     score = max(0, min(100, score))
     return {
         "passed": len(issues) == 0,
@@ -270,6 +358,8 @@ def audit_storyboard_diversity(
             "has_insert_or_fast_beat": has_insert_or_reaction,
             "distinct_locations": len(set(locations)),
             "distinct_outfits": len(set(outfits)),
+            "overloaded_action_shots": len(action_audit["overloaded_shots"]),
+            "fast_action_beats": action_audit["fast_action_beats"],
         },
     }
 
@@ -396,6 +486,7 @@ def build_cinema_h3_prompt(
     - action_physics=True 或镜头标注 weapon_action=True 时自动追加武器几何刚体锁与实战物理约束（杜绝软枪管/错乱扳机）。
     """
     cinema = compile_shot_cinematography(shot)
+    no_face = is_no_face_shot(shot)
     refs = (ref_desc or str(shot.get("ref_desc") or "")).strip()
     line = str(shot.get("line") or shot.get("dialogue") or "").strip()
     if line and has_voice_anchor:
@@ -403,7 +494,8 @@ def build_cinema_h3_prompt(
 
     action = str(shot.get("action") or shot.get("prompt") or "").strip()
     sound = str(shot.get("sound") or "Authentic realistic on-location ambient room tone and natural foley.").strip()
-    style_part = f"{style_base.strip()}. " if style_base.strip() else ""
+    eff_style = strip_human_skin_clauses(style_base) if no_face else style_base.strip()
+    style_part = f"{eff_style}. " if eff_style else ""
     weapon_guard = ""
     if action_physics or shot.get("weapon_action") or shot.get("prop_refs"):
         weapon_guard = (
@@ -411,6 +503,11 @@ def build_cinema_h3_prompt(
             "zero rubbery bending, zero warping barrels, zero extra weapons or mangled hands; "
             "render authentic physical recoil, crisp realistic muzzle flash, rain mist, firelight sparks and grounded live-action weight. "
         )
+    events = [str(e).strip() for e in (shot.get("must_show_events") or []) if str(e).strip()]
+    events_guard = (
+        f"Mandatory peak physical action that MUST visibly occur on screen before the clip ends: {'; '.join(events)}. "
+        if events else ""
+    )
 
     if line:
         tone = str(shot.get("tone") or shot.get("acting") or "natural expressive live-action cadence").strip()
@@ -425,12 +522,21 @@ def build_cinema_h3_prompt(
             "strictly ZERO speech, ZERO dialogue, ZERO mumbling, ZERO voiceover."
         )
 
+    if no_face:
+        surface_guard = (
+            "Continuous locked-off macro detail cinematography from frame 1 to final frame — "
+            "focus purely on tactile mechanical and environmental physics (steel, polymer, wood, stone, rain, firelight), "
+            "strictly NO camera cuts, NO on-screen text, NO subtitles, NO captions, NO readable logos, NO watermark. "
+        )
+    else:
+        surface_guard = (
+            "Keep facial textures realistic and natural with zero plastic smoothing and zero oily forehead glare "
+            "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
+        )
+
     body = (
         f"integrated_multimodal_description: [Shot 1] {style_part}{cinema}. {action} "
-        f"{weapon_guard}"
-        "Keep facial textures realistic and natural with zero plastic smoothing and zero oily forehead glare "
-        "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
-        f"{speech_block}\n"
+        f"{weapon_guard}{events_guard}{surface_guard}{speech_block}\n"
     )
     prefix = f"{refs}\n\n" if refs else ""
     return (
@@ -438,6 +544,40 @@ def build_cinema_h3_prompt(
         f"overall_soundscape: {sound}\n"
         "non_diegetic_music: None. Pure authentic on-location foley sound only, zero background music."
     )
+
+
+def generate_scene_master_plate(
+    out_path: str | Path,
+    *,
+    scene_name: str,
+    scene_desc: str,
+    lighting: str = "",
+    weather: str = "",
+    view: str = "wide",
+    aspect: str = "vertical",
+    settings: dict[str, Any] | None = None,
+) -> Path:
+    """生成「场景母图圣经（Scene Bible）」纯无人空景基准板，锁死同一场景跨镜头的建筑布局、砖石材质、光源与色温。"""
+    from filmkit.serve import engines as srv_engines
+
+    out_p = Path(out_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    view_hint = {
+        "wide": "28mm wide establishing architectural plate revealing full spatial layout, wall/floor texture, horizon landmarks and light sources",
+        "reverse": "35mm reverse-angle architectural plate of the exact same location looking from the opposite side of the 180-degree axis",
+        "high_angle": "35mm dramatic high-angle master environment plate showing ground texture, perimeter walls and spatial depth",
+        "medium": "50mm mid-distance architectural environment plate showing foreground crenellations/props and background structure",
+    }.get(str(view or "wide").strip().lower(), "28mm wide establishing architectural environment plate")
+    light_part = f"Lighting & color palette: {lighting.strip()}. " if (lighting or "").strip() else ""
+    weather_part = f"Weather & atmosphere: {weather.strip()}. " if (weather or "").strip() else ""
+    prompt = (
+        f"High-budget Chinese cinema UNINHABITED empty location master plate for Scene Bible: {scene_name} — {scene_desc}. "
+        f"Camera framing: {view_hint}. {light_part}{weather_part}"
+        "ARRI Alexa 35 photorealistic set photography, authentic weathered materials, grounded lighting continuity, "
+        "strictly ZERO people, ZERO humans, ZERO faces, ZERO silhouettes, ZERO text, ZERO watermarks."
+    )
+    st = dict(settings or {})
+    return srv_engines._generate_via_gemini_image(prompt, [], st, out_p, aspect=aspect)
 
 
 def generate_prop_reference_sheet(
@@ -520,16 +660,40 @@ def generate_scene_first_frame(
     shot: dict[str, Any],
     scene_desc: str,
     aspect: str = "vertical",
+    scene_plate_paths: list[str | Path] | None = None,
+    prev_frame_path: str | Path | None = None,
     settings: dict[str, Any] | None = None,
 ) -> Path:
-    """为全景 / 过肩（OTS）/ 多人站位镜头生成锁定画幅、机位与服装的电影首帧图（供 H3 first_frame 或 Wan I2V 锚定）。"""
+    """为全景 / 过肩（OTS）/ 多人站位 / 无脸微距镜头生成锁定画幅、机位、场景母图与服装的电影首帧图（供 H3 first_frame 锚定）。"""
     from filmkit.serve import engines as srv_engines
 
-    refs = [Path(p).resolve() for p in ref_paths if Path(p).is_file()]
-    if not refs:
-        raise FileNotFoundError("至少需要 1 张有效角色参考照用于生成场景首帧")
+    ordered_refs: list[Path] = []
+    seen_refs: set[Path] = set()
+    scene_plates: list[Path] = []
+    for p in list(scene_plate_paths or []):
+        rp = Path(p).resolve()
+        if rp.is_file() and rp not in seen_refs:
+            ordered_refs.append(rp)
+            scene_plates.append(rp)
+            seen_refs.add(rp)
+    prev_p: Path | None = None
+    if prev_frame_path:
+        cand_prev = Path(prev_frame_path).resolve()
+        if cand_prev.is_file() and cand_prev not in seen_refs:
+            ordered_refs.append(cand_prev)
+            prev_p = cand_prev
+            seen_refs.add(cand_prev)
+    for p in list(ref_paths or []):
+        rp = Path(p).resolve()
+        if rp.is_file() and rp not in seen_refs:
+            ordered_refs.append(rp)
+            seen_refs.add(rp)
+    if not ordered_refs:
+        raise FileNotFoundError("至少需要 1 张有效角色、道具或场景参考照用于生成场景首帧")
+
     out_p = Path(out_path).resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    no_face = is_no_face_shot(shot)
     cinema_dir = compile_shot_cinematography(shot)
     action = str(shot.get("action") or shot.get("prompt") or "").strip()
     has_explicit_ff = bool(str(shot.get("first_frame_prompt") or "").strip())
@@ -538,13 +702,30 @@ def generate_scene_first_frame(
         if has_explicit_ff
         else f"Opening moment (t=0.0s): {action}."
     )
+    scene_lock_clause = (
+        "SCENE BIBLE ARCHITECTURAL LOCK: Match the exact background walls, masonry brick texture, watchtower/landmark silhouettes, "
+        "light source placement, rain/atmosphere and color temperature from the provided uninhabited Scene Bible plate(s) — zero teleporting architecture or palette drift. "
+        if scene_plates else ""
+    )
+    prev_lock_clause = (
+        "ADJACENT-SHOT CONTINUITY: Maintain consistent lighting direction, wet surface sheen, smoke/rain density and set dressing from the preceding shot in the same scene while framing the new camera angle cleanly. "
+        if prev_p else ""
+    )
+    if no_face:
+        subject_clause = (
+            "Pure tactile macro prop/detail still frame with ZERO human faces: preserve 100% of every referenced weapon/prop's exact rigid geometry, "
+            "metallic finish, optics and fasteners on the exact wet surface from the scene reference, strictly NO on-screen text, subtitles, or watermarks."
+        )
+    else:
+        subject_clause = (
+            "Preserve 100% of each referenced character's exact facial identity and every referenced weapon/prop's exact rigid geometry while staging them in natural live-action blocking "
+            "(strictly NO mugshot lineup staring at camera unless explicitly requested, dry velvety natural matte skin with zero oily shine, "
+            "strictly NO on-screen text, subtitles, or watermarks)."
+        )
     prompt = (
         f"Single crisp high-budget Chinese cinema movie still frame. {cinema_dir}. "
         f"Opening frame scene & blocking: {scene_desc}. "
-        f"{moment_clause} "
-        "Preserve 100% of each referenced character's exact facial identity and every referenced weapon/prop's exact rigid geometry while staging them in natural live-action blocking "
-        "(strictly NO mugshot lineup staring at camera unless explicitly requested, dry velvety natural matte skin with zero oily shine, "
-        "strictly NO on-screen text, subtitles, or watermarks)."
+        f"{scene_lock_clause}{prev_lock_clause}{moment_clause} {subject_clause}"
     )
     st = dict(settings or {})
-    return srv_engines._generate_via_gemini_image(prompt, refs, st, out_p, aspect=aspect)
+    return srv_engines._generate_via_gemini_image(prompt, ordered_refs, st, out_p, aspect=aspect)

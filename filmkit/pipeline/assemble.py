@@ -310,22 +310,37 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             tr_desc = "逐镜定制(硬切/闪白/淡化)" if has_custom_tr else f"{cfg.get('transition')} {cfg.get('transition_duration', 0.35)}s"
             log(f"  转场:{tr_desc}")
 
-    # 点状 SFX 音效贴片轨:按每镜起始时间精准排轨 (48kHz 真立体声)
+    # 点状 SFX / 毫秒级 Foley 音效贴片轨:按每镜起始时间或精确镜内偏移排轨 (48kHz 真立体声)
     sfx_track = None
     sfx_items = []
     clock = 0.0
     sfx_dir = Path(workdir).resolve().parent.parent / "assets" / "_sfx"
     for i, d in enumerate(durations):
         if i < len(raw_shots) and isinstance(raw_shots[i], dict):
-            s_sfx = raw_shots[i].get("sfx")
+            sh_i = raw_shots[i]
+            s_sfx = sh_i.get("sfx")
             if s_sfx:
                 from .. import sfx as sfx_mod
                 names = [x.strip() for x in s_sfx.split(",") if x.strip()] if isinstance(s_sfx, str) else list(s_sfx)
-                vol = float(raw_shots[i].get("sfx_volume", 0.85))
+                vol = float(sh_i.get("sfx_volume", 0.85))
                 for nm in names:
                     p = sfx_mod.ensure_sfx(ffmpeg, str(nm), sfx_dir)
                     if p:
                         sfx_items.append((clock, p, vol))
+            for fc in (sh_i.get("foley_cues") or []):
+                if not isinstance(fc, dict):
+                    continue
+                from .. import sfx as sfx_mod
+                c_file = str(fc.get("file") or "").strip()
+                c_name = str(fc.get("type") or fc.get("name") or "").strip()
+                p = Path(c_file) if (c_file and Path(c_file).is_file()) else (sfx_mod.ensure_sfx(ffmpeg, c_name, sfx_dir) if c_name else None)
+                if not p or not p.is_file():
+                    continue
+                if fc.get("at_sec") is not None:
+                    local_t = max(0.0, min(max(0.0, d - 0.05), float(fc["at_sec"])))
+                else:
+                    local_t = round(d * max(0.0, min(0.98, float(fc.get("at", 0.5)))), 3)
+                sfx_items.append((round(clock + local_t, 3), p, float(fc.get("gain", 0.85))))
         clock += d
     if end_card_start is not None:
         from .. import sfx as sfx_mod

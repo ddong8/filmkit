@@ -145,7 +145,13 @@ class FilmSpec:
     strict_cinematography: bool = False
     wardrobe_plan: dict[str, dict[str, Any]] = field(default_factory=dict)
     prop_bible: dict[str, dict[str, Any]] = field(default_factory=dict)
+    scene_bible: dict[str, dict[str, Any]] = field(default_factory=dict)
+    chain_scene_keyframes: bool = True
     auto_first_frame: bool = False
+    film_finish: str = "natural"
+    trim_dead_air: bool = False
+    scene_transition: str = ""
+    foley_volume: float = 0.85
     prev_episode_script: Path | None = None
     characters_meta: list[dict[str, Any]] = field(default_factory=list)
 
@@ -182,6 +188,13 @@ class FilmSpec:
         lead_anchor = g("LEAD_ANCHOR")
         if lead_anchor and "lead" not in anchors:
             anchors["lead"] = Path(lead_anchor)
+        raw_finish = g("FILM_FINISH", "natural")
+        if raw_finish is False or raw_finish is None:
+            film_finish_val = "none"
+        elif raw_finish is True:
+            film_finish_val = "cinema_35mm"
+        else:
+            film_finish_val = str(raw_finish).strip() or "none"
         return cls(
             slug=slug,
             title=str(g("FILM_TITLE")),
@@ -211,7 +224,13 @@ class FilmSpec:
             strict_cinematography=bool(g("STRICT_CINEMATOGRAPHY", False)),
             wardrobe_plan=dict(g("WARDROBE_PLAN") or {}),
             prop_bible=dict(g("PROP_BIBLE") or {}),
+            scene_bible=dict(g("SCENE_BIBLE") or {}),
+            chain_scene_keyframes=bool(g("CHAIN_SCENE_KEYFRAMES", True)),
             auto_first_frame=bool(g("AUTO_FIRST_FRAME", False)),
+            film_finish=film_finish_val,
+            trim_dead_air=bool(g("TRIM_DEAD_AIR", False)),
+            scene_transition=str(g("SCENE_TRANSITION") or "").strip().lower(),
+            foley_volume=float(g("FOLEY_VOLUME", 0.85)),
             prev_episode_script=(Path(g("PREV_EPISODE_SCRIPT")) if g("PREV_EPISODE_SCRIPT") else None),
             characters_meta=list(g("CHARACTERS_META") or []),
         )
@@ -265,6 +284,8 @@ def judge_candidate(
     *,
     vlm_ok: bool,
     asr_ok: bool,
+    events_ok: bool = True,
+    missing_events: list[str] | None = None,
     costar_min_id: float = 0.50,
     presence_min: float = 0.60,
     allow_cinematic_push_in: bool | None = None,
@@ -309,6 +330,9 @@ def judge_candidate(
 
     if not asr_ok:
         reasons.append("ASR 台词未达标")
+    if not events_ok:
+        miss_list = [str(x).strip() for x in (missing_events or []) if str(x).strip()]
+        reasons.append("未演出必达物理动作：" + "、".join(miss_list) if miss_list else "未演出必达物理动作")
     if not vlm_ok:
         reasons.append("画面质检未通过")
     if not id_skipped and primary is not None:
@@ -564,26 +588,41 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 results.append(read_record(meta_file))
             continue
 
+        from filmkit import cinematography as cine
+
         anc_key = s.get("use_anchor")
         line_text = str(s.get("line") or s.get("dialogue") or "").strip()
         anc_name = (anchors_remote.get(anc_key) if (anc_key and line_text) else None)
-        shot_ref_keys = list(s.get("refs") or []) + [pk for pk in (s.get("prop_refs") or []) if pk not in (s.get("refs") or [])]
-        ref_names = [uploaded[k] for k in shot_ref_keys if k in uploaded]
         # 支持首帧与尾帧双锚定（shot["first_frame"] 或 AUTO_FIRST_FRAME 预生成首帧 -> H3 MiniMaxH3AddGuide 锁死机位与武器构图）
         ff_remote = None
         ff_local = _resolve_shot_first_frame(spec, s)
         if ff_local and ff_local.is_file():
             ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}")
+        no_face_insert = cine.is_no_face_shot(s)
+        # 无脸微距道具镜已锁定首帧时，默认跳过棚拍白/黑底道具参考图（防画风割裂与意外切镜），并默认首尾双帧同锁（FL2VA）
+        skip_prop_refs = bool(no_face_insert and ff_local and not s.get("include_prop_refs_with_ff"))
+        shot_ref_keys = list(s.get("refs") or [])
+        if not skip_prop_refs:
+            shot_ref_keys += [pk for pk in (s.get("prop_refs") or []) if pk not in shot_ref_keys]
+        ref_names = [uploaded[k] for k in shot_ref_keys if k in uploaded]
+        lf_local: Path | None = None
         lf_remote = None
         if s.get("last_frame"):
             lf_p = Path(s["last_frame"])
             if lf_p.is_file():
+                lf_local = lf_p
                 lf_remote = _upload(spec, client, lf_p, f"{spec.slug}_s{idx:02d}_lf{lf_p.suffix}")
+        elif ff_local and ff_remote and (
+            bool(s.get("lock_first_last"))
+            or (no_face_insert and s.get("lock_first_last", True) is not False)
+        ):
+            lf_local = ff_local
+            lf_remote = ff_remote
         face_keys = spec.face_refs_for(s)
         face_paths = [spec.ref_files[k] for k in face_keys]
         prompt = spec.h3_prompt(s, has_voice_anchor=bool(anc_name))
         refs = [spec.ref_files.get(k) or spec.prop_bible[k]["path"] for k in shot_ref_keys if k in uploaded]
-        sources = [*refs, ff_local, s.get("last_frame"), anchors_local.get(anc_key) if anc_name else None]
+        sources = [*refs, ff_local, lf_local, anchors_local.get(anc_key) if anc_name else None]
         key = digest((cfg, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
@@ -597,17 +636,24 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             cache.archive.mkdir(parents=True, exist_ok=True)
             meta_file.replace(cache.archive / meta_file.name)
         tries: list[dict[str, Any]] = []
+        last_fix_hint = ""
+        must_events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
         for attempt in range(max(1, spec.max_tries)):
             seed = int(s["seed"]) + attempt * 7919
             cand = spec.cand_dir / f"shot_{idx:02d}_t{attempt}.mp4"
-            if not cache.check(cand, digest((key, seed))):
+            eff_prompt = (
+                vlm_qc.build_reroll_prompt(prompt, last_fix_hint)
+                if (attempt > 0 and last_fix_hint)
+                else prompt
+            )
+            if not cache.check(cand, digest((key, seed, eff_prompt))):
                 g = graphs.h3_reference_graph(
-                    cfg, models, prompt, seed, int(s.get("length", 141)), ref_names, f"{spec.slug}_s{idx:02d}_t{attempt}",
+                    cfg, models, eff_prompt, seed, int(s.get("length", 141)), ref_names, f"{spec.slug}_s{idx:02d}_t{attempt}",
                     ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote, last_frame=lf_remote,
                 )
                 t0 = time.time()
                 pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                log(f"[s{idx:02d}] SUBMIT try{attempt} spk={s.get('speaker','')} refs={s.get('refs',[])} anchor={bool(anc_name)} ff={bool(ff_remote)} seed={seed} pid={pid}")
+                log(f"[s{idx:02d}] SUBMIT try{attempt} spk={s.get('speaker','')} refs={shot_ref_keys} anchor={bool(anc_name)} ff={bool(ff_remote)} lf={bool(lf_remote)} seed={seed} pid={pid}")
                 entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=1800)
                 outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
                 assert outs, "ComfyUI 没有产出"
@@ -624,6 +670,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 cand, first_frame_path=(ff_local if (ff_local and ff_local.is_file()) else None),
                 prompt_context=str(s.get("action") or s.get("prompt") or ""),
                 preset=str(getattr(spec, "preset", "") or "live_action_drama"),
+                must_show_events=(must_events or None),
                 settings=qc, ffmpeg=ff, ffprobe=fp,
             )
             anc_local = anchors_local.get(anc_key) if (anc_key and line_text) else None
@@ -633,7 +680,11 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 asr_res = {"passed": True, "skipped": True, "match_ratio": 1.0, "accent_issues": "无"}
             asr_ok = bool(asr_res.get("passed", True))
             vlm_ok = bool(vlm_res.get("passed", True))
+            events_ok = bool(vlm_res.get("events_ok", True))
+            missing_events = list(vlm_res.get("missing_events") or [])
+            last_fix_hint = str(vlm_res.get("fix_hint") or "").strip()
             judge = judge_candidate(s, ident, face_keys, vlm_ok=vlm_ok, asr_ok=asr_ok,
+                                    events_ok=events_ok, missing_events=missing_events,
                                     costar_min_id=spec.costar_min_id, presence_min=spec.presence_min)
             rec = {
                 "shot": idx, "speaker": s.get("speaker", ""), "attempt": attempt, "seed": seed, "clip": str(cand),
@@ -719,53 +770,78 @@ def _assemble(
     segments: list[str] = []
     durations: list[float] = []
     lip_flags: list[bool] = []
-    subs: list[tuple[float, float, str]] = []
-    overlays: list[tuple[float, float, str]] = []
-    outro = None
-    cur_t = 0.0
-    for s, src in zip(spec.shots, sources):
+    shot_subs: list[list[tuple[float, float, str]]] = []
+    shot_overlays: list[tuple[float, float, str] | None] = []
+    shot_outro: tuple[int, float, float, str] | None = None
+    shot_foleys: list[list[dict[str, Any]]] = []
+    for si, (s, src) in enumerate(zip(spec.shots, sources)):
         idx = int(s["idx"])
         seg = work / f"seg_{idx:02d}.mp4"
         vid.normalize_clip(ff, src, seg, w_out, h_out, 30, crf=crf, preset="medium", threads=6)
         dur = float(vid.probe_duration(seg, ff, fp) or 5.88)
         line_text = str(s.get("line") or s.get("dialogue") or "").strip()
+        want_trim = (
+            (spec.trim_dead_air and not bool(s.get("no_trim")))
+            or s.get("trim_head") is not None
+            or s.get("trim_tail") is not None
+        )
+        if want_trim:
+            sp_st: float | None = None
+            sp_en: float | None = None
+            if line_text:
+                st0, en0, has_sp = audio_sync.detect_speech_window(ff, seg, dur)
+                if has_sp and en0 > st0 + 0.15:
+                    sp_st, sp_en = st0, en0
+            _, dur, tinfo = vid.trim_shot_dead_air(
+                ff, fp, seg, seg,
+                is_spoken=bool(line_text),
+                speech_start=sp_st, speech_end=sp_en,
+                explicit_head=s.get("trim_head"),
+                explicit_tail=s.get("trim_tail"),
+                min_duration=float(s.get("min_trim_duration") or (1.5 if not line_text else 1.8)),
+                crf=crf, preset="medium", threads=6,
+            )
+            if tinfo.get("trimmed"):
+                log(
+                    f"[TRIM s{idx:02d}] {tinfo['orig_dur']:.2f}s -> {tinfo['new_dur']:.2f}s "
+                    f"(mode={tinfo.get('mode')} head=-{tinfo['head_cut']:.2f}s tail=-{tinfo['tail_cut']:.2f}s)"
+                )
+
         lip_flags.append(bool(line_text))
+        rel_subs: list[tuple[float, float, str]] = []
         if line_text:
             asr_res = audio_sync.asr_audit_clip(ff, seg, line_text, api_key=api_key, api_base=api_base, proxy_secret=proxy_secret, model="gemini-flash-latest")
             log(f"[ASR s{idx:02d} ({s.get('speaker','')})] ratio={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')}")
-            aligned = audio_sync.align_clauses_to_audio(ff, seg, dur, expected_line=line_text, asr_result=asr_res, offset=cur_t)
+            aligned = audio_sync.align_clauses_to_audio(ff, seg, dur, expected_line=line_text, asr_result=asr_res, offset=0.0)
             if aligned:
-                subs.extend([(a, b, t.strip().rstrip("，,。.")) for a, b, t in aligned])
+                rel_subs = [(a, b, t.strip().rstrip("，,。.")) for a, b, t in aligned]
             else:
                 st0, en0, _ = audio_sync.detect_speech_window(ff, seg, dur)
-                subs.append((round(cur_t + st0, 3), round(cur_t + en0, 3), line_text.rstrip("，,。.")))
+                rel_subs = [(round(st0, 3), round(en0, 3), line_text.rstrip("，,。."))]
         else:
             log(f"[VISUAL s{idx:02d}] 无台词视觉/反应/道具镜 ({dur:.2f}s)，跳过 ASR 字幕")
-        if s.get("overlay"):
-            overlays.append((round(cur_t + 0.25, 3), round(cur_t + dur - 0.2, 3), s["overlay"]))
+        shot_subs.append(rel_subs)
+        shot_overlays.append((0.25, max(0.45, dur - 0.2), str(s["overlay"])) if s.get("overlay") else None)
         if s.get("outro"):
-            outro = (round(cur_t + dur - 2.6, 3), round(cur_t + dur, 3), s["outro"])
+            shot_outro = (si, max(0.0, dur - 2.6), dur, str(s["outro"]))
+        rel_cues: list[dict[str, Any]] = []
+        for fc in (s.get("foley_cues") or []):
+            if not isinstance(fc, dict):
+                continue
+            if fc.get("at_sec") is not None:
+                local_t = max(0.0, min(dur - 0.05, float(fc["at_sec"])))
+            else:
+                ratio = max(0.0, min(0.98, float(fc.get("at", 0.5))))
+                local_t = round(dur * ratio, 3)
+            rel_cues.append({
+                "type": str(fc.get("type") or fc.get("name") or "").strip(),
+                "file": str(fc.get("file") or "").strip(),
+                "local_t": local_t,
+                "gain": float(fc.get("gain", spec.foley_volume)),
+            })
+        shot_foleys.append(rel_cues)
         segments.append(seg.name)
         durations.append(dur)
-        cur_t += dur
-    total = sum(durations)
-    (work / "subtitle_timeline.json").write_text(
-        json.dumps([{"start": a, "end": b, "text": t} for a, b, t in subs], ensure_ascii=False, indent=2), encoding="utf-8",
-    )
-    ass_name = f"{spec.slug}_{h_out}.ass"
-    ass_path = work / ass_name
-    vid.write_ass(
-        ass_path, subs, width=w_out, height=h_out, preset="cinema_sub", title_banner="",
-        split_sentences=False, highlight_keywords=(), strip_speaker=True, karaoke=False,
-        overlays=overlays, outro_badge=outro,
-    )
-    mx = int(round(w_out * 0.07))
-    ass_txt = ass_path.read_text(encoding="utf-8").replace(
-        f",3,14,0,8,{mx},{mx},{int(round(h_out * 0.15))},1", f",3,{sub_outline},0,2,{mx},{mx},{int(round(h_out * 0.318))},1",
-    ).replace(
-        f",3,14,0,5,{mx},{mx},0,1", f",3,{sub_outline},0,2,{mx},{mx},{int(round(h_out * 0.155))},1",
-    )
-    ass_path.write_text(ass_txt, encoding="utf-8")
 
     # 按场景分组校色：若剧集跨多个场景（如日光外景 + 雨夜车库），仅在同场景内统一曝光与色温，绝不抹平昼夜反差
     scene_keys = [str(s.get("scene_id") or s.get("location") or "").strip().lower() for s in spec.shots]
@@ -814,22 +890,105 @@ def _assemble(
                 matched += 1
         log(f"[COLOR ANCHOR] 以镜 {spec.color_anchor_shot} 为基准完成 {matched} 镜曝光与色温对齐")
 
-    vid.concat_video(ff, work, segments, "_cat.mp4")
+    # 拼接视频：支持跨场景边界平滑 xfade 转场（同场景内保持硬切快节奏）
+    cut_overlaps: list[float] = [0.0] * len(segments)
+    audio_durations: list[float] = list(durations)
+    if spec.scene_transition and len(distinct_scenes) >= 2 and len(segments) >= 2:
+        shot_transitions: list[str] = ["cut"]
+        for si in range(1, len(segments)):
+            if scene_keys[si - 1] and scene_keys[si] and scene_keys[si - 1] != scene_keys[si]:
+                shot_transitions.append(spec.scene_transition)
+            else:
+                shot_transitions.append("cut")
+        if any(t != "cut" for t in shot_transitions):
+            _, adjusted_durs, cut_overlaps = vid.concat_video_xfade(
+                ff, work, segments, durations, "_cat.mp4",
+                shot_transitions=shot_transitions,
+                default_transition=spec.scene_transition,
+                xfade_dur=0.22, crf=crf, preset="medium", threads=6,
+            )
+            audio_durations = [max(0.1, float(d) - float(ov)) for d, ov in zip(durations, cut_overlaps)]
+            log(f"[XFADE] 跨场景边界转场完成 ({spec.scene_transition}, overlaps={[round(x, 2) for x in cut_overlaps if x > 0]})")
+        else:
+            vid.concat_video(ff, work, segments, "_cat.mp4")
+    else:
+        vid.concat_video(ff, work, segments, "_cat.mp4")
+
+    # 计算每镜在最终时间轴上的精确起始偏移（扣掉每处跨场景叠化重叠量）
+    shot_starts: list[float] = []
+    cur_end = 0.0
+    for si, d in enumerate(durations):
+        ov = float(cut_overlaps[si]) if si < len(cut_overlaps) else 0.0
+        st_i = max(0.0, cur_end - ov)
+        shot_starts.append(st_i)
+        cur_end = st_i + float(d)
+    total = float(vid.probe_duration(work / "_cat.mp4", ff, fp) or cur_end)
+
+    subs: list[tuple[float, float, str]] = []
+    overlays: list[tuple[float, float, str]] = []
+    outro = None
+    foley_timeline: list[dict[str, Any]] = []
+    for si, start_t in enumerate(shot_starts):
+        for a, b, txt in shot_subs[si]:
+            subs.append((round(start_t + a, 3), round(start_t + b, 3), txt))
+        if shot_overlays[si] is not None:
+            oa, ob, otxt = shot_overlays[si]
+            overlays.append((round(start_t + oa, 3), round(start_t + ob, 3), otxt))
+        for fc in shot_foleys[si]:
+            foley_timeline.append({
+                "type": fc["type"],
+                "file": fc["file"],
+                "time_sec": round(start_t + fc["local_t"], 3),
+                "gain": fc["gain"],
+            })
+    if shot_outro is not None:
+        oi, oa, ob, otxt = shot_outro
+        outro = (round(shot_starts[oi] + oa, 3), round(shot_starts[oi] + ob, 3), otxt)
+
+    (work / "subtitle_timeline.json").write_text(
+        json.dumps([{"start": a, "end": b, "text": t} for a, b, t in subs], ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+    ass_name = f"{spec.slug}_{h_out}.ass"
+    ass_path = work / ass_name
+    vid.write_ass(
+        ass_path, subs, width=w_out, height=h_out, preset="cinema_sub", title_banner="",
+        split_sentences=False, highlight_keywords=(), strip_speaker=True, karaoke=False,
+        overlays=overlays, outro_badge=outro,
+    )
+    mx = int(round(w_out * 0.07))
+    ass_txt = ass_path.read_text(encoding="utf-8").replace(
+        f",3,14,0,8,{mx},{mx},{int(round(h_out * 0.15))},1", f",3,{sub_outline},0,2,{mx},{mx},{int(round(h_out * 0.318))},1",
+    ).replace(
+        f",3,14,0,5,{mx},{mx},0,1", f",3,{sub_outline},0,2,{mx},{mx},{int(round(h_out * 0.155))},1",
+    )
+    ass_path.write_text(ass_txt, encoding="utf-8")
+
     native_audio = vid.concat_audio(
-        ff, work, segments, durations, "_cat_audio.m4a", fp,
+        ff, work, segments, audio_durations, "_cat_audio.m4a", fp,
         room_tone=True, jcut_sec=0.10, lcut_sec=0.14, lip_sync_flags=lip_flags, normalize_shots=True,
     )
+    foley_track: Path | None = None
+    if foley_timeline:
+        foley_track = sfx_mod.build_foley_track(
+            ff, foley_timeline, total, work / "_foley_track.m4a", spec.film_dir / "_sfx",
+        )
+        if foley_track:
+            log(f"[FOLEY] 已精确时间轴合成 {len(foley_timeline)} 条动作音效 -> {foley_track.name}")
     rt_path = work / "_room_tone.m4a"
     sfx_mod.build_continuous_room_tone(ff, rt_path, tone=spec.room_tone, total_sec=total + 2.0)
     bgm = _ensure_bgm(spec, api_key, ff, total)
     bgm_flt = vid.build_emotion_bgm_filter(durations, [s.get("emotion") or "" for s in spec.shots], auto_arc=True)
+    eff_mastering = spec.film_finish or "none"
+    if eff_mastering != "none":
+        log(f"[FILM FINISH] 启用统一电影胶片母带调色与微颗粒收口: {eff_mastering}")
     out_mp4 = vid.finalize(
         ff, work, "_cat.mp4", out_name,
         subtitle_filter=vid.build_ass_filter(ass_name), native_audio=native_audio,
+        sfx_audio=(str(foley_track) if foley_track else None),
         bgm=str(bgm) if bgm else None, bgm_volume=spec.bgm_volume, native_volume=1.0, duck_bgm=True,
         bgm_emotion_filter=bgm_flt, bgm_vocal_pocket=True, room_tone_audio=str(rt_path), room_tone_volume=0.04,
         fade_out=1.2, video_fade_out=0.7, total=total, crf=crf, preset="medium", threads=6,
-        loudnorm=True, target_lufs=-15.0, film_finish=False, film_mastering="none", output_fps=30, strip_metadata=True,
+        loudnorm=True, target_lufs=-15.0, film_finish=False, film_mastering=eff_mastering, output_fps=30, strip_metadata=True,
     )
     ok, errs, warns = verify_film(out_mp4, ff, fp)
     log(f"[VERIFY] ok={ok} errors={errs} warnings={warns}")
@@ -1231,6 +1390,46 @@ def preflight(spec: FilmSpec) -> None:
                 aspect=str(pinfo.get("aspect") or "square"),
             )
 
+    # 0.5) 若声明了场景母图圣经 SCENE_BIBLE，先生成纯无人建筑/光影基准空景板（锁死跨镜空间与色温连贯性）
+    scene_plate_map: dict[str, list[Path]] = {}
+    for sk, sinfo in (spec.scene_bible or {}).items():
+        s_key = str(sk).strip().lower()
+        plates: list[Path] = []
+        views = sinfo.get("views")
+        if isinstance(views, dict) and views:
+            for vk, vp_raw in views.items():
+                vp = Path(vp_raw)
+                if not vp.is_file() or vp.stat().st_size <= 10_000:
+                    log(f"  [SCENE BIBLE] 生成场景基准空景母图 ({s_key}/{vk}) -> {vp.name}")
+                    cine.generate_scene_master_plate(
+                        vp,
+                        scene_name=str(sinfo.get("name") or s_key),
+                        scene_desc=str(sinfo.get("description") or sinfo.get("desc") or s_key),
+                        lighting=str(sinfo.get("lighting") or ""),
+                        weather=str(sinfo.get("weather") or ""),
+                        view=str(vk),
+                        aspect=str(sinfo.get("aspect") or spec.aspect),
+                    )
+                if vp.is_file():
+                    plates.append(vp)
+        elif sinfo.get("path"):
+            vp = Path(sinfo["path"])
+            if not vp.is_file() or vp.stat().st_size <= 10_000:
+                log(f"  [SCENE BIBLE] 生成场景基准空景母图 ({s_key}) -> {vp.name}")
+                cine.generate_scene_master_plate(
+                    vp,
+                    scene_name=str(sinfo.get("name") or s_key),
+                    scene_desc=str(sinfo.get("description") or sinfo.get("desc") or s_key),
+                    lighting=str(sinfo.get("lighting") or ""),
+                    weather=str(sinfo.get("weather") or ""),
+                    view=str(sinfo.get("view") or "wide"),
+                    aspect=str(sinfo.get("aspect") or spec.aspect),
+                )
+            if vp.is_file():
+                plates.append(vp)
+        if plates:
+            scene_plate_map[s_key] = plates
+
     # 1) 若声明了跨集换装计划 WARDROBE_PLAN 且目标新造型图尚未生成，先用纯面部参考照解耦生成新装定妆照（支持自动肤色对齐）
     for ref_key, plan in (spec.wardrobe_plan or {}).items():
         dst = spec.ref_files.get(ref_key)
@@ -1273,9 +1472,11 @@ def preflight(spec: FilmSpec) -> None:
     # 2) 若单镜声明了 first_frame + first_frame_prompt（或启用了 AUTO_FIRST_FRAME），自动预生多机位/全景/OTS/武器动作精准画幅首帧锚定图
     keyframes_dir = spec.film_dir / "keyframes"
     ff_imgs: list[Path] = []
+    last_ff_by_scene: dict[str, Path] = {}
     for s in spec.shots:
         idx = int(s["idx"])
         sc = cine.infer_shot_scale(s)
+        sk = str(s.get("scene_id") or "").strip().lower()
         want_ff = bool(s.get("first_frame")) or (
             (spec.auto_first_frame or bool(s.get("auto_first_frame")))
             and (sc in ("wide", "medium_wide", "ots", "extreme_closeup") or bool(s.get("weapon_action")) or bool(s.get("prop_refs")) or bool(s.get("first_frame_prompt")))
@@ -1285,6 +1486,12 @@ def preflight(spec: FilmSpec) -> None:
         )
         if ff_p and not s.get("first_frame"):
             keyframes_dir.mkdir(parents=True, exist_ok=True)
+        scene_plates = scene_plate_map.get(sk) or []
+        prev_scene_ff = (
+            last_ff_by_scene.get(sk)
+            if (sk and spec.chain_scene_keyframes and not bool(s.get("break_continuity")))
+            else None
+        )
         if ff_p and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
             scene_hint = str(s.get("first_frame_prompt") or s.get("location") or s.get("action") or "").strip()
             ref_ps: list[Path] = []
@@ -1296,9 +1503,15 @@ def preflight(spec: FilmSpec) -> None:
                 if pinfo and Path(pinfo["path"]).is_file():
                     ref_ps.append(Path(pinfo["path"]))
             if scene_hint:
-                log(f"  [KEYFRAME s{idx:02d}] 生成电影机位首帧 ({sc}, {spec.aspect}, refs={len(ref_ps)}) -> {ff_p.name}")
-                if ref_ps:
-                    cine.generate_scene_first_frame(ref_ps, ff_p, shot=s, scene_desc=scene_hint, aspect=spec.aspect)
+                log(
+                    f"  [KEYFRAME s{idx:02d}] 生成电影机位首帧 ({sc}, {spec.aspect}, refs={len(ref_ps)}, "
+                    f"scene_plates={len(scene_plates)}, chain_prev={bool(prev_scene_ff)}) -> {ff_p.name}"
+                )
+                if ref_ps or scene_plates or prev_scene_ff:
+                    cine.generate_scene_first_frame(
+                        ref_ps, ff_p, shot=s, scene_desc=scene_hint, aspect=spec.aspect,
+                        scene_plate_paths=scene_plates, prev_frame_path=prev_scene_ff,
+                    )
                 else:
                     from filmkit.serve import engines as srv_engines
                     cine_dir = cine.compile_shot_cinematography(s)
@@ -1308,6 +1521,8 @@ def preflight(spec: FilmSpec) -> None:
                     )
         if ff_p and ff_p.is_file() and ff_p.stat().st_size > 10_000:
             ff_imgs.append(ff_p)
+            if sk and not cine.is_no_face_shot(s):
+                last_ff_by_scene[sk] = ff_p
 
     # 若生成了 >= 2 张电影首帧图，自动拼出 0-GPU 视觉分镜九宫格预览图供开卡前审片！
     if len(ff_imgs) >= 2:
@@ -1336,11 +1551,18 @@ def preflight(spec: FilmSpec) -> None:
     assert vid.has_subtitles_filter(ff), "ffmpeg 不带 libass 字幕滤镜"
     assert face_lock.resolve_facefusion_env() is not None, "本机没有 FaceFusion 环境，无法做多角色查脸"
 
-    # 3) 电影分镜多样性与跨集防复刻审计（防 85mm 平视站桩套路）
+    # 3) 电影分镜多样性、动作因果拆分与跨集防复刻审计（防 85mm 平视站桩套路）
     div = cine.audit_storyboard_diversity(spec.shots)
-    log(f"  [CINEMA AUDIT] 分镜多样性评分 {div['score']}/100 | 景别={div['metrics'].get('distinct_scales')} | 角度={div['metrics'].get('distinct_angles')} | 时长极差={div['metrics'].get('duration_spread_sec')}s")
+    act_audit = cine.audit_action_causality(spec.shots)
+    log(
+        f"  [CINEMA AUDIT] 分镜多样性评分 {div['score']}/100 | 景别={div['metrics'].get('distinct_scales')} | "
+        f"角度={div['metrics'].get('distinct_angles')} | 时长极差={div['metrics'].get('duration_spread_sec')}s | "
+        f"快切动作拍={act_audit['fast_action_beats']} | 过载镜={len(act_audit['overloaded_shots'])}"
+    )
     for iss in div["issues"]:
         log(f"  [CINEMA WARN] {iss}")
+    for rec in act_audit["recommendations"]:
+        log(f"  [ACTION CAUSALITY HINT] {rec}")
     if spec.strict_cinematography and div["score"] < 70:
         raise SystemExit("严格电影分镜门禁未通过（得分 < 70，疑似站桩报幕模板）：\n  " + "\n  ".join(div["issues"]))
     if spec.prev_episode_script and Path(spec.prev_episode_script).is_file():

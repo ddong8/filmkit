@@ -478,7 +478,8 @@ _QC_SYSTEM_PROMPT = (
     "You are a strict film-dailies visual QC director inspecting an AI-generated video clip strip.\n"
     "The image shows panels left-to-right:\n"
     "- If 4 panels: [Panel 1: Target Keyframe Reference] | [Panel 2: Clip Start ~0.2s] | [Panel 3: Clip Mid 50%] | [Panel 4: Clip End].\n"
-    "- If 3 panels: [Panel 1: Clip Start ~0.2s] | [Panel 2: Clip Mid 50%] | [Panel 3: Clip End].\n\n"
+    "- If 6 panels: [Panel 1: Target Keyframe Reference] | [Panels 2-6: 5 evenly spaced frames from Clip Start (10%) to Clip End (90%)].\n"
+    "- If 3 or 5 panels (no keyframe reference): evenly spaced frames from Clip Start to Clip End.\n\n"
     "Evaluate strictly for visual continuity defects:\n"
     "1. identity_score (0-10): Face, hairstyle, outfit, and props stay consistent across all panels (if a character appears).\n"
     "2. style_score (0-10): Background environment, color palette, lighting, and art style remain consistent without sudden warm/cool or style shifts.\n"
@@ -488,11 +489,13 @@ _QC_SYSTEM_PROMPT = (
     "5. performance_score (0-10): Acting looks like a real live-action human performance — natural blinking, shifting eye gaze, "
     "responsive eyebrows/cheeks, head and shoulder movement consistent with the line and emotion. Penalize heavily (<6) a frozen, "
     "blank, dazed or mannequin-like face where only the mouth moves, or the same rigid head pose and expression across all panels. "
-    "Give 10 if no human face is visible.\n\n"
+    "Give 10 if no human face is visible.\n"
+    "6. Mandatory physical events (if listed under [Mandatory Visual Action Verification]): inspect ALL panels carefully and verify whether EACH listed physical event visibly happens on screen. If a character only speaks without performing the required physical action (e.g. says 'fire' with zero visible muzzle flash/recoil, or reacts to a broken banner with zero broken banner/sparks), mark present=false and all_events_present=false.\n\n"
     "Return ONLY valid compact JSON (no markdown fences):\n"
     '{"identity_score": 9.0, "style_score": 8.5, "framing_score": 9.0, "artifact_score": 9.0, "performance_score": 8.5, '
+    '"all_events_present": true, "events_verified": [], '
     '"issues": ["short issue if any"], '
-    '"fix_hint": "concise English camera/continuity lock instruction if any score < 7, else empty string"}'
+    '"fix_hint": "concise English camera/continuity/action lock instruction if any score < 7 or any mandatory event is missing, else empty string"}'
 )
 
 
@@ -539,10 +542,11 @@ def build_qc_strip(
     out_jpg: Path,
     *,
     first_frame_path: Path | None = None,
+    sample_frames: int = 3,
     ffmpeg: str | None = None,
     ffprobe: str | None = None,
 ) -> Path:
-    """抽取视频首/中/尾 3 帧（若有首帧图则拼在最左侧共 4 格）生成紧凑横向 JPEG 质检条。"""
+    """抽取视频首/中/尾 3 帧（或 5 帧高密动作抽样，若有首帧图则拼在最左侧）生成紧凑横向 JPEG 质检条。"""
     ff = ffmpeg or vid.find_ffmpeg(None)
     fp = ffprobe or vid.find_ffprobe(ff)
     clip_path = Path(clip_path)
@@ -554,8 +558,14 @@ def build_qc_strip(
         dur = float(vid.probe_duration(clip_path, ff, fp) or 0.0)
     except Exception:
         dur = 0.0
+    n_samples = 5 if int(sample_frames or 3) >= 5 else 3
     if dur <= 0.6:
-        times = [0.05, 0.2, 0.4]
+        times = [0.05, 0.2, 0.4] if n_samples == 3 else [0.04, 0.14, 0.26, 0.38, 0.50]
+    elif n_samples == 5:
+        times = [
+            round(max(0.05, min(dur - 0.06, dur * r)), 3)
+            for r in (0.08, 0.28, 0.50, 0.72, 0.92)
+        ]
     else:
         times = [
             min(0.2, dur * 0.08),
@@ -647,13 +657,31 @@ GENRE_QC_CRITERIA: dict[str, str] = {
 }
 
 
-def build_qc_prompt_context(prompt_context: str = "", preset: str = "") -> str:
-    """将单镜画面描述与 12 类题材专属视觉质检细则合并为 VLM 审查上下文。"""
+def build_qc_prompt_context(
+    prompt_context: str = "",
+    preset: str = "",
+    *,
+    must_show_events: list[str] | None = None,
+) -> str:
+    """将单镜画面描述、12 类题材专属视觉质检细则与必达物理动作清单合并为 VLM 审查上下文。"""
+    parts: list[str] = []
     base = (prompt_context or "").strip()
+    if base:
+        parts.append(base)
     extra = GENRE_QC_CRITERIA.get((preset or "").strip().lower(), "")
-    if base and extra:
-        return f"{base}\n\n{extra}"
-    return base or extra
+    if extra:
+        parts.append(extra)
+    events = [str(e).strip() for e in (must_show_events or []) if str(e).strip()]
+    if events:
+        ev_lines = "\n".join(f"- {e}" for e in events)
+        parts.append(
+            "[Mandatory Visual Action Verification]\n"
+            "Verify whether EVERY ONE of these required physical events visibly appears in the sampled clip frames:\n"
+            f"{ev_lines}\n"
+            'Return `"events_verified": [{"event": "...", "present": true/false, "evidence": "..."}]` and '
+            '`"all_events_present": true/false`. If ANY listed event is NOT visibly shown, set `"all_events_present": false`.'
+        )
+    return "\n\n".join(parts)
 
 
 def _parse_qc_json(raw_text: str) -> dict[str, Any]:
@@ -674,7 +702,7 @@ def _call_gemini_vision(api_key: str, model: str, strip_jpg: Path, prompt_contex
     b64 = base64.b64encode(strip_jpg.read_bytes()).decode("ascii")
     user_text = _QC_SYSTEM_PROMPT
     if prompt_context:
-        user_text += f"\n\nIntended shot description:\n{prompt_context[:1000]}"
+        user_text += f"\n\nIntended shot description:\n{prompt_context[:1800]}"
     api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
     url = f"{api_base}/v1beta/models/{model}:generateContent"
     payload = {
@@ -709,7 +737,7 @@ def _call_openai_compat_vision(
     b64 = base64.b64encode(strip_jpg.read_bytes()).decode("ascii")
     user_text = _QC_SYSTEM_PROMPT
     if prompt_context:
-        user_text += f"\n\nIntended shot description:\n{prompt_context[:1000]}"
+        user_text += f"\n\nIntended shot description:\n{prompt_context[:1800]}"
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     payload = {
         "model": model,
@@ -733,7 +761,12 @@ def _call_openai_compat_vision(
     return str((((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
 
 
-def _score_dict_to_result(data: dict[str, Any], min_score: float) -> dict[str, Any]:
+def _score_dict_to_result(
+    data: dict[str, Any],
+    min_score: float,
+    *,
+    must_show_events: list[str] | None = None,
+) -> dict[str, Any]:
     def _num(k: str) -> float:
         try:
             return max(0.0, min(10.0, float(data.get(k, 8.0))))
@@ -753,6 +786,30 @@ def _score_dict_to_result(data: dict[str, Any], min_score: float) -> dict[str, A
     raw_issues = data.get("issues")
     issues = [str(x).strip() for x in raw_issues if str(x).strip()] if isinstance(raw_issues, list) else []
     fix_hint = str(data.get("fix_hint") or "").strip()
+
+    req_events = [str(e).strip() for e in (must_show_events or []) if str(e).strip()]
+    raw_ev = data.get("events_verified")
+    events_verified = [x for x in raw_ev if isinstance(x, dict)] if isinstance(raw_ev, list) else []
+    missing_events: list[str] = []
+    events_ok = True
+    if req_events:
+        for item in events_verified:
+            if item.get("present") is False:
+                ev_txt = str(item.get("event") or "").strip()
+                if ev_txt and ev_txt not in missing_events:
+                    missing_events.append(ev_txt)
+        if data.get("all_events_present") is False:
+            events_ok = False
+            if not missing_events:
+                missing_events = list(req_events)
+        elif missing_events:
+            events_ok = False
+        if not events_ok:
+            passed = False
+            issues.append("未演出必达物理动作：" + "、".join(missing_events))
+            action_fix = "Visibly execute the mandatory physical action on screen: " + "; ".join(missing_events)
+            fix_hint = f"{fix_hint} {action_fix}".strip() if fix_hint else action_fix
+
     return {
         "passed": passed,
         "skipped": False,
@@ -765,6 +822,9 @@ def _score_dict_to_result(data: dict[str, Any], min_score: float) -> dict[str, A
             "artifact": ar_s,
             "performance": pf_s,
         },
+        "events_ok": events_ok,
+        "events_verified": events_verified,
+        "missing_events": missing_events,
         "issues": issues,
         "fix_hint": fix_hint,
     }
@@ -789,6 +849,7 @@ def evaluate_shot_clip(
     ref_face_paths: list[Path] | None = None,
     prompt_context: str = "",
     preset: str = "",
+    must_show_events: list[str] | None = None,
     settings: dict[str, Any] | None = None,
     min_score: float | None = None,
     ffmpeg: str | None = None,
@@ -842,15 +903,18 @@ def evaluate_shot_clip(
                 out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
         return out
 
+    req_events = [str(e).strip() for e in (must_show_events or []) if str(e).strip()]
     with tempfile.TemporaryDirectory(prefix="filmkit_qcstrip_") as td:
         strip_jpg = Path(td) / "qc_strip.jpg"
         try:
             build_qc_strip(
                 Path(clip_path), strip_jpg,
-                first_frame_path=first_frame_path, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                first_frame_path=first_frame_path,
+                sample_frames=(5 if req_events else 3),
+                ffmpeg=ffmpeg, ffprobe=ffprobe,
             )
             eff_preset = (preset or str(st.get("preset_key") or "")).strip()
-            effective_ctx = build_qc_prompt_context(prompt_context, eff_preset)
+            effective_ctx = build_qc_prompt_context(prompt_context, eff_preset, must_show_events=req_events)
             if vision_caller is not None:
                 raw = vision_caller(strip_jpg, effective_ctx)
             elif provider == "openai_compat":
@@ -858,7 +922,7 @@ def evaluate_shot_clip(
             else:
                 raw = _call_gemini_vision(api_key, model, strip_jpg, effective_ctx)
             parsed = _parse_qc_json(raw)
-            res = _score_dict_to_result(parsed, threshold)
+            res = _score_dict_to_result(parsed, threshold, must_show_events=req_events)
             res["model"] = model
             if face_id_res:
                 res["face_id"] = face_id_res

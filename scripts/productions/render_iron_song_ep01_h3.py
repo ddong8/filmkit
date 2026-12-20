@@ -37,6 +37,38 @@ ARTIFACT_DIR = Path("/Users/haixingdong/.gemini/antigravity/brain/47de008c-6e3f-
 
 STRICT_CINEMATOGRAPHY = True
 AUTO_FIRST_FRAME = True
+CHAIN_SCENE_KEYFRAMES = True
+FILM_FINISH = "rain_night_epic"
+TRIM_DEAD_AIR = True
+
+# 场景母图圣经（SCENE_BIBLE）：先生成纯无人建筑/砖纹/火盆/色温空景基准板，同场景所有首帧强制锁死空间连贯性
+SCENE_BIBLE = {
+    "song_city_wall_rain": {
+        "name": "北宋雨夜汴梁城墙烽火垛口",
+        "path": ASSETS_DIR / "scene_song_city_wall_rain.jpg",
+        "description": (
+            "Towering weathered Northern Song Dynasty dark grey-slate stone city wall battlement walkway at night, "
+            "notched stone merlons along the left parapet, tall dark-timber curved-eave Song watchtower in the far background, "
+            "heavy black iron fire braziers spaced evenly along the wet flagstone walkway glowing warm orange, "
+            "rain puddles reflecting torchlight across dark rough stone slabs"
+        ),
+        "lighting": "cool blue-slate storm moonlight balanced with warm flickering orange fire braziers, cinematic high-contrast rain mist",
+        "weather": "steady pouring night rain with drifting battle smoke and distant orange siege glow far below the wall",
+        "view": "wide",
+    },
+    "battlefield_below_wall": {
+        "name": "汴梁城下火光泥泞古战场",
+        "path": ASSETS_DIR / "scene_battlefield_below_wall.jpg",
+        "description": (
+            "Rain-soaked muddy siege battlefield immediately below the looming dark Northern Song stone city wall, "
+            "splintered wooden siege ladders, wet mud craters, flickering campfire torches and dark storm clouds overhead, "
+            "towering Song fortress wall clearly visible rising behind the muddy ground"
+        ),
+        "lighting": "dramatic low orange firelight cutting through cold blue rain night mist",
+        "weather": "heavy pouring rain, flying orange embers and swirling battle fog",
+        "view": "high_angle",
+    },
+}
 
 # 核心武器与宋代盔甲道具圣经（0-GPU preflight 自动生成标准无杂物参考照）
 PROP_BIBLE = {
@@ -161,11 +193,13 @@ SHOTS: list[dict[str, Any]] = [
     },
     {
         "idx": 3, "seed": 98103, "speaker": "", "refs": [], "prop_refs": ["prop_sniper"],
-        "arcface_ref": "", "no_face": True, "length": 65, "duration": 2.7,
+        "arcface_ref": "", "no_face": True, "lock_first_last": True, "length": 49, "duration": 2.04,
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "song_city_wall_rain", "location": "北宋雨夜城墙烽火垛口", "outfit": "黑色战术射击手套",
         "weapon_action": True,
         "line": "",
+        "must_show_events": ["gloved hand cycling steel bolt handle on sniper rifle with zero cut to any human face"],
+        "foley_cues": [{"type": "bolt_rack", "at": 0.18, "gain": 0.90}],
         "first_frame_prompt": "Macro 100mm cinema insert of the exact matte-black precision bolt-action sniper rifle resting on rain-wet ancient Song grey stone battlement, black-gloved tactical hand crisply cycling the steel bolt and flicking the safety off as raindrops bead across the dark optical scope",
         "ref_desc": "<Picture 1> defines the exact matte-black bolt-action sniper rifle steel receiver, scope and bolt.",
         "action": "Razor-sharp 100mm macro tactile insert shot on rain-slick ancient grey Song stone: a black-gloved tactical hand crisply chambers a heavy steel bolt forward on the exact sniper rifle (<Picture 1>) and snaps the safety off with metallic precision while cold raindrops glint across the dark optical scope.",
@@ -193,6 +227,8 @@ SHOTS: list[dict[str, Any]] = [
         "scene_id": "song_city_wall_rain", "location": "北宋雨夜城墙烽火垛口", "outfit": "哑光暗绿战术雨衣与狙击步枪",
         "weapon_action": True,
         "line": "收到，三百米风偏修正，开火！",
+        "must_show_events": ["bright blazing muzzle flash erupting from the sniper rifle barrel with shoulder recoil"],
+        "foley_cues": [{"type": "sniper_shot", "at": 0.74, "gain": 0.95}],
         "overlay": "三百米雨夜精准狙杀，现代热兵器首次响彻大宋",
         "first_frame_prompt": "Dramatic 35mm low-angle shot on rain-wet Song stone crenellation: veteran Chinese sniper Xie crouched behind his exact long matte-black bolt-action sniper rifle on bipod aiming off-screen left into the stormy night below, cold rain mist illuminated by torchlight",
         "ref_desc": f"<Picture 1> is Sniper Xie Changfeng ({LOOK_XIE}); <Picture 2> is the exact precision bolt-action sniper rifle.",
@@ -207,6 +243,8 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "medium", "camera_angle": "high_angle", "camera_move": "handheld", "eyeline": "off_right",
         "scene_id": "battlefield_below_wall", "location": "城下火光泥泞古战场", "outfit": "黑铁鱼鳞重甲与湿漉狼皮披风",
         "line": "哪来的天雷？！全军止步！",
+        "must_show_events": ["red war banner pole snapping in bright sparks beside the startled general"],
+        "foley_cues": [{"type": "banner_snap", "at": 0.10, "gain": 0.92}, {"type": "armor_clang", "at": 0.42, "gain": 0.55}],
         "first_frame_prompt": "Dramatic high-angle battlefield shot in muddy rain-soaked night below a flaming Song city wall: fierce northern vanguard general in dark iron scale armor and wet fur cloak recoiling in sudden shock beside a splintered red war banner pole as orange sparks fly in the rain",
         "ref_desc": f"<Picture 1> is vanguard general Wanyan Lie ({LOOK_WANYAN}).",
         "action": "High-angle dramatic battlefield shock shot in the muddy firelit night below the walls: northern vanguard general Wanyan Lie (<Picture 1>) jolts backward in utter terror as his iron-tipped red war banner snaps in sparks right beside his shoulder, staring upward toward the unseen wall as he roars in panicked disbelief.",
@@ -249,6 +287,7 @@ SHOTS: list[dict[str, Any]] = [
         "weapon_action": True,
         "line": "",
         "outro": "第一集完 · 铁血持械，改写靖康",
+        "foley_cues": [{"type": "thunder_crack", "at": 0.58, "gain": 0.75}, {"type": "battle_horn", "at": 0.18, "gain": 0.45}],
         "first_frame_prompt": "Epic 28mm wide low-angle closing shot along a grand rain-soaked Northern Song stone city wall glowing with fire braziers: modern tactical Captain Lin and Sniper Xie holding straight dark rifles standing shoulder-to-shoulder with armored Song General Zhao and spear soldiers staring out toward the vast stormy battlefield below",
         "ref_desc": f"<Picture 1> is Captain Lin ({LOOK_LIN}); <Picture 2> is Sniper Xie ({LOOK_XIE}); <Picture 3> is Song General Zhao ({LOOK_ZHAO}); <Picture 4> and <Picture 5> are their modern rifles.",
         "action": "Majestic 28mm wide low-angle dolly pull-back along the flaming rain-lashed Song city wall: Captain Lin (<Picture 1>) and Sniper Xie (<Picture 2>) raise their straight matte-black rifles beside iron-armored General Zhao (<Picture 3>) and rallying Song garrison spears, silhouetted heroically against rain mist and blazing watchtower beacons.",
