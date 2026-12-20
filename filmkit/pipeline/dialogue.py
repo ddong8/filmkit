@@ -497,15 +497,19 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
     import urllib.request
     import wave
 
+    from filmkit import google_models as gm
+
     api_key = _resolve_gemini_api_key(cfg)
     if not api_key:
         sys.exit("tts: gemini_tts 需要 Gemini API Key（可在系统设置或 .filmkit_serve/gemini_api_key.txt 中配置）")
 
-    model = (cfg.get("tts_model") or "gemini-3.1-flash-tts-preview").strip()
-    if "tts" not in model.lower():
-        model = "gemini-3.1-flash-tts-preview"
     api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
     proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+    raw_tts_model = (cfg.get("tts_model") or "").strip()
+    if raw_tts_model.lower() in ("", "auto", "default", "gemini-3.1-flash-tts-preview"):
+        raw_tts_model = ""
+    fallback_models = gm.rank_tts_models(api_key, explicit=raw_tts_model, api_base=api_base, proxy_secret=proxy_secret)
+    model = fallback_models[0]
     req_headers = {"Content-Type": "application/json", "User-Agent": "filmkit/1.0"}
     if proxy_secret:
         req_headers["X-Proxy-Secret"] = proxy_secret
@@ -540,21 +544,21 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
             return wav_out
 
         pcm = b""
+        pcm_mime = ""
         last_err = None
-        fallback_models = [model]
-        for fb in ("gemini-2.5-pro-preview-tts", "gemini-2.5-flash-preview-tts"):
-            if fb not in fallback_models:
-                fallback_models.append(fb)
-        # 逐级重试策略（容错级别也保留角色表演指导与标准普通话约束）
+        # 逐级重试策略（动态优先 3.8 Flash TTS -> 3.8 Flash Lite TTS -> 3.1 Flash TTS，并保留标准普通话约束）
         short_prompt = (
             f"Speak in standard Mainland Mandarin Chinese, {acting[:80]}: {clean_line}" if acting
             else f"Speak in a natural expressive standard Mainland Mandarin Chinese voice: {clean_line}"
         )
+        m0 = fallback_models[0]
+        m1 = fallback_models[1] if len(fallback_models) > 1 else m0
+        m2 = fallback_models[2] if len(fallback_models) > 2 else m1
         attempts = [
-            (fallback_models[0], prompt),
-            (fallback_models[0], short_prompt),
-            (fallback_models[1], prompt),
-            (fallback_models[-1], short_prompt),
+            (m0, prompt),
+            (m0, short_prompt),
+            (m1, prompt),
+            (m2, short_prompt),
         ]
         for att_i, (try_model, try_prompt) in enumerate(attempts):
             try_url = f"{api_base}/v1beta/models/{try_model}:generateContent?key={api_key}"
@@ -577,6 +581,7 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
                     inl = p.get("inlineData") or p.get("inline_data")
                     if inl and inl.get("data"):
                         pcm = base64.b64decode(inl["data"])
+                        pcm_mime = str(inl.get("mimeType") or inl.get("mime_type") or "")
                         break
                 if len(pcm) > 2048:
                     if att_i > 0:
@@ -590,11 +595,7 @@ def _synth_gemini_tts(cfg, lines, ddir, ffmpeg):
             raise RuntimeError(f"Gemini TTS 第 {idx} 镜合成失败: {last_err or '返回空音频'}")
 
         raw_wav = ddir / f"d{i:02d}.raw.wav"
-        with wave.open(str(raw_wav), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(24000)
-            wf.writeframes(pcm)
+        gm.write_gemini_tts_audio_bytes(pcm, raw_wav, mime_type=pcm_mime)
         # 裁去首尾多余空白，统一为 48kHz 干净单声道母带人声（空间声学在混音轨阶段加）
         try:
             vid.run([

@@ -79,76 +79,34 @@ def rank_gemini_models(key, explicit=None):
     if env_model:
         return [env_model.removeprefix("models/")]
 
-    data = _request_json(f"{api_root()}/models?pageSize=100", key, timeout=30)
-    candidates = []
-    for m in data.get("models", []):
-        methods = m.get("supportedGenerationMethods") or []
-        name = (m.get("name") or "").removeprefix("models/")
-        low = name.lower()
-        if "generateContent" not in methods or "gemini" not in low:
-            continue
-        if any(bad in low for bad in EXCLUDED_MODEL_TOKENS):
-            continue
-        ver_nums = [int(x) for x in re.findall(r"\d+", name.split("-")[1])][:2] if "-" in name else [0]
-        is_stable = 0 if any(t in low for t in ("exp", "preview", "alpha", "latest")) else 1
-        # flash 在免费与付费层级均具备更高可用配额,同代优先于受限的 pro/lite
-        tier = 2 if "flash" in low and "lite" not in low else (1 if "pro" in low else 0)
-        candidates.append((is_stable, tier, ver_nums, name))
-    if not candidates:
+    from filmkit import google_models as gm
+
+    data = _request_json(f"{api_root()}/models?pageSize=200", key, timeout=30)
+    avail = [
+        (m.get("name") or "").removeprefix("models/")
+        for m in data.get("models", [])
+        if "generateContent" in (m.get("supportedGenerationMethods") or [])
+    ]
+    ranked = gm.rank_reasoning_models(key, role="breakdown", available=avail)
+    live_set = set(avail)
+    live_ranked = [m for m in ranked if m in live_set]
+    if not live_ranked:
         raise RuntimeError("未从 /v1beta/models 查到支持 generateContent 的 Gemini 模型,请用 --model 显式指定。")
-    candidates.sort(reverse=True)
-    return [c[-1] for c in candidates]
+    return live_ranked
 
 
 _IMAGE_MODEL_CACHE: dict[str, tuple[float, list[str]]] = {}
 
 
 def rank_gemini_image_models(key, explicit=None):
-    """动态从当前网关 /v1beta/models 发现并排序可用的 Gemini 生图模型（绝不死卡过时或不存在的模型名）。"""
-    import time as _t
+    """动态从当前网关 /v1beta/models 发现并排序可用的 Gemini 生图模型（优先 Nano Banana 3+，绝不死卡旧版本）。"""
+    from filmkit import google_models as gm
 
-    out: list[str] = []
     exp = (explicit or os.getenv("GEMINI_IMAGE_MODEL") or "").strip().removeprefix("models/")
-    # 过滤历史旧硬编码别名（仅当实测不可用时自动无缝回退到真实在线列表）
-    if exp and exp not in ("auto", "default"):
-        out.append(exp)
-
-    base = api_root()
-    cached = _IMAGE_MODEL_CACHE.get(base)
-    discovered: list[str] = []
-    if cached and (_t.time() - cached[0] < 600):
-        discovered = list(cached[1])
-    else:
-        try:
-            data = _request_json(f"{base}/models?pageSize=100", key, timeout=20)
-            scored = []
-            for m in data.get("models", []):
-                name = (m.get("name") or "").removeprefix("models/")
-                low = name.lower()
-                if not any(tok in low for tok in ("image", "banana")):
-                    continue
-                if any(bad in low for bad in ("imagen-", "embedding", "veo", "lyria", "lite")):
-                    continue
-                # 优先高画质 pro-image / nano-banana-pro，再回退 flash-image
-                tier = 3 if ("3-pro-image" in low or "nano-banana-pro" in low or "nano-banana-3" in low) else (
-                    2 if ("3.1-flash-image" in low or "nano-banana-2" in low) else 1
-                )
-                is_stable = 0 if "preview" in low else 1
-                scored.append((tier, is_stable, name))
-            scored.sort(reverse=True)
-            discovered = [x[-1] for x in scored]
-            if discovered:
-                _IMAGE_MODEL_CACHE[base] = (_t.time(), discovered)
-        except Exception:
-            discovered = []
-
-    for m in discovered:
-        if m not in out:
-            out.append(m)
-    for fallback in ("gemini-3-pro-image", "nano-banana-pro-preview", "gemini-3.1-flash-image", "gemini-2.5-flash-image"):
-        if fallback not in out:
-            out.append(fallback)
-    return out
+    # 将旧默认别名 gemini-nano-banana-pro 视为自动升级信号，避免把用户锁在旧代模型上
+    if exp.lower() in ("auto", "default", "gemini-nano-banana-pro"):
+        exp = ""
+    return gm.rank_image_models(key, explicit=exp, api_base=os.environ.get("GEMINI_API_BASE", ""))
 
 
 def pick_gemini_model(key, explicit=None):
@@ -283,6 +241,8 @@ def render_flow_prompt_sheet(cfg):
 
 
 def call_gemini_storyboard(key, models, prompt_text):
+    from filmkit import google_models as gm
+
     if isinstance(models, str):
         models = [models]
     payload = {
@@ -291,10 +251,10 @@ def call_gemini_storyboard(key, models, prompt_text):
     }
     last_err = None
     for model in models[:5]:
-        url = f"{API_ROOT}/models/{model}:generateContent"
+        url = f"{api_root()}/models/{model}:generateContent"
         try:
-            resp = _request_json(url, key, payload=payload, timeout=90)
-            text = resp["candidates"][0]["content"]["parts"][0]["text"]
+            resp = _request_json(url, key, payload=payload, timeout=120)
+            text = gm.extract_gemini_text(resp)
             return model, json.loads(text)
         except RuntimeError as e:
             last_err = e

@@ -318,7 +318,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "llm_model": "",
     "gemini_model": "",
     "image_engine": "gemini_image",          # gemini_image | openai_compat | manual
-    "gemini_image_model": "gemini-nano-banana-pro",
+    "gemini_image_model": "gemini-nano-banana-3",
     "openai_image_base_url": "",
     "openai_image_api_key": "",
     "openai_image_model": "seedream-4.5",
@@ -326,7 +326,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tts_fallback_engine": "edge_tts",       # 静态分镜粗剪/单句试听或云算力关闭时自动回退的配音引擎
     "tts_base_url": "",
     "tts_api_key": "",
-    "tts_model": "gemini-3.1-flash-tts-preview",
+    "tts_model": "gemini-3.8-flash-tts",
     "upscale_enabled": False,                # 默认遵循「先完成剧情，确认无误后再超分」(R-STORY-BEFORE-UPSCALE)，避免剧情返工浪费超分算力
     "require_script_approval_before_shoot": False,  # 可选开拍前硬门禁：开启后未通过「前期剧情审定 approved」的剧集拦截批量生图/转动态，防止未审先烧算力
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
@@ -366,8 +366,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_ssh_remote_comfy_port": 8188,   # 远端 ComfyUI 端口
     "compute_ssh_remote_ctrl_port": 8199,    # 远端控制通道端口（可选，0=不转发）
     "h3_speed_tier": "custom",               # H3 推理档位：custom（按下方手动步数/TeaCache）| quality | balanced | fast
-    "vlm_qc_enabled": True,                  # 热卡在线 VLM 视觉质检：每镜生成完 2 秒内自动抽帧打分，画风漂移/人物出画时趁热卡当场重抽
-    "vlm_qc_model": "gemini-2.5-flash",      # 在线视觉质检模型（无 Key 时自动安全跳过，绝不阻塞渲染）
+    "vlm_qc_enabled": True,                  # 热卡在线 VLM 视觉质检：每镜生成完自动抽帧打分，画风漂移/假表情/镜内硬切时趁热卡当场重抽
+    "vlm_qc_model": "gemini-4-helium",       # 在线视觉质检模型（支持 auto 动态升级，无 Key 时自动安全跳过，绝不阻塞渲染）
     "vlm_qc_min_score": 7.0,                 # 在线质检最低及格分（0~10）
     "vlm_qc_max_retries": 1,                 # 单镜热卡自动重抽上限（0~2）
     "qc_fail_policy": "block_render",        # 重抽用完仍未过质检：block_render（保留素材标红，合成成片/批量超分前拦截，默认）| warn（只提示）| block（生成时直接丢弃）
@@ -2783,7 +2783,7 @@ class StudioStore:
             "h3_teacache": eff_teacache,
             "h3_teacache_thresh": eff_teacache_th,
             "vlm_qc_enabled": bool(st.get("vlm_qc_enabled", True)),
-            "vlm_qc_model": str(st.get("vlm_qc_model") or "gemini-2.5-flash").strip(),
+            "vlm_qc_model": str(st.get("vlm_qc_model") or "gemini-4-helium").strip(),
             "vlm_qc_min_score": float(st.get("vlm_qc_min_score") or 7.0),
             "vlm_qc_max_retries": max(0, min(2, int(st.get("vlm_qc_max_retries", 1)))),
             "qc_fail_policy": normalize_qc_fail_policy(st.get("qc_fail_policy")),
@@ -2872,7 +2872,7 @@ class StudioStore:
             cfg["tts"] = "none"
         elif effective_tts == "gemini_tts":
             cfg["tts"] = "gemini_tts"
-            cfg["tts_model"] = st.get("tts_model") or "gemini-3.1-flash-tts-preview"
+            cfg["tts_model"] = st.get("tts_model") or "gemini-3.8-flash-tts"
             # 安全规则：绝不把明文 tts_api_key 写入可回显/落盘的 YAML，由 worker 运行期经环境变量安全注入
         elif effective_tts in ("openai_tts", "indextts", "cosyvoice3", "fish_speech") and st.get("tts_base_url"):
             cfg["tts"] = effective_tts

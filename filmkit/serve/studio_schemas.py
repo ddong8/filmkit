@@ -194,7 +194,7 @@ class BatchAnimateReq(BaseModel):
 class BgmGenerateReq(BaseModel):
     prompt: str
     name: str = "lyria_score"
-    model: str = "lyria-3-pro-preview"
+    model: str = ""
 
 
 class ReorderReq(BaseModel):

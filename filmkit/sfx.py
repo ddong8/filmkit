@@ -625,12 +625,13 @@ def build_cinematic_bgm(ffmpeg: str, out_path: Path, *, mood: str = "warm_drama"
 
 
 def generate_lyria_bgm(prompt: str, out_path: Path, *, api_key: str = "",
-                       model: str = "lyria-3-pro-preview", timeout: int = 180) -> dict:
-    """调用 Google Lyria 3 Pro / Clip 生成真实电影级管弦/民乐纯器乐原声配乐并写入 out_path。"""
+                       model: str = "", timeout: int = 180) -> dict:
+    """调用 Google Lyria（动态优先最新 lyria-4 -> lyria-3.5 -> lyria-3-pro-preview）生成真实电影级纯器乐原声配乐。"""
     import base64
     import json
     import os
     import urllib.request
+    from filmkit import google_models as gm
 
     key = (api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
     if not key:
@@ -641,49 +642,61 @@ def generate_lyria_bgm(prompt: str, out_path: Path, *, api_key: str = "",
         except Exception:
             pass
     if not key:
-        raise RuntimeError("未配置 Gemini API Key，无法调用 Lyria 3 生成电影配乐")
+        raise RuntimeError("未配置 Gemini API Key，无法调用 Lyria 生成电影配乐")
 
     clean_prompt = (prompt or "").strip()
     if "instrumental" not in clean_prompt.lower() and "纯音乐" not in clean_prompt:
         clean_prompt += ", purely instrumental film score, no vocals, no singing"
 
     api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
-    url = f"{api_base}/v1beta/models/{model}:generateContent?key={key}"
-    body = {
-        "contents": [{"parts": [{"text": clean_prompt}]}],
-        "generationConfig": {"responseModalities": ["AUDIO", "TEXT"]},
-    }
     headers = {"Content-Type": "application/json", "User-Agent": "filmkit/1.0"}
     proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
     if proxy_secret:
         headers["X-Proxy-Secret"] = proxy_secret
-    req = urllib.request.Request(
-        url, data=json.dumps(body).encode("utf-8"),
-        headers=headers, method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
 
+    explicit_m = (model or "").strip()
+    candidates = gm.rank_lyria_models(key, explicit=explicit_m, api_base=api_base, proxy_secret=proxy_secret)
+    body = {
+        "contents": [{"parts": [{"text": clean_prompt}]}],
+        "generationConfig": {"responseModalities": ["AUDIO", "TEXT"]},
+    }
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    audio_bytes = b""
-    mime = "audio/mpeg"
-    note = ""
-    for cand in data.get("candidates") or []:
-        for part in (cand.get("content") or {}).get("parts") or []:
-            if "text" in part and part["text"]:
-                note = part["text"]
-            inl = part.get("inlineData") or part.get("inline_data")
-            if inl and inl.get("data"):
-                audio_bytes = base64.b64decode(inl["data"])
-                mime = inl.get("mimeType") or mime
+
+    last_err: Exception | None = None
+    for try_model in candidates[:3]:
+        url = f"{api_base}/v1beta/models/{try_model}:generateContent?key={key}"
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode("utf-8"),
+            headers=headers, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            last_err = exc
+            continue
+
+        audio_bytes = b""
+        mime = "audio/mpeg"
+        note = ""
+        for cand in data.get("candidates") or []:
+            for part in (cand.get("content") or {}).get("parts") or []:
+                if "text" in part and part["text"] and not part.get("thought"):
+                    note = part["text"]
+                inl = part.get("inlineData") or part.get("inline_data")
+                if inl and inl.get("data"):
+                    audio_bytes = base64.b64decode(inl["data"])
+                    mime = inl.get("mimeType") or mime
+                    break
+            if audio_bytes:
                 break
         if audio_bytes:
-            break
-    if not audio_bytes:
-        raise RuntimeError(f"Lyria 3 ({model}) 未返回音频载荷: {note[:160]}")
-    out_path.write_bytes(audio_bytes)
-    return {"path": str(out_path), "bytes": len(audio_bytes), "mime": mime, "model": model, "note": note[:200]}
+            out_path.write_bytes(audio_bytes)
+            return {"path": str(out_path), "bytes": len(audio_bytes), "mime": mime, "model": try_model, "note": note[:200]}
+        last_err = RuntimeError(f"Lyria ({try_model}) 未返回音频载荷: {note[:160]}")
+
+    raise RuntimeError(f"Lyria 配乐生成失败（已尝试 {candidates[:3]}）: {last_err}")
 
 
 # 电影级同场景连续底噪（Room Tone）预置：用极轻柔且跨镜不断开的真实空气底噪黏合剪辑切痕，避免切镜或台词停顿时露“死寂接缝”

@@ -246,10 +246,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         target = (srv.root / rel).resolve()
         t0 = time.time()
         try:
-            res = sfx_mod.generate_lyria_bgm(body.prompt, target, model=body.model or "lyria-3-pro-preview")
+            res = sfx_mod.generate_lyria_bgm(body.prompt, target, model=body.model or "")
         except Exception as e:
             studio.record_usage(
-                action="bgm_generate", engine="lyria", model=body.model,
+                action="bgm_generate", engine="lyria", model=body.model or "lyria-4",
                 duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(e),
             )
             raise HTTPException(status_code=400, detail=f"AI 电影配乐生成失败: {e}")
@@ -289,9 +289,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         target = (srv.root / rel).resolve()
         t0 = time.time()
         used_engine = "lyria"
-        used_model = "lyria-3-pro-preview"
+        used_model = "lyria-4"
         try:
-            res = sfx_mod.generate_lyria_bgm(prompt, target, model=used_model)
+            res = sfx_mod.generate_lyria_bgm(prompt, target, model="")
             used_model = res.get("model") or used_model
             est_cost = 0.06
         except Exception:
@@ -449,6 +449,17 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         bk_file = bk_dir / f"studio_backup_{time.strftime('%Y%m%d_%H%M%S')}.db"
         studio.backup_to(bk_file)
         return FileResponse(path=str(bk_file), media_type="application/octet-stream", filename=bk_file.name)
+
+    @router.get("/google-models")
+    def get_google_models(live: bool = True):
+        """返回当前环境动态发现的 Google 全栈最优模型摘要（不硬编码版本，随官方发布自动升级）。"""
+        from filmkit import google_models as gm
+        from filmkit.pipeline.dialogue import _resolve_gemini_api_key
+
+        st = studio.get_settings()
+        key = _resolve_gemini_api_key(st) if live else ""
+        stack = gm.active_google_stack_summary(key, available=([] if not live else None), timeout=4.0)
+        return {"stack": stack}
 
     @router.get("/settings")
     def get_settings():

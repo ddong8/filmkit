@@ -212,7 +212,10 @@ def animate_via_gemini_omni(
     ) or (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip()
     api_base = api_base.rstrip("/")
     proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
-    model = (settings.get("gemini_omni_model") or "gemini-omni-1.2-flash").strip() or "gemini-omni-1.2-flash"
+    from filmkit import google_models as gm
+
+    raw_omni = (settings.get("gemini_omni_model") or "").strip()
+    model = gm.pick_best_model("omni", api_key, explicit=raw_omni, api_base=api_base, proxy_secret=proxy_secret)
     task_pref = (settings.get("gemini_omni_task") or "auto").strip().lower()
     do_face_crop = bool(settings.get("gemini_omni_face_crop", True))
     resolution = (settings.get("gemini_omni_resolution") or "720p").strip().lower()

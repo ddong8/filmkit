@@ -526,7 +526,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
 
     for d in (spec.raw_dir, spec.cand_dir, spec.anchor_dir):
         d.mkdir(parents=True, exist_ok=True)
-    _, _, api_key = load_gemini_credentials()
+    api_base, proxy_secret, api_key = load_gemini_credentials()
     ff = vid.find_ffmpeg(None)
     fp = vid.find_ffprobe(ff)
     client = ComfyClient(comfy_url or comfy_url_for(spec), timeout=180)
@@ -559,9 +559,12 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     w_gen, h_gen = spec.resolution_768p()
     cfg = {**DEFAULT_H3_CFG, "width": w_gen, "height": h_gen, **spec.h3_cfg}
     cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
+    from filmkit import google_models as _gm
+    vlm_m = _gm.pick_best_model("vlm_qc", api_key, explicit=(os.environ.get("FILMKIT_VLM_QC_MODEL") or "").strip(), api_base=api_base, proxy_secret=proxy_secret)
+    asr_m = _gm.pick_best_model("asr", api_key, explicit=(os.environ.get("FILMKIT_ASR_MODEL") or "").strip(), api_base=api_base, proxy_secret=proxy_secret)
     qc = {
         "gemini_api_key": api_key, "asr_api_key": api_key, "vlm_qc_enabled": True, "vlm_qc_min_score": 7.0,
-        "asr_qc_enabled": True, "asr_qc_min_ratio": 0.90, "asr_qc_model": "gemini-flash-latest", "vlm_qc_model": "gemini-flash-latest",
+        "asr_qc_enabled": True, "asr_qc_min_ratio": 0.90, "asr_qc_model": asr_m, "vlm_qc_model": vlm_m,
         # 人脸逐角色检查在本模块里用多帧多角色评分做，这里关掉单帧门禁避免重复
         "face_id_qc_enabled": False,
     }
@@ -728,13 +731,12 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
     if spec.bgm_file.is_file() and spec.bgm_file.stat().st_size > 16_000:
         return spec.bgm_file
     if spec.bgm_prompt and api_key:
-        for lm in ("lyria-3-pro-preview", "lyria-3-clip-preview"):
-            try:
-                res = sfx_mod.generate_lyria_bgm(spec.bgm_prompt, spec.bgm_file, api_key=api_key, model=lm, timeout=150)
-                log(f"[BGM] Google Lyria ({lm}) {res.get('bytes', 0) // 1024}KB")
-                return spec.bgm_file
-            except Exception as exc:
-                log(f"[BGM] Lyria {lm} 失败: {exc}")
+        try:
+            res = sfx_mod.generate_lyria_bgm(spec.bgm_prompt, spec.bgm_file, api_key=api_key, model="", timeout=150)
+            log(f"[BGM] Google Lyria ({res.get('model')}) {res.get('bytes', 0) // 1024}KB")
+            return spec.bgm_file
+        except Exception as exc:
+            log(f"[BGM] Lyria 生成失败，降级内置配乐: {exc}")
     bp = (spec.bgm_prompt or "").lower()
     fallback_mood = (
         "warm" if any(k in bp for k in ("warm", "family", "heartwarming", "piano", "温馨", "温情", "感动", "治愈"))
@@ -810,7 +812,7 @@ def _assemble(
         lip_flags.append(bool(line_text))
         rel_subs: list[tuple[float, float, str]] = []
         if line_text:
-            asr_res = audio_sync.asr_audit_clip(ff, seg, line_text, api_key=api_key, api_base=api_base, proxy_secret=proxy_secret, model="gemini-flash-latest")
+            asr_res = audio_sync.asr_audit_clip(ff, seg, line_text, api_key=api_key, api_base=api_base, proxy_secret=proxy_secret)
             log(f"[ASR s{idx:02d} ({s.get('speaker','')})] ratio={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')}")
             aligned = audio_sync.align_clauses_to_audio(ff, seg, dur, expected_line=line_text, asr_result=asr_res, offset=0.0)
             if aligned:
@@ -1374,7 +1376,7 @@ def preflight(spec: FilmSpec) -> None:
     from filmkit.pipeline import face_lock
 
     log(f"=== [{spec.slug} PREFLIGHT 0-GPU] ===")
-    _, _, api_key = load_gemini_credentials()
+    api_base, proxy_secret, api_key = load_gemini_credentials()
     assert api_key, "缺少 GEMINI_API_KEY"
 
     # 0) 若声明了核心道具/武器圣经 PROP_BIBLE 且道具参考图尚未生成，先生成干净无杂物的道具标准照
@@ -1495,7 +1497,7 @@ def preflight(spec: FilmSpec) -> None:
         if ff_p and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
             scene_hint = str(s.get("first_frame_prompt") or s.get("location") or s.get("action") or "").strip()
             ref_ps: list[Path] = []
-            for k in (s.get("refs") or []):
+            for k in (s.get("keyframe_refs") or s.get("refs") or []):
                 if k in spec.ref_files and spec.ref_files[k].is_file():
                     ref_ps.append(spec.ref_files[k])
             for pk in (s.get("prop_refs") or []):

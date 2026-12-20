@@ -419,6 +419,8 @@ def _invoke_llm_json(
             except Exception:
                 return None
         else:
+            from filmkit import google_models as gm
+
             g_key = llm_key or os.environ.get("GEMINI_API_KEY", "").strip()
             if not g_key:
                 sec_file = os.path.expanduser("~/.secrets/gemini_api_key")
@@ -429,11 +431,12 @@ def _invoke_llm_json(
                         g_key = ""
             if not g_key:
                 return None
-            model = (st.get("gemini_model") or "gemini-flash-latest").strip()
             api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+            proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+            explicit_m = (st.get("gemini_model") or "").strip()
+            model = gm.pick_best_model("script", g_key, explicit=explicit_m, api_base=api_base, proxy_secret=proxy_secret)
             url = f"{api_base}/v1beta/models/{model}:generateContent"
             headers = {"Content-Type": "application/json", "x-goog-api-key": g_key, "User-Agent": "filmkit/1.0"}
-            proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
             if proxy_secret:
                 headers["X-Proxy-Secret"] = proxy_secret
             payload = {
@@ -447,10 +450,9 @@ def _invoke_llm_json(
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with urllib.request.urlopen(req, timeout=max(timeout, 60.0)) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
-                    parts = (((body.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
-                    raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+                    raw_text = gm.extract_gemini_text(body)
             except Exception:
                 return None
 

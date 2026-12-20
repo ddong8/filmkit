@@ -207,7 +207,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             }
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
           >
-            <option value="gemini_image">Google Nano Banana Pro（Gemini 多参考图原生锁角色）</option>
+            <option value="gemini_image">Google Nano Banana 3（Gemini 最新多参考图原生锁角色）</option>
             <option value="openai_compat">兼容生图网关（Seedream 4.5 / 5.0 / FLUX.2 Pro，自动透传参考图）</option>
             <option value="manual">仅手动上传（搭配 Google Flow 网页版使用）</option>
           </select>
@@ -215,11 +215,11 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
 
         {form.image_engine === "gemini_image" && (
           <div>
-            <label className="mb-1 block text-xs text-slate-400">Nano Banana / Gemini 图像模型 ID</label>
+            <label className="mb-1 block text-xs text-slate-400">Nano Banana / Gemini 图像模型 ID（留空或 auto 自动选用官方最新代）</label>
             <input
               value={form.gemini_image_model}
               onChange={(e) => setForm({ ...form, gemini_image_model: e.target.value })}
-              placeholder="gemini-nano-banana-pro"
+              placeholder="gemini-nano-banana-3"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             />
           </div>
@@ -655,12 +655,12 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             </label>
             <div className="grid grid-cols-1 gap-2 [&>*]:min-w-0 sm:grid-cols-3">
               <div>
-                <label className="mb-1 block text-[11px] text-slate-400">质检模型</label>
+                <label className="mb-1 block text-[11px] text-slate-400">质检模型（支持 auto 动态优选）</label>
                 <input
-                  value={form.vlm_qc_model || "gemini-2.5-flash"}
+                  value={form.vlm_qc_model || "gemini-4-helium"}
                   disabled={!(form.vlm_qc_enabled ?? true)}
                   onChange={(e) => setForm({ ...form, vlm_qc_model: e.target.value })}
-                  placeholder="gemini-2.5-flash"
+                  placeholder="gemini-4-helium"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
                 />
               </div>
@@ -1200,7 +1200,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 const next = e.target.value as StudioSettings["tts_engine"];
                 const autoModel =
                   next === "gemini_tts"
-                    ? "gemini-3.1-flash-tts-preview"
+                    ? "gemini-3.8-flash-tts"
                     : next === "indextts"
                     ? "indextts-2.5"
                     : next === "cosyvoice3"
@@ -1453,13 +1453,13 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               Gemini 情感配音模型（自动复用已配置的 Gemini API Key）
             </label>
             <select
-              value={form.tts_model || "gemini-3.1-flash-tts-preview"}
+              value={form.tts_model || "gemini-3.8-flash-tts"}
               onChange={(e) => setForm({ ...form, tts_model: e.target.value })}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
-              <option value="gemini-3.1-flash-tts-preview">gemini-3.1-flash-tts-preview（最新快速演技版，推荐）</option>
-              <option value="gemini-2.5-pro-preview-tts">gemini-2.5-pro-preview-tts（高精度深沉戏剧版）</option>
-              <option value="gemini-2.5-flash-preview-tts">gemini-2.5-flash-preview-tts（均衡版）</option>
+              <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts（最新 GA 高精演技版，推荐）</option>
+              <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts（最新高速轻量版）</option>
+              <option value="gemini-3.1-flash-tts-preview">gemini-3.1-flash-tts-preview（上代兼容版）</option>
             </select>
           </div>
         )}

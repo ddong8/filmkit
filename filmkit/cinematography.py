@@ -493,15 +493,23 @@ def build_cinema_h3_prompt(
         refs = (refs + " The exact standard Mainland Mandarin voice timbre of <Audio 1> is strictly matched for (S1).").strip()
 
     action = str(shot.get("action") or shot.get("prompt") or "").strip()
+    if not no_face and action:
+        action = re.sub(r"\bwithout\s+blinking\b", "with calm natural blinks", action, flags=re.I)
+        action = re.sub(r"\bunblinking\b", "composed steady", action, flags=re.I)
     sound = str(shot.get("sound") or "Authentic realistic on-location ambient room tone and natural foley.").strip()
     eff_style = strip_human_skin_clauses(style_base) if no_face else style_base.strip()
     style_part = f"{eff_style}. " if eff_style else ""
     weapon_guard = ""
-    if action_physics or shot.get("weapon_action") or shot.get("prop_refs"):
+    if action_physics or shot.get("weapon_action"):
         weapon_guard = (
             "Strictly preserve rigid straight steel barrel, optical scope, tactical rail, stock, armor plates and exact prop geometry from the reference images and first frame — "
             "zero rubbery bending, zero warping barrels, zero extra weapons or mangled hands; "
             "render authentic physical recoil, crisp realistic muzzle flash, rain mist, firelight sparks and grounded live-action weight. "
+        )
+    elif shot.get("prop_refs"):
+        weapon_guard = (
+            "Strictly preserve the exact rigid geometry, material texture, proportions and steady placement of every featured prop from the reference images and first frame — "
+            "zero warping, zero morphing, zero unprompted fire, flames, smoke or sparks, zero duplicate objects or mangled hands. "
         )
     events = [str(e).strip() for e in (shot.get("must_show_events") or []) if str(e).strip()]
     events_guard = (
@@ -524,12 +532,16 @@ def build_cinema_h3_prompt(
 
     if no_face:
         surface_guard = (
-            "Continuous locked-off macro detail cinematography from frame 1 to final frame — "
-            "focus purely on tactile mechanical and environmental physics (steel, polymer, wood, stone, rain, firelight), "
+            "Continuous locked-off single-take macro detail cinematography from frame 1 to final frame — "
+            "focus purely on tactile materials and authentic environmental physics matching the first frame, "
             "strictly NO camera cuts, NO on-screen text, NO subtitles, NO captions, NO readable logos, NO watermark. "
         )
     else:
         surface_guard = (
+            "Single continuous unbroken camera take seamlessly continuing from frame 1 to final frame with ZERO mid-shot jump cuts, "
+            "ZERO sudden zoom-in crop jumps, ZERO abrupt angle switches, ZERO posture teleporting, and ZERO invented background walls or paintings. "
+            "Restrained authentic prestige-cinema human acting: natural blinking, subtle living eye micro-movements, organic breathing pauses, relaxed realistic mouth articulation — "
+            "strictly ZERO stiff unblinking stare, ZERO exaggerated theatrical mugging, ZERO locked sorrowful furrowed brows, ZERO artificial O-shaped mouth, and ZERO abrupt mask-like mood snaps. "
             "Keep facial textures realistic and natural with zero plastic smoothing and zero oily forehead glare "
             "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
         )

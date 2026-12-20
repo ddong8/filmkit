@@ -746,13 +746,20 @@ def generate_platform_copy(
         if provider == "openai_compat" and settings.get("llm_base_url") and settings.get("llm_api_key"):
             _, parsed = engines._call_openai_compat_storyboard(prompt, settings)
         else:
+            import os
+            from filmkit import google_models as gm
             from filmkit import storyboard as gs
+
             key = gs._api_key()
             if key:
                 explicit_model = (settings.get("gemini_model") or "").strip() or None
                 models = gs.rank_gemini_models(key, explicit_model)
-                model_name = models[0] if models else "gemini-2.5-flash"
-                url = f"{gs.API_ROOT}/models/{model_name}:generateContent"
+                model_name = models[0] if models else gm.DEFAULT_BREAKDOWN_MODEL
+                url = f"{gs.api_root()}/models/{model_name}:generateContent"
+                headers = {"Content-Type": "application/json", "x-goog-api-key": key, "User-Agent": "filmkit/1.0"}
+                proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+                if proxy_secret:
+                    headers["X-Proxy-Secret"] = proxy_secret
                 payload = {
                     "contents": [{"parts": [{"text": prompt}]}],
                     "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"},
@@ -760,14 +767,12 @@ def generate_platform_copy(
                 req = urllib.request.Request(
                     url,
                     data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                    headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with urllib.request.urlopen(req, timeout=45) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                txt = (
-                    ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}]
-                )[0].get("text") or ""
+                txt = gm.extract_gemini_text(data)
                 if txt.strip():
                     parsed = engines._extract_json_block(txt)
     except Exception:

@@ -26,9 +26,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from filmkit import google_models as _gm
 from filmkit import video as vid
 
-DEFAULT_VLM_QC_MODEL = "gemini-2.5-flash"
+DEFAULT_VLM_QC_MODEL = _gm.DEFAULT_VLM_QC_MODEL
 DEFAULT_VLM_QC_MIN_SCORE = 7.0
 DEFAULT_VLM_QC_MAX_RETRIES = 1
 DEFAULT_FACE_ID_MIN_SIM = 0.55
@@ -483,12 +484,13 @@ _QC_SYSTEM_PROMPT = (
     "Evaluate strictly for visual continuity defects:\n"
     "1. identity_score (0-10): Face, hairstyle, outfit, and props stay consistent across all panels (if a character appears).\n"
     "2. style_score (0-10): Background environment, color palette, lighting, and art style remain consistent without sudden warm/cool or style shifts.\n"
-    "3. framing_score (0-10): Primary speaking subject stays properly framed. A smooth, intentional cinematic dolly push-in from an establishing two-shot onto the active speaker as the line peaks is GOOD cinema framing (>=7.5) and must NOT be penalized just because the secondary listener exits the close-up naturally. Penalize heavily (<5) ONLY if the primary speaker walks out of frame, half a face is awkwardly sliced on the frame edge, or camera jump-cuts unexpectedly to an empty room/chair.\n"
-    "4. artifact_score (0-10): Free of double weapons/bows, mangled extra hands/fingers, severe melting, black/corrupted frames, "
+    "3. framing_score (0-10): Primary speaking subject stays properly framed in ONE unbroken continuous camera take. A smooth, gradual cinematic dolly push-in where the exact same room geometry and body posture evolve seamlessly is GOOD (>=7.5). HOWEVER, penalize heavily (<=4.5) ANY mid-shot jump cut, sudden abrupt scale jump from medium shot to tight headshot between adjacent panels, abrupt angle flip, foreground shoulder/head sweeping across and blocking the center face, posture teleporting (standing suddenly becoming seated), newly invented background walls/paintings, or speaker walking out of frame.\n"
+    "4. artifact_score (0-10): Free of double weapons/bows, mangled extra hands/fingers, unprompted fire/sparks/smoke on indoor props, severe melting, black/corrupted frames, "
     "or props rendered as the wrong object versus the intended action (e.g. an auction paddle turning into a table tennis racket).\n"
-    "5. performance_score (0-10): Acting looks like a real live-action human performance — natural blinking, shifting eye gaze, "
-    "responsive eyebrows/cheeks, head and shoulder movement consistent with the line and emotion. Penalize heavily (<6) a frozen, "
-    "blank, dazed or mannequin-like face where only the mouth moves, or the same rigid head pose and expression across all panels. "
+    "5. performance_score (0-10): Acting looks like a restrained, genuinely human prestige-drama performance — natural blinking, subtle living eye gaze, "
+    "organic brow/cheek micro-expressions, and relaxed realistic mouth movement matching the dialogue emotion. Penalize heavily (<=5.0) BOTH extremes: "
+    "(a) a frozen, blank, unblinking mannequin-like face where only the mouth moves; AND "
+    "(b) exaggerated AI over-acting such as locked sorrowful inverted-V furrowed brows, unnatural O-shaped puckered lips, theatrical wide-eyed mugging, abrupt mask-like smile-to-scowl snaps, or facial emotion contradicting the intended mood. "
     "Give 10 if no human face is visible.\n"
     "6. Mandatory physical events (if listed under [Mandatory Visual Action Verification]): inspect ALL panels carefully and verify whether EACH listed physical event visibly happens on screen. If a character only speaks without performing the required physical action (e.g. says 'fire' with zero visible muzzle flash/recoil, or reacts to a broken banner with zero broken banner/sparks), mark present=false and all_events_present=false.\n\n"
     "Return ONLY valid compact JSON (no markdown fences):\n"
@@ -503,7 +505,8 @@ def resolve_vlm_credentials(settings: dict[str, Any] | None = None) -> tuple[str
     """返回 (provider, api_key, base_url, model)。provider 为 'gemini' | 'openai_compat' | ''。"""
     st = settings or {}
     provider = str(st.get("vlm_qc_provider") or st.get("llm_provider") or "gemini").strip().lower()
-    model = str(st.get("vlm_qc_model") or DEFAULT_VLM_QC_MODEL).strip() or DEFAULT_VLM_QC_MODEL
+    raw_model = str(st.get("vlm_qc_model") or "").strip()
+    model = raw_model or DEFAULT_VLM_QC_MODEL
 
     if provider == "openai_compat":
         base_url = str(st.get("vlm_qc_base_url") or st.get("llm_base_url") or "").strip().rstrip("/")
@@ -533,6 +536,8 @@ def resolve_vlm_credentials(settings: dict[str, Any] | None = None) -> tuple[str
             except OSError:
                 pass
     if gem_key:
+        if raw_model.lower() in ("", "auto", "default"):
+            model = _gm.pick_best_model("vlm_qc", gem_key)
         return "gemini", gem_key, "", model
     return "", "", "", model
 
@@ -726,9 +731,7 @@ def _call_gemini_vision(api_key: str, model: str, strip_jpg: Path, prompt_contex
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         resp = json.loads(r.read().decode("utf-8"))
-    parts = (((resp.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-    texts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
-    return "\n".join(texts).strip()
+    return _gm.extract_gemini_text(resp)
 
 
 def _call_openai_compat_vision(

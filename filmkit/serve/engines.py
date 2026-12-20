@@ -162,16 +162,20 @@ async def synth_preview_tts(
             await asyncio.to_thread(_run_ov)
             return out_path, "omnivoice:mandarin"
     if tts_engine == "gemini_tts":
+        from filmkit import google_models as gm
         from filmkit import video as vid
         from filmkit.pipeline.dialogue import _resolve_gemini_api_key, _resolve_gemini_voice
-        import wave
 
         api_key = _resolve_gemini_api_key({"tts_api_key": st.get("tts_api_key")})
         if not api_key:
             raise RuntimeError("gemini_tts 缺少 Gemini API Key")
-        model = (st.get("tts_model") or "gemini-3.1-flash-tts-preview").strip()
-        if "tts" not in model.lower():
-            model = "gemini-3.1-flash-tts-preview"
+        api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+        proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+        raw_tts_m = (st.get("tts_model") or "").strip()
+        if raw_tts_m.lower() in ("", "auto", "default", "gemini-3.1-flash-tts-preview"):
+            raw_tts_m = ""
+        tts_cands = gm.rank_tts_models(api_key, explicit=raw_tts_m, api_base=api_base, proxy_secret=proxy_secret)
+        model = tts_cands[0]
         g_voice = _resolve_gemini_voice(voice, "")
         emo_s = (emotion or "").strip()
         prompt = (
@@ -179,8 +183,6 @@ async def synth_preview_tts(
             if emo_s
             else f"Speak in an expressive cinematic standard Mainland Mandarin Chinese drama voice (zero regional accent): {clean}"
         )
-        api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
-        url = f"{api_base}/v1beta/models/{model}:generateContent?key={api_key}"
         body = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -189,31 +191,42 @@ async def synth_preview_tts(
             },
         }
         headers = {"Content-Type": "application/json", "User-Agent": "filmkit/1.0"}
-        proxy_secret = (os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
         if proxy_secret:
             headers["X-Proxy-Secret"] = proxy_secret
 
-        def _call_gemini_tts() -> None:
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+        def _call_gemini_tts() -> str:
             pcm = b""
-            for p in ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []:
-                inl = p.get("inlineData") or p.get("inline_data")
-                if inl and inl.get("data"):
-                    pcm = base64.b64decode(inl["data"])
-                    break
+            pcm_mime = ""
+            used_m = model
+            last_err: Exception | None = None
+            for cand_m in tts_cands[:3]:
+                url = f"{api_base}/v1beta/models/{cand_m}:generateContent?key={api_key}"
+                try:
+                    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    for p in ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []:
+                        inl = p.get("inlineData") or p.get("inline_data")
+                        if inl and inl.get("data"):
+                            pcm = base64.b64decode(inl["data"])
+                            pcm_mime = str(inl.get("mimeType") or inl.get("mime_type") or "")
+                            used_m = cand_m
+                            break
+                    if len(pcm) > 2048:
+                        break
+                except Exception as exc:
+                    last_err = exc
             if len(pcm) <= 2048:
-                raise RuntimeError("Gemini TTS 返回空音频")
+                raise RuntimeError(f"Gemini TTS 返回空音频: {last_err}")
             raw_wav = out_path.with_suffix(".raw.wav")
-            with wave.open(str(raw_wav), "wb") as wf:
-                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(pcm)
+            gm.write_gemini_tts_audio_bytes(pcm, raw_wav, mime_type=pcm_mime)
             ffmpeg = vid.find_ffmpeg(None)
             vid.run([ffmpeg, "-y", "-v", "error", "-i", str(raw_wav), "-c:a", "libmp3lame", "-b:a", "192k", str(out_path)])
             raw_wav.unlink(missing_ok=True)
+            return used_m
 
-        await asyncio.to_thread(_call_gemini_tts)
-        return out_path, f"gemini_tts:{model}:{g_voice}"
+        used_model = await asyncio.to_thread(_call_gemini_tts)
+        return out_path, f"gemini_tts:{used_model}:{g_voice}"
 
     if tts_engine in ("indextts", "cosyvoice3", "fish_speech", "openai_tts", "omnivoice") and (st.get("tts_base_url") or "").strip():
         base_url = st["tts_base_url"].strip().rstrip("/")

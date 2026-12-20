@@ -188,15 +188,18 @@ def asr_audit_clip(
     api_key: str | None = None,
     api_base: str | None = None,
     proxy_secret: str | None = None,
-    model: str = "gemini-flash-latest",
+    model: str = "",
     timeout: int = 60,
 ) -> dict[str, Any]:
-    """用 Gemini Flash 对单镜音轨做严格逐字听写 + 完整性与声调口音审计。"""
+    """用最新 Gemini Flash（动态优先 gemini-3.8-flash）对单镜音轨做严格逐字听写 + 完整性与声调口音审计。"""
+    from filmkit import google_models as gm
+
     key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not key:
         raise RuntimeError("asr_audit_clip 缺少 GEMINI_API_KEY")
     base = (api_base or os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").rstrip("/")
     sec = (proxy_secret if proxy_secret is not None else os.environ.get("GEMINI_PROXY_SECRET") or "").strip()
+    eff_model = gm.pick_best_model("asr", key, explicit=(model or "").strip(), api_base=base, proxy_secret=sec)
     hdrs = {"User-Agent": "filmkit/1.0", "Content-Type": "application/json"}
     if sec:
         hdrs["X-Proxy-Secret"] = sec
@@ -233,11 +236,11 @@ def asr_audit_clip(
         }],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.0},
     }
-    url = f"{base}/v1beta/models/{model}:generateContent?key={key}"
+    url = f"{base}/v1beta/models/{eff_model}:generateContent?key={key}"
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = json.loads(r.read().decode("utf-8"))
-    raw_txt = data["candidates"][0]["content"]["parts"][0]["text"]
+    raw_txt = gm.extract_gemini_text(data)
     parsed = json.loads(raw_txt)
     if not isinstance(parsed, dict):
         parsed = {}
@@ -562,7 +565,7 @@ def evaluate_shot_audio(
         if asr_caller is not None:
             raw = asr_caller(Path(clip_path), clean_line)
         else:
-            model = str(st.get("asr_qc_model") or st.get("vlm_qc_model") or "gemini-2.5-flash").strip()
+            model = str(st.get("asr_qc_model") or "").strip()
             raw = asr_audit_clip(ff, clip_path, clean_line, api_key=key, model=model)
     except Exception as exc:
         if log:
