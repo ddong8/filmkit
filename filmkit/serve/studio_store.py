@@ -98,6 +98,10 @@ CREATE TABLE IF NOT EXISTS episodes (
     last_task_id        TEXT NOT NULL DEFAULT '',
     story_confirmed     INTEGER NOT NULL DEFAULT 0,
     story_confirmed_at  REAL NOT NULL DEFAULT 0,
+    script_review_status TEXT NOT NULL DEFAULT 'draft',
+    script_approved_at  REAL NOT NULL DEFAULT 0,
+    script_approved_by  TEXT NOT NULL DEFAULT '',
+    script_review_hash  TEXT NOT NULL DEFAULT '',
     export_profile      TEXT NOT NULL DEFAULT 'standard',
     created_at          REAL NOT NULL,
     updated_at          REAL NOT NULL
@@ -223,6 +227,47 @@ CREATE TABLE IF NOT EXISTS lora_jobs (
     updated_at        REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_lora_jobs_char ON lora_jobs(character_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS script_reviews (
+    id             TEXT PRIMARY KEY,
+    episode_id     TEXT NOT NULL,
+    method         TEXT NOT NULL DEFAULT 'rules',
+    overall_score  INTEGER NOT NULL DEFAULT 0,
+    scores_json    TEXT NOT NULL DEFAULT '{}',
+    verdict        TEXT NOT NULL DEFAULT 'needs_revision',
+    summary        TEXT NOT NULL DEFAULT '',
+    findings_json  TEXT NOT NULL DEFAULT '[]',
+    metrics_json   TEXT NOT NULL DEFAULT '{}',
+    script_hash    TEXT NOT NULL DEFAULT '',
+    created_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_script_reviews_ep ON script_reviews(episode_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS script_annotations (
+    id             TEXT PRIMARY KEY,
+    episode_id     TEXT NOT NULL,
+    shot_id        TEXT NOT NULL DEFAULT '',
+    shot_idx       INTEGER,
+    author         TEXT NOT NULL DEFAULT '导演',
+    severity       TEXT NOT NULL DEFAULT 'warn',
+    comment        TEXT NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'open',
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_script_ann_ep ON script_annotations(episode_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS script_revisions (
+    id             TEXT PRIMARY KEY,
+    episode_id     TEXT NOT NULL,
+    method         TEXT NOT NULL DEFAULT 'manual',
+    summary        TEXT NOT NULL DEFAULT '',
+    story_text     TEXT NOT NULL DEFAULT '',
+    shots_json     TEXT NOT NULL DEFAULT '[]',
+    diff_json      TEXT NOT NULL DEFAULT '{}',
+    created_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_script_rev_ep ON script_revisions(episode_id, created_at DESC);
 """
 
 
@@ -283,6 +328,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tts_api_key": "",
     "tts_model": "gemini-3.1-flash-tts-preview",
     "upscale_enabled": False,                # 默认遵循「先完成剧情，确认无误后再超分」(R-STORY-BEFORE-UPSCALE)，避免剧情返工浪费超分算力
+    "require_script_approval_before_shoot": False,  # 可选开拍前硬门禁：开启后未通过「前期剧情审定 approved」的剧集拦截批量生图/转动态，防止未审先烧算力
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
     "upscale_segment_frames": 121,           # Studio/CLI 长镜 SeedVR2 超分自动切段帧数阈值（防长镜/24G卡 OOM）
     "upscale_color_correction": "wavelet",   # SeedVR2 色彩校正：wavelet（柔和防油光，推荐）| lab | adain | none
@@ -526,6 +572,10 @@ class StudioStore:
             ("episodes", "bgm_volume", "REAL NOT NULL DEFAULT 0.32"),
             ("episodes", "story_confirmed", "INTEGER NOT NULL DEFAULT 0"),
             ("episodes", "story_confirmed_at", "REAL NOT NULL DEFAULT 0"),
+            ("episodes", "script_review_status", "TEXT NOT NULL DEFAULT 'draft'"),
+            ("episodes", "script_approved_at", "REAL NOT NULL DEFAULT 0"),
+            ("episodes", "script_approved_by", "TEXT NOT NULL DEFAULT ''"),
+            ("episodes", "script_review_hash", "TEXT NOT NULL DEFAULT ''"),
             ("episodes", "export_profile", "TEXT NOT NULL DEFAULT 'standard'"),
             ("episodes", "bpm", "REAL NOT NULL DEFAULT 0.0"),
             ("shots", "transition", "TEXT NOT NULL DEFAULT ''"),
@@ -1169,6 +1219,11 @@ class StudioStore:
         else:
             d["media_confirmed"] = d["story_confirmed"] and bool(media_confirmed)
         d["story_confirmed_at"] = float(d.get("story_confirmed_at") or 0.0)
+        raw_srs = str(d.get("script_review_status") or "draft").strip().lower()
+        d["script_review_status"] = raw_srs if raw_srs in ("draft", "reviewing", "changes_requested", "approved") else "draft"
+        d["script_approved_at"] = float(d.get("script_approved_at") or 0.0)
+        d["script_approved_by"] = str(d.get("script_approved_by") or "")
+        d["script_review_hash"] = str(d.get("script_review_hash") or "")
         d["export_profile"] = (d.get("export_profile") or "standard").strip() or "standard"
         d["bpm"] = max(0.0, float(d.get("bpm") or 0.0))
         return d
@@ -1249,10 +1304,19 @@ class StudioStore:
         allowed = {"title", "slug", "aspect", "engine", "transition", "transition_duration",
                    "subtitle_preset", "title_banner", "end_card", "duck_bgm", "bgm_volume",
                    "bgm_path", "story_text", "last_task_id",
-                   "story_confirmed", "story_confirmed_at", "export_profile", "bpm"}
+                   "story_confirmed", "story_confirmed_at",
+                   "script_review_status", "script_approved_at", "script_approved_by", "script_review_hash",
+                   "export_profile", "bpm"}
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if not updates:
             return self.get_episode(eid)
+        if "story_text" in updates and "script_review_status" not in updates:
+            cur_ep = self.get_episode(eid)
+            if cur_ep and str(cur_ep.get("story_text") or "").strip() != str(updates["story_text"] or "").strip():
+                if cur_ep.get("script_review_status") == "approved":
+                    updates["script_review_status"] = "draft"
+                    updates["script_approved_at"] = 0.0
+                    updates["script_review_hash"] = ""
         if "duck_bgm" in updates:
             updates["duck_bgm"] = 1 if updates["duck_bgm"] else 0
         if "bpm" in updates:
@@ -1355,9 +1419,13 @@ class StudioStore:
         now = time.time()
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM shots WHERE episode_id=?", (episode_id,))
-            # 覆盖分镜意味着剧情发生变更，自动重置「剧情已确认」标记
+            # 覆盖分镜意味着剧情发生变更，自动重置「剧情已确认」与前置「剧本审定通过」标记
             self._conn.execute(
-                "UPDATE episodes SET story_confirmed=0, story_confirmed_at=0, updated_at=? WHERE id=?",
+                "UPDATE episodes SET story_confirmed=0, story_confirmed_at=0, "
+                "script_review_status=CASE WHEN script_review_status='approved' THEN 'draft' ELSE script_review_status END, "
+                "script_approved_at=CASE WHEN script_review_status='approved' THEN 0 ELSE script_approved_at END, "
+                "script_review_hash=CASE WHEN script_review_status='approved' THEN '' ELSE script_review_hash END, "
+                "updated_at=? WHERE id=?",
                 (now, episode_id),
             )
             for idx, s in enumerate(shots_data, 1):
@@ -1399,6 +1467,22 @@ class StudioStore:
                     ),
                 )
         return self.list_shots(episode_id)
+
+    def _invalidate_script_approval_locked(self, episode_id: str, now: float | None = None) -> None:
+        """剧本文本或分镜脚本变更后自动撤销前置「剧本审定通过」标记，防止改稿后沿用旧批准。"""
+        if not episode_id:
+            return
+        ts = now if now is not None else time.time()
+        self._conn.execute(
+            "UPDATE episodes SET script_review_status='draft', script_approved_at=0, script_review_hash='', updated_at=? "
+            "WHERE id=? AND script_review_status='approved'",
+            (ts, episode_id),
+        )
+
+    _SCRIPT_MUTATION_FIELDS = frozenset({
+        "duration", "cast_json", "dialogue", "subtitle", "prompt", "acting",
+        "shot_scale", "camera_angle", "emotion", "sort_order", "scene_id",
+    })
 
     def _invalidate_story_confirmed_locked(self, episode_id: str, now: float | None = None) -> None:
         """任意剧情相关分镜增删改排后自动重置该集「剧情已确认」标记，守牢 R-STORY-BEFORE-UPSCALE 硬门槛。"""
@@ -1442,6 +1526,7 @@ class StudioStore:
                 ),
             )
             self._invalidate_story_confirmed_locked(episode_id, now)
+            self._invalidate_script_approval_locked(episode_id, now)
             self._conn.commit()
         return self.get_shot(sid)
 
@@ -1493,9 +1578,15 @@ class StudioStore:
                                         (k == "shot_type" and "active_candidate_id" not in updates))
                 for k, value in updates.items()
             )
+            script_changed = ep_row and any(
+                ep_row[k] != value and k in self._SCRIPT_MUTATION_FIELDS
+                for k, value in updates.items()
+            )
             self._conn.execute(f"UPDATE shots SET {sql} WHERE id=?", (*updates.values(), sid))
             if story_changed and ep_row:
                 self._invalidate_story_confirmed_locked(ep_row["episode_id"], now)
+            if script_changed and ep_row:
+                self._invalidate_script_approval_locked(ep_row["episode_id"], now)
             self._conn.commit()
         return self.get_shot(sid)
 
@@ -1555,6 +1646,7 @@ class StudioStore:
                     (idx, now, sid, episode_id),
                 )
             self._invalidate_story_confirmed_locked(episode_id, now)
+            self._invalidate_script_approval_locked(episode_id, now)
         return self.list_shots(episode_id)
 
     def delete_shot(self, sid: str) -> bool:
@@ -1563,7 +1655,233 @@ class StudioStore:
             cur = self._conn.execute("DELETE FROM shots WHERE id=?", (sid,))
             if cur.rowcount > 0 and ep_row:
                 self._invalidate_story_confirmed_locked(ep_row["episode_id"])
+                self._invalidate_script_approval_locked(ep_row["episode_id"])
             return cur.rowcount > 0
+
+    # ---------- 前期剧情与分镜审定（v3.7.0：审定报告、逐镜批注、修订历史、状态机） ----------
+    def episode_script_hash(self, eid: str) -> str:
+        from filmkit.script_review import compute_script_hash
+
+        ep = self.get_episode(eid)
+        if not ep:
+            return ""
+        shots = self.list_shots(eid)
+        return compute_script_hash(ep.get("story_text", ""), shots)
+
+    def is_script_approved_fresh(self, eid: str) -> bool:
+        ep = self.get_episode(eid)
+        if not ep or ep.get("script_review_status") != "approved":
+            return False
+        saved_hash = str(ep.get("script_review_hash") or "").strip()
+        if not saved_hash:
+            return False
+        return saved_hash == self.episode_script_hash(eid)
+
+    def set_script_review_decision(
+        self,
+        eid: str,
+        status: str,
+        *,
+        reviewer: str = "",
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        st_val = str(status or "draft").strip().lower()
+        if st_val not in ("draft", "reviewing", "changes_requested", "approved"):
+            raise ValueError(f"不支持的审定状态: {status}")
+        ep = self.get_episode(eid)
+        if not ep:
+            return None
+        now = time.time()
+        rev_by = (reviewer or "").strip()
+        cur_hash = self.episode_script_hash(eid)
+        if st_val == "approved":
+            updated = self.update_episode(
+                eid,
+                script_review_status="approved",
+                script_approved_at=now,
+                script_approved_by=rev_by or "导演",
+                script_review_hash=cur_hash,
+            )
+        else:
+            updated = self.update_episode(
+                eid,
+                script_review_status=st_val,
+                script_approved_at=0.0,
+                script_approved_by=rev_by,
+                script_review_hash="",
+            )
+        if (note or "").strip():
+            sev = "error" if st_val == "changes_requested" else "info"
+            self.add_script_annotation(
+                eid, note.strip(), severity=sev, author=rev_by or "导演",
+            )
+        return updated
+
+    def save_script_review(self, eid: str, report: dict[str, Any]) -> dict[str, Any]:
+        rid = uuid.uuid4().hex[:10]
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO script_reviews(id,episode_id,method,overall_score,scores_json,verdict,summary,findings_json,metrics_json,script_hash,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    rid, eid,
+                    str(report.get("method") or "rules"),
+                    int(report.get("overall_score") or 0),
+                    json.dumps(report.get("scores") or {}, ensure_ascii=False),
+                    str(report.get("verdict") or "needs_revision"),
+                    str(report.get("summary") or ""),
+                    json.dumps(report.get("findings") or [], ensure_ascii=False),
+                    json.dumps(report.get("metrics") or {}, ensure_ascii=False),
+                    str(report.get("script_hash") or ""),
+                    now,
+                ),
+            )
+            # 若仍处于草稿态，首次审稿自动推进为 reviewing
+            self._conn.execute(
+                "UPDATE episodes SET script_review_status='reviewing', updated_at=? WHERE id=? AND script_review_status='draft'",
+                (now, eid),
+            )
+        return self.get_latest_script_review(eid) or {"id": rid, **report, "created_at": now}
+
+    def _hydrate_script_review(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        return {
+            "id": d["id"],
+            "episode_id": d["episode_id"],
+            "method": d["method"],
+            "overall_score": int(d["overall_score"]),
+            "scores": json.loads(d.get("scores_json") or "{}"),
+            "verdict": d["verdict"],
+            "summary": d["summary"],
+            "findings": json.loads(d.get("findings_json") or "[]"),
+            "metrics": json.loads(d.get("metrics_json") or "{}"),
+            "script_hash": d["script_hash"],
+            "created_at": float(d["created_at"]),
+        }
+
+    def get_latest_script_review(self, eid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM script_reviews WHERE episode_id=? ORDER BY created_at DESC LIMIT 1", (eid,)
+            ).fetchone()
+        return self._hydrate_script_review(row) if row else None
+
+    def add_script_annotation(
+        self,
+        eid: str,
+        comment: str,
+        *,
+        shot_id: str = "",
+        shot_idx: int | None = None,
+        severity: str = "warn",
+        author: str = "导演",
+    ) -> dict[str, Any]:
+        aid = uuid.uuid4().hex[:10]
+        now = time.time()
+        sev = severity if severity in ("error", "warn", "info") else "warn"
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO script_annotations(id,episode_id,shot_id,shot_idx,author,severity,comment,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (aid, eid, (shot_id or "").strip(), shot_idx, (author or "导演").strip(), sev, comment.strip(), "open", now, now),
+            )
+        return self.get_script_annotation(aid) or {"id": aid}
+
+    def get_script_annotation(self, aid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM script_annotations WHERE id=?", (aid,)).fetchone()
+        return dict(row) if row else None
+
+    def list_script_annotations(self, eid: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM script_annotations WHERE episode_id=? ORDER BY CASE WHEN status='open' THEN 0 ELSE 1 END, created_at DESC",
+                (eid,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_script_annotation(self, aid: str, *, status: str | None = None, comment: str | None = None) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {}
+        if status is not None and status in ("open", "resolved"):
+            updates["status"] = status
+        if comment is not None and comment.strip():
+            updates["comment"] = comment.strip()
+        if not updates:
+            return self.get_script_annotation(aid)
+        updates["updated_at"] = time.time()
+        sql = ", ".join(f"{k}=?" for k in updates)
+        with self._lock, self._conn:
+            self._conn.execute(f"UPDATE script_annotations SET {sql} WHERE id=?", (*updates.values(), aid))
+        return self.get_script_annotation(aid)
+
+    def delete_script_annotation(self, aid: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM script_annotations WHERE id=?", (aid,))
+            return cur.rowcount > 0
+
+    def save_script_revision(
+        self,
+        eid: str,
+        *,
+        method: str = "rules",
+        summary: str = "",
+        story_text: str = "",
+        shots: list[dict[str, Any]] | None = None,
+        diff: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        rev_id = uuid.uuid4().hex[:10]
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO script_revisions(id,episode_id,method,summary,story_text,shots_json,diff_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    rev_id, eid, str(method or "rules"), str(summary or ""),
+                    str(story_text or ""),
+                    json.dumps(shots or [], ensure_ascii=False),
+                    json.dumps(diff or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return self.get_script_revision(rev_id) or {"id": rev_id}
+
+    def get_script_revision(self, rev_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM script_revisions WHERE id=?", (rev_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        return {
+            "id": d["id"],
+            "episode_id": d["episode_id"],
+            "method": d["method"],
+            "summary": d["summary"],
+            "story_text": d["story_text"],
+            "shots": json.loads(d.get("shots_json") or "[]"),
+            "diff": json.loads(d.get("diff_json") or "{}"),
+            "created_at": float(d["created_at"]),
+        }
+
+    def list_script_revisions(self, eid: str, *, limit: int = 12) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM script_revisions WHERE episode_id=? ORDER BY created_at DESC LIMIT ?",
+                (eid, max(1, min(30, int(limit)))),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            out.append({
+                "id": d["id"],
+                "episode_id": d["episode_id"],
+                "method": d["method"],
+                "summary": d["summary"],
+                "diff": json.loads(d.get("diff_json") or "{}"),
+                "shot_count": len(json.loads(d.get("shots_json") or "[]")),
+                "created_at": float(d["created_at"]),
+            })
+        return out
 
     # ---------- 命令行脚本出的成片自动登记成剧集 ----------
     def register_external_film(

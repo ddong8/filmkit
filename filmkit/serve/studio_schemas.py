@@ -233,6 +233,7 @@ class SettingsPatchReq(BaseModel):
     tts_api_key: str | None = None
     tts_model: str | None = None
     upscale_enabled: bool | None = None
+    require_script_approval_before_shoot: bool | None = None
     upscale_model: str | None = None
     upscale_segment_frames: int | None = None
     upscale_color_correction: str | None = None

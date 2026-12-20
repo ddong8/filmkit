@@ -1869,6 +1869,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             st = dict(studio.get_batch_job(f"episode:{eid}") or {"running": False, "mode": "", "total": 0, "done": 0, "succeeded": 0, "failed": 0, "errors": []})
         return {"batch": st}
 
+    def _enforce_script_approval_gate(eid: str) -> None:
+        st_cfg = studio.get_settings()
+        if not bool(st_cfg.get("require_script_approval_before_shoot", False)):
+            return
+        if not studio.is_script_approved_fresh(eid):
+            raise HTTPException(
+                status_code=409,
+                detail="已启用开拍前剧本审定门禁：请先在「前期剧情审定」面板完成审稿并点击「审定通过」解锁开拍（若刚改过剧本/分镜需重新审定）",
+            )
+
     @router.post("/episodes/{eid}/batch-generate")
     def batch_generate_episode(eid: str, body: BatchGenerateReq):
         """后台并发批量为全集缺失画面的分镜生成首帧剧照，不阻塞页面。"""
@@ -1877,6 +1887,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
+        _enforce_script_approval_gate(eid)
         with batch_lock:
             cur = studio.get_batch_job(f"episode:{eid}")
             if cur and cur.get("running"):
@@ -1972,6 +1983,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
+        _enforce_script_approval_gate(eid)
         with batch_lock:
             cur = studio.get_batch_job(f"episode:{eid}")
             if cur and cur.get("running"):
@@ -2931,6 +2943,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     from filmkit.serve.routes_continuity import register_continuity_routes
     from filmkit.serve.routes_publish import register_publish_routes
     from filmkit.serve.routes_qc_storage import register_qc_storage_routes
+    from filmkit.serve.routes_script_review import register_script_review_routes
     from filmkit.serve.routes_series_workflow import register_series_workflow_routes
     from filmkit.serve.routes_timeline import register_timeline_routes
     from filmkit.serve.routes_v3_frontier import register_v3_frontier_routes
@@ -2938,6 +2951,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     register_compute_routes(router, srv, studio, _require_admin_user)
     register_publish_routes(router, srv, studio)
     register_continuity_routes(router, studio)
+    register_script_review_routes(router, srv, studio)
     register_qc_storage_routes(router, srv, studio, _guard_qc_failed_shots)
     register_timeline_routes(router, srv, studio)
     register_admin_routes(router, srv, studio)

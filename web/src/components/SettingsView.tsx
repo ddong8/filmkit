@@ -491,6 +491,15 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             />
                   <span className="min-w-0">合成时为已确认的剧情和画面启用 1080P 超分。新拍或换镜后，请先复核画面。</span>
           </label>
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={Boolean(form.require_script_approval_before_shoot)}
+              onChange={(e) => setForm({ ...form, require_script_approval_before_shoot: e.target.checked })}
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+            />
+            <span className="min-w-0">开启开拍前剧本审定硬门禁：未在「前期剧情审定」通过并锁版的剧集，拦截批量生图与批量转动态，避免未审先烧 GPU 算力。</span>
+          </label>
           <div>
             <label className="mb-1 block text-xs text-slate-400">超分色彩校正（防面部出油）</label>
             <select

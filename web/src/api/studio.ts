@@ -104,6 +104,10 @@ export interface Episode {
   story_confirmed?: boolean;
   media_confirmed?: boolean;
   story_confirmed_at?: number;
+  script_review_status?: "draft" | "reviewing" | "changes_requested" | "approved" | string;
+  script_approved_at?: number;
+  script_approved_by?: string;
+  script_review_hash?: string;
   export_profile?: "viral_skit" | "clean_film" | "standard";
   bpm?: number;
   shot_count?: number;
@@ -232,6 +236,7 @@ export interface StudioSettings {
   tts_api_key_set?: boolean;
   tts_model: string;
   upscale_enabled?: boolean;
+  require_script_approval_before_shoot?: boolean;
   upscale_model?: "7b_fp16" | "7b_sharp_fp16" | "7b_int8" | "3b_int8" | string;
   upscale_segment_frames?: number;
   upscale_color_correction?: "wavelet" | "lab" | "adain" | "none" | string;
@@ -340,6 +345,101 @@ export interface StudioSettings {
   cdn_public_base_url?: string;
   cdn_auto_upload?: boolean;
   gemini_key_set?: boolean;
+}
+
+export interface ScriptReviewFinding {
+  id: string;
+  severity: "error" | "warn" | "info" | string;
+  category: "narrative" | "dialogue" | "continuity" | "causality" | "cinematography" | string;
+  shot_idx: number | null;
+  title: string;
+  detail: string;
+  suggestion: string;
+  source?: string;
+}
+
+export interface ScriptReviewReport {
+  id?: string;
+  episode_id?: string;
+  method: string;
+  overall_score: number;
+  scores: {
+    narrative: number;
+    dialogue: number;
+    continuity: number;
+    causality: number;
+    cinematography: number;
+  };
+  verdict: "pass" | "needs_revision" | "fail" | string;
+  summary: string;
+  findings: ScriptReviewFinding[];
+  metrics?: Record<string, number>;
+  script_hash?: string;
+  created_at?: number;
+}
+
+export interface ScriptAnnotation {
+  id: string;
+  episode_id: string;
+  shot_id: string;
+  shot_idx: number | null;
+  author: string;
+  severity: "error" | "warn" | "info" | string;
+  comment: string;
+  status: "open" | "resolved" | string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ScriptShotDiff {
+  shot_idx: number;
+  change: "added" | "removed" | "modified" | string;
+  fields?: Record<string, { before: string | number; after: string | number }>;
+  before?: { dialogue: string; prompt: string; duration: number };
+  after?: { dialogue: string; prompt: string; duration: number };
+}
+
+export interface ScriptReviewDiff {
+  story_changed: boolean;
+  old_shot_count: number;
+  new_shot_count: number;
+  changed_shots: number;
+  shot_diffs: ScriptShotDiff[];
+}
+
+export interface ScriptRevisionSummary {
+  id: string;
+  episode_id: string;
+  method: string;
+  summary: string;
+  diff?: ScriptReviewDiff;
+  shot_count: number;
+  created_at: number;
+}
+
+export interface ScriptAnimaticInfo {
+  url: string;
+  size_bytes: number;
+  updated_at: number;
+  duration_sec?: number;
+  shot_count?: number;
+  tts_synthesized?: number;
+}
+
+export interface ScriptReviewState {
+  episode_id: string;
+  script_review_status: "draft" | "reviewing" | "changes_requested" | "approved" | string;
+  script_approved_at: number;
+  script_approved_by: string;
+  script_approved_fresh: boolean;
+  script_hash: string;
+  review_stale: boolean;
+  require_gate: boolean;
+  latest_review: ScriptReviewReport | null;
+  annotations: ScriptAnnotation[];
+  open_annotations: number;
+  revisions: ScriptRevisionSummary[];
+  animatic: ScriptAnimaticInfo | null;
 }
 
 export interface StudioUser {
@@ -1540,4 +1640,64 @@ export const studioApi = {
       }>;
     }
   ) => req<{ project_id: string; plan: unknown }>(`/api/studio/projects/${pid}/season-plan`, jsonInit("PUT", payload)),
+
+  getScriptReview: (eid: string) =>
+    req<ScriptReviewState>(`/api/studio/episodes/${eid}/script-review`),
+
+  runScriptAudit: (eid: string, useLlm = true) =>
+    req<ScriptReviewState & { review: ScriptReviewReport }>(
+      `/api/studio/episodes/${eid}/script-review/audit`,
+      jsonInit("POST", { use_llm: useLlm })
+    ),
+
+  decideScriptReview: (
+    eid: string,
+    payload: { status: "draft" | "reviewing" | "changes_requested" | "approved"; reviewer?: string; note?: string }
+  ) =>
+    req<ScriptReviewState & { episode: Episode }>(
+      `/api/studio/episodes/${eid}/script-review/decision`,
+      jsonInit("POST", payload)
+    ),
+
+  addScriptAnnotation: (
+    eid: string,
+    payload: { comment: string; shot_id?: string; shot_idx?: number | null; severity?: "error" | "warn" | "info"; author?: string }
+  ) =>
+    req<{ annotation: ScriptAnnotation; state: ScriptReviewState }>(
+      `/api/studio/episodes/${eid}/script-review/annotations`,
+      jsonInit("POST", payload)
+    ),
+
+  updateScriptAnnotation: (aid: string, payload: { status?: "open" | "resolved"; comment?: string }) =>
+    req<{ annotation: ScriptAnnotation }>(
+      `/api/studio/script-annotations/${aid}`,
+      jsonInit("PATCH", payload)
+    ),
+
+  deleteScriptAnnotation: (aid: string) =>
+    req<{ ok: boolean }>(`/api/studio/script-annotations/${aid}`, { method: "DELETE" }),
+
+  reviseScript: (
+    eid: string,
+    payload: { instruction?: string; use_llm?: boolean; dry_run?: boolean; resolve_annotations?: boolean }
+  ) =>
+    req<{
+      dry_run: boolean;
+      method: string;
+      summary: string;
+      diff: ScriptReviewDiff;
+      state?: ScriptReviewState;
+    }>(`/api/studio/episodes/${eid}/script-review/revise`, jsonInit("POST", payload)),
+
+  rollbackScript: (eid: string, revId: string) =>
+    req<{ ok: boolean; rolled_back_to: string; state: ScriptReviewState }>(
+      `/api/studio/episodes/${eid}/script-review/rollback/${revId}`,
+      { method: "POST" }
+    ),
+
+  generateAnimatic: (eid: string, payload?: { synth_tts?: boolean; with_bgm?: boolean }) =>
+    req<{ animatic: ScriptAnimaticInfo; state: ScriptReviewState }>(
+      `/api/studio/episodes/${eid}/script-review/animatic`,
+      jsonInit("POST", payload || { synth_tts: true, with_bgm: true })
+    ),
 };

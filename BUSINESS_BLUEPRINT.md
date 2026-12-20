@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 9（✅ 9 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 8
+- 汇总：规则 10（✅ 10 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L86 |
 | 2. 关键流程 | L88-L121 |
-| 3. 业务规则 | L123-L188 |
-| 4. 状态归属 | L190-L241 |
-| 自动核对 (Auto Check) | L244-L287 |
+| 3. 业务规则 | L123-L195 |
+| 4. 状态归属 | L197-L255 |
+| 自动核对 (Auto Check) | L258-L303 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -187,6 +187,13 @@
 - 要求: `standard Mainland Mandarin Chinese` @ `filmkit/serve/engines.py`; `def detect_vocal_intervals` @ `filmkit/pipeline/audio_sync.py`; `detect_speech_window` @ `make_film.py`
 - 说明: 1) Gemini Omni 提示词明确要求标准大陆普通话与准确四声（禁止让模型自由脑补“农村口音”导致洋腔或声调漂移），并要求 0.4s 自然开口、全字完整说完；2) 5 秒单镜对白控制在 12–16 汉字以内，避免尾部截断或跳读；3) 合成阶段通过 `filmkit/pipeline/audio_sync.py` 对 220–3200Hz 人声频段做 20ms RMS 包络检测（离线即可生效），配合 Gemini Flash 逐字听写覆盖率校验（< 0.85 拦截）与分句波形锚定，确保画面口型、人声和字幕严格一致。
 
+### R-SCRIPT-REVIEW-PRE-SHOOT 开拍前支持 0-GPU 剧本与分镜五维审定、逐镜批注、一键修订及可选开拍硬门禁
+- 来源: 用户 2026-12-20「filmkit是不是缺少剧情审定的部分？」「全部落地吧」（与 `R-STORY-BEFORE-UPSCALE` 形成前后双门禁：前期 0-GPU 剧本/分镜定稿审定 + 拍完原分辨率后审片确认再超分）
+- 代码: `filmkit/script_review.py#audit_script_deterministic`, `filmkit/script_review.py#audit_script_smart`, `filmkit/script_review.py#revise_script_with_feedback`, `filmkit/serve/studio_store.py#set_script_review_decision`, `filmkit/serve/studio_store.py#is_script_approved_fresh`, `filmkit/serve/routes_script_review.py#register_script_review_routes`, `filmkit/serve/routes_script_review.py#build_zero_gpu_animatic`, `filmkit/serve/studio_api.py#batch_generate_episode`, `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/production.py#review_script`, `web/src/components/studio/ScriptReviewPanel.tsx`
+- 测试: `scripts/test_v370_script_review.py#test_deterministic_and_llm_script_audit_and_cli`, `scripts/test_v370_script_review.py#test_studio_script_review_lifecycle_gate_and_animatic_e2e`
+- 要求: `def audit_script_deterministic` @ `filmkit/script_review.py`; `def build_zero_gpu_animatic` @ `filmkit/serve/routes_script_review.py`; `"require_script_approval_before_shoot": False` @ `filmkit/serve/studio_store.py`; `def _enforce_script_approval_gate` @ `filmkit/serve/studio_api.py`
+- 说明: 1) 开拍前 0-GPU 阶段提供五维审稿（叙事结构与冲突、台词语速与口语自然度、角色/道具/场景/跨集昼夜伤势连戏、动作因果链、电影分镜语言），离线确定性引擎零延迟出分并可选叠加 LLM 深度语义审查；2) 支持逐镜人工批注、AI 一键修订（先 `dry_run` 看逐镜 Diff 再应用，自动留档快照可任意回滚）与纯 CPU FFmpeg 动态有声分镜预演（Animatic）；3) 剧本审定状态机为 `draft -> reviewing -> changes_requested -> approved` 并按内容哈希校验新鲜度：改剧情或改镜台词/画面描述/出场角色自动重置为 `draft`，单纯生图或生成视频候选绝不误撤销已通过的剧本审定；4) `require_script_approval_before_shoot` 可在设置中按需开启，开启后未审定通过的剧集调用 `batch-generate` / `batch-animate` 返回 HTTP 409 拦截，杜绝坏剧本浪费 GPU 算力。
+
 ## 4. 状态归属
 
 ### S-STORY-SHOTS 剧情文本与分镜
@@ -240,12 +247,19 @@
 - 测试: `scripts/test_v9_restart_resilience.py#test_batch_marked_interrupted_when_compute_offline`, `scripts/test_v9_restart_resilience.py#test_batch_auto_resumes_when_compute_ready`, `scripts/test_v12_studio_full_features.py#test_persistent_batch_jobs_survive_restart`
 - 说明: 进度计数与错误日志实时写入 SQLite `batch_jobs` 表，重启不丢失；云算力就绪时自动以 `force=False` 续跑（已完成分镜跳过），未就绪时标 `interrupted` 并提示用户启动算力后继续。已产出的候选已写进 shots 表，不会丢。
 
+### S-SCRIPT-REVIEW 前期剧情审定状态与修订历史
+- 事实源: `filmkit/serve/studio_store.py#set_script_review_decision`（`episodes.script_review_status` / `script_review_hash`）及 `script_reviews` / `script_annotations` / `script_revisions` 表
+- 副本: `filmkit/serve/routes_script_review.py#register_script_review_routes`（汇总返回审定状态、最新评分报告、批注、修订快照与 Animatic 元数据）, `web/src/components/studio/ScriptReviewPanel.tsx`（分镜台前期审定工作台）
+- 同步: `filmkit/serve/studio_store.py#update_episode`, `filmkit/serve/studio_store.py#replace_episode_shots`, `filmkit/serve/studio_store.py#update_shot`（仅修改剧情文本或分镜脚本字段时自动撤销已通过审定；新增图/视频候选不触发撤销）
+- 测试: `scripts/test_v370_script_review.py#test_studio_script_review_lifecycle_gate_and_animatic_e2e`
+- 说明: 与 `S-STORY-CONFIRMED`（拍完 768P 画面后的超分前确认）正交：前者管“开拍前本子过不过关”，后者管“拍出来的画面过不过关、能不能超分”。
+
 <!-- memento:business-check:start (自动生成，勿手改) -->
 ## 自动核对 (Auto Check)
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 9（✅ 9 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 8
+- 汇总：规则 10（✅ 10 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -273,6 +287,7 @@
 | `R-FINAL-SELF-CHECK` | 成片必须过自检，黑屏、音轨截断的废片不交付 | 3/3 | 3/3 | 3/3 | ✅ |
 | `R-STUDIO-MOBILE-ADAPT` | 演播台网页手机端完整适配，窄屏不横向溢出 | 7/7 | — | 2/2 | ✅ |
 | `R-NATIVE-AUDIO-SUBTITLE-SYNC` | 原生有声视频必须标准普通话发声且字幕与真实语音起止毫秒对齐 | 6/6 | 3/3 | 3/3 | ✅ |
+| `R-SCRIPT-REVIEW-PRE-SHOOT` | 开拍前支持 0-GPU 剧本与分镜五维审定、逐镜批注、一键修订及可选开拍硬门禁 | 11/11 | 2/2 | 4/4 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 7/7 | 2/2 | — | ✅ |
@@ -281,6 +296,7 @@
 | `S-FINAL-FILM` | 成片文件 | 3/3 | — | — | ✅ |
 | `S-COMPUTE-HOST` | 云算力会话与 ComfyUI 地址 | 5/5 | 2/2 | — | ✅ |
 | `S-BATCH-JOB` | 批量作业进度 | 7/7 | 3/3 | — | ✅ |
+| `S-SCRIPT-REVIEW` | 前期剧情审定状态与修订历史 | 6/6 | 1/1 | — | ✅ |
 
 ### 需要处理
 

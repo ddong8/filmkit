@@ -50,7 +50,7 @@ spec:
       containers:
         - name: studio
           # 生产部署建议替换为精确 commit SHA 或发布 tag（切勿使用浮动 latest）
-          image: ghcr.io/ddong8/filmkit:v3.6.0
+          image: ghcr.io/ddong8/filmkit:v3.7.0
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

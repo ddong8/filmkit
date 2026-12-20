@@ -91,5 +91,6 @@ test("首屏按需拆包与弱网 SSE 增量断点续传守卫", () => {
   assert.match(studioTsx, /const CandidateCompareModal = lazy\(/, "CandidateCompareModal 必须按需拆包");
   assert.match(studioTsx, /const SeriesCompileModal = lazy\(/, "SeriesCompileModal 必须按需拆包");
   assert.match(studioTsx, /const PropBibleModal = lazy\(/, "PropBibleModal 必须按需拆包");
+  assert.match(studioTsx, /const ScriptReviewPanel = lazy\(/, "ScriptReviewPanel 必须按需拆包");
   assert.match(studioTsx, /disabled=\{unavailable\.length > 0 && !episode\.story_confirmed\}/, "未确认且缺素材时禁止点击确认剧情");
 });

@@ -1624,21 +1624,58 @@ def rescore(spec: FilmSpec) -> list[dict[str, Any]]:
     return out
 
 
+def review_script(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
+    """开拍前 0-GPU 剧情与分镜审定：5 维结构化打分、语速/动作因果/设定一致性检查并写出审定报告。"""
+    from filmkit import script_review as sr_mod
+
+    ep_meta = {"title": spec.title, "story_text": f"{spec.project_name} 第{spec.episode_num}集《{spec.title}》"}
+    props_meta = [
+        {"name": str(v.get("name") or k), "category": str(v.get("category") or "weapon"), "description": str(v.get("description") or "")}
+        for k, v in (spec.prop_bible or {}).items()
+    ]
+    scenes_meta = [
+        {"name": str(v.get("name") or k), "description": str(v.get("description") or "")}
+        for k, v in (spec.scene_bible or {}).items()
+    ]
+    if use_llm:
+        load_gemini_credentials()
+    report = sr_mod.audit_script_smart(
+        ep_meta, spec.shots,
+        characters=spec.characters_meta or None,
+        scenes=scenes_meta or None,
+        props=props_meta or None,
+        use_llm=use_llm,
+    )
+    spec.film_dir.mkdir(parents=True, exist_ok=True)
+    out_p = spec.film_dir / "script_review_report.json"
+    out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"=== [SCRIPT REVIEW ({report['method']})] {spec.slug} 综合评分 {report['overall_score']}/100 | verdict={report['verdict']} ===")
+    log(f"  {report['summary']}")
+    for f in report.get("findings") or []:
+        tag = f"镜#{f['shot_idx']}" if f.get("shot_idx") else "全集"
+        log(f"  [{f['severity'].upper()}][{f['category']}][{tag}] {f['title']} -> {f['suggestion']}")
+    log(f"  报告已保存 -> {out_p}")
+    return report
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="python -m filmkit.production", description="单片制片公共流水线")
     ap.add_argument("script", help="制片脚本路径（只声明分镜/参考照/风格）")
-    ap.add_argument("cmd", choices=["preflight", "render", "rescore", "master", "confirm", "upscale", "all"])
+    ap.add_argument("cmd", choices=["review", "preflight", "render", "rescore", "master", "confirm", "upscale", "all"])
     ap.add_argument("--shots", default="", help="只重拍这些镜号，逗号分隔（render 用）")
     ap.add_argument("--allow-qc-fail", action="store_true", help="接受未通过质检的镜头继续封装")
     ap.add_argument("--no-publish", action="store_true", help="不上传 MinIO、不同步演播台")
+    ap.add_argument("--llm", action="store_true", help="review 时启用 LLM 深度编剧语义审稿")
     ap.add_argument("--note", default="", help="confirm 时记录的备注")
     args = ap.parse_args(argv)
     spec, _ = load_spec(args.script)
-    if args.cmd != "preflight":
+    if args.cmd not in ("preflight", "review"):
         spec.film_dir.mkdir(parents=True, exist_ok=True)
         _output_guard = lock_output(spec.film_dir)
     only = {int(x) for x in args.shots.split(",") if x.strip()} or None
-    if args.cmd == "preflight":
+    if args.cmd == "review":
+        review_script(spec, use_llm=bool(args.llm))
+    elif args.cmd == "preflight":
         preflight(spec)
     elif args.cmd == "render":
         render(spec, only=only)

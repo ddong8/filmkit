@@ -60,6 +60,7 @@ import {
 const EpisodeQcPanel = lazy(() => import("./studio/EpisodeQcPanel").then(m => ({ default: m.EpisodeQcPanel })));
 const CandidateCompareModal = lazy(() => import("./studio/CandidateCompareModal").then(m => ({ default: m.CandidateCompareModal })));
 const ContinuityBiblePanel = lazy(() => import("./studio/ContinuityBiblePanel").then(m => ({ default: m.ContinuityBiblePanel })));
+const ScriptReviewPanel = lazy(() => import("./studio/ScriptReviewPanel").then(m => ({ default: m.ScriptReviewPanel })));
 const MultiTrackTimeline = lazy(() => import("./studio/MultiTrackTimeline").then(m => ({ default: m.MultiTrackTimeline })));
 const SeriesCompileModal = lazy(() => import("./studio/SeriesCompileModal").then(m => ({ default: m.SeriesCompileModal })));
 const PropBibleModal = lazy(() => import("./studio/PropBibleModal").then(m => ({ default: m.PropBibleModal })));
@@ -1270,6 +1271,15 @@ export function StoryboardStudio({
           <ContinuityBiblePanel
             projectId={project.id}
             episodeId={episode?.id || null}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
+
+        <Suspense fallback={null}>
+          <ScriptReviewPanel
+            episodeId={episode?.id || null}
+            shots={shots}
+            onRefreshEpisode={onRefreshAll}
             onUnauthorized={onUnauthorized}
           />
         </Suspense>
