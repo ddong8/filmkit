@@ -1475,10 +1475,12 @@ def preflight(spec: FilmSpec) -> None:
     keyframes_dir = spec.film_dir / "keyframes"
     ff_imgs: list[Path] = []
     last_ff_by_scene: dict[str, Path] = {}
+    last_cast_by_scene: dict[str, set[str]] = {}
     for s in spec.shots:
         idx = int(s["idx"])
         sc = cine.infer_shot_scale(s)
         sk = str(s.get("scene_id") or "").strip().lower()
+        cur_cast = {str(k).strip() for k in (s.get("keyframe_refs") or s.get("refs") or []) if str(k).strip()}
         want_ff = bool(s.get("first_frame")) or (
             (spec.auto_first_frame or bool(s.get("auto_first_frame")))
             and (sc in ("wide", "medium_wide", "ots", "extreme_closeup") or bool(s.get("weapon_action")) or bool(s.get("prop_refs")) or bool(s.get("first_frame_prompt")))
@@ -1489,9 +1491,18 @@ def preflight(spec: FilmSpec) -> None:
         if ff_p and not s.get("first_frame"):
             keyframes_dir.mkdir(parents=True, exist_ok=True)
         scene_plates = scene_plate_map.get(sk) or []
+        prev_cast = last_cast_by_scene.get(sk, set())
+        # 防跨角色串脸：不同单人角色切镜时只吃场景母图（SCENE_BIBLE），绝不把角色 A 的近景脸图喂给角色 B
+        same_subject_ok = (not cur_cast) or (not prev_cast) or bool(cur_cast & prev_cast)
         prev_scene_ff = (
             last_ff_by_scene.get(sk)
-            if (sk and spec.chain_scene_keyframes and not bool(s.get("break_continuity")))
+            if (
+                sk
+                and spec.chain_scene_keyframes
+                and s.get("chain_prev") is not False
+                and not bool(s.get("break_continuity"))
+                and same_subject_ok
+            )
             else None
         )
         if ff_p and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
@@ -1525,6 +1536,7 @@ def preflight(spec: FilmSpec) -> None:
             ff_imgs.append(ff_p)
             if sk and not cine.is_no_face_shot(s):
                 last_ff_by_scene[sk] = ff_p
+                last_cast_by_scene[sk] = cur_cast
 
     # 若生成了 >= 2 张电影首帧图，自动拼出 0-GPU 视觉分镜九宫格预览图供开卡前审片！
     if len(ff_imgs) >= 2:

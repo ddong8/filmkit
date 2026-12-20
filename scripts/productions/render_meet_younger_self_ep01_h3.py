@@ -184,24 +184,24 @@ SHOTS: list[dict[str, Any]] = [
         "emotion": "twist",
     },
     {
-        "idx": 4, "seed": 88104, "speaker": "", "refs": [], "prop_refs": ["prop_popsicle"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 57, "duration": 2.38,
+        "idx": 4, "seed": 88204, "speaker": "", "refs": [], "prop_refs": [],
+        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 49, "duration": 2.04,
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "old_alley_corner_sunset", "location": "老城巷口夕阳小卖部石阶", "outfit": "跨越二十年递冰棍微距",
         "line": "",
         "overlay": "十岁的自己，递来一颗没被生活磨平的糖",
         "must_show_events": [
-            "a small child's hand in blue-and-white sleeve gently placing the pale-blue wrapped popsicle into an adult man's weathered open palm in warm golden sunset light with zero human face"
+            "a small child's hand in blue-and-white sleeve gently releasing the pale-blue wrapped popsicle into an adult man's weathered open palm in warm golden sunset light with strictly zero camera cut and zero human face"
         ],
         "first_frame_prompt": (
             "Poetic 100mm locked macro cinema insert shot bathed in warm amber sunset light above the worn concrete steps: "
             "a 10-year-old child's small hand emerging from a blue-and-white school uniform sleeve on the right gently placing the frosty pale-blue wrapped classic popsicle into the open weathered palm of a 32-year-old man's hand emerging from a charcoal jacket cuff on the left, "
             "golden sunset rim light catching frosty condensation on the wrapper, strictly zero human faces visible"
         ),
-        "ref_desc": "<Picture 1> is the exact frosty pale-blue wrapped classic popsicle.",
+        "ref_desc": "",
         "action": (
-            "Locked-off 100mm static macro cinema insert shot with ZERO camera cuts and ZERO faces: "
-            "the 10-year-old child's small hand gently lowers the pale-blue wrapped popsicle (<Picture 1>) into the adult man's open palm while the adult fingers slowly and tenderly close around the cool paper wrapper in warm slanting golden sunset light."
+            "STRICTLY STATIC TRIPOD-LOCKED 100mm MACRO HANDS-ONLY CLOSE-UP FROM FIRST FRAME TO FINAL FRAME — ZERO camera cut, ZERO zoom out, ZERO human faces ever enter frame: "
+            "holding exact macro framing over the warm sunlit stone steps, the child's small hand gently releases the pale-blue wrapped popsicle into the adult man's open weathered palm as the adult fingers slowly and tenderly close around the cool paper wrapper."
         ),
         "sound": "Soft crisp crinkle of translucent popsicle paper wrapper in warm quiet evening breeze.",
         "emotion": "reveal",
@@ -228,8 +228,8 @@ SHOTS: list[dict[str, Any]] = [
         "emotion": "tension",
     },
     {
-        "idx": 6, "seed": 88106, "speaker": "adult", "refs": ["adult"], "prop_refs": ["prop_popsicle"],
-        "arcface_ref": "adult", "use_anchor": "adult", "min_id": 0.66, "length": 113, "duration": 4.7,
+        "idx": 6, "seed": 88206, "speaker": "adult", "refs": ["adult"], "prop_refs": [],
+        "arcface_ref": "adult", "use_anchor": "adult", "min_id": 0.66, "length": 109, "duration": 4.5,
         "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
         "scene_id": "old_alley_corner_sunset", "location": "老城巷口夕阳小卖部石阶", "outfit": "深炭灰通勤外套",
         "line": "挺好玩的，别怕，你以后很了不起。",
@@ -241,9 +241,9 @@ SHOTS: list[dict[str, Any]] = [
         ),
         "ref_desc": f"<Picture 1> is 32-year-old Chen Mo ({LOOK_ADULT}).",
         "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO zoom jumps: "
-            "32-year-old Chen Mo (<Picture 1>) pauses a tender heartbeat, blinks softly as quiet warmth glistens in his eyes, "
-            "gently swallows back his fatigue and breaks into a deeply reassuring, affectionate smile with a subtle encouraging nod toward off-screen right as he speaks softly — "
+            "STRICTLY TRIPOD-LOCKED 85mm CHEST-UP CLOSE-UP MATCHING FRAME 1 DISTANCE IDENTICALLY — ZERO zoom-in, ZERO framing jump, ZERO cut to extreme face close-up: "
+            "32-year-old Chen Mo (<Picture 1>) pauses a tender heartbeat holding the popsicle gently at chest level, blinks softly as quiet warmth glistens in his eyes, "
+            "and softens into a genuinely reassuring, affectionate smile with a subtle encouraging nod toward off-screen right as he speaks softly — "
             "heart-melting restrained cinema acting, natural gentle smile and soft breathing, zero theatrical crying."
         ),
         "tone": "deeply gentle, warm, softly reassuring with quiet held-back tenderness",

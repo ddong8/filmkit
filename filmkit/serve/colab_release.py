@@ -56,24 +56,32 @@ def release_colab(
     from filmkit.colab_session import SESSION_MARKER, release_recorded_cli_session, stop_detached_keepalive
     from filmkit.serve.colab_cli import ColabCli
 
-    # 停表释放前先关闭所有独立后台保活守护进程，杜绝一边停表一边续命冲突
-    stop_detached_keepalive(cli_session, log=log)
+    _is_local_mock = (
+        bool(control_url)
+        and (control_url.startswith("http://127.0.0.1") or control_url.startswith("http://localhost"))
+        and not cli_session
+        and not cli_endpoint
+    )
 
-    if cli_session or cli_endpoint:
-        cli = ColabCli(log=log)
-        if cli.installed and cli.authorized():
-            if cli.stop(cli_session, endpoint=cli_endpoint, verify_sec=verify_sec, poll_sec=poll_sec):
-                try:
-                    if SESSION_MARKER.is_file():
-                        recorded = SESSION_MARKER.read_text(encoding="utf-8").strip()
-                        if not cli_session or recorded == cli_session:
-                            SESSION_MARKER.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                return True
-    cli_ok = release_recorded_cli_session(log=log)
-    if cli_ok:
-        return True
+    if not _is_local_mock:
+        # 停表释放前先关闭所有独立后台保活守护进程，杜绝一边停表一边续命冲突
+        stop_detached_keepalive(cli_session, log=log)
+
+        if cli_session or cli_endpoint:
+            cli = ColabCli(log=log)
+            if cli.installed and cli.authorized():
+                if cli.stop(cli_session, endpoint=cli_endpoint, verify_sec=verify_sec, poll_sec=poll_sec):
+                    try:
+                        if SESSION_MARKER.is_file():
+                            recorded = SESSION_MARKER.read_text(encoding="utf-8").strip()
+                            if not cli_session or recorded == cli_session:
+                                SESSION_MARKER.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return True
+        cli_ok = release_recorded_cli_session(log=log)
+        if cli_ok:
+            return True
     if not control_url or not control_token:
         log("[colab] 没有控制通道地址/令牌，无法远程停机：请到 Colab 页面手动「断开连接并删除运行时」")
         return False
