@@ -571,6 +571,10 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         head.append(f"<Picture {j}> is a close-up of {names.get(k) or k}'s face — the same person as <Picture {pic_of[k]}>; match these exact facial features.")
     for vi, vdesc in enumerate(list(shot.get("_motion_ref_descs") or []), start=1):
         head.append(f"<Video {vi}> is a motion reference: {vdesc}. Follow its body movement, timing and camera motion, but keep the characters, costumes and location described here.")
+    if shot.get("_has_tail_guide"):
+        head.append(
+            "Continue seamlessly from the opening guide frames' exact lighting, color temperature, wardrobe, framing momentum, and ambient sound with zero flash or jump cut."
+        )
     location = str(shot.get("location_desc") or shot.get("location") or "").strip()
     lighting = str(shot.get("lighting") or "").strip()
     if scene_pic:
@@ -598,18 +602,20 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
     intro = (
         f"{style + '. ' if style else ''}"
         + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
-        + "Lived-in natural human acting with real weight shifts, breathing, blinking and eye movement that react to the other characters; "
+        + "Observable lived-in human micro-acting with realistic baseline stillness, natural blinking, subtle breathing, eye-focus transitions and weight shifts before reacting to other characters; "
         "characters look at each other or at the action, never into the camera lens; "
-        "dry matte skin with real pores, no plastic smoothing. Motivated, fluid camera work that follows the drama. "
+        "dry matte skin with real pores, no plastic smoothing. Motivated, fluid camera work with subtle organic handheld breathing and natural lens depth. "
         "Strictly no on-screen text, subtitles, captions, logos or watermark. "
     )
     windows = scene_beat_windows(shot)
     for i, b in enumerate(beats):
         cam = str(b.get("camera") or "").strip()
         act = str(b.get("action") or "").strip()
+        micro = str(b.get("micro_acting") or "").strip()
         for k in refs + spk_order:
             act = act.replace("{" + k + "}", who(k))
             cam = cam.replace("{" + k + "}", who(k))
+            micro = micro.replace("{" + k + "}", who(k))
         seg = f"[Shot {i + 1}] "
         if i > 0:
             seg += f"At {_fmt_ts(windows[i][0])}, hard cut to "
@@ -617,6 +623,8 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
         if act:
             seg += act.rstrip(".") + ". "
+        if micro:
+            seg += micro.rstrip(".") + ". "
         line = str(b.get("line") or "").strip()
         spk = str(b.get("speaker") or "").strip()
         if line and spk:

@@ -203,10 +203,10 @@
 
 ### R-SCENE-MODE-NO-STIFF 制片默认用整场戏拍法，杜绝表情动作运镜呆板与拼凑感
 - 来源: 用户 2026-12-21「人物表情、动作以及运镜都好呆板啊。拼凑感太强了」「根本达不到持械入宋的水准」「后续拍其它剧集也会出现这个情况吗」「全部优化」
-- 代码: `filmkit/cinematography.py#build_multishot_scene_prompt`, `filmkit/graphs.py#h3_reference_graph`, `filmkit/graphs.py#resolve_lora_model`, `filmkit/production.py#normalize_scene_shot`, `filmkit/production.py#judge_scene_candidate`, `filmkit/production.py#score_scene_identity`, `filmkit/production.py#select_beats_for_face_refine`, `filmkit/production.py#expand_scene_beats_for_review`, `filmkit/pipeline/face_lock.py#make_face_closeup_ref`, `filmkit/serve/engines.py#_animate_via_comfy_h3`
-- 测试: `scripts/test_v390_scene_mode.py#test_multishot_prompt_and_normalize`, `scripts/test_v390_scene_mode.py#test_scene_judge_and_reroll`, `scripts/test_v390_scene_mode.py#test_v400_motion_ref_15s_hybrid_turbo_and_selective_refine`
-- 要求: `def build_multishot_scene_prompt` @ `filmkit/cinematography.py`; `never into the camera lens` @ `filmkit/cinematography.py`; `face_closeup_refs: bool = True` @ `filmkit/production.py`; `min_takes: int = 3` @ `filmkit/production.py`; `H3_SCENE_MAX_FRAMES = 17 * H3_SCENE_MAX_K + 5` @ `filmkit/production.py`; `H3_TURBO_PRESET = {` @ `filmkit/graphs.py`
-- 说明: 1) 制片脚本一场戏写成一个带 beats 的条目，原生支持 5~15 秒（`124~362` 帧 17k+5 网格），同一段生成里用官方 `[Shot N]` 加时间点硬切、多人同框对戏、写明速度幅度的运镜，不再一句台词一个单镜硬拼，提示词禁用锁机位/单人限制/克制类措辞，所有角色不直视镜头；2) 锁脸只传角色定妆图并自动附带从定妆照裁出的大脸特写（实测赵虎 0.545→0.821），演播台 `_animate_via_comfy_h3` 亦已默认附带大脸特写与参考视频通道；场景母图不作参考图（会把人脸拉低到 0.46），地点与光线改由提示词锁定；3) 支持 `motion_refs` 参考视频（24fps、2~15s、短边≤768）驱动动作与运镜、支持 LightX2V Turbo 8 步加速插件「草稿快抽多版 → 挑最优种子进 24 步精拍」两阶段策略、支持 `hybrid` 混合权重按需切换；4) 每场默认至少抽 3 次（样板集 4 次）、合格也不提前停，按镜头分段查脸、质检覆盖最高 6 镜中段取样并认可计划切点；5) 确认剧情并完成 1080P 超分与防油融合后，仅对 ArcFace 低于 0.72 的非远景镜头段做定向 FaceFusion 精修并校验提升后才合回（原本已像本人的镜头零改动）。
+- 代码: `filmkit/cinematography.py#build_multishot_scene_prompt`, `filmkit/graphs.py#h3_reference_graph`, `filmkit/graphs.py#h3_latent_upscale_graph`, `filmkit/graphs.py#resolve_lora_model`, `filmkit/graphs.py#resolve_h3_latent_upscaler`, `filmkit/graphs.py#resolve_h3_fun_controlnet`, `filmkit/production.py#normalize_scene_shot`, `filmkit/production.py#_extract_tail_guide_clip`, `filmkit/production.py#judge_scene_candidate`, `filmkit/production.py#score_scene_identity`, `filmkit/production.py#select_beats_for_face_refine`, `filmkit/production.py#expand_scene_beats_for_review`, `filmkit/pipeline/face_lock.py#make_face_closeup_ref`, `filmkit/pipeline/h3_lora_trainer.py#prepare_character_lora_dataset`, `filmkit/serve/engines.py#_animate_via_comfy_h3`
+- 测试: `scripts/test_v390_scene_mode.py#test_multishot_prompt_and_normalize`, `scripts/test_v390_scene_mode.py#test_scene_judge_and_reroll`, `scripts/test_v390_scene_mode.py#test_v400_motion_ref_15s_hybrid_turbo_and_selective_refine`, `scripts/test_v390_scene_mode.py#test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trainer`
+- 要求: `def build_multishot_scene_prompt` @ `filmkit/cinematography.py`; `never into the camera lens` @ `filmkit/cinematography.py`; `face_closeup_refs: bool = True` @ `filmkit/production.py`; `min_takes: int = 3` @ `filmkit/production.py`; `H3_SCENE_MAX_FRAMES = 17 * H3_SCENE_MAX_K + 5` @ `filmkit/production.py`; `H3_TURBO_PRESET = {` @ `filmkit/graphs.py`; `def h3_latent_upscale_graph` @ `filmkit/graphs.py`
+- 说明: 1) 制片脚本一场戏写成一个带 beats 的条目，原生支持 5~15 秒（`124~362` 帧 17k+5 网格），启用 `MiniMaxH3ContextWindows` 滑窗时可扩展至 30 秒（719 帧），同一段生成里用官方 `[Shot N]` 加时间点硬切、多人同框对戏、三拍可观测生理微动作提示词与有动机运镜，禁用锁机位/单人限制/克制类措辞，所有角色不直视镜头；2) 锁脸只传角色定妆图并自动附带 1024x1024 大脸特写（实测赵虎 0.545→0.821），演播台 `_animate_via_comfy_h3` 亦默认附带大脸特写与参考视频通道；场景母图不作参考图，地点与光线由提示词锁定；3) 支持同场景跨场 5 帧真实尾段动态+原声续拍（`MiniMaxH3AddGuide`）、`motion_refs` 参考视频（含可选原声节奏）、`MiniMaxH3FunControlNetApply` 骨架/深度控制与局部视频重绘、`ModelMergeMiniMaxH3` 混合块、多层 LoRA 叠加（角色/影调 LoRA + Turbo 8 步加速 LoRA）及 `musubi-tuner` H3 专属 LoRA 训练备料；4) 每场默认至少抽 3 次（样板集 4 次），支持 Turbo 8 步快抽多版草稿再 20~24 步精拍胜出种子；5) 确认剧情后支持 SeedVR2 7B 或 MiniMax-H3 原生潜在空间 3D 超分（`h3_latent`，保留确认版原音轨），并在防油融合后仅对 ArcFace 低于 0.72 的非远景镜头段做定向 FaceFusion 精修并校验提升后才合回。
 
 ## 4. 状态归属
 
@@ -303,7 +303,7 @@
 | `R-NATIVE-AUDIO-SUBTITLE-SYNC` | 原生有声视频必须标准普通话发声且字幕与真实语音起止毫秒对齐 | 6/6 | 3/3 | 3/3 | ✅ |
 | `R-SCRIPT-REVIEW-PRE-SHOOT` | 开拍前支持 0-GPU 剧本与分镜五维审定、逐镜批注、一键修订及可选开拍硬门禁 | 11/11 | 2/2 | 4/4 | ✅ |
 | `R-SINGLE-DIALOGUE-SUBTITLE` | 成片只保留一种对白字幕，默认不压制剧情解说贴片与大结局/完结字幕 | 4/4 | 1/1 | 3/3 | ✅ |
-| `R-SCENE-MODE-NO-STIFF` | 制片默认用整场戏拍法，杜绝表情动作运镜呆板与拼凑感 | 10/10 | 3/3 | 6/6 | ✅ |
+| `R-SCENE-MODE-NO-STIFF` | 制片默认用整场戏拍法，杜绝表情动作运镜呆板与拼凑感 | 15/15 | 4/4 | 7/7 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 7/7 | 2/2 | — | ✅ |

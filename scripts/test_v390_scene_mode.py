@@ -212,9 +212,79 @@ def test_v400_motion_ref_15s_hybrid_turbo_and_selective_refine() -> None:
     print("[PASS] 4) 参考视频真实规整 + 混合/Turbo LoRA 图解析 + 15 秒 362 帧整场 + 定向低分镜精修筛选")
 
 
+def test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trainer() -> None:
+    import tempfile
+    from filmkit import video as vid
+    from filmkit.pipeline import h3_lora_trainer as hlt
+
+    cfg = {"width": 768, "height": 1344, "fps": 24, "steps": 20, "ref_image_size": "max",
+           "loras": [{"name": "xqz_shen_r16.safetensors", "strength": 0.75}],
+           "lora": "minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors",
+           "hybrid_merge": {"base": "fl2va.safetensors", "overlay": "ref2va.safetensors", "overlay_blocks": (45, 49)}}
+    models = {"diffusion": "ref2va.safetensors", "encoder": "enc.safetensors", "video_vae": "v.safetensors", "audio_vae": "a.safetensors",
+              "h3_latent_upscaler": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"}
+
+    # 5a) 5帧真实尾段续拍 + FunControlNet + 多LoRA叠加 + ModelMergeMiniMaxH3(blocks 45-49) + ContextWindows(>15s) + ref_video_audios
+    g = graphs.h3_reference_graph(
+        cfg, models, "p", 99, 447, ["shen.jpg"], "x_v41",
+        ref_audio_names=["shen.wav"], ref_video_names=["ref_act.mp4"], ref_video_audio_names=[True],
+        guide_video_name="prev_tail5.mp4", guide_frame_idx=0, guide_with_audio=True,
+        control_video_name="pose.mp4", control_model_patch="MiniMax-H3-Fun-Controlnet-Union.safetensors",
+        control_strength=0.85, inpaint_source_video="src.mp4", inpaint_mask_video="mask.mp4",
+    )
+    assert g["1m"]["class_type"] == "ModelMergeMiniMaxH3"
+    assert g["1m"]["inputs"]["blocks.44."] == 1.0 and g["1m"]["inputs"]["blocks.45."] == 0.0 and g["1m"]["inputs"]["final_layer.video_out."] == 1.0
+    assert g["44"]["class_type"] == "LoadVideo" and g["46"]["class_type"] == "MiniMaxH3AddGuide" and g["46"]["inputs"]["audio"] == ["45", 1]
+    assert g["15l_0"]["class_type"] == "LoraLoaderModelOnly" and g["15l_1"]["class_type"] == "LoraLoaderModelOnly"
+    assert g["60"]["class_type"] == "ModelPatchLoader" and g["65"]["class_type"] == "MiniMaxH3FunControlNetApply"
+    assert g["65"]["inputs"]["control_video"] == ["62", 0] and g["65"]["inputs"]["source_video"] == ["64", 0] and g["65"]["inputs"]["mask"] == ["68", 0]
+    assert g["16w"]["class_type"] == "MiniMaxH3ContextWindows" and g["16w"]["inputs"]["context_length"] == 243
+    assert g["5"]["inputs"]["ref_video_audios.ref_video_audio_0"] == ["51", 1]
+
+    # 5b) MiniMax-H3 原生潜在空间 3D 超分 + 3 步低噪精修图（保留确认版原音轨 ["21", 1]）
+    gu = graphs.h3_latent_upscale_graph(
+        {"fps": 24, "lora": "turbo.safetensors", "h3_safe_sage_attention": True},
+        models, "p", 7, "confirmed_768p.mp4", "up1080",
+        length=260, target_w=1080, target_h=1920, ref_image_names=["shen.jpg"],
+    )
+    assert gu["22"]["class_type"] == "LatentUpscaleModelLoader"
+    assert gu["24"]["class_type"] == "VAEEncodeAudio" and "vae" in gu["24"]["inputs"]
+    assert gu["25"]["class_type"] == "LTXVConcatAVLatent"
+    assert gu["26"]["class_type"] == "MiniMaxH3LatentUpscaleWithModel" and gu["26"]["inputs"]["width"] == 1088 and gu["26"]["inputs"]["height"] == 1920
+    assert gu["9"]["class_type"] == "ManualSigmas" and gu["17"]["inputs"]["audio"] == ["21", 1]
+
+    # 5c) 超长 25 秒整场（启用 context_windows）对齐 17k+5 网格 + 微表演提示词 + 真实 FFmpeg 5 帧尾段裁剪
+    s_long = prod.normalize_scene_shot({**_scene(), "duration": 25.0, "context_windows": True})
+    assert s_long["length"] > 362 and (s_long["length"] - 5) % 17 == 0, s_long
+    s_micro = {**_scene(), "_has_tail_guide": True}
+    s_micro["beats"] = [{**s_micro["beats"][0], "micro_acting": "{feng} pauses 0.5s, blinks slowly, then narrows his eyes"}]
+    pm = cine.build_cinema_h3_prompt(s_micro)
+    assert "Continue seamlessly from the opening guide frames" in pm and "blinks slowly, then narrows his eyes" in pm
+
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    with tempfile.TemporaryDirectory(prefix="filmkit_v41_test_") as td:
+        td_p = Path(td)
+        prev_v = td_p / "prev.mp4"
+        tail_v = td_p / "tail5.mp4"
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=768x1344:rate=24:duration=2",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(prev_v)])
+        out_t = prod._extract_tail_guide_clip(ff, fp, prev_v, tail_v, tail_frames=5)
+        assert out_t is not None and out_t.is_file() and vid.mp4_valid(out_t, ff, fp)
+        # LoRA 训练素材规整与 dataset.toml / musubi-tuner 命令生成校验
+        tr_v, tr_f = hlt.normalize_training_video(ff, fp, prev_v, td_p / "vids/clip1.mp4", max_sec=1.6, short_edge=576)
+        assert tr_v.is_file() and (tr_f - 5) % 17 == 0 and tr_f >= 22
+        toml_p = hlt.write_musubi_dataset_toml(td_p / "dataset.toml", video_dir=td_p / "vids")
+        assert toml_p.is_file() and "target_frames = [22, 39, 56, 73, 90, 124]" in toml_p.read_text()
+        plan = hlt.build_musubi_train_plan(toml_p, td_p / "out", "xqz_shen_r16")
+        assert "minimax_h3_train_network.py" in " ".join(plan["train_cmd"])
+    print("[PASS] 5) v4.1 5帧续拍 + 原生Latent3D超分 + FunControlNet + 滑窗 + 多LoRA + H3 LoRA训练管线全通")
+
+
 if __name__ == "__main__":
     test_multishot_prompt_and_normalize()
     test_scene_judge_and_reroll()
     test_ref2va_graph_multi_audio_scene_ref()
     test_v400_motion_ref_15s_hybrid_turbo_and_selective_refine()
-    print("=== ALL v4.0 SCENE MODE TESTS PASSED ===")
+    test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trainer()
+    print("=== ALL v4.1 SCENE MODE TESTS PASSED ===")

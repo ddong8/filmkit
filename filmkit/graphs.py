@@ -136,6 +136,9 @@ H3_TURBO_PRESET = {
     "lora_strength": 1.0,
 }
 
+# LBH-123-AI Minimax-H3 3D Latent Upscaler 官方二段低噪精修时间表（搭配 Turbo LoRA 3~4 步精修）
+H3_LATENT_REFINE_SIGMAS = "0.9035, 0.6316, 0.3158, 0.0000"
+
 
 def resolve_ref2va_model(client, wanted="ref2va"):
     """探测服务端是否已安装 MiniMax-H3 ref2va（或 hybrid）权重（未装返回 None，不抛异常）。"""
@@ -163,10 +166,48 @@ def resolve_lora_model(client, wanted="turbo_fusion"):
                 continue
             hits = [o for o in loras if tok in o.lower()]
             if hits:
-                # 优先 pruned / comfui 兼容版本
+                # 优先 pruned / comfyui 兼容版本
                 hits.sort(key=lambda x: (0 if "pruned" in x.lower() else 1, x))
                 return hits[0]
         return None
+    except Exception:
+        return None
+
+
+def resolve_h3_latent_upscaler(client, wanted=""):
+    """探测服务端是否已安装 MiniMax-H3 原生潜在空间超分权重（如 3d_conv_v1_bf16，未装返回 None）。"""
+    try:
+        if not (client.has_node("LatentUpscaleModelLoader") and client.has_node("MiniMaxH3LatentUpscaleWithModel")):
+            return None
+        opts = client.combo_options("LatentUpscaleModelLoader", "model_name")
+        if not opts:
+            return None
+        if wanted and wanted in opts:
+            return wanted
+        hits = [o for o in opts if "minimax_h3" in o.lower() and "upscal" in o.lower()]
+        if not hits:
+            return None
+        hits.sort(key=lambda x: (0 if "3d" in x.lower() else 1, 0 if "bf16" in x.lower() else 1, x))
+        return hits[0]
+    except Exception:
+        return None
+
+
+def resolve_h3_fun_controlnet(client, wanted=""):
+    """探测服务端是否已安装 MiniMax-H3 Fun ControlNet Union 权重（未装返回 None）。"""
+    try:
+        if not (client.has_node("ModelPatchLoader") and client.has_node("MiniMaxH3FunControlNetApply")):
+            return None
+        opts = client.combo_options("ModelPatchLoader", "name")
+        if not opts:
+            return None
+        if wanted and wanted in opts:
+            return wanted
+        hits = [o for o in opts if "minimax" in o.lower() and "control" in o.lower()]
+        if not hits:
+            return None
+        hits.sort(key=lambda x: (0 if "2.0" in x else 1, x))
+        return hits[0]
     except Exception:
         return None
 
@@ -421,6 +462,29 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
     return graph
 
 
+def _build_h3_hybrid_merge_inputs(overlay_blocks: tuple[int, int] = (45, 49)) -> dict:
+    """构造 ModelMergeMiniMaxH3 组件占比：model1=fl2va(1.0) 主干+输出头，仅指定末段块切为 model2=ref2va(0.0)。"""
+    lo, hi = int(overlay_blocks[0]), int(overlay_blocks[1])
+    inputs = {
+        "model1": ["1", 0],
+        "model2": ["1b", 0],
+        "video_patch_proj.": 1.0,
+        "audio_patch_proj.": 1.0,
+        "condition_proj.": 1.0,
+        "time_embedder.": 1.0,
+        "token_refiner.blocks.0.": 1.0,
+        "token_refiner.blocks.1.": 1.0,
+        "token_refiner.final_norm.": 1.0,
+        "final_layer.norm.": 1.0,
+        "final_layer.adaln_proj.": 1.0,
+        "final_layer.video_out.": 1.0,
+        "final_layer.audio_out.": 1.0,
+    }
+    for i in range(50):
+        inputs[f"blocks.{i}."] = 0.0 if (lo <= i <= hi) else 1.0
+    return inputs
+
+
 def h3_reference_graph(
     cfg,
     models,
@@ -434,14 +498,28 @@ def h3_reference_graph(
     first_frame=None,
     last_frame=None,
     ref_video_names=None,
+    ref_video_audio_names=None,
+    guide_video_name=None,
+    guide_frame_idx=0,
+    guide_with_audio=True,
+    control_video_name=None,
+    control_model_patch=None,
+    control_strength=0.85,
+    control_start=0.0,
+    control_end=0.85,
+    inpaint_source_video=None,
+    inpaint_mask_video=None,
 ):
-    """ref2va 全模态参考图/声纹锁版: 支持参考图(<Picture i>) + 参考声纹(<Audio j>) + 首/尾帧锚定(MiniMaxH3AddGuide)。
+    """ref2va 全模态参考图/声纹/动作视频/5帧尾段续拍/FunControlNet/滑窗/多LoRA 完整图。
 
-    对应 ComfyUI 官方 nodes_minimax_h3.py 与 templates/video_minimax_h3_multiframe_reference.json：
-    - ref_images.ref_image_N: 角色定妆图/常驻空景参考图（最多 9 张，提示词用 <Picture 1..N> 引用）
-    - ref_audios.ref_audio_N: 角色纯净声纹参考（最多 3 段，提示词用 <Audio 1..N> 引用，锁死跨镜音色）
-    - first_frame: 通过 MiniMaxH3AddGuide(frame_idx=0) 锁死起手构图
-    - last_frame:  通过 MiniMaxH3AddGuide(frame_idx=-1) 锁死结尾构图，杜绝后半段人物出画或画风漂移
+    对应 ComfyUI 官方 nodes_minimax_h3.py：
+    - ref_images.ref_image_N: 角色定妆图与大脸特写参考（最多 9 张，<Picture 1..N>）
+    - ref_audios.ref_audio_N: 角色纯净声纹参考（最多 3 段，<Audio 1..N>）
+    - ref_videos / ref_video_audios: 参考动作/运镜视频及可选音轨节奏（最多 3 段，<Video 1..N>）
+    - guide_video_name: 通过 MiniMaxH3AddGuide 锚定上一场最后 5/22 帧真实动态视频+原声，实现同场景跨场丝滑续拍
+    - control_video_name / inpaint_source_video + inpaint_mask_video: MiniMaxH3FunControlNetApply 骨架/深度/局部视频重绘
+    - cfg["loras"] / cfg["lora"]: 支持角色/风格 LoRA 与 Turbo 8 步加速 LoRA 多层叠加
+    - cfg["context_windows"] 或 length > 362: 自动挂载 MiniMaxH3ContextWindows 突破 15 秒上限
     """
     graph = {
         "1": {"class_type": "UNETLoader",
@@ -451,6 +529,17 @@ def h3_reference_graph(
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": models["video_vae"]}},
         "4": {"class_type": "VAELoader", "inputs": {"vae_name": models["audio_vae"]}},
     }
+    model_out = ["1", 0]
+    hybrid_cfg = cfg.get("hybrid_merge")
+    if isinstance(hybrid_cfg, dict) and hybrid_cfg.get("base") and hybrid_cfg.get("overlay"):
+        # 零额外磁盘的动态块级混合：fl2va 主干+输出头，仅指定末段块（如 45~49）走 ref2va
+        graph["1"]["inputs"]["unet_name"] = hybrid_cfg["base"]
+        graph["1b"] = {"class_type": "UNETLoader",
+                       "inputs": {"unet_name": hybrid_cfg["overlay"], "weight_dtype": cfg.get("weight_dtype", "default")}}
+        ov = tuple(hybrid_cfg.get("overlay_blocks") or (45, 49))
+        graph["1m"] = {"class_type": "ModelMergeMiniMaxH3", "inputs": _build_h3_hybrid_merge_inputs((int(ov[0]), int(ov[1])))}
+        model_out = ["1m", 0]
+
     ref_imgs = list(ref_image_names or [])
     ref_auds = list(ref_audio_names or [])
     ref_inputs = {}
@@ -462,12 +551,15 @@ def h3_reference_graph(
         nid = str(30 + j)
         graph[nid] = {"class_type": "LoadAudio", "inputs": {"audio": aname}}
         ref_inputs[f"ref_audios.ref_audio_{j}"] = [nid, 0]
-    # 参考视频（2~15 秒、24fps）：驱动动作、表情与运镜（提示词用 <Video k> 引用）
+    # 参考视频（2~15 秒、24fps）：驱动动作、表情与运镜（提示词用 <Video k> 引用），可选同时挂载参考视频原声节奏
+    ref_vid_auds = list(ref_video_audio_names or [])
     for v, vname in enumerate(list(ref_video_names or [])[:3]):
         lid, cid = str(50 + 2 * v), str(51 + 2 * v)
         graph[lid] = {"class_type": "LoadVideo", "inputs": {"file": vname}}
         graph[cid] = {"class_type": "GetVideoComponents", "inputs": {"video": [lid, 0]}}
         ref_inputs[f"ref_videos.ref_video_{v}"] = [cid, 0]
+        if v < len(ref_vid_auds) and ref_vid_auds[v]:
+            ref_inputs[f"ref_video_audios.ref_video_audio_{v}"] = [cid, 1]
 
     cond_inputs = {
         "clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0],
@@ -478,6 +570,22 @@ def h3_reference_graph(
     graph["5"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond_inputs}
 
     cond_out = ["5", 0]
+    if guide_video_name:
+        # 5 帧或 22 帧（17k+5）上一场真实尾段动态视频+原声引导：同场景跨场丝滑续拍
+        graph["44"] = {"class_type": "LoadVideo", "inputs": {"file": guide_video_name}}
+        graph["45"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["44", 0]}}
+        ag_inputs = {
+            "positive": cond_out,
+            "vae": ["3", 0],
+            "latent": ["5", 1],
+            "image": ["45", 0],
+            "frame_idx": int(guide_frame_idx),
+        }
+        if guide_with_audio:
+            ag_inputs["audio_vae"] = ["4", 0]
+            ag_inputs["audio"] = ["45", 1]
+        graph["46"] = {"class_type": "MiniMaxH3AddGuide", "inputs": ag_inputs}
+        cond_out = ["46", 0]
     if first_frame:
         graph["40"] = {"class_type": "LoadImage", "inputs": {"image": first_frame}}
         graph["41"] = {
@@ -505,12 +613,51 @@ def h3_reference_graph(
         }
         cond_out = ["43", 0]
 
-    model_out = ["1", 0]
+    # 多 LoRA 串联（角色/影调 LoRA + Turbo 8 步加速 LoRA 可同时叠加）
+    lora_entries = []
+    for item in list(cfg.get("loras") or []):
+        if isinstance(item, str) and item.strip():
+            lora_entries.append((item.strip(), 1.0))
+        elif isinstance(item, dict) and str(item.get("name") or "").strip():
+            lora_entries.append((str(item["name"]).strip(), float(item.get("strength", 1.0))))
     if cfg.get("lora"):
-        # 加速/风格 LoRA（如 LightX2V Turbo Fusion 8 步）：只作用于扩散主干
-        graph["15l"] = {"class_type": "LoraLoaderModelOnly",
-                         "inputs": {"model": model_out, "lora_name": cfg["lora"], "strength_model": float(cfg.get("lora_strength", 1.0))}}
-        model_out = ["15l", 0]
+        single_name = str(cfg["lora"]).strip()
+        if single_name and all(n != single_name for n, _ in lora_entries):
+            lora_entries.append((single_name, float(cfg.get("lora_strength", 1.0))))
+    for li, (lname, lstr) in enumerate(lora_entries):
+        nid = "15l" if (li == 0 and len(lora_entries) == 1) else f"15l_{li}"
+        graph[nid] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {"model": model_out, "lora_name": lname, "strength_model": float(lstr)},
+        }
+        model_out = [nid, 0]
+
+    # MiniMax-H3 Fun ControlNet Union：支持骨架/深度/线稿逐帧动作驱动与局部视频重绘（Inpaint）
+    if control_model_patch and (control_video_name or (inpaint_source_video and inpaint_mask_video)):
+        graph["60"] = {"class_type": "ModelPatchLoader", "inputs": {"name": control_model_patch}}
+        fc_inputs = {
+            "model": model_out,
+            "model_patch": ["60", 0],
+            "vae": ["3", 0],
+            "strength": float(control_strength),
+            "start_percent": float(control_start),
+            "end_percent": float(control_end),
+        }
+        if control_video_name:
+            graph["61"] = {"class_type": "LoadVideo", "inputs": {"file": control_video_name}}
+            graph["62"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["61", 0]}}
+            fc_inputs["control_video"] = ["62", 0]
+        if inpaint_source_video and inpaint_mask_video:
+            graph["63"] = {"class_type": "LoadVideo", "inputs": {"file": inpaint_source_video}}
+            graph["64"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["63", 0]}}
+            graph["66"] = {"class_type": "LoadVideo", "inputs": {"file": inpaint_mask_video}}
+            graph["67"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["66", 0]}}
+            graph["68"] = {"class_type": "ImageToMask", "inputs": {"image": ["67", 0], "channel": "red"}}
+            fc_inputs["source_video"] = ["64", 0]
+            fc_inputs["mask"] = ["68", 0]
+        graph["65"] = {"class_type": "MiniMaxH3FunControlNetApply", "inputs": fc_inputs}
+        model_out = ["65", 0]
+
     if cfg.get("h3_safe_sage_attention"):
         graph["16b"] = {
             "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
@@ -530,6 +677,21 @@ def h3_reference_graph(
             },
         }
         model_out = ["16c", 0]
+    cw = cfg.get("context_windows")
+    if cw or int(length) > 362:
+        cw_d = dict(cw) if isinstance(cw, dict) else {}
+        cw_inputs = {
+            "model": model_out,
+            "context_length": int(cw_d.get("context_length", 243)),
+            "context_overlap": int(cw_d.get("context_overlap", 39)),
+            "fuse_method": str(cw_d.get("fuse_method", "pyramid")),
+            "freenoise": bool(cw_d.get("freenoise", True)),
+            "split_conds_to_windows": bool(cw_d.get("split_conds_to_windows", False)),
+            "sequential_steps": int(cw_d.get("sequential_steps", 0)),
+            "carry_frames": int(cw_d.get("carry_frames", 5)),
+        }
+        graph["16w"] = {"class_type": "MiniMaxH3ContextWindows", "inputs": cw_inputs}
+        model_out = ["16w", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
                        "inputs": {"model": model_out,
@@ -552,6 +714,86 @@ def h3_reference_graph(
         "17": {"class_type": "CreateVideo",
                "inputs": {"images": ["13", 0], "fps": float(cfg["fps"]), "audio": ["14", 0], "bit_depth": 8}},
         "18": _save_video(["17", 0], filename_prefix, cfg.get("gen_crf")),
+    })
+    return graph
+
+
+def h3_latent_upscale_graph(
+    cfg,
+    models,
+    prompt_text,
+    seed,
+    video_name,
+    filename_prefix,
+    *,
+    length,
+    target_w=1088,
+    target_h=1920,
+    ref_image_names=None,
+    refine_sigmas=H3_LATENT_REFINE_SIGMAS,
+):
+    """MiniMax-H3 原生潜在空间 1080P/2K 超分 + 低噪二段精修图（确认剧情后使用，原音轨零损透传）。
+
+    流程：LoadVideo -> GetVideoComponents -> VAEEncode + VAEEncodeAudio -> LTXVConcatAVLatent
+         -> MiniMaxH3LatentUpscaleWithModel(target_w, target_h, 32 的倍数)
+         -> MiniMaxH3ReferenceToVideo(保留角色原照锁脸) + ManualSigmas(3~4步低噪精修) + SamplerCustomAdvanced
+         -> VAEDecode + 原视频无损音轨 -> CreateVideo -> SaveVideo。
+    """
+    tw = max(32, int(round(int(target_w) / 32.0)) * 32)
+    th = max(32, int(round(int(target_h) / 32.0)) * 32)
+    graph = {
+        "1": {"class_type": "UNETLoader",
+              "inputs": {"unet_name": models["diffusion"], "weight_dtype": cfg.get("weight_dtype", "default")}},
+        "2": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": models["encoder"], "type": "minimax", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": models["video_vae"]}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": models["audio_vae"]}},
+        "20": {"class_type": "LoadVideo", "inputs": {"file": video_name}},
+        "21": {"class_type": "GetVideoComponents", "inputs": {"video": ["20", 0]}},
+        "22": {"class_type": "LatentUpscaleModelLoader", "inputs": {"model_name": models["h3_latent_upscaler"]}},
+        "23": {"class_type": "VAEEncode", "inputs": {"pixels": ["21", 0], "vae": ["3", 0]}},
+        "24": {"class_type": "VAEEncodeAudio", "inputs": {"audio": ["21", 1], "vae": ["4", 0]}},
+        "25": {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": ["23", 0], "audio_latent": ["24", 0]}},
+        "26": {"class_type": "MiniMaxH3LatentUpscaleWithModel",
+               "inputs": {"model": ["22", 0], "samples": ["25", 0], "width": tw, "height": th}},
+    }
+    cond_inputs = {
+        "clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0],
+        "prompt": prompt_text, "width": tw, "height": th, "length": int(length),
+        "ref_image_size": cfg.get("ref_image_size", "max"),
+    }
+    for i, name in enumerate(list(ref_image_names or [])[:9]):
+        nid = str(30 + i)
+        graph[nid] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        cond_inputs[f"ref_images.ref_image_{i}"] = [nid, 0]
+    graph["5"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond_inputs}
+
+    model_out = ["1", 0]
+    if cfg.get("lora"):
+        graph["15l"] = {"class_type": "LoraLoaderModelOnly",
+                        "inputs": {"model": model_out, "lora_name": cfg["lora"], "strength_model": float(cfg.get("lora_strength", 1.0))}}
+        model_out = ["15l", 0]
+    if cfg.get("h3_safe_sage_attention"):
+        graph["16b"] = {"class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch", "inputs": {"model": model_out}}
+        model_out = ["16b", 0]
+    graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
+                   "inputs": {"model": model_out,
+                              "shift_video": float(cfg.get("shift_video", 12.0)),
+                              "shift_audio": float(cfg.get("shift_audio", 3.0))}}
+    model_out = ["16", 0]
+    graph.update({
+        "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": cfg.get("sampler", "euler")}},
+        "9": {"class_type": "ManualSigmas", "inputs": {"sigmas": str(refine_sigmas)}},
+        "11": {"class_type": "BasicGuider", "inputs": {"model": model_out, "conditioning": ["5", 0]}},
+        "12": {"class_type": "SamplerCustomAdvanced",
+               "inputs": {"noise": ["7", 0], "guider": ["11", 0], "sampler": ["8", 0],
+                          "sigmas": ["9", 0], "latent_image": ["26", 0]}},
+        "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}},
+        # 严格复用确认版原视频无损音轨（["21", 1]），确保对白/口型/口音与确认剧情版 100% 一致
+        "17": {"class_type": "CreateVideo",
+               "inputs": {"images": ["13", 0], "fps": float(cfg.get("fps", 24)), "audio": ["21", 1], "bit_depth": 8}},
+        "18": _save_video(["17", 0], filename_prefix, cfg.get("upscale_crf", 14)),
     })
     return graph
 

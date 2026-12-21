@@ -1,0 +1,276 @@
+"""MiniMax-H3 专属角色 / 电影表演影调 LoRA 数据集自动准备与 musubi-tuner 训练管线（v4.1）。
+
+支持两种训练模式：
+1) 角色锁脸 LoRA（character）：自动聚合剧集定妆照、1024x1024 大脸特写及历史已拍高分镜头中 ArcFace >= 阈值的真实表演片段，
+   规整为 24fps + 17n+5 帧网格，生成 musubi-tuner 标准 dataset.toml 与训练命令；
+2) 电影表演与影调风格 LoRA（style）：自动规整一批顶级实拍剧/参考片段为 24fps、17n+5 帧（如 73/90/124 帧）+ 短边<=768，
+   配合触发词统一打标，在 G4 96G (RTX PRO 6000 Blackwell) 上以 bf16 / rank 16~32 训练后直接落入 ComfyUI/models/loras/。
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+from filmkit import video as vid
+
+
+def snap_h3_train_frames(raw_frames: int, *, min_frames: int = 22, max_frames: int = 124) -> int:
+    """把训练片段帧数对齐到 MiniMax-H3 合法的 17n + 5 帧网格（默认 22 ~ 124 帧）。"""
+    k = int(round((max(min_frames, min(max_frames, int(raw_frames))) - 5) / 17.0))
+    k = max(1, min(7, k))
+    return 17 * k + 5
+
+
+def normalize_training_video(
+    ff: str,
+    fp: str,
+    src: Path,
+    dst: Path,
+    *,
+    start: float = 0.0,
+    max_sec: float = 5.1,
+    short_edge: int = 576,
+) -> tuple[Path, int]:
+    """把原始视频片段规整为 H3 LoRA 训练标准：24fps、17n+5 精确帧数、短边对齐 32 倍数。"""
+    dur_src = float(vid.probe_duration(src, ff, fp) or max_sec)
+    use_sec = max(1.0, min(max_sec, max(0.0, dur_src - start)))
+    frames = snap_h3_train_frames(int(round(use_sec * 24.0)))
+    target_se = max(256, (int(short_edge) // 32) * 32)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    # 保证宽高都为 32 的倍数，适配 H3 16x 空间压缩 + patch_size=2
+    vf = (
+        f"fps=24,"
+        f"scale='if(gt(iw,ih),trunc(iw*{target_se}/ih/32)*32,{target_se})':"
+        f"'if(gt(iw,ih),{target_se},trunc(ih*{target_se}/iw/32)*32)'"
+    )
+    vid.run([
+        ff, "-y", "-v", "error", "-ss", f"{max(0.0, float(start)):.3f}", "-i", str(src),
+        "-vf", vf, "-frames:v", str(frames),
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", str(dst),
+    ])
+    return dst, frames
+
+
+def write_musubi_dataset_toml(
+    out_toml: Path,
+    *,
+    image_dir: Path | None = None,
+    video_dir: Path | None = None,
+    resolution: tuple[int, int] = (576, 1024),
+    batch_size: int = 1,
+    num_repeats: int = 2,
+) -> Path:
+    """生成 kohya-ss/musubi-tuner 标准的 dataset.toml（支持纯静帧、纯视频、或静帧+视频混合训练）。"""
+    w, h = int(resolution[0]), int(resolution[1])
+    lines = [
+        "[general]",
+        f"resolution = [{w}, {h}]",
+        'caption_extension = ".txt"',
+        f"batch_size = {int(batch_size)}",
+        "enable_bucket = true",
+        "bucket_no_upscale = false",
+        "",
+    ]
+    if image_dir and image_dir.is_dir() and any(image_dir.glob("*.jpg")) or (image_dir and any(image_dir.glob("*.png"))):
+        lines += [
+            "[[datasets]]",
+            f'image_directory = "{image_dir.as_posix()}"',
+            f'cache_directory = "{(image_dir / "_cache").as_posix()}"',
+            f"num_repeats = {max(1, int(num_repeats) * 2)}",
+            "",
+        ]
+    if video_dir and video_dir.is_dir() and any(video_dir.glob("*.mp4")):
+        lines += [
+            "[[datasets]]",
+            f'video_directory = "{video_dir.as_posix()}"',
+            f'cache_directory = "{(video_dir / "_cache").as_posix()}"',
+            "target_frames = [22, 39, 56, 73, 90, 124]",
+            'frame_extraction = "head"',
+            f"num_repeats = {max(1, int(num_repeats))}",
+            "",
+        ]
+    out_toml.parent.mkdir(parents=True, exist_ok=True)
+    out_toml.write_text("\n".join(lines), encoding="utf-8")
+    return out_toml
+
+
+def prepare_character_lora_dataset(
+    spec_paths: list[Path],
+    character_key: str,
+    trigger_word: str,
+    out_dir: Path,
+    *,
+    min_arcface: float = 0.72,
+    extra_video_clips: list[Path] | None = None,
+    resolution: tuple[int, int] = (576, 1024),
+    max_videos: int = 18,
+) -> dict[str, Any]:
+    """从一部或多部制片脚本及其已拍高分素材里自动构建 H3 角色 LoRA 训练集（静帧定妆+大脸特写+高分真实表演段）。"""
+    from filmkit import production as prod
+    from filmkit.pipeline import face_lock
+
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    out_dir = Path(out_dir).resolve()
+    img_dir = out_dir / "images"
+    vid_dir = out_dir / "videos"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    vid_dir.mkdir(parents=True, exist_ok=True)
+
+    img_count = 0
+    vid_count = 0
+    seen_img_hashes: set[str] = set()
+    char_desc = ""
+
+    for sp in spec_paths:
+        spec, _ = prod.load_spec(sp)
+        ref_p = spec.ref_files.get(character_key)
+        if not char_desc:
+            for s in spec.shots:
+                if character_key in dict(s.get("cast_desc") or {}):
+                    char_desc = str(s["cast_desc"][character_key])
+                    break
+        caption_base = f"{trigger_word}, {char_desc}".strip(", ")
+        if ref_p and ref_p.is_file():
+            h = prod.file_digest(ref_p)
+            if h not in seen_img_hashes:
+                seen_img_hashes.add(h)
+                img_count += 1
+                dst_im = img_dir / f"{character_key}_{img_count:03d}.jpg"
+                vid.run([ff, "-y", "-v", "error", "-i", str(ref_p), "-q:v", "2", str(dst_im)])
+                dst_im.with_suffix(".txt").write_text(f"{caption_base}, portrait, natural dry matte skin, prestige cinema lighting", encoding="utf-8")
+                # 同步裁出 1024x1024 大脸特写增强五官权重
+                face_dst = img_dir / f"{character_key}_{img_count:03d}_face.jpg"
+                fr = face_lock.make_face_closeup_ref(ref_p, face_dst, ffmpeg=ff, ffprobe=fp)
+                if fr and fr.is_file():
+                    img_count += 1
+                    fr.with_suffix(".txt").write_text(f"{caption_base}, close-up face portrait, authentic skin pores, sharp eye detail", encoding="utf-8")
+
+        # 扫描该集已拍镜头（含候选）中该角色 ArcFace >= min_arcface 的高分动态片段
+        for s in spec.shots:
+            if vid_count >= max_videos:
+                break
+            idx = int(s["idx"])
+            raw = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
+            mf = spec.raw_dir / f"shot_{idx:02d}_meta.json"
+            if not raw.is_file() or not mf.is_file():
+                continue
+            meta = json.loads(mf.read_text(encoding="utf-8"))
+            ident = meta.get("identity") or {}
+            per_beat = ident.get("per_beat") or []
+            if per_beat:
+                for pb in per_beat:
+                    if vid_count >= max_videos:
+                        break
+                    if pb.get("skipped") or str(pb.get("key") or "") != character_key:
+                        continue
+                    if float(pb.get("mean") or 0.0) < float(min_arcface) or float(pb.get("presence") or 0.0) < 0.80:
+                        continue
+                    st = float(pb.get("start") or 0.0)
+                    en = float(pb.get("end") or 0.0)
+                    if en - st < 1.2:
+                        continue
+                    vid_count += 1
+                    dst_v = vid_dir / f"{spec.slug}_s{idx:02d}_b{pb.get('beat', 0)}_{vid_count:03d}.mp4"
+                    _, frames = normalize_training_video(ff, fp, raw, dst_v, start=st, max_sec=min(5.1, en - st), short_edge=min(resolution))
+                    dst_v.with_suffix(".txt").write_text(f"{caption_base}, natural live-action acting, cinematic lighting, {frames} frames", encoding="utf-8")
+            else:
+                # 兼容早期单镜格式（identity.per_ref + face_keys）
+                fkeys = list(meta.get("face_keys") or [])
+                per_ref = ident.get("per_ref") or []
+                for fk, pr in zip(fkeys, per_ref):
+                    if vid_count >= max_videos:
+                        break
+                    if str(fk) != character_key or pr.get("skipped"):
+                        continue
+                    if float(pr.get("mean") or 0.0) < float(min_arcface) or float(pr.get("presence") or 0.0) < 0.80:
+                        continue
+                    vid_count += 1
+                    dst_v = vid_dir / f"{spec.slug}_s{idx:02d}_{vid_count:03d}.mp4"
+                    _, frames = normalize_training_video(ff, fp, raw, dst_v, start=0.0, max_sec=5.1, short_edge=min(resolution))
+                    dst_v.with_suffix(".txt").write_text(f"{caption_base}, natural live-action acting, cinematic lighting, {frames} frames", encoding="utf-8")
+
+    for ev in list(extra_video_clips or []):
+        if vid_count >= max_videos:
+            break
+        ev_p = Path(ev)
+        if not ev_p.is_file():
+            continue
+        vid_count += 1
+        dst_v = vid_dir / f"extra_{vid_count:03d}.mp4"
+        _, frames = normalize_training_video(ff, fp, ev_p, dst_v, short_edge=min(resolution))
+        cap = f"{trigger_word}, {char_desc}, prestige live-action cinema acting, fluid camera movement".strip(", ")
+        dst_v.with_suffix(".txt").write_text(cap, encoding="utf-8")
+
+    toml_p = write_musubi_dataset_toml(out_dir / "dataset.toml", image_dir=img_dir, video_dir=vid_dir, resolution=resolution)
+    manifest = {
+        "character_key": character_key,
+        "trigger_word": trigger_word,
+        "images": img_count,
+        "videos": vid_count,
+        "dataset_toml": str(toml_p),
+        "out_dir": str(out_dir),
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
+def build_musubi_train_plan(
+    dataset_toml: Path,
+    output_dir: Path,
+    output_name: str,
+    *,
+    unet_path: str = "/content/ComfyUI/models/diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors",
+    vae_path: str = "/content/ComfyUI/models/vae/minimax_h3_video_vae_fp16.safetensors",
+    audio_vae_path: str = "/content/ComfyUI/models/vae/minimax_h3_audio_vae_fp32.safetensors",
+    clip_path: str = "/content/ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    rank: int = 16,
+    alpha: int = 16,
+    lr: float = 1e-4,
+    epochs: int = 12,
+    save_every: int = 4,
+) -> dict[str, Any]:
+    """构造 kohya-ss/musubi-tuner 在 G4 96G 上运行 MiniMax-H3 LoRA 的缓存与训练命令（纯函数，便于单测与远端执行）。"""
+    ds = str(Path(dataset_toml))
+    out_d = str(Path(output_dir))
+    cache_latents_cmd = [
+        "python3", "src/musubi_tuner/minimax_h3_cache_latents.py",
+        "--dataset_config", ds,
+        "--vae", vae_path,
+        "--audio_vae", audio_vae_path,
+    ]
+    cache_text_cmd = [
+        "python3", "src/musubi_tuner/minimax_h3_cache_text_encoder_outputs.py",
+        "--dataset_config", ds,
+        "--text_encoder", clip_path,
+        "--batch_size", "4",
+    ]
+    train_cmd = [
+        "accelerate", "launch", "--num_cpu_threads_per_process", "4", "--mixed_precision", "bf16",
+        "src/musubi_tuner/minimax_h3_train_network.py",
+        "--dit", unet_path,
+        "--dataset_config", ds,
+        "--mixed_precision", "bf16",
+        "--timestep_sampling", "shift",
+        "--discrete_flow_shift", "12.0",
+        "--optimizer_type", "adamw8bit",
+        "--learning_rate", str(lr),
+        "--gradient_checkpointing",
+        "--network_module", "networks.lora_minimax_h3",
+        "--network_dim", str(int(rank)),
+        "--network_alpha", str(int(alpha)),
+        "--max_train_epochs", str(int(epochs)),
+        "--save_every_n_epochs", str(int(save_every)),
+        "--sdpa",
+        "--seed", "42",
+        "--output_dir", out_d,
+        "--output_name", output_name,
+    ]
+    return {
+        "cache_latents_cmd": cache_latents_cmd,
+        "cache_text_cmd": cache_text_cmd,
+        "train_cmd": train_cmd,
+        "output_lora": str(Path(output_dir) / f"{output_name}.safetensors"),
+    }

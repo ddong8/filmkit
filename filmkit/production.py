@@ -54,10 +54,13 @@ DEFAULT_H3_CFG = {
 }
 
 # MiniMax-H3 官方原生训练整段时长网格：17k + 5 帧，k ∈ [7, 21] 对应 124~362 帧（5.17s ~ 15.08s @ 24fps）
+# 启用 MiniMaxH3ContextWindows 滑窗时可放宽至 k=42（719 帧 ≈ 30s）
 H3_SCENE_MIN_K = 7
 H3_SCENE_MAX_K = 21
+H3_SCENE_LONG_MAX_K = 42
 H3_SCENE_MIN_FRAMES = 17 * H3_SCENE_MIN_K + 5
 H3_SCENE_MAX_FRAMES = 17 * H3_SCENE_MAX_K + 5
+H3_SCENE_LONG_MAX_FRAMES = 17 * H3_SCENE_LONG_MAX_K + 5
 
 
 def log(msg: str) -> None:
@@ -169,6 +172,10 @@ class FilmSpec:
     turbo_direct: bool = False
     selective_face_refine: bool = True
     face_refine_min_sim: float = 0.72
+    chain_scene_tail_frames: int = 0
+    extra_loras: list[Any] = field(default_factory=list)
+    upscale_engine: str = "seedvr2"
+    allow_long_scene_windows: bool = False
 
     @property
     def raw_dir(self) -> Path:
@@ -256,6 +263,10 @@ class FilmSpec:
             turbo_direct=bool(g("TURBO_DIRECT", False)),
             selective_face_refine=bool(g("SELECTIVE_FACE_REFINE", True)),
             face_refine_min_sim=float(g("FACE_REFINE_MIN_SIM", 0.72)),
+            chain_scene_tail_frames=int(g("CHAIN_SCENE_TAIL_FRAMES", int(os.environ.get("FILMKIT_CHAIN_TAIL_FRAMES") or 0))),
+            extra_loras=list(g("EXTRA_LORAS") or []),
+            upscale_engine=str(g("UPSCALE_ENGINE") or os.environ.get("FILMKIT_UPSCALE_ENGINE") or "seedvr2").strip().lower(),
+            allow_long_scene_windows=bool(g("ALLOW_LONG_SCENE_WINDOWS", False)),
         )
 
     def person(self, ref_key: str) -> str:
@@ -304,13 +315,14 @@ def normalize_scene_shot(s: dict[str, Any]) -> dict[str, Any]:
     out.setdefault("arcface_ref", first_focus)
     out.setdefault("no_trim", True)
     out.setdefault("shot_scale", "medium")
+    max_k = H3_SCENE_LONG_MAX_K if bool(out.get("context_windows") or out.get("allow_long_scene")) else H3_SCENE_MAX_K
     if out.get("length"):
         raw_len = int(out["length"])
-        k = max(H3_SCENE_MIN_K, min(H3_SCENE_MAX_K, int(round((raw_len - 5) / 17.0))))
+        k = max(H3_SCENE_MIN_K, min(max_k, int(round((raw_len - 5) / 17.0))))
         out["length"] = 17 * k + 5
     else:
         sec = float(out.get("duration") or 10.0)
-        k = max(H3_SCENE_MIN_K, min(H3_SCENE_MAX_K, int(round((sec * 24 - 5) / 17.0))))
+        k = max(H3_SCENE_MIN_K, min(max_k, int(round((sec * 24 - 5) / 17.0))))
         out["length"] = 17 * k + 5
     out["duration"] = round(int(out["length"]) / 24.0, 2)
     return out
@@ -683,6 +695,76 @@ def _resolve_shot_first_frame(spec: FilmSpec, s: dict[str, Any]) -> Path | None:
     return None
 
 
+def _extract_tail_guide_clip(
+    ff: str,
+    fp: str,
+    prev_clip: Path,
+    out_mp4: Path,
+    *,
+    tail_frames: int = 5,
+) -> Path | None:
+    """从上一场已拍真实成片末尾裁出精确 17k+5 帧（默认 5 帧 ≈ 0.21s，含同步原声），供下一场 MiniMaxH3AddGuide 丝滑续拍。"""
+    if not prev_clip.is_file():
+        return None
+    k = max(0, min(2, int(round((int(tail_frames) - 5) / 17.0))))
+    n_frames = 17 * k + 5
+    dur_prev = float(vid.probe_duration(prev_clip, ff, fp) or 0.0)
+    tail_sec = n_frames / 24.0
+    if dur_prev < tail_sec + 0.1:
+        return None
+    start_s = max(0.0, dur_prev - tail_sec - 0.04)
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    vid.run([
+        ff, "-y", "-v", "error", "-ss", f"{start_s:.3f}", "-i", str(prev_clip),
+        "-vf", "fps=24", "-frames:v", str(n_frames),
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-shortest", str(out_mp4),
+    ])
+    return out_mp4 if out_mp4.is_file() and vid.mp4_valid(out_mp4, ff, fp) else None
+
+
+def _normalize_control_video(
+    ff: str,
+    src_p: Path,
+    norm_p: Path,
+    *,
+    width: int,
+    height: int,
+    length: int,
+    start: float = 0.0,
+) -> Path:
+    """把骨架/深度/遮罩控制视频规整到精确画幅、24fps 与目标帧数，供 MiniMaxH3FunControlNetApply 逐帧对齐。"""
+    a0 = max(0.0, float(start or 0.0))
+    if not norm_p.is_file() or norm_p.stat().st_mtime < src_p.stat().st_mtime:
+        norm_p.parent.mkdir(parents=True, exist_ok=True)
+        vid.run([
+            ff, "-y", "-v", "error", "-ss", f"{a0:.3f}", "-i", str(src_p),
+            "-vf", f"fps=24,scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase,crop={int(width)}:{int(height)}",
+            "-frames:v", str(int(length)),
+            "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-an", str(norm_p),
+        ])
+    return norm_p
+
+
+def _merge_lora_stack(base_loras: list[Any], extra_lora: tuple[str, float] | None = None) -> list[dict[str, Any]]:
+    """合并多层 LoRA 列表（角色/影调 LoRA + 可选 Turbo LoRA），自动去重并保留顺序。"""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in list(base_loras or []):
+        if isinstance(item, str) and item.strip():
+            n, st = item.strip(), 1.0
+        elif isinstance(item, dict) and str(item.get("name") or "").strip():
+            n, st = str(item["name"]).strip(), float(item.get("strength", 1.0))
+        else:
+            continue
+        if n not in seen:
+            seen.add(n)
+            out.append({"name": n, "strength": st})
+    if extra_lora and extra_lora[0] and extra_lora[0] not in seen:
+        out.append({"name": extra_lora[0], "strength": float(extra_lora[1])})
+    return out
+
+
 def _normalize_motion_ref_video(ff: str, src_p: Path, norm_p: Path, *, start: float = 0.0, duration: float = 6.0) -> Path:
     """把动作/运镜参考视频统一规整为 MiniMax-H3 ref_videos 规格：24fps、2~15 秒、短边 ≤768、无音轨。"""
     a0 = max(0.0, float(start or 0.0))
@@ -774,7 +856,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     models, _ = graphs.resolve_all(client, {"engine": "h3", "use_ref2va": True, "diffusion": ref2va, "encoder": "int8"}, with_upscale=False)
     want_turbo = bool(spec.draft_takes > 0 or spec.turbo_lora or any(int(s.get("draft_takes") or 0) > 0 for s in spec.shots))
     turbo_lora_name = graphs.resolve_lora_model(client, wanted=(spec.turbo_lora or "turbo_fusion")) if want_turbo else None
-    log(f"[COMFY READY] ref2va={models['diffusion']} enc={models['encoder']}" + (f" turbo_lora={turbo_lora_name}" if turbo_lora_name else ""))
+    want_ctrl = any(bool(s.get("control_video") or s.get("inpaint_mask")) for s in spec.shots)
+    fun_control_patch = graphs.resolve_h3_fun_controlnet(client) if want_ctrl else None
+    log(
+        f"[COMFY READY] ref2va={models['diffusion']} enc={models['encoder']}"
+        + (f" turbo_lora={turbo_lora_name}" if turbo_lora_name else "")
+        + (f" fun_ctrl={fun_control_patch}" if fun_control_patch else "")
+    )
     if not client.busy():
         client.free()
         time.sleep(2.0)
@@ -800,7 +888,12 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
 
     w_gen, h_gen = spec.resolution_768p()
     cfg = {**DEFAULT_H3_CFG, "width": w_gen, "height": h_gen, **spec.h3_cfg}
+    if os.environ.get("FILMKIT_H3_STEPS"):
+        cfg["steps"] = max(4, min(40, int(os.environ["FILMKIT_H3_STEPS"])))
+    if spec.extra_loras:
+        cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(spec.extra_loras))
     cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
+    last_raw_by_scene: dict[str, Path] = {}
     from filmkit import google_models as _gm
     vlm_m = _gm.pick_best_model("vlm_qc", api_key, explicit=(os.environ.get("FILMKIT_VLM_QC_MODEL") or "").strip(), api_base=api_base, proxy_secret=proxy_secret)
     asr_m = _gm.pick_best_model("asr", api_key, explicit=(os.environ.get("FILMKIT_ASR_MODEL") or "").strip(), api_base=api_base, proxy_secret=proxy_secret)
@@ -881,6 +974,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         aud_names = [anchors_remote[k] for k in spk_list]
         # 动作/运镜参考视频：统一转成 24fps、2~15 秒、短边 ≤768 再上传（H3 ref_videos 输入规格）
         motion_names: list[str] = []
+        motion_audio_flags: list[bool] = []
         motion_descs: list[str] = []
         motion_locals: list[Path] = []
         for mi, mref in enumerate(list(s.get("motion_refs") or [])[:3]):
@@ -896,15 +990,62 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if mkey not in uploaded:
                 uploaded[mkey] = _upload(spec, client, norm_p, f"{spec.slug}_s{idx:02d}_motion{mi}.mp4")
             motion_names.append(uploaded[mkey])
+            motion_audio_flags.append(bool(mref.get("with_audio", False)))
             motion_descs.append(str(mref.get("desc") or "follow this body movement and camera move"))
             motion_locals.append(norm_p)
+        # 同场景跨场 5 帧（或 22 帧）真实尾段续拍（MiniMaxH3AddGuide 动态视频+原声锚点，消灭场间拼凑感）
+        tail_frames = int(s.get("chain_tail_frames") if s.get("chain_tail_frames") is not None else spec.chain_scene_tail_frames)
+        guide_vid_local: Path | None = None
+        guide_vid_remote: str | None = None
+        if tail_frames > 0 and sk and sk in last_raw_by_scene and s.get("chain_tail", True) and not bool(s.get("break_continuity")):
+            guide_vid_local = _extract_tail_guide_clip(
+                ff, fp, last_raw_by_scene[sk], spec.film_dir / "assets" / f"tail_guide_s{idx:02d}.mp4",
+                tail_frames=tail_frames,
+            )
+            if guide_vid_local:
+                guide_vid_remote = _upload(spec, client, guide_vid_local, f"{spec.slug}_s{idx:02d}_tailguide.mp4")
+        # 逐帧骨架/深度控制视频或局部视频重绘（MiniMaxH3FunControlNetApply）
+        ctrl_local: Path | None = None
+        ctrl_remote: str | None = None
+        inp_src_local: Path | None = None
+        inp_src_remote: str | None = None
+        inp_mask_local: Path | None = None
+        inp_mask_remote: str | None = None
+        if fun_control_patch:
+            if s.get("control_video"):
+                cp = Path(str(s["control_video"]))
+                if cp.is_file():
+                    ctrl_local = _normalize_control_video(
+                        ff, cp, spec.film_dir / "assets" / f"ctrl_s{idx:02d}.mp4",
+                        width=int(cfg["width"]), height=int(cfg["height"]), length=int(s["length"]),
+                        start=float(s.get("control_start_sec") or 0.0),
+                    )
+                    ctrl_remote = _upload(spec, client, ctrl_local, f"{spec.slug}_s{idx:02d}_ctrl.mp4")
+            if s.get("inpaint_source") and s.get("inpaint_mask"):
+                sp_in, mp_in = Path(str(s["inpaint_source"])), Path(str(s["inpaint_mask"]))
+                if sp_in.is_file() and mp_in.is_file():
+                    inp_src_local = _normalize_control_video(
+                        ff, sp_in, spec.film_dir / "assets" / f"inpsrc_s{idx:02d}.mp4",
+                        width=int(cfg["width"]), height=int(cfg["height"]), length=int(s["length"]),
+                    )
+                    inp_mask_local = _normalize_control_video(
+                        ff, mp_in, spec.film_dir / "assets" / f"inpmask_s{idx:02d}.mp4",
+                        width=int(cfg["width"]), height=int(cfg["height"]), length=int(s["length"]),
+                    )
+                    inp_src_remote = _upload(spec, client, inp_src_local, f"{spec.slug}_s{idx:02d}_inpsrc.mp4")
+                    inp_mask_remote = _upload(spec, client, inp_mask_local, f"{spec.slug}_s{idx:02d}_inpmask.mp4")
         s_prompt = {**s, "_audio_speakers": spk_list, "_scene_ref_index": scene_idx, "_face_ref_index": face_idx,
-                    "_motion_ref_descs": motion_descs}
+                    "_motion_ref_descs": motion_descs, "_has_tail_guide": bool(guide_vid_remote)}
         prompt = spec.h3_prompt(s_prompt, has_voice_anchor=bool(spk_list))
         ff_local = _resolve_shot_first_frame(spec, s)
         ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}") if ff_local else None
-        sources = [*ref_locals, *[anchors_local[k] for k in spk_list], *motion_locals, ff_local]
-        key = digest((cfg, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
+        shot_cfg = dict(cfg)
+        if s.get("loras"):
+            shot_cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(s.get("loras") or []))
+        if s.get("context_windows"):
+            shot_cfg["context_windows"] = s["context_windows"]
+        sources = [*ref_locals, *[anchors_local[k] for k in spk_list], *motion_locals, guide_vid_local, ctrl_local, inp_src_local, inp_mask_local, ff_local]
+        key = digest((shot_cfg, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
             m = read_record(meta_file)
@@ -926,10 +1067,17 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     run_cfg, models, eff_prompt, seed, int(s["length"]), ref_names, f"{spec.slug}_s{idx:02d}_{tag}",
                     ref_audio_names=(aud_names or None), first_frame=ff_remote, last_frame=None,
                     ref_video_names=(motion_names or None),
+                    ref_video_audio_names=(motion_audio_flags if any(motion_audio_flags) else None),
+                    guide_video_name=guide_vid_remote, guide_frame_idx=0, guide_with_audio=True,
+                    control_video_name=ctrl_remote, control_model_patch=(fun_control_patch if (ctrl_remote or inp_mask_remote) else None),
+                    control_strength=float(s.get("control_strength", 0.85)),
+                    control_start=float(s.get("control_start", 0.0)),
+                    control_end=float(s.get("control_end", 0.85)),
+                    inpaint_source_video=inp_src_remote, inpaint_mask_video=inp_mask_remote,
                 )
                 t0 = time.time()
                 pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''} "
+                log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''} "
                     f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
                 entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                 outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
@@ -977,8 +1125,10 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         tries: list[dict[str, Any]] = []
         n_drafts = int(s.get("draft_takes") if s.get("draft_takes") is not None else spec.draft_takes)
         if n_drafts > 0 and turbo_lora_name:
-            # 阶段 1：用 LightX2V Turbo 8 步加速插件低成本快抽多版草稿（~3x 提速），筛选表演/运镜/锁脸最佳种子
-            turbo_cfg = {**cfg, **graphs.H3_TURBO_PRESET, "lora": turbo_lora_name}
+            # 阶段 1：用 LightX2V Turbo 8 步加速插件低成本快抽多版草稿（~3x 提速），支持与角色/影调 LoRA 叠加
+            turbo_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
+            turbo_cfg["loras"] = _merge_lora_stack(list(shot_cfg.get("loras") or []), (turbo_lora_name, float(graphs.H3_TURBO_PRESET.get("lora_strength", 1.0))))
+            turbo_cfg.pop("lora", None)
             drafts: list[dict[str, Any]] = []
             d_hint = ""
             for di in range(n_drafts):
@@ -994,13 +1144,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if bool(s.get("turbo_direct", spec.turbo_direct)) and top_draft["judge"]["passed"]:
                 tries = drafts
             else:
-                # 阶段 2：只拿草稿胜出的 Top-K 种子进 24 步完整精拍（保留构图与动作节拍，补全细节清晰度）
+                # 阶段 2：只拿草稿胜出的 Top-K 种子进 20~24 步完整精拍（保留构图与动作节拍，补全细节清晰度）
                 n_refine = max(1, int(s.get("refine_takes") or spec.refine_takes or 1))
                 for ri, win_d in enumerate(drafts_sorted[:n_refine]):
                     r_hint = str((win_d.get("vlm") or {}).get("fix_hint") or "").strip()
                     r_prompt = build_scene_reroll_prompt(prompt, r_hint) if (r_hint and not win_d["judge"]["passed"]) else prompt
                     r_cand = spec.cand_dir / f"shot_{idx:02d}_t{ri}.mp4"
-                    r_rec = _run_and_score_scene_take(cfg, r_prompt, int(win_d["seed"]), r_cand, f"refine{ri}", ri)
+                    r_rec = _run_and_score_scene_take(shot_cfg, r_prompt, int(win_d["seed"]), r_cand, f"refine{ri}", ri)
                     tries.append(r_rec)
         else:
             last_fix_hint = ""
@@ -1008,7 +1158,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 seed = int(s["seed"]) + attempt * 7919
                 cand = spec.cand_dir / f"shot_{idx:02d}_t{attempt}.mp4"
                 eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint) if (attempt > 0 and last_fix_hint) else prompt
-                rec = _run_and_score_scene_take(cfg, eff_prompt, seed, cand, f"try{attempt}", attempt)
+                rec = _run_and_score_scene_take(shot_cfg, eff_prompt, seed, cand, f"try{attempt}", attempt)
                 tries.append(rec)
                 last_fix_hint = str((rec.get("vlm") or {}).get("fix_hint") or "").strip()
                 if rec["judge"]["passed"] and attempt + 1 >= int(s.get("min_takes") or getattr(spec, "min_takes", 1) or 1):
@@ -1024,6 +1174,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         write_record(meta_file, best)
         log(f"[s{idx:02d}] PICKED scene {best.get('tag') or ('try' + str(best['attempt']))} {'⚠ 仍未通过质检' if best['qc_failed'] else '合格'} {best['candidates']}")
         _extract_scene_anchors(s, out_raw)
+        if sk and out_raw.is_file():
+            last_raw_by_scene[sk] = out_raw
         return best
 
     from filmkit import cinematography as cine
@@ -1038,6 +1190,9 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if out_raw.is_file() and vid.mp4_valid(out_raw, ff, fp):
                 if cine.is_scene_shot(s):
                     _extract_scene_anchors(s, out_raw)
+                    sk_skip = str(s.get("scene_id") or "").strip()
+                    if sk_skip:
+                        last_raw_by_scene[sk_skip] = out_raw
                 else:
                     _extract_anchor(s, out_raw)
             if meta_file.is_file():
@@ -1671,22 +1826,25 @@ def upscale(
     worker_urls: list[str] | None = None,
     face_adaptive: bool = True,
     selective_face_refine: bool | None = None,
+    upscale_engine: str | None = None,
 ) -> Path:
-    """确认剧情后一键 1080P：逐镜 SeedVR2 7B 真超分（自动检测多 Worker 并行 + 断点续跑）→ 人脸自适应防油融合 → 定向低分镜人脸精修 → 对比图 → 1080x1920 母带。"""
+    """确认剧情后一键 1080P：支持 SeedVR2 7B 超分或 MiniMax-H3 原生潜在空间 3D 超分 + 低噪精修（h3_latent）→ 防油融合 → 定向低分镜人脸精修 → 母带。"""
     import concurrent.futures
     import queue as _queue
 
-    from filmkit.pipeline import shots as shots_mod
+    from filmkit.pipeline import face_lock, shots as shots_mod
 
     _check_story_confirmed(spec)
     ff = vid.find_ffmpeg(None)
     fp = vid.find_ffprobe(ff)
+    req_engine = str(upscale_engine or spec.upscale_engine or "seedvr2").strip().lower()
     up_raw = spec.film_dir / "clips_1080p_sr_raw"
     up_matte = spec.film_dir / "clips_1080p_matte"
     up_raw.mkdir(parents=True, exist_ok=True)
     up_matte.mkdir(parents=True, exist_ok=True)
     up_cfg = {
         "title": f"{spec.slug}_1080p", "fps": 24, "upscale": True, "upscale_model": "7b_fp16", "upscale_res": 1080,
+        "upscale_engine": req_engine,
         "upscale_segment_frames": 160, "color_correction": "wavelet", "keep_native_audio": True,
         "upscale_matte_blend": False, "upscale_crf": 14, "timeout_upscale": 1200, "encode_threads": 4,
     }
@@ -1717,6 +1875,71 @@ def upscale(
             cache.commit(mt)
             if mt not in cache.valid:
                 raise RuntimeError(f"超分融合片校验失败：{mt.name}")
+
+    if pending_sr:
+        urls = [u.rstrip("/") for u in (worker_urls or comfy_worker_urls_for(spec, comfy_url)) if u]
+        shot_by_idx = {int(s["idx"]): s for s in spec.shots}
+        # 检测是否采用 MiniMax-H3 原生潜在空间 3D 超分 + 低噪精修（零 SeedVR2 油光，原音轨零损透传）
+        use_h3_latent = req_engine == "h3_latent"
+        if use_h3_latent:
+            c0 = ComfyClient(urls[0], timeout=300)
+            c0.system_stats()
+            lat_up = graphs.resolve_h3_latent_upscaler(c0)
+            ref2va_up = graphs.resolve_ref2va_model(c0, wanted="ref2va_bf16") or graphs.resolve_ref2va_model(c0)
+            if lat_up and ref2va_up:
+                m_h3, _ = graphs.resolve_all(c0, {"engine": "h3", "use_ref2va": True, "diffusion": ref2va_up, "encoder": "int8"}, with_upscale=False)
+                m_h3["h3_latent_upscaler"] = lat_up
+                turbo_up = graphs.resolve_lora_model(c0, wanted="turbo_fusion")
+                if not c0.busy():
+                    c0.free()
+                    time.sleep(2.0)
+                w_tgt, h_tgt = spec.resolution_1080p()
+                log(f"[UP H3-LATENT] 已启用 MiniMax-H3 原生潜在空间 3D 超分 ({lat_up}, target={w_tgt}x{h_tgt}, turbo={turbo_up})")
+                up_refs_cache: dict[str, str] = {}
+                for idx, src, sr, mt in pending_sr:
+                    t0 = time.time()
+                    s = shot_by_idx[idx]
+                    v_remote = _upload(spec, c0, src, f"{spec.slug}_s{idx:02d}_768src.mp4")
+                    r_names: list[str] = []
+                    for rk in (s.get("refs") or []):
+                        rp = spec.ref_files.get(rk)
+                        if rp and rp.is_file():
+                            if rk not in up_refs_cache:
+                                up_refs_cache[rk] = _upload(spec, c0, rp, f"{spec.slug}_up_{rk}{rp.suffix}")
+                            r_names.append(up_refs_cache[rk])
+                            fr = face_lock.make_face_closeup_ref(rp, spec.film_dir / "assets" / f"{rk}_faceref.jpg", ffmpeg=ff, ffprobe=fp)
+                            if fr and fr.is_file() and len(r_names) < 8:
+                                fk = f"face:{rk}"
+                                if fk not in up_refs_cache:
+                                    up_refs_cache[fk] = _upload(spec, c0, fr, f"{spec.slug}_up_{rk}_faceref{fr.suffix}")
+                                r_names.append(up_refs_cache[fk])
+                    l_cfg = {
+                        "fps": 24, "sampler": "euler", "ref_image_size": "max", "upscale_crf": 14,
+                        "shift_video": 12.0, "shift_audio": 3.0,
+                        "h3_safe_sage_attention": c0.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch"),
+                    }
+                    if turbo_up:
+                        l_cfg["lora"] = turbo_up
+                        l_cfg["lora_strength"] = 1.0
+                    g_up = graphs.h3_latent_upscale_graph(
+                        l_cfg, m_h3, spec.h3_prompt(s, has_voice_anchor=False), int(s.get("seed", 42)),
+                        v_remote, f"{spec.slug}_s{idx:02d}_h3lat1080",
+                        length=int(s.get("length", 243)), target_w=w_tgt, target_h=h_tgt, ref_image_names=r_names,
+                    )
+                    pid = _submit_with_retry(spec, c0, g_up, f"[UP-H3 s{idx:02d}]")
+                    entry = _wait_with_heal(spec, c0, pid, f"[UP-H3 s{idx:02d}]", timeout=1800)
+                    outs = c0.outputs(entry, kinds=("videos", "gifs", "images"))
+                    assert outs, "H3 原生潜在空间超分未产出视频"
+                    c0.download(outs[-1], sr)
+                    w_sr, h_sr = vid.probe_resolution(sr, ff, fp)
+                    if min(w_sr, h_sr) < 1080:
+                        raise RuntimeError(f"镜{idx} H3 潜在空间超分后只有 {w_sr}x{h_sr}")
+                    cache.commit(sr)
+                    log(f"[UP H3-LATENT s{idx:02d}] DONE {w_sr}x{h_sr} in {time.time() - t0:.0f}s")
+                    _run_matte(src, sr, mt, threads=6)
+                pending_sr = []
+            else:
+                log(f"[UP H3-LATENT] 未检测到潜在空间超分权重（{lat_up}），自动回退 SeedVR2 7B")
 
     if pending_sr:
         urls = [u.rstrip("/") for u in (worker_urls or comfy_worker_urls_for(spec, comfy_url)) if u]
@@ -2406,6 +2629,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--allow-qc-fail", action="store_true", help="接受未通过质检的镜头继续封装")
     ap.add_argument("--no-publish", action="store_true", help="不上传 MinIO、不同步演播台")
     ap.add_argument("--no-face-refine", action="store_true", help="upscale 时关闭超分后定向低分镜人脸精修")
+    ap.add_argument("--engine", default="", choices=["", "seedvr2", "h3_latent"], help="upscale 超分后端（seedvr2 或 MiniMax-H3 原生 h3_latent）")
     ap.add_argument("--rounds", type=int, default=2, help="polish 多轮打磨轮数")
     ap.add_argument("--llm", action="store_true", help="review 时启用 LLM 深度编剧语义审稿")
     ap.add_argument("--note", default="", help="confirm 时记录的备注")
@@ -2430,7 +2654,12 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "confirm":
         confirm_story(spec, note=args.note)
     elif args.cmd == "upscale":
-        upscale(spec, publish=not args.no_publish, selective_face_refine=(False if args.no_face_refine else None))
+        upscale(
+            spec,
+            publish=not args.no_publish,
+            selective_face_refine=(False if args.no_face_refine else None),
+            upscale_engine=(args.engine or None),
+        )
     elif args.cmd == "all":
         preflight(spec)
         render(spec, only=only)
