@@ -330,6 +330,87 @@ def test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity()
     print("[PASS] 6) v4.2 Kodak2383+Halation真实渲染 + 原生24fps + ADR人声精修&拟音侧链 + 3/4侧脸 + Studio整场设置全通")
 
 
+def test_v430_spectrum_zero_loss_latent_clearvoice_and_mmaudio_foley() -> None:
+    import base64
+    import http.server
+    import json
+    import tempfile
+    import threading
+    from filmkit import video as vid
+    from filmkit.pipeline import audio_post
+    from filmkit.serve import compute_scripts
+
+    dummy = {
+        "diffusion": "minimax_h3_ref2va_pruned_bf16.safetensors",
+        "encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "video_vae": "minimax_h3_video_vae_fp16.safetensors",
+        "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+        "h3_latent_upscaler": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+    }
+    # 7a) SpectrumApplyMiniMaxH3 仅在 >=13 步全精度时挂载（音频零漂移配置），8 步 Turbo 草稿自动跳过
+    g_sp = graphs.h3_reference_graph(
+        {**prod.DEFAULT_H3_CFG, "steps": 20, "h3_spectrum": True}, dummy, "p", 11, 243, ["a.jpg"], "s_sp",
+        save_video_latent=True,
+    )
+    assert g_sp["16s"]["class_type"] == "SpectrumApplyMiniMaxH3"
+    assert g_sp["16s"]["inputs"]["offline_smoothing_replay"] is True and g_sp["16s"]["inputs"]["audio_blend_weight"] == 0.0
+    assert g_sp["12s"]["class_type"] == "LTXVSeparateAVLatent" and g_sp["19"]["class_type"] == "SaveLatent"
+    assert g_sp["19"]["inputs"]["samples"] == ["12s", 0]
+
+    g_tb = graphs.h3_reference_graph(
+        {**prod.DEFAULT_H3_CFG, **graphs.H3_TURBO_PRESET, "h3_spectrum": True}, dummy, "p", 11, 243, ["a.jpg"], "s_tb",
+    )
+    assert "16s" not in g_tb, "8步 Turbo 草稿绝不能叠加 Spectrum"
+
+    # 7b) 零二次编码 LoadLatent 直超 1080P + 0.55 低噪精修锁口型
+    assert graphs.H3_LATENT_REFINE_SIGMAS.startswith("0.55")
+    g_up = graphs.h3_latent_upscale_graph(
+        {"fps": 24, "sampler": "euler", "lora": "turbo.safetensors"}, dummy, "p", 42, "clip.mp4", "up0",
+        length=243, target_w=1080, target_h=1920, ref_image_names=["a.jpg"], source_latent_name="shot_01.latent",
+    )
+    assert g_up["23"]["class_type"] == "LoadLatent" and g_up["23"]["inputs"]["latent"] == "shot_01.latent"
+    assert g_up["25"]["inputs"]["video_latent"] == ["23", 0] and g_up["17"]["inputs"]["audio"] == ["21", 1]
+
+    # 7c) 远端 Colab GPU /enhance-dialogue (ClearerVoice 48kHz) 闭环 + compute_scripts 语法校验 + MMAudio 图
+    src_script = compute_scripts._build_launch_code(control_token="tok123")
+    assert "/enhance-dialogue" in src_script and "_run_remote_enhance_dialogue" in src_script
+    compile(src_script, "<colab_launch>", "exec")
+
+    ff = vid.find_ffmpeg(None)
+    with tempfile.TemporaryDirectory(prefix="filmkit_v43_cv_") as td:
+        td_p = Path(td)
+        src_a = td_p / "src32k.m4a"
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=32000:duration=1.2", "-c:a", "aac", str(src_a)])
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_POST(self):
+                assert self.headers.get("Authorization") == "Bearer tok_v43"
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode())
+                raw_wav = base64.b64decode(body["audio_b64"])
+                resp = json.dumps({"ok": True, "model": "MossFormer2_SE_48K", "audio_b64": base64.b64encode(raw_wav).decode()}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.handle_request, daemon=True)
+        t.start()
+        out_a = td_p / "adr48k.m4a"
+        res = audio_post.polish_cinema_dialogue_audio(
+            ff, src_a, out_a, control_url=f"http://127.0.0.1:{port}", control_token="tok_v43",
+        )
+        t.join(timeout=5)
+        srv.server_close()
+        assert res["applied"] and res["method"] == "remote_MossFormer2_SE_48K" and out_a.is_file()
+    print("[PASS] 7) v4.3 Spectrum无损加速 + 零编码损耗SaveLatent/LoadLatent + 0.55锁口型超分 + 远端GPU ClearerVoice 48K闭环全通")
+
+
 if __name__ == "__main__":
     test_multishot_prompt_and_normalize()
     test_scene_judge_and_reroll()
@@ -337,4 +418,5 @@ if __name__ == "__main__":
     test_v400_motion_ref_15s_hybrid_turbo_and_selective_refine()
     test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trainer()
     test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity()
-    print("=== ALL v4.2 OPTIMAL CINEMA PIPELINE TESTS PASSED ===")
+    test_v430_spectrum_zero_loss_latent_clearvoice_and_mmaudio_foley()
+    print("=== ALL v4.3 OPTIMAL CINEMA PIPELINE TESTS PASSED ===")

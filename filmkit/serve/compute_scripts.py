@@ -1213,7 +1213,34 @@ def _run_remote_foley(body):
         except Exception as e:
             return {{"ok": False, "error": f"mmaudio_not_installed: {{str(e)[:160]}}"}}
 
-# 3. 同进程守护线程起安全控制端点 (127.0.0.1:8199)，支持 /health, /install-models, /face-lock, /face-similarity, /generate-bgm, /align-words, /foley, /shutdown
+def _run_remote_enhance_dialogue(body):
+    # 云端 GPU 48kHz 神经对白修复（阿里 ModelScope ClearerVoice-Studio MossFormer2_SE_48K，子进程隔离运行、用完即释放显存）
+    import base64 as _b64
+    import sys as _sys
+    import tempfile as _tf
+    aud_b64 = str(body.get("audio_b64") or "").strip()
+    if not aud_b64:
+        return {{"ok": False, "error": "missing audio_b64"}}
+    model_name = str(body.get("model") or "MossFormer2_SE_48K").strip() or "MossFormer2_SE_48K"
+    with _tf.TemporaryDirectory(prefix="filmkit_cv_") as td:
+        in_wav = Path(td) / "in48.wav"
+        out_wav = Path(td) / "out48.wav"
+        in_wav.write_bytes(_b64.b64decode(aud_b64))
+        try:
+            run_py = (
+                "import sys; from clearvoice import ClearVoice; "
+                "cv = ClearVoice(task='speech_enhancement', model_names=[sys.argv[1]]); "
+                "res = cv(input_path=sys.argv[2], online_write=False); "
+                "cv.write(res, output_path=sys.argv[3])"
+            )
+            r = subprocess.run([_sys.executable, "-c", run_py, model_name, str(in_wav), str(out_wav)], capture_output=True, text=True, timeout=180)
+            if r.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 2048:
+                return {{"ok": True, "model": model_name, "audio_b64": _b64.b64encode(out_wav.read_bytes()).decode("ascii")}}
+            return {{"ok": False, "error": f"clearvoice_rc={{r.returncode}}: {{((r.stderr or '') + (r.stdout or ''))[-220:]}}"}}
+        except Exception as e:
+            return {{"ok": False, "error": f"clearvoice_unavailable: {{str(e)[:200]}}"}}
+
+# 3. 同进程守护线程起安全控制端点 (127.0.0.1:8199)，支持 /health, /install-models, /face-lock, /face-similarity, /generate-bgm, /align-words, /foley, /enhance-dialogue, /shutdown
 if getattr(globals().get("_FILMKIT_CTRL_SRV"), "shutdown", None):
     try:
         globals()["_FILMKIT_CTRL_SRV"].shutdown()
@@ -1266,7 +1293,7 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
                 "ok": True,
                 "comfy_alive": comfy_proc.poll() is None,
                 "tts_alive": (tts_proc is not None and tts_proc.poll() is None),
-                "capabilities": ["health", "shutdown", "install_models", "face_lock", "face_similarity", "bgm_gen", "align_words", "foley"],
+                "capabilities": ["health", "shutdown", "install_models", "face_lock", "face_similarity", "bgm_gen", "align_words", "foley", "enhance_dialogue"],
                 "uptime_sec": round(time.time() - STARTED_AT, 1),
                 "shutdown_requested_at": SHUTDOWN_STATE["requested_at"],
                 "shutdown_error": SHUTDOWN_STATE["error"],
@@ -1326,6 +1353,14 @@ class _FilmkitCtrlHandler(http.server.BaseHTTPRequestHandler):
                 body = self._read_json()
                 with _AUDIO_TOOL_LOCK:
                     res = _run_remote_foley(body)
+                return self._json(200, res)
+            except Exception as e:
+                return self._json(500, {{"ok": False, "error": str(e)[:400]}})
+        if route == "/enhance-dialogue":
+            try:
+                body = self._read_json()
+                with _AUDIO_TOOL_LOCK:
+                    res = _run_remote_enhance_dialogue(body)
                 return self._json(200, res)
             except Exception as e:
                 return self._json(500, {{"ok": False, "error": str(e)[:400]}})

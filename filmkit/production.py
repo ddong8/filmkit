@@ -180,6 +180,9 @@ class FilmSpec:
     cinema_audio_polish: bool = True
     multi_angle_refs: bool = True
     auto_angle_refs: bool = False
+    h3_spectrum: str = "auto"
+    save_video_latent: bool = True
+    neural_foley: bool = True
 
     @property
     def raw_dir(self) -> Path:
@@ -275,6 +278,9 @@ class FilmSpec:
             cinema_audio_polish=bool(g("CINEMA_AUDIO_POLISH", True)),
             multi_angle_refs=bool(g("MULTI_ANGLE_REFS", True)),
             auto_angle_refs=bool(g("AUTO_ANGLE_REFS", False)),
+            h3_spectrum=str(g("H3_SPECTRUM") or os.environ.get("FILMKIT_H3_SPECTRUM") or "auto").strip().lower(),
+            save_video_latent=bool(g("SAVE_VIDEO_LATENT", True)),
+            neural_foley=bool(g("NEURAL_FOLEY", True)),
         )
 
     def person(self, ref_key: str) -> str:
@@ -901,6 +907,11 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     if spec.extra_loras:
         cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(spec.extra_loras))
     cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
+    want_spectrum = spec.h3_spectrum not in ("off", "0", "false", "no", "none")
+    if want_spectrum and graphs.resolve_h3_spectrum(client):
+        cfg["h3_spectrum"] = True
+        log("[COMFY READY] 已自动激活 SpectrumApplyMiniMaxH3 无损加速（仅作用于 >=13 步全精度精拍，音频零漂移模式）")
+    can_save_latent = bool(spec.save_video_latent and client.has_node("LTXVSeparateAVLatent") and client.has_node("SaveLatent"))
     last_raw_by_scene: dict[str, Path] = {}
     from filmkit import google_models as _gm
     vlm_m = _gm.pick_best_model("vlm_qc", api_key, explicit=(os.environ.get("FILMKIT_VLM_QC_MODEL") or "").strip(), api_base=api_base, proxy_secret=proxy_secret)
@@ -1083,8 +1094,9 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         must_events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
 
         def _run_and_score_scene_take(
-            run_cfg: dict[str, Any], eff_prompt: str, seed: int, cand: Path, tag: str, attempt_no: int,
+            run_cfg: dict[str, Any], eff_prompt: str, seed: int, cand: Path, tag: str, attempt_no: int, *, save_latent: bool = False,
         ) -> dict[str, Any]:
+            cand_lat = cand.with_suffix(".latent")
             if not cache.check(cand, digest((key, run_cfg, seed, eff_prompt))):
                 g = graphs.h3_reference_graph(
                     run_cfg, models, eff_prompt, seed, int(s["length"]), ref_names, f"{spec.slug}_s{idx:02d}_{tag}",
@@ -1097,16 +1109,24 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     control_start=float(s.get("control_start", 0.0)),
                     control_end=float(s.get("control_end", 0.85)),
                     inpaint_source_video=inp_src_remote, inpaint_mask_video=inp_mask_remote,
+                    save_video_latent=bool(save_latent and can_save_latent),
                 )
                 t0 = time.time()
                 pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''} "
+                log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''} "
                     f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
                 entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                 outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
                 assert outs, "ComfyUI 没有产出"
                 client.download(outs[-1], cand)
                 assert vid.mp4_valid(cand, ff, fp), "下载的 mp4 无效"
+                if save_latent and can_save_latent:
+                    lat_outs = client.outputs(entry, kinds=("latents",))
+                    if lat_outs:
+                        try:
+                            client.download(lat_outs[-1], cand_lat)
+                        except Exception as exc:
+                            log(f"[s{idx:02d}] 保存原始 Latent 侧车失败(不影响成片): {exc}")
                 cache.commit(cand)
                 log(f"[s{idx:02d}] DONE scene {tag} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
             ident = score_scene_identity(spec, s, cand, ff, fp)
@@ -1150,6 +1170,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         if n_drafts > 0 and turbo_lora_name:
             # 阶段 1：用 LightX2V Turbo 8 步加速插件低成本快抽多版草稿（~3x 提速），支持与角色/影调 LoRA 叠加
             turbo_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
+            turbo_cfg.pop("h3_spectrum", None)
             turbo_cfg["loras"] = _merge_lora_stack(list(shot_cfg.get("loras") or []), (turbo_lora_name, float(graphs.H3_TURBO_PRESET.get("lora_strength", 1.0))))
             turbo_cfg.pop("lora", None)
             drafts: list[dict[str, Any]] = []
@@ -1158,7 +1179,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 d_seed = int(s["seed"]) + di * 7919
                 d_cand = spec.cand_dir / f"shot_{idx:02d}_d{di}.mp4"
                 d_prompt = build_scene_reroll_prompt(prompt, d_hint) if (di > 0 and d_hint) else prompt
-                d_rec = _run_and_score_scene_take(turbo_cfg, d_prompt, d_seed, d_cand, f"draft{di}", di)
+                d_rec = _run_and_score_scene_take(turbo_cfg, d_prompt, d_seed, d_cand, f"draft{di}", di, save_latent=bool(s.get("turbo_direct", spec.turbo_direct)))
                 drafts.append(d_rec)
                 d_hint = str((d_rec.get("vlm") or {}).get("fix_hint") or "").strip()
             drafts_sorted = sorted(drafts, key=_candidate_rank_key, reverse=True)
@@ -1167,13 +1188,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if bool(s.get("turbo_direct", spec.turbo_direct)) and top_draft["judge"]["passed"]:
                 tries = drafts
             else:
-                # 阶段 2：只拿草稿胜出的 Top-K 种子进 20~24 步完整精拍（保留构图与动作节拍，补全细节清晰度）
+                # 阶段 2：只拿草稿胜出的 Top-K 种子进 20~24 步完整精拍（保留构图与动作节拍，补全细节清晰度并落盘原生 Latent）
                 n_refine = max(1, int(s.get("refine_takes") or spec.refine_takes or 1))
                 for ri, win_d in enumerate(drafts_sorted[:n_refine]):
                     r_hint = str((win_d.get("vlm") or {}).get("fix_hint") or "").strip()
                     r_prompt = build_scene_reroll_prompt(prompt, r_hint) if (r_hint and not win_d["judge"]["passed"]) else prompt
                     r_cand = spec.cand_dir / f"shot_{idx:02d}_t{ri}.mp4"
-                    r_rec = _run_and_score_scene_take(shot_cfg, r_prompt, int(win_d["seed"]), r_cand, f"refine{ri}", ri)
+                    r_rec = _run_and_score_scene_take(shot_cfg, r_prompt, int(win_d["seed"]), r_cand, f"refine{ri}", ri, save_latent=True)
                     tries.append(r_rec)
         else:
             last_fix_hint = ""
@@ -1181,13 +1202,17 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 seed = int(s["seed"]) + attempt * 7919
                 cand = spec.cand_dir / f"shot_{idx:02d}_t{attempt}.mp4"
                 eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint) if (attempt > 0 and last_fix_hint) else prompt
-                rec = _run_and_score_scene_take(shot_cfg, eff_prompt, seed, cand, f"try{attempt}", attempt)
+                rec = _run_and_score_scene_take(shot_cfg, eff_prompt, seed, cand, f"try{attempt}", attempt, save_latent=True)
                 tries.append(rec)
                 last_fix_hint = str((rec.get("vlm") or {}).get("fix_hint") or "").strip()
                 if rec["judge"]["passed"] and attempt + 1 >= int(s.get("min_takes") or getattr(spec, "min_takes", 1) or 1):
                     break
         best = dict(pick_best(tries))
         shutil.copy2(best["clip"], out_raw)
+        best_lat = Path(best["clip"]).with_suffix(".latent")
+        if best_lat.is_file() and best_lat.stat().st_size > 1024:
+            shutil.copy2(best_lat, out_raw.with_suffix(".latent"))
+            best["latent"] = str(out_raw.with_suffix(".latent"))
         best["qc_failed"] = not best["judge"]["passed"]
         best["candidates"] = [
             {"attempt": t["attempt"], "tag": t.get("tag", ""), "passed": t["judge"]["passed"], "primary": t["judge"]["primary_mean"], "reasons": t["judge"]["reasons"]}
@@ -1610,11 +1635,56 @@ def _assemble(
     if spec.cinema_audio_polish and native_audio and Path(native_audio).is_file():
         from filmkit.pipeline import audio_post
 
+        ctrl_u, ctrl_t = "", ""
+        if spec.session_file and spec.session_file.is_file():
+            try:
+                _smeta = json.loads(spec.session_file.read_text(encoding="utf-8"))
+                ctrl_u = str(_smeta.get("control_url") or "").strip()
+                ctrl_t = str(_smeta.get("control_token") or "").strip()
+            except Exception:
+                pass
         polished_aud = work / "_cat_audio_adr.m4a"
-        ap_res = audio_post.polish_cinema_dialogue_audio(ff, Path(native_audio), polished_aud)
+        ap_res = audio_post.polish_cinema_dialogue_audio(
+            ff, Path(native_audio), polished_aud, control_url=ctrl_u, control_token=ctrl_t,
+        )
         if ap_res.get("applied") and polished_aud.is_file():
             native_audio = str(polished_aud)
             log(f"[AUDIO ADR] 电影人声分离与对白精修完成 ({ap_res.get('method')})")
+    if spec.neural_foley and native_audio and Path(native_audio).is_file() and os.environ.get("FILMKIT_NEURAL_FOLEY", "1") not in ("0", "false", "off"):
+        from filmkit.pipeline import audio_post
+
+        try:
+            _fc = ComfyClient(comfy_url_for(spec), timeout=90)
+            _fb = audio_post.resolve_foley_backend(_fc)
+        except Exception:
+            _fc, _fb = None, None
+        if _fc and _fb:
+            nf_parts: list[Path] = []
+            nf_dir = spec.film_dir / "_neural_foley"
+            nf_dir.mkdir(parents=True, exist_ok=True)
+            for si, (s_i, seg_i, dur_i) in enumerate(zip(spec.shots, segments, audio_durations)):
+                out_f = nf_dir / f"shot_{int(s_i['idx']):02d}_{_fb}.m4a"
+                if not (out_f.is_file() and out_f.stat().st_size > 2048):
+                    fp_txt = str(s_i.get("sound") or s_i.get("location") or "realistic cinema environmental foley, subtle footsteps and cloth rustle").strip()
+                    res_f = audio_post.generate_neural_foley_clip(
+                        _fc, ff, Path(seg_i), fp_txt, out_f,
+                        duration=float(dur_i), seed=int(s_i.get("seed") or 42) + 17,
+                        prefix=f"{spec.slug}_s{int(s_i['idx']):02d}_foley",
+                    )
+                    if not res_f:
+                        nf_parts = []
+                        break
+                nf_parts.append(out_f)
+            if len(nf_parts) == len(segments):
+                nf_list = work / "_nf_concat.txt"
+                nf_list.write_text("\n".join(f"file '{p.resolve()}'" for p in nf_parts), encoding="utf-8")
+                nf_cat = work / "_neural_foley_full.m4a"
+                vid.run([ff, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(nf_list), "-c:a", "aac", "-b:a", "192k", str(nf_cat)])
+                mixed_nf = work / "_cat_audio_adr_foley.m4a"
+                audio_post.mix_foley_under_dialogue(ff, Path(native_audio), nf_cat, mixed_nf, foley_volume=0.30)
+                if mixed_nf.is_file() and mixed_nf.stat().st_size > 4096:
+                    native_audio = str(mixed_nf)
+                    log(f"[NEURAL FOLEY] 已叠加 {len(nf_parts)} 场 {_fb} 帧级神经拟音（含人声频段侧链避让）")
     foley_track: Path | None = None
     if foley_timeline:
         foley_track = sfx_mod.build_foley_track(
@@ -1963,10 +2033,16 @@ def upscale(
                     if turbo_up:
                         l_cfg["lora"] = turbo_up
                         l_cfg["lora_strength"] = 1.0
+                    lat_src = src.with_suffix(".latent")
+                    lat_remote: str | None = None
+                    if lat_src.is_file() and lat_src.stat().st_size > 1024 and c0.has_node("LoadLatent"):
+                        lat_remote = _upload(spec, c0, lat_src, f"{spec.slug}_s{idx:02d}_src.latent")
+                        log(f"[UP H3-LATENT s{idx:02d}] 命中零二次编码原始 Latent -> {lat_src.name}")
                     g_up = graphs.h3_latent_upscale_graph(
                         l_cfg, m_h3, spec.h3_prompt(s, has_voice_anchor=False), int(s.get("seed", 42)),
                         v_remote, f"{spec.slug}_s{idx:02d}_h3lat1080",
                         length=int(s.get("length", 243)), target_w=w_tgt, target_h=h_tgt, ref_image_names=r_names,
+                        source_latent_name=lat_remote,
                     )
                     pid = _submit_with_retry(spec, c0, g_up, f"[UP-H3 s{idx:02d}]")
                     entry = _wait_with_heal(spec, c0, pid, f"[UP-H3 s{idx:02d}]", timeout=1800)

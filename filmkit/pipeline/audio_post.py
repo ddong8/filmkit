@@ -1,18 +1,21 @@
-"""电影级声音后期工程模块（v4.2）：Demucs 人声分离精修（ADR 质感）+ 画面驱动神经拟音适配（HunyuanVideo-Foley / MMAudio）。
-
-设计原则：
-1) 优先调用本机已安装的 Demucs（--two-stems=vocals）将 MiniMax-H3 原生音轨拆分为纯人声与环境拟音，
-   仅对纯人声施加影院 ADR 通道（75Hz 低切去喷麦、280Hz 去闷、3.2kHz 普通话唇齿清晰度微提、柔顺动态压缩），
-   保留 H3 原生环境音干净回混，彻底去掉扩散模型底噪与发闷感；
-2) 未装 Demucs 时无缝降级到纯 FFmpeg 精准对白精修链（零额外依赖、100% 稳定、显著提清人声）；
-3) 提供 ComfyUI 端 HunyuanVideo-Foley / Kijai ComfyUI-MMAudio 节点自动探测、图构造与侧链闪避混音接口，
-   拟音层遇对白自动侧链让位，绝不遮盖普通话台词。
+"""电影级声音后期工程模块（v4.3）：
+1) 4 级渐进式影院 ADR 对白精修（polish_cinema_dialogue_audio）：
+   - 优先级 1：远端 Colab GPU /enhance-dialogue（阿里 ModelScope ClearerVoice-Studio MossFormer2_SE_48K，
+     把 MiniMax-H3 32kHz 原生对白做 48kHz 神经去混响/去 AI 声码器闷糊，再与原环境底噪微混保持电影呼吸感）；
+   - 优先级 2：本机 clearvoice（MossFormer2_SE_48K）；
+   - 优先级 3：本机 Demucs（--two-stems=vocals）人声分离精修；
+   - 优先级 4：零依赖高精度 FFmpeg ADR 人声链（afftdn + 75Hz 低切 + 280Hz 去闷 + 3.2kHz 清晰度 + 柔和压限）。
+2) 画面驱动神经拟音（Kijai ComfyUI-MMAudio v2 44k / 腾讯 HunyuanVideo-Foley）：
+   自动探测 ComfyUI 节点与权重，逐场按视频像素生成帧级同步马蹄/甲胄/脚步/衣料拟音，并对人声频段做侧链闪避混音。
 """
 from __future__ import annotations
 
+import base64
+import json
 import shutil
 import subprocess
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,69 @@ def has_demucs() -> bool:
     return shutil.which("demucs") is not None
 
 
+def has_clearvoice() -> bool:
+    try:
+        import clearvoice  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _enhance_via_remote_gpu(
+    ffmpeg: str,
+    src_p: Path,
+    out_p: Path,
+    *,
+    control_url: str,
+    control_token: str,
+    vocal_eq: str,
+    ambient_blend: float = 0.22,
+    timeout: float = 180.0,
+) -> dict[str, Any] | None:
+    """调用 Colab GPU 控制端 /enhance-dialogue（ClearerVoice MossFormer2_SE_48K）做 48kHz 神经人声修复。"""
+    url = str(control_url or "").strip().rstrip("/")
+    tok = str(control_token or "").strip()
+    if not url or not tok:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="filmkit_cv_rem_") as td:
+            td_p = Path(td)
+            wav_in = td_p / "in48.wav"
+            vid.run([ffmpeg, "-y", "-v", "error", "-i", str(src_p), "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_in)])
+            payload = json.dumps({
+                "audio_b64": base64.b64encode(wav_in.read_bytes()).decode("ascii"),
+                "model": "MossFormer2_SE_48K",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{url}/enhance-dialogue",
+                data=payload,
+                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if not data.get("ok") or not data.get("audio_b64"):
+                return None
+            enh_wav = td_p / "enh48.wav"
+            enh_wav.write_bytes(base64.b64decode(data["audio_b64"]))
+            # 与原音轨少量现场环境声做自然融合，避免纯降噪后出现真空断层感，再叠加电影 ADR EQ 压限
+            b = max(0.0, min(0.5, float(ambient_blend)))
+            fc = (
+                f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={1.0 - b * 0.45:.3f},{vocal_eq}[enh];"
+                f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,volume={b:.3f}[orig];"
+                "[enh][orig]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[out]"
+            )
+            vid.run([
+                ffmpeg, "-y", "-v", "error", "-i", str(enh_wav), "-i", str(src_p),
+                "-filter_complex", fc, "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_p),
+            ])
+            if out_p.is_file() and out_p.stat().st_size > 4096:
+                return {"applied": True, "method": f"remote_{data.get('model', 'clearvoice_48k')}", "output": str(out_p)}
+    except Exception:
+        return None
+    return None
+
+
 def polish_cinema_dialogue_audio(
     ffmpeg: str,
     src_audio: Path,
@@ -31,8 +97,11 @@ def polish_cinema_dialogue_audio(
     use_demucs: str = "auto",
     denoise_nf: float = -28.0,
     ambient_gain: float = 0.86,
+    control_url: str = "",
+    control_token: str = "",
+    ambient_blend: float = 0.22,
 ) -> dict[str, Any]:
-    """对原生音轨执行电影 ADR 级对白精修（Demucs 人声分离优先，否则走纯 FFmpeg 精准人声通道）。"""
+    """对原生音轨执行 4 级电影 ADR 对白精修（远端 GPU ClearerVoice 48K > 本机 ClearerVoice > 本机 Demucs > FFmpeg ADR）。"""
     src_p = Path(src_audio)
     out_p = Path(out_audio)
     if not src_p.is_file():
@@ -46,6 +115,43 @@ def polish_cinema_dialogue_audio(
         "acompressor=threshold=-18dB:ratio=2.3:attack=8:release=115:makeup=1.0,"
         "alimiter=limit=0.95"
     )
+    if mode in ("auto", "on", "true", "1", "remote") and control_url and control_token:
+        rem = _enhance_via_remote_gpu(
+            ffmpeg, src_p, out_p,
+            control_url=control_url, control_token=control_token,
+            vocal_eq=vocal_eq, ambient_blend=ambient_blend,
+        )
+        if rem:
+            return rem
+
+    if mode in ("auto", "on", "true", "1") and has_clearvoice():
+        try:
+            from clearvoice import ClearVoice
+
+            with tempfile.TemporaryDirectory(prefix="filmkit_cv_loc_") as td:
+                td_p = Path(td)
+                wav_in = td_p / "in48.wav"
+                wav_enh = td_p / "enh48.wav"
+                vid.run([ffmpeg, "-y", "-v", "error", "-i", str(src_p), "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_in)])
+                cv = ClearVoice(task="speech_enhancement", model_names=["MossFormer2_SE_48K"])
+                res_wav = cv(input_path=str(wav_in), online_write=False)
+                cv.write(res_wav, output_path=str(wav_enh))
+                if wav_enh.is_file() and wav_enh.stat().st_size > 4096:
+                    b = max(0.0, min(0.5, float(ambient_blend)))
+                    fc = (
+                        f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={1.0 - b * 0.45:.3f},{vocal_eq}[enh];"
+                        f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,volume={b:.3f}[orig];"
+                        "[enh][orig]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[out]"
+                    )
+                    vid.run([
+                        ffmpeg, "-y", "-v", "error", "-i", str(wav_enh), "-i", str(src_p),
+                        "-filter_complex", fc, "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_p),
+                    ])
+                    if out_p.is_file() and out_p.stat().st_size > 4096:
+                        return {"applied": True, "method": "local_clearvoice_48k", "output": str(out_p)}
+        except Exception:
+            pass
+
     if mode in ("auto", "on", "true", "1") and has_demucs():
         try:
             with tempfile.TemporaryDirectory(prefix="filmkit_demucs_") as td:
@@ -93,6 +199,15 @@ def resolve_foley_backend(client: Any) -> str | None:
     return None
 
 
+def _pick_opt(options: list[str], preferred: str, needle: str) -> str:
+    if preferred in options:
+        return preferred
+    for o in options:
+        if needle.lower() in o.lower():
+            return o
+    return preferred
+
+
 def build_foley_graph(
     backend: str,
     video_name: str,
@@ -103,18 +218,23 @@ def build_foley_graph(
     steps: int = 25,
     cfg_scale: float = 4.5,
     filename_prefix: str = "filmkit_foley",
+    mmaudio_models: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """构造 ComfyUI 画面驱动神经拟音图（支持 HunyuanVideo-Foley 与 Kijai MMAudio）。"""
+    """构造 ComfyUI 画面驱动神经拟音图（支持 HunyuanVideo-Foley 与 Kijai MMAudio v2 44k）。"""
     b = str(backend or "").strip().lower()
     if b == "mmaudio":
+        mm = dict(mmaudio_models or {})
         return {
             "1": {"class_type": "LoadVideo", "inputs": {"file": video_name}},
             "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
-            "3": {"class_type": "MMAudioModelLoader", "inputs": {"mmaudio_model": "mmaudio_large_44k_v2_fp16.safetensors", "base_precision": "fp16"}},
+            "3": {"class_type": "MMAudioModelLoader", "inputs": {
+                "mmaudio_model": mm.get("model", "mmaudio_large_44k_v2_fp16.safetensors"),
+                "base_precision": "fp16",
+            }},
             "4": {"class_type": "MMAudioFeatureUtilsLoader", "inputs": {
-                "vae_model": "mmaudio_vae_44k_fp16.safetensors",
-                "synchformer_model": "mmaudio_synchformer_fp16.safetensors",
-                "clip_model": "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors",
+                "vae_model": mm.get("vae", "mmaudio_vae_44k_fp16.safetensors"),
+                "synchformer_model": mm.get("synchformer", "mmaudio_synchformer_fp16.safetensors"),
+                "clip_model": mm.get("clip", "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors"),
                 "mode": "44k", "precision": "fp16",
             }},
             "5": {"class_type": "MMAudioSampler", "inputs": {
@@ -136,6 +256,59 @@ def build_foley_graph(
             "4": {"class_type": "SaveAudio", "inputs": {"audio": ["3", 0], "filename_prefix": filename_prefix}},
         }
     raise ValueError(f"不支持的拟音后端: {backend}")
+
+
+def generate_neural_foley_clip(
+    client: Any,
+    ffmpeg: str,
+    video_path: Path,
+    prompt: str,
+    out_audio: Path,
+    *,
+    duration: float = 10.0,
+    seed: int = 42,
+    steps: int = 25,
+    cfg_scale: float = 4.5,
+    prefix: str = "filmkit_foley",
+) -> Path | None:
+    """在 ComfyUI 上对单段视频执行画面驱动神经拟音并输出 48kHz 立体声 M4A（无拟音后端时返回 None）。"""
+    backend = resolve_foley_backend(client)
+    vp = Path(video_path)
+    out_p = Path(out_audio)
+    if not backend or not vp.is_file():
+        return None
+    mm_models: dict[str, str] | None = None
+    if backend == "mmaudio" and hasattr(client, "combo_options"):
+        opts = list(client.combo_options("MMAudioModelLoader", "mmaudio_model") or [])
+        if opts:
+            mm_models = {
+                "model": _pick_opt(opts, "mmaudio_large_44k_v2_fp16.safetensors", "large_44k"),
+                "vae": _pick_opt(opts, "mmaudio_vae_44k_fp16.safetensors", "vae_44k"),
+                "synchformer": _pick_opt(opts, "mmaudio_synchformer_fp16.safetensors", "synchformer"),
+                "clip": _pick_opt(opts, "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors", "clip"),
+            }
+    up = client.upload(vp)
+    v_name = up["name"] if isinstance(up, dict) else str(up)
+    g = build_foley_graph(
+        backend, v_name, prompt,
+        duration=max(1.0, float(duration)), seed=int(seed), steps=int(steps),
+        cfg_scale=float(cfg_scale), filename_prefix=prefix, mmaudio_models=mm_models,
+    )
+    pid = client.submit(g)
+    entry = client.wait(pid, timeout=300)
+    outs = client.outputs(entry, kinds=("audio", "audios"))
+    if not outs:
+        return None
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="filmkit_foley_dl_") as td:
+        raw_aud = Path(td) / (Path(outs[-1].get("filename") or "foley.flac").name)
+        client.download(outs[-1], raw_aud)
+        vid.run([
+            ffmpeg, "-y", "-v", "error", "-i", str(raw_aud),
+            "-af", "aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=45",
+            "-t", f"{max(0.5, float(duration)):.3f}", "-c:a", "aac", "-b:a", "192k", str(out_p),
+        ])
+    return out_p if out_p.is_file() and out_p.stat().st_size > 2048 else None
 
 
 def mix_foley_under_dialogue(

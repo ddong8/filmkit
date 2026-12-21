@@ -1447,6 +1447,11 @@ def _animate_via_comfy_h3(
             settings.get("compute_h3_safe_sage_attention", True)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
         ),
+        "h3_spectrum": bool(
+            settings.get("h3_spectrum_enabled", True)
+            and h3_steps >= 13
+            and graphs.resolve_h3_spectrum(client)
+        ),
         "h3_teacache": bool(use_tc and client.has_node("TeaCache")),
         "h3_teacache_thresh": tc_thresh,
     }

@@ -136,8 +136,16 @@ H3_TURBO_PRESET = {
     "lora_strength": 1.0,
 }
 
-# LBH-123-AI Minimax-H3 3D Latent Upscaler 官方二段低噪精修时间表（搭配 Turbo LoRA 3~4 步精修）
-H3_LATENT_REFINE_SIGMAS = "0.9035, 0.6316, 0.3158, 0.0000"
+# LBH-123-AI Minimax-H3 3D Latent Upscaler 二段低噪精修时间表（v4.3 实测修正：0.9035 会轻微重排嘴型，0.55 低噪精修严格锁死确认版口型与表情同时补足 1080P 皮肤/布料微肌理）
+H3_LATENT_REFINE_SIGMAS = "0.55, 0.32, 0.14, 0.0000"
+
+
+def resolve_h3_spectrum(client) -> bool:
+    """探测服务端是否已安装 ComfyUI-Spectrum-MiniMax-H3 无损特征预测加速节点（20步全精度提速 30%~45%）。"""
+    try:
+        return bool(client is not None and client.has_node("SpectrumApplyMiniMaxH3"))
+    except Exception:
+        return False
 
 
 def resolve_ref2va_model(client, wanted="ref2va"):
@@ -509,6 +517,7 @@ def h3_reference_graph(
     control_end=0.85,
     inpaint_source_video=None,
     inpaint_mask_video=None,
+    save_video_latent=False,
 ):
     """ref2va 全模态参考图/声纹/动作视频/5帧尾段续拍/FunControlNet/滑窗/多LoRA 完整图。
 
@@ -692,6 +701,30 @@ def h3_reference_graph(
         }
         graph["16w"] = {"class_type": "MiniMaxH3ContextWindows", "inputs": cw_inputs}
         model_out = ["16w", 0]
+    if cfg.get("h3_spectrum") and int(cfg.get("steps", 24)) >= 13:
+        # ComfyUI-Spectrum-MiniMax-H3 无损切比雪夫特征预测（音频保真默认：offline_smoothing_replay=True, audio_blend_weight=0.0；严禁在 8 步 Turbo 草稿上叠加）
+        sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}
+        graph["16s"] = {
+            "class_type": "SpectrumApplyMiniMaxH3",
+            "inputs": {
+                "model": model_out,
+                "enabled": True,
+                "blend_weight": float(sp.get("blend_weight", 0.50)),
+                "degree": int(sp.get("degree", 1)),
+                "ridge_lambda": float(sp.get("ridge_lambda", 0.10)),
+                "window_size": float(sp.get("window_size", 2.0)),
+                "flex_window": float(sp.get("flex_window", 0.75)),
+                "warmup_steps": int(sp.get("warmup_steps", 1)),
+                "tail_actual_steps": int(sp.get("tail_actual_steps", 1)),
+                "max_history": int(sp.get("max_history", 8)),
+                "debug": bool(sp.get("debug", False)),
+                "history_storage": str(sp.get("history_storage", "system_ram")),
+                "bootstrap_first_forecast": bool(sp.get("bootstrap_first_forecast", True)),
+                "offline_smoothing_replay": bool(sp.get("offline_smoothing_replay", True)),
+                "audio_blend_weight": float(sp.get("audio_blend_weight", 0.0)),
+            },
+        }
+        model_out = ["16s", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
                        "inputs": {"model": model_out,
@@ -715,6 +748,10 @@ def h3_reference_graph(
                "inputs": {"images": ["13", 0], "fps": float(cfg["fps"]), "audio": ["14", 0], "bit_depth": 8}},
         "18": _save_video(["17", 0], filename_prefix, cfg.get("gen_crf")),
     })
+    if save_video_latent:
+        # 从 MiniMax-H3 NestedTensor 音画潜变量里拆出纯 24 通道视频 Latent 落盘，供确认剧情后零编码损耗直超 1080P
+        graph["12s"] = {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["12", 0]}}
+        graph["19"] = {"class_type": "SaveLatent", "inputs": {"samples": ["12s", 0], "filename_prefix": f"latents/{filename_prefix}"}}
     return graph
 
 
@@ -731,13 +768,13 @@ def h3_latent_upscale_graph(
     target_h=1920,
     ref_image_names=None,
     refine_sigmas=H3_LATENT_REFINE_SIGMAS,
+    source_latent_name=None,
 ):
     """MiniMax-H3 原生潜在空间 1080P/2K 超分 + 低噪二段精修图（确认剧情后使用，原音轨零损透传）。
 
-    流程：LoadVideo -> GetVideoComponents -> VAEEncode + VAEEncodeAudio -> LTXVConcatAVLatent
-         -> MiniMaxH3LatentUpscaleWithModel(target_w, target_h, 32 的倍数)
-         -> MiniMaxH3ReferenceToVideo(保留角色原照锁脸) + ManualSigmas(3~4步低噪精修) + SamplerCustomAdvanced
-         -> VAEDecode + 原视频无损音轨 -> CreateVideo -> SaveVideo。
+    流程：若传入 source_latent_name（成片同批次 SaveLatent 落盘的原始 24 通道视频 Latent），直接 LoadLatent 跳过有损 H.264 与二次 VAEEncode；
+         否则回落 LoadVideo -> VAEEncode。音频经 VAEEncodeAudio 拼接 LTXVConcatAVLatent -> MiniMaxH3LatentUpscaleWithModel
+         -> MiniMaxH3ReferenceToVideo(保留角色原照锁脸) + ManualSigmas(0.55 低噪精修锁口型) -> VAEDecode + 原视频无损音轨 -> SaveVideo。
     """
     tw = max(32, int(round(int(target_w) / 32.0)) * 32)
     th = max(32, int(round(int(target_h) / 32.0)) * 32)
@@ -751,12 +788,15 @@ def h3_latent_upscale_graph(
         "20": {"class_type": "LoadVideo", "inputs": {"file": video_name}},
         "21": {"class_type": "GetVideoComponents", "inputs": {"video": ["20", 0]}},
         "22": {"class_type": "LatentUpscaleModelLoader", "inputs": {"model_name": models["h3_latent_upscaler"]}},
-        "23": {"class_type": "VAEEncode", "inputs": {"pixels": ["21", 0], "vae": ["3", 0]}},
         "24": {"class_type": "VAEEncodeAudio", "inputs": {"audio": ["21", 1], "vae": ["4", 0]}},
         "25": {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": ["23", 0], "audio_latent": ["24", 0]}},
         "26": {"class_type": "MiniMaxH3LatentUpscaleWithModel",
                "inputs": {"model": ["22", 0], "samples": ["25", 0], "width": tw, "height": th}},
     }
+    if source_latent_name:
+        graph["23"] = {"class_type": "LoadLatent", "inputs": {"latent": source_latent_name}}
+    else:
+        graph["23"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["21", 0], "vae": ["3", 0]}}
     cond_inputs = {
         "clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0],
         "prompt": prompt_text, "width": tw, "height": th, "length": int(length),
