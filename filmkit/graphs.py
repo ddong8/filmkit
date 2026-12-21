@@ -63,6 +63,7 @@ ALIASES = {
                          "ref2va_full_bf16": "ref2va_bf16", "ref2va_int8": "ref2va_pruned_int8",
                          "hybrid": "hybrid_fl2va_ref2va", "hybrid_bf16": "hybrid_fl2va_ref2va"},
     "encoder": {"int8": "minimax_h3_int8", "bf16": "minimax_h3_bf16", "nvfp4": "minimax_h3_nvfp4"},
+    "video_vae": {"sol_vae": "minimax_h3_sol_vae_fp16", "video_vae": "minimax_h3_video_vae_fp16"},
     "upscale": {"7b_int8": "seedvr2_7b_int8", "3b_int8": "seedvr2_3b_int8",
                 "7b_sharp": "seedvr2_7b_sharp_int8", "7b_fp8": "seedvr2_7b_fp8",
                 "3b_fp8": "seedvr2_3b_fp8", "7b_fp16": "seedvr2_7b_fp16",
@@ -83,7 +84,7 @@ FAMILIES = {
     "diffusion": (r"minimax_h3.*fl2va", ["pruned_bf16", "fl2va_bf16", "pruned_int8", "int8", "fp8", ""]),
     "ref2va_diffusion": (r"minimax_h3.*(?:ref2va|hybrid_fl2va_ref2va)", ["ref2va_pruned_bf16", "ref2va_bf16", "hybrid_fl2va_ref2va", "pruned_int8", "int8", "fp8", ""]),
     "encoder": (r"minimax_h3", ["int8", "bf16", "nvfp4", ""]),
-    "video_vae": (r"minimax_h3_video_vae", [""]),
+    "video_vae": (r"minimax_h3_(?:video|sol)_vae", ["video_vae_fp16", "sol_vae_fp16", ""]),
     "audio_vae": (r"minimax_h3_audio_vae", [""]),
     "upscale": (r"seedvr2", ["7b_fp16", "7b_int8", "7b_fp8", "3b_fp16", "3b_int8", "3b_fp8", ""]),
     "upscale_vae": (r"ema_vae", [""]),
@@ -144,6 +145,37 @@ def resolve_h3_spectrum(client) -> bool:
     """探测服务端是否已安装 ComfyUI-Spectrum-MiniMax-H3 无损特征预测加速节点（20步全精度提速 30%~45%）。"""
     try:
         return bool(client is not None and client.has_node("SpectrumApplyMiniMaxH3"))
+    except Exception:
+        return False
+
+
+def resolve_sol_attn(client) -> bool:
+    """探测服务端是否已安装 ComfyUI-sol-attn（NVIDIA Sol-Attn 稀疏注意力 Triton 加速，提速 1.14x~1.44x）。"""
+    try:
+        return bool(client is not None and client.has_node("SolAttentionPatch"))
+    except Exception:
+        return False
+
+
+def resolve_sol_vae(client):
+    """探测服务端是否已安装官方蒸馏高速解码器 minimax_h3_sol_vae_fp16（2K 解码从 ~14s 压缩至 <1s，45dB PSNR）。"""
+    try:
+        vaes = client.combo_options("VAELoader", "vae_name")
+        for v in vaes:
+            if "sol_vae_fp16" in v.lower():
+                return v
+        for v in vaes:
+            if "minimax_h3_sol_vae" in v.lower():
+                return v
+        return None
+    except Exception:
+        return None
+
+
+def resolve_h3_tara(client) -> bool:
+    """探测服务端是否已安装 TARA-H3（TARAH3TemporalAlignment 时序 RoPE 对齐动作迁移节点）。"""
+    try:
+        return bool(client is not None and client.has_node("TARAH3TemporalAlignment"))
     except Exception:
         return False
 
@@ -667,12 +699,42 @@ def h3_reference_graph(
         graph["65"] = {"class_type": "MiniMaxH3FunControlNetApply", "inputs": fc_inputs}
         model_out = ["65", 0]
 
-    if cfg.get("h3_safe_sage_attention"):
+    if cfg.get("h3_sol_attn"):
+        # NVIDIA Sol-Attn Triton 稀疏注意力加速（与 SafeSageAttention 互斥防冲突，Blackwell/Ada 实测提速 1.14x~1.44x）
+        sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
+        graph["16sol"] = {
+            "class_type": "SolAttentionPatch",
+            "inputs": {
+                "model": model_out,
+                "enabled": True,
+                "tau": float(sol_cfg.get("tau", 1.25)),
+                "min_tokens": int(sol_cfg.get("min_tokens", 4096)),
+                "strict": bool(sol_cfg.get("strict", False)),
+                "thresh_type": str(sol_cfg.get("thresh_type", "diag")),
+            },
+        }
+        model_out = ["16sol", 0]
+    elif cfg.get("h3_safe_sage_attention"):
         graph["16b"] = {
             "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
             "inputs": {"model": model_out},
         }
         model_out = ["16b", 0]
+    if cfg.get("h3_tara") and ref_video_names:
+        # TARA-H3 时序对齐参考注意力：把 <Video N> 参考视频的时序 RoPE 坐标精准对齐到输出视频时钟，防止动作迁移节奏漂移
+        tc = cfg["h3_tara"] if isinstance(cfg.get("h3_tara"), dict) else {}
+        graph["16t"] = {
+            "class_type": "TARAH3TemporalAlignment",
+            "inputs": {
+                "model": model_out,
+                "motion_video_index": int(tc.get("motion_video_index", 1)),
+                "strength": float(tc.get("strength", 2.0)),
+                "window_seconds": float(tc.get("window_seconds", 0.2)),
+                "falloff_seconds": float(tc.get("falloff_seconds", 0.25)),
+                "max_penalty": float(tc.get("max_penalty", 6.0)),
+            },
+        }
+        model_out = ["16t", 0]
     if cfg.get("h3_teacache"):
         graph["16c"] = {
             "class_type": "TeaCache",
@@ -836,6 +898,48 @@ def h3_latent_upscale_graph(
         "18": _save_video(["17", 0], filename_prefix, cfg.get("upscale_crf", 14)),
     })
     return graph
+
+
+def acestep15_bgm_graph(
+    models,
+    tags,
+    lyrics_structure,
+    *,
+    duration_sec=65.0,
+    bpm=96,
+    keyscale="D minor",
+    timesignature="4",
+    language="zh",
+    seed=42,
+    steps=24,
+    cfg_scale=2.0,
+    filename_prefix="filmkit_acestep15_bgm",
+):
+    """ACE-Step 1.5 分幕结构化电影配乐图（ComfyUI 内置 TextEncodeAceStepAudio1.5 + EmptyAceStep1.5LatentAudio）。
+
+    支持按剧集每场情绪弧光（[Intro]/[Build]/[Climax]/[Outro]）与精确 BPM/调式一次性生成起承转合影视配乐。
+    """
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": models["acestep_diffusion"], "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": models["acestep_encoder"], "type": "ace", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": models["acestep_vae"]}},
+        "4": {"class_type": "TextEncodeAceStepAudio1.5", "inputs": {
+            "clip": ["2", 0], "tags": str(tags), "lyrics": str(lyrics_structure),
+            "seed": int(seed), "bpm": max(40, min(220, int(bpm))),
+            "duration": max(10.0, min(360.0, float(duration_sec))),
+            "timesignature": str(timesignature or "4"), "language": str(language or "zh"),
+            "keyscale": str(keyscale or "D minor"), "generate_audio_codes": True,
+            "cfg_scale": float(cfg_scale), "temperature": 0.85, "top_p": 0.9, "top_k": 0, "min_p": 0.0,
+        }},
+        "5": {"class_type": "EmptyAceStep1.5LatentAudio", "inputs": {"seconds": max(10.0, min(360.0, float(duration_sec))), "batch_size": 1}},
+        "6": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "positive": ["4", 0], "negative": ["4", 0], "latent_image": ["5", 0],
+            "seed": int(seed), "steps": int(steps), "cfg": 1.0,
+            "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0,
+        }},
+        "7": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},
+        "8": {"class_type": "SaveAudio", "inputs": {"audio": ["7", 0], "filename_prefix": filename_prefix}},
+    }
 
 
 def ltx25_graph(cfg, models, prompt_text, seed, length, filename_prefix):

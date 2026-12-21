@@ -575,6 +575,13 @@ def pick_best(tries: list[dict[str, Any]]) -> dict[str, Any]:
             framing_score=float(framing) if framing is not None else None,
             style_score=float(style) if style is not None else None,
         )
+        dyn = t.get("dynamics") or {}
+        if dyn and not dyn.get("skipped"):
+            # 融合客观光流动态自然度/平滑度/口型同步分，显式惩罚僵死站桩镜头
+            dyn_bonus = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 0.22
+            if dyn.get("stiff_flag"):
+                dyn_bonus -= 0.14
+            bal = round(bal + dyn_bonus, 4)
         return (
             1 if t["judge"]["passed"] else 0,
             1 if t["asr_ok"] else 0,
@@ -840,6 +847,12 @@ def _candidate_rank_key(t: dict[str, Any]) -> tuple[int, int, int, float, float]
         framing_score=float(framing) if framing is not None else None,
         style_score=float(style) if style is not None else None,
     )
+    dyn = t.get("dynamics") or {}
+    if dyn and not dyn.get("skipped"):
+        dyn_bonus = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 0.22
+        if dyn.get("stiff_flag"):
+            dyn_bonus -= 0.14
+        bal = round(bal + dyn_bonus, 4)
     return (
         1 if t["judge"]["passed"] else 0,
         1 if t["asr_ok"] else 0,
@@ -868,6 +881,11 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     ref2va = graphs.resolve_ref2va_model(client, wanted=wanted_ref2va) or graphs.resolve_ref2va_model(client)
     assert ref2va, "ComfyUI 上没有 ref2va 权重"
     models, _ = graphs.resolve_all(client, {"engine": "h3", "use_ref2va": True, "diffusion": ref2va, "encoder": "int8"}, with_upscale=False)
+    if os.environ.get("FILMKIT_H3_SOL_VAE", "1") not in ("0", "false", "off"):
+        sol_vae = graphs.resolve_sol_vae(client)
+        if sol_vae:
+            models["video_vae"] = sol_vae
+            log(f"[COMFY READY] 已启用高速蒸馏 Sol-H3-VAE ({sol_vae})")
     want_turbo = bool(spec.draft_takes > 0 or spec.turbo_lora or any(int(s.get("draft_takes") or 0) > 0 for s in spec.shots))
     turbo_lora_name = graphs.resolve_lora_model(client, wanted=(spec.turbo_lora or "turbo_fusion")) if want_turbo else None
     want_ctrl = any(bool(s.get("control_video") or s.get("inpaint_mask")) for s in spec.shots)
@@ -906,7 +924,15 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         cfg["steps"] = max(4, min(40, int(os.environ["FILMKIT_H3_STEPS"])))
     if spec.extra_loras:
         cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(spec.extra_loras))
-    cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
+    if os.environ.get("FILMKIT_H3_SOL_ATTN", "0") in ("1", "true", "on") and graphs.resolve_sol_attn(client):
+        cfg["h3_sol_attn"] = True
+        cfg["h3_safe_sage_attention"] = False
+        log("[COMFY READY] 已启用 SolAttentionPatch Triton 稀疏注意力加速")
+    else:
+        cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
+    if graphs.resolve_h3_tara(client):
+        cfg["h3_tara"] = True
+        log("[COMFY READY] 已检测到 TARA-H3（带参考视频镜将自动启用 RoPE 时序对齐动作迁移）")
     want_spectrum = spec.h3_spectrum not in ("off", "0", "false", "no", "none")
     if want_spectrum and graphs.resolve_h3_spectrum(client):
         cfg["h3_spectrum"] = True
@@ -1148,6 +1174,9 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 asr_res = {"passed": True, "skipped": True, "match_ratio": 1.0, "accent_issues": "无"}
             asr_ok = bool(asr_res.get("passed", True))
             vlm_ok = bool(vlm_res.get("passed", True))
+            from filmkit.pipeline import motion_qc
+
+            dyn_res = motion_qc.evaluate_clip_dynamics(cand, ffmpeg=ff, has_speech=bool(line_text))
             judge = judge_scene_candidate(
                 s, ident, vlm_ok=vlm_ok, asr_ok=asr_ok,
                 events_ok=bool(vlm_res.get("events_ok", True)), missing_events=list(vlm_res.get("missing_events") or []),
@@ -1155,13 +1184,18 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             rec = {
                 "shot": idx, "speaker": s.get("speaker", ""), "attempt": attempt_no, "tag": tag, "seed": seed,
                 "clip": str(cand), "face_keys": refs, "identity": ident, "vlm": vlm_res, "asr": asr_res,
-                "asr_ok": asr_ok, "vlm_ok": vlm_ok, "judge": judge, "scene": True, "turbo": bool(run_cfg.get("lora")),
+                "dynamics": dyn_res, "asr_ok": asr_ok, "vlm_ok": vlm_ok, "judge": judge, "scene": True,
+                "turbo": bool(run_cfg.get("lora")),
             }
             per = " ".join(
                 f"镜{pb['beat']}:{pb['key']}={float(pb.get('mean') or 0):.3f}/露脸{float(pb.get('presence') or 0) * 100:.0f}%"
                 for pb in ident["per_beat"] if not pb.get("skipped")
             )
-            log(f"[s{idx:02d}] QC scene {tag}: {per} | VLM={vlm_res.get('overall_score')} issues={vlm_res.get('issues')} | "
+            dyn_txt = (
+                f" | DYN={dyn_res.get('dynamics_score', 0):.2f}(动={dyn_res.get('dynamic_degree', 0):.2f}/滑={dyn_res.get('motion_smoothness', 0):.2f}/口型={dyn_res.get('av_sync_score', 0):.2f})"
+                if not dyn_res.get("skipped") else ""
+            )
+            log(f"[s{idx:02d}] QC scene {tag}: {per} | VLM={vlm_res.get('overall_score')} issues={vlm_res.get('issues')}{dyn_txt} | "
                 f"ASR={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')} | {'PASS' if judge['passed'] else '未过: ' + '；'.join(judge['reasons'])}")
             return rec
 
@@ -1391,8 +1425,11 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
         return spec.bgm_file
     if spec.bgm_prompt and api_key:
         try:
-            res = sfx_mod.generate_lyria_bgm(spec.bgm_prompt, spec.bgm_file, api_key=api_key, model="", timeout=150)
-            log(f"[BGM] Google Lyria ({res.get('model')}) {res.get('bytes', 0) // 1024}KB")
+            from filmkit.pipeline import audio_post
+
+            act_bgm = audio_post.build_act_structured_score_prompt(spec.shots, spec.bgm_prompt)
+            res = sfx_mod.generate_lyria_bgm(act_bgm["prompt"], spec.bgm_file, api_key=api_key, model="", timeout=150)
+            log(f"[BGM] Google Lyria 分幕动态配乐 ({res.get('model')}, {act_bgm['bpm']}BPM {act_bgm['keyscale']}) {res.get('bytes', 0) // 1024}KB")
             return spec.bgm_file
         except Exception as exc:
             log(f"[BGM] Lyria 生成失败，降级内置配乐: {exc}")

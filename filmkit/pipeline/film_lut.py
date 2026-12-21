@@ -115,26 +115,47 @@ def build_kodak_2383_halation_chains(
     halation_opacity: float = 0.11,
     halation_sigma: float = 7.5,
     grain: float = 1.8,
+    organic_luma_grain: bool = True,
+    shutter_180: bool = False,
     vignette: bool = False,
 ) -> list[str]:
-    """构造 FFmpeg 复合滤镜段：Kodak 2383 3D LUT (tetrahedral) + 真实红橙高光 Halation + 细腻 35mm 单色颗粒。"""
+    """构造 FFmpeg 复合滤镜段：Kodak 2383 3D LUT + 真实红橙高光 Halation + 亮度响应 35mm 银盐有机颗粒 + 可选 180° 快门模糊。"""
     lp = ensure_kodak_2383_lut(lut_path)
     esc = escape_ffmpeg_filter_path(lp)
     op = max(0.0, min(0.35, float(halation_opacity)))
-    tail_parts: list[str] = []
-    if grain > 0.0:
-        tail_parts.append(f"noise=c0s={float(grain):.2f}:c0f=t+u:c1s=0:c2s=0")
-    if vignette:
-        tail_parts.append("vignette=PI/10.5")
-    tail = ("," + ",".join(tail_parts)) if tail_parts else ""
+    pre_shutter = "tmix=frames=2:weights='0.86 0.14'," if shutter_180 else ""
+    chains: list[str] = []
+    # 1) Kodak 2383 LUT + 可选红橙高光 Halation
     if op <= 0.005:
-        return [f"{in_label}lut3d=file='{esc}':interp=tetrahedral{tail}{out_label}"]
-    return [
-        f"{in_label}lut3d=file='{esc}':interp=tetrahedral,split=2[_kbase][_khal_in]",
-        (
-            "[_khal_in]format=gbrp,"
-            "lutrgb=r='clip((val-196)*3.2,0,255)':g='clip((val-212)*1.0,0,255)':b='0',"
-            f"gblur=sigma={float(halation_sigma):.1f},format=yuv420p[_khal]"
-        ),
-        f"[_kbase][_khal]blend=all_mode=screen:all_opacity={op:.3f}{tail}{out_label}",
-    ]
+        chains.append(f"{in_label}{pre_shutter}lut3d=file='{esc}':interp=tetrahedral[_k2383_col]")
+    else:
+        chains.extend([
+            f"{in_label}{pre_shutter}lut3d=file='{esc}':interp=tetrahedral,split=2[_kbase][_khal_in]",
+            (
+                "[_khal_in]format=gbrp,"
+                "lutrgb=r='clip((val-196)*3.2,0,255)':g='clip((val-212)*1.0,0,255)':b='0',"
+                f"gblur=sigma={float(halation_sigma):.1f},format=yuv420p[_khal]"
+            ),
+            f"[_kbase][_khal]blend=all_mode=screen:all_opacity={op:.3f}[_k2383_col]",
+        ])
+
+    vig = ",vignette=PI/10.5" if vignette else ""
+    if grain <= 0.0:
+        chains.append(f"[_k2383_col]null{vig}{out_label}")
+        return chains
+
+    if organic_luma_grain:
+        # 亮度响应 35mm 银盐有机颗粒：先生成柔化银盐团簇，再按中调权重（中间调实、极暗部与极亮高光自动收敛）融合，彻底去 1px 数码椒盐噪点
+        g_amp = max(1.0, min(8.0, float(grain) * 1.45))
+        chains.extend([
+            "[_k2383_col]format=yuv420p,split=2[_kg_orig][_kg_src]",
+            f"[_kg_src]noise=c0s={g_amp:.2f}:c0f=t+u:c1s=0:c2s=0,gblur=sigma=0.35:planes=1[_kg_noisy]",
+            (
+                "[_kg_orig][_kg_noisy]blend="
+                "c0_expr='A + (B-A)*(0.25 + 0.75*(1 - abs(A-128)/128))':"
+                f"c1_expr='A':c2_expr='A'{vig}{out_label}"
+            ),
+        ])
+    else:
+        chains.append(f"[_k2383_col]noise=c0s={float(grain):.2f}:c0f=t+u:c1s=0:c2s=0{vig}{out_label}")
+    return chains

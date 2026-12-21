@@ -1214,7 +1214,7 @@ def _run_remote_foley(body):
             return {{"ok": False, "error": f"mmaudio_not_installed: {{str(e)[:160]}}"}}
 
 def _run_remote_enhance_dialogue(body):
-    # 云端 GPU 48kHz 神经对白修复（阿里 ModelScope ClearerVoice-Studio MossFormer2_SE_48K，子进程隔离运行、用完即释放显存）
+    # 云端 GPU 48kHz 两段式神经对白精修：ClearerVoice MossFormer2_SE_48K 去噪去闷 -> NovaSR FastSR 48kHz 高频频带超分（子进程隔离，用完即释显存）
     import base64 as _b64
     import sys as _sys
     import tempfile as _tf
@@ -1222,20 +1222,41 @@ def _run_remote_enhance_dialogue(body):
     if not aud_b64:
         return {{"ok": False, "error": "missing audio_b64"}}
     model_name = str(body.get("model") or "MossFormer2_SE_48K").strip() or "MossFormer2_SE_48K"
+    enable_sr = "1" if body.get("enable_sr", True) else "0"
     with _tf.TemporaryDirectory(prefix="filmkit_cv_") as td:
         in_wav = Path(td) / "in48.wav"
+        mid_wav = Path(td) / "se48.wav"
         out_wav = Path(td) / "out48.wav"
         in_wav.write_bytes(_b64.b64decode(aud_b64))
         try:
-            run_py = (
-                "import sys; from clearvoice import ClearVoice; "
-                "cv = ClearVoice(task='speech_enhancement', model_names=[sys.argv[1]]); "
-                "res = cv(input_path=sys.argv[2], online_write=False); "
-                "cv.write(res, output_path=sys.argv[3])"
-            )
-            r = subprocess.run([_sys.executable, "-c", run_py, model_name, str(in_wav), str(out_wav)], capture_output=True, text=True, timeout=180)
+            run_py = "\\n".join([
+                "import shutil, sys",
+                "from clearvoice import ClearVoice",
+                "cv = ClearVoice(task='speech_enhancement', model_names=[sys.argv[1]])",
+                "res = cv(input_path=sys.argv[2], online_write=False)",
+                "cv.write(res, output_path=sys.argv[3])",
+                "tag = sys.argv[1]",
+                "shutil.copy2(sys.argv[3], sys.argv[4])",
+                "if sys.argv[5] == '1':",
+                "    try:",
+                "        import soundfile as sf",
+                "        from NovaSR import FastSR",
+                "        sr = FastSR(half=True)",
+                "        w = sr.load_audio(sys.argv[3])",
+                "        o = sr.infer(w).float().cpu().squeeze().numpy()",
+                "        sf.write(sys.argv[4], o, 48000)",
+                "        tag = sys.argv[1] + '+NovaSR_48K'",
+                "    except Exception:",
+                "        pass",
+                "print('ENH_TAG=' + tag)",
+            ])
+            r = subprocess.run([_sys.executable, "-c", run_py, model_name, str(in_wav), str(mid_wav), str(out_wav), enable_sr], capture_output=True, text=True, timeout=180)
             if r.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 2048:
-                return {{"ok": True, "model": model_name, "audio_b64": _b64.b64encode(out_wav.read_bytes()).decode("ascii")}}
+                tag = model_name
+                for ln in (r.stdout or "").splitlines():
+                    if ln.startswith("ENH_TAG="):
+                        tag = ln.split("=", 1)[1].strip() or model_name
+                return {{"ok": True, "model": tag, "audio_b64": _b64.b64encode(out_wav.read_bytes()).decode("ascii")}}
             return {{"ok": False, "error": f"clearvoice_rc={{r.returncode}}: {{((r.stderr or '') + (r.stdout or ''))[-220:]}}"}}
         except Exception as e:
             return {{"ok": False, "error": f"clearvoice_unavailable: {{str(e)[:200]}}"}}

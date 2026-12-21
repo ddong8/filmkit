@@ -1237,12 +1237,13 @@ def build_film_mastering_filter(mode="cinema_35mm"):
             "noise=c0s=2.2:c0f=t+u:c1s=0:c2s=0,"
             "vignette=PI/9.0"
         )
-    if m in ("kodak_2383", "kodak_2383_halation", "natural_2383", "film_2383"):
+    if m in ("kodak_2383", "kodak_2383_halation", "natural_2383", "film_2383", "natural_2383_cinema", "kodak_2383_cinema"):
         from filmkit.pipeline import film_lut
 
         lp = film_lut.ensure_kodak_2383_lut()
         esc = film_lut.escape_ffmpeg_filter_path(lp)
-        return f"lut3d=file='{esc}':interp=tetrahedral,noise=c0s=1.8:c0f=t+u:c1s=0:c2s=0"
+        shutter = "tmix=frames=2:weights='0.86 0.14'," if m.endswith("_cinema") else ""
+        return f"{shutter}lut3d=file='{esc}':interp=tetrahedral,noise=c0s=1.8:c0f=t+u:c1s=0:c2s=0"
     if m in ("natural_doc", "natural", "live_action", "deai", "real", "matte", "matte_cinema"):
         return (
             "curves=master='0/0 0.58/0.58 0.78/0.755 0.92/0.875 1/0.96',"
@@ -2768,17 +2769,19 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     if vfade_dur > 0.05 and total and float(total) > vfade_dur + 0.1:
         vfade_filter = f"fade=t=out:st={float(total) - vfade_dur:.3f}:d={vfade_dur:.3f}"
     fps_filter = f"fps={int(output_fps)}" if (output_fps and int(output_fps) > 0) else None
-    if fm_key in ("kodak_2383", "kodak_2383_halation", "natural_2383", "film_2383"):
+    if fm_key in ("kodak_2383", "kodak_2383_halation", "natural_2383", "film_2383", "natural_2383_cinema", "kodak_2383_cinema"):
         from filmkit.pipeline import film_lut
 
         cur_lbl = "[0:v]"
         if transition_filter:
             chains.append(f"{cur_lbl}{transition_filter}[v_tr]")
             cur_lbl = "[v_tr]"
-        hal_op = 0.09 if fm_key == "natural_2383" else 0.13
+        hal_op = 0.09 if fm_key.startswith("natural_2383") else 0.13
         chains.extend(
             film_lut.build_kodak_2383_halation_chains(
-                cur_lbl, "[v_2383]", halation_opacity=hal_op, grain=1.8, vignette=(fm_key == "kodak_2383"),
+                cur_lbl, "[v_2383]", halation_opacity=hal_op, grain=1.8,
+                organic_luma_grain=True, shutter_180=fm_key.endswith("_cinema"),
+                vignette=fm_key in ("kodak_2383", "kodak_2383_cinema"),
             )
         )
         post_chain = ",".join(x for x in (subtitle_filter, vfade_filter, fps_filter) if x)

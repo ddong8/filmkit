@@ -58,6 +58,7 @@ def _enhance_via_remote_gpu(
             payload = json.dumps({
                 "audio_b64": base64.b64encode(wav_in.read_bytes()).decode("ascii"),
                 "model": "MossFormer2_SE_48K",
+                "enable_sr": True,
             }).encode("utf-8")
             req = urllib.request.Request(
                 f"{url}/enhance-dialogue",
@@ -333,3 +334,45 @@ def mix_foley_under_dialogue(
         "-filter_complex", fc, "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_audio),
     ])
     return out_audio
+
+
+def build_act_structured_score_prompt(
+    shots: list[dict[str, Any]],
+    base_prompt: str = "",
+) -> dict[str, Any]:
+    """根据剧集每场精确时长与情绪标签生成分幕结构化电影配乐提示词（适配 Gemini Lyria 与 ACE-Step 1.5）。"""
+    cue_map = {
+        "setup": ("Intro", "sparse atmospheric low strings and solitary guzheng/cello pulse, restrained tension"),
+        "suspense": ("Build", "tight brooding ostinato, muted frame drum pulse, uneasy bowed erhu overtone"),
+        "tension": ("Build", "rising rhythmic percussion ticks, low cello tremolos, mounting confrontation"),
+        "confrontation": ("Confrontation", "sharp percussive accents, taut bowed strings, urgent dramatic momentum"),
+        "climax": ("Climax", "full sweeping orchestral strings, resonant taiko/war drums, commanding dramatic peak"),
+        "reveal": ("Reveal", "sudden airy pause resolving into clear incisive plucked motif and deep warm brass"),
+        "twist": ("Outro", "lingering suspenseful minor chord hanging unresolved with echoing wooden percussion"),
+        "warm": ("Resolution", "warm intimate acoustic strings and delicate piano/bamboo flute melody"),
+    }
+    sections: list[str] = []
+    t = 0.0
+    emotions: list[str] = []
+    for i, s in enumerate(shots or [], 1):
+        dur = float(s.get("duration") or (int(s.get("length") or 243) / 24.0))
+        emo = str(s.get("emotion") or ("setup" if i == 1 else "suspense")).strip().lower()
+        emotions.append(emo)
+        tag, desc = cue_map.get(emo, ("Build", "restrained prestige Chinese historical drama underscoring"))
+        sections.append(f"[{tag} {t:.0f}s-{t + dur:.0f}s - {desc}]")
+        t += dur
+    is_warm = sum(1 for e in emotions if e in ("warm", "comedy", "upbeat")) > len(emotions) / 2.0
+    is_action = any(e in ("climax", "confrontation", "action") for e in emotions)
+    bpm = 104 if is_action else (88 if not is_warm else 96)
+    keyscale = "G major" if is_warm else "D minor"
+    base = (base_prompt or "Prestige Chinese historical investigative film score, acoustic orchestral strings, guzheng, muted percussion, strictly instrumental, zero vocals").strip()
+    lyrics_structure = "\n".join(sections) if sections else "[Intro - sparse atmospheric underscore]\n[Climax - sweeping strings]\n[Outro - lingering minor chord]"
+    act_summary = "; ".join(sections)
+    prompt = f"{base}. Tempo ~{bpm} BPM in {keyscale}. Act-synced dynamic structure: {act_summary}. Strictly instrumental, zero vocals."
+    return {
+        "prompt": prompt,
+        "lyrics_structure": lyrics_structure,
+        "bpm": bpm,
+        "keyscale": keyscale,
+        "total_sec": round(max(15.0, t), 1),
+    }

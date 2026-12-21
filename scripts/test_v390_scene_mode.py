@@ -411,6 +411,72 @@ def test_v430_spectrum_zero_loss_latent_clearvoice_and_mmaudio_foley() -> None:
     print("[PASS] 7) v4.3 Spectrum无损加速 + 零编码损耗SaveLatent/LoadLatent + 0.55锁口型超分 + 远端GPU ClearerVoice 48K闭环全通")
 
 
+def test_v440_motion_qc_luma_grain_shutter_solattn_tara_acestep15_and_novasr() -> None:
+    import tempfile
+    from filmkit import video as vid
+    from filmkit.pipeline import audio_post, motion_qc
+    from filmkit.serve import compute_scripts
+
+    dummy = {
+        "diffusion": "minimax_h3_ref2va_pruned_bf16.safetensors",
+        "encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "video_vae": "minimax_h3_sol_vae_fp16.safetensors",
+        "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+    }
+    # 8a) SolAttentionPatch 与 SafeSageAttention 互斥 + TARA-H3 时序对齐参考视频 + ACE-Step 1.5 分幕配乐图
+    g_sol = graphs.h3_reference_graph(
+        {**prod.DEFAULT_H3_CFG, "h3_sol_attn": True, "h3_safe_sage_attention": True, "h3_tara": True},
+        dummy, "p", 7, 243, ["a.jpg"], "s_sol", ref_video_names=["mot.mp4"],
+    )
+    assert g_sol["16sol"]["class_type"] == "SolAttentionPatch" and "16b" not in g_sol
+    assert g_sol["16t"]["class_type"] == "TARAH3TemporalAlignment" and g_sol["16t"]["inputs"]["motion_video_index"] == 1
+
+    act_bgm = audio_post.build_act_structured_score_prompt(
+        [{"duration": 10.0, "emotion": "setup"}, {"duration": 12.0, "emotion": "confrontation"}, {"duration": 14.0, "emotion": "climax"}],
+        "Western Han Dunhuang historical suspense",
+    )
+    assert "[Intro 0s-10s" in act_bgm["lyrics_structure"] and "[Climax 22s-36s" in act_bgm["lyrics_structure"] and act_bgm["bpm"] == 104
+    g_ace = graphs.acestep15_bgm_graph(
+        {"acestep_diffusion": "ace.safetensors", "acestep_encoder": "qwen.safetensors", "acestep_vae": "vae.safetensors"},
+        act_bgm["prompt"], act_bgm["lyrics_structure"], duration_sec=act_bgm["total_sec"], bpm=act_bgm["bpm"], keyscale=act_bgm["keyscale"],
+    )
+    assert g_ace["4"]["class_type"] == "TextEncodeAceStepAudio1.5" and g_ace["5"]["class_type"] == "EmptyAceStep1.5LatentAudio"
+
+    # 8b) compute_scripts 含 NovaSR 两段式 48kHz 超分并通过编译
+    src_script = compute_scripts._build_launch_code(control_token="tok44")
+    assert "NovaSR" in src_script and "MossFormer2_SE_48K" in src_script
+    compile(src_script, "<colab_launch_v44>", "exec")
+
+    # 8c) 真实 Farneback 致密光流：精准区分呆板静止片 vs 动态流畅片，且 pick_best 淘汰僵死抽卡；真实 FFmpeg 亮度响应有机颗粒 + 180° 快门模糊
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    with tempfile.TemporaryDirectory(prefix="filmkit_v44_test_") as td:
+        td_p = Path(td)
+        static_v = td_p / "static.mp4"
+        moving_v = td_p / "moving.mp4"
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:size=256x256:rate=24:duration=1.5",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(static_v)])
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=256x256:rate=24:duration=1.5",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(moving_v)])
+        d_st = motion_qc.evaluate_clip_dynamics(static_v, ffmpeg=ff, has_speech=True)
+        d_mv = motion_qc.evaluate_clip_dynamics(moving_v, ffmpeg=ff, has_speech=True)
+        assert not d_st["skipped"] and d_st["stiff_flag"] is True, f"静止僵片应标 stiff_flag=True: {d_st}"
+        assert not d_mv["skipped"] and d_mv["stiff_flag"] is False and d_mv["dynamics_score"] > d_st["dynamics_score"], f"动态片得分应显著高于静止片: {d_mv} vs {d_st}"
+
+        # 同 VLM/ArcFace 分数下，pick_best 必须淘汰呆板僵片、选中流畅动态片
+        t_stiff = {"judge": {"passed": True, "primary_mean": 0.78}, "asr_ok": True, "vlm_ok": True, "vlm": {"overall_score": 7.5, "scores": {"performance": 7.5}}, "dynamics": d_st, "tag": "stiff"}
+        t_fluid = {"judge": {"passed": True, "primary_mean": 0.78}, "asr_ok": True, "vlm_ok": True, "vlm": {"overall_score": 7.5, "scores": {"performance": 7.5}}, "dynamics": d_mv, "tag": "fluid"}
+        assert prod.pick_best([t_stiff, t_fluid])["tag"] == "fluid"
+
+        # 亮度响应 35mm 银盐有机颗粒 + 180° 快门模糊真实渲染校验
+        out_cin = vid.finalize(
+            ff, td_p, "moving.mp4", "out_cinema24.mp4", total=1.5, crf=20, preset="ultrafast",
+            film_finish=False, film_mastering="natural_2383_cinema", output_fps=24, strip_metadata=True,
+        )
+        assert Path(out_cin).is_file() and vid.mp4_valid(Path(out_cin), ff, fp) and abs(vid.probe_fps(Path(out_cin), ff, fp) - 24.0) < 0.2
+    print("[PASS] 8) v4.4 致密光流防呆板+口型同步选片 + SolAttn/TARA-H3 + ACE-Step1.5分幕配乐 + NovaSR 48K + 亮度响应35mm颗粒与180°快门全通")
+
+
 if __name__ == "__main__":
     test_multishot_prompt_and_normalize()
     test_scene_judge_and_reroll()
@@ -419,4 +485,5 @@ if __name__ == "__main__":
     test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trainer()
     test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity()
     test_v430_spectrum_zero_loss_latent_clearvoice_and_mmaudio_foley()
-    print("=== ALL v4.3 OPTIMAL CINEMA PIPELINE TESTS PASSED ===")
+    test_v440_motion_qc_luma_grain_shutter_solattn_tara_acestep15_and_novasr()
+    print("=== ALL v4.4 ABSOLUTE OPTIMAL CINEMA PIPELINE TESTS PASSED ===")
