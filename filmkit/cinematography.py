@@ -563,6 +563,7 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         f"{style + '. ' if style else ''}"
         + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
         + "Lived-in natural human acting with real weight shifts, breathing, blinking and eye movement that react to the other characters; "
+        "characters look at each other or at the action, never into the camera lens; "
         "dry matte skin with real pores, no plastic smoothing. Motivated, fluid camera work that follows the drama. "
         "Strictly no on-screen text, subtitles, captions, logos or watermark. "
     )

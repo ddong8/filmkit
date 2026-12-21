@@ -23,7 +23,7 @@ EPISODE_SLUG = "ep06"
 EPISODE_NUM = 6
 ASPECT = "vertical"
 FILM_SLUG = "xuanquan_zhi_ep06"
-FILM_TITLE = "汗血骤毙，盐霜藏毒"
+FILM_TITLE = "汗血骤倒，盐霜藏毒"
 FILM_DIR = ROOT / "films" / FILM_SLUG
 ASSETS_DIR = FILM_DIR / "assets"
 RAW_DIR = FILM_DIR / "clips_raw"
@@ -181,54 +181,109 @@ def _scene(**kw: Any) -> dict[str, Any]:
     return base
 
 
-# v3.9 整场戏模式：一场戏一次生成 10~11 秒，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
+# v3.9.1 样板集：按爆款节奏重写（开场 3 秒钩子、真实动作与对手反应、少解说、结尾悬念），一场戏一次生成
+DUSK_LIGHT = "low golden-red sunset raking in from the side, long hard shadows, warm rim light on faces, dust glowing in the air"
+BLUE_HOUR_LIGHT = "deep blue-hour twilight with warm flickering lantern pools and orange firelight, strong contrast between light and shadow"
+
 SHOTS: list[dict[str, Any]] = [
     _scene(
-        idx=1, seed=77611, length=243, refs=["feng", "zhao"], emotion="tension",
-        sound="Heavy horse whinny and thud into straw, leather armor creaking, boots crunching dry straw, dusk wind.",
+        idx=1, seed=79611, length=260, refs=["feng", "zhao"], emotion="tension", lighting=DUSK_LIGHT,
+        sound="A horse groaning and collapsing onto straw, splintering wood, a sword edge scraping, choked breathing.",
         beats=[
-            {"at": 0.0, "focus": "feng", "scale": "medium_wide", "id_check": False,
-             "camera": "Medium-wide handheld shot pushing in at medium speed toward the fodder trough",
-             "action": "the chestnut stallion staggers and collapses onto the straw with foam at its muzzle; {feng} rushes in, drops to one knee and grips its bridle, chest heaving"},
-            {"at": 2.6, "speaker": "feng", "focus": "feng",
-             "camera": "Low-angle chest-up close-up of {feng}, his face large in frame; the camera tilts up with him as he rises",
-             "action": "{feng} springs to his feet, clamps his right hand onto his iron sword hilt and jabs his left hand toward {zhao} standing a few steps away, jaw clenched",
-             "line": "贡马一进驿就倒！是不是你们投的毒？！", "tone": "furious, booming accusation"},
-            {"at": 6.2, "speaker": "zhao", "focus": "zhao",
-             "camera": "Over-the-shoulder chest-up close-up from behind Feng Biao's armored shoulder onto {zhao}, his face large and sharp in frame; the camera pushes in slowly with small amplitude",
-             "action": "{zhao} steps forward without flinching, shakes his head hard and points at the clay water trough, eyes indignant",
-             "line": "放屁！饮马水咱自己喝，草料刚拆封！", "tone": "indignant, honest, loud"},
+            {"at": 0.0, "id_check": False, "scale": "medium_wide",
+             "camera": "Low medium shot by the fodder trough, handheld; the camera shakes hard on impact",
+             "action": "the chestnut tribute stallion staggers, foam at its mouth, and drops heavily to its knees in the straw; straw and wood chips spray up into the sunset light"},
+            {"at": 2.4, "speaker": "feng", "focus": "feng",
+             "camera": "Handheld chest-up close-up of {feng}, his face large in frame, {zhao}'s shoulder at the frame edge",
+             "action": "{feng} already has {zhao} pinned against a timber post, his iron sword pressed flat against Zhao's throat; Feng's eyes are wild and his chest heaves",
+             "line": "贡马要是死了，你们驿站上下全得陪葬！", "tone": "roaring, desperate rage"},
+            {"at": 6.6, "speaker": "zhao", "focus": "zhao",
+             "camera": "Tight chest-up close-up of {zhao} pinned against the post, his face large in frame, the blade edge at his throat",
+             "action": "{zhao} strains against the grip, veins standing out on his neck, glaring straight back at Feng",
+             "line": "放开！饮马水咱们自己天天喝！", "tone": "choked, defiant"},
         ],
     ),
     _scene(
-        idx=2, seed=77612, length=277, refs=["suhe", "shen"], emotion="reveal",
-        sound="Dry rustle of salted alfalfa stalks, a bronze knife blade scraping a wooden tray, the horse breathing heavily, lantern crackle.",
-        beats=[
-            {"at": 0.0, "speaker": "suhe", "focus": "suhe",
-             "camera": "Handheld chest-up close-up of {suhe} kneeling by the horse, her face large in frame; the camera arcs slowly right",
-             "action": "{suhe} presses two fingers to the horse's neck, then lifts a wooden tray of white salt-crusted alfalfa into the lantern light and looks up sharply",
-             "line": "别吵！马还有救，毒在草料盐霜里！", "tone": "urgent, calm medical authority"},
-            {"at": 4.2, "no_face": True,
-             "camera": "Extreme close-up macro insert of the wooden tray, the camera pushes in slightly",
-             "action": "one weathered male hand parts the salt-crusted alfalfa with a small bronze ring-handled knife, revealing tiny dark-purple seeds right beside a clump of brick-red clay scraped from the hoof"},
-            {"at": 6.4, "speaker": "shen", "focus": "shen",
-             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame; gentle handheld breathing",
-             "action": "{shen} straightens up holding the red clay between two fingers, glances at it once, then lifts his calm eyes off-screen toward Feng Biao",
-             "line": "悬泉置全是黄沙碱土，马蹄底下的赤泥，从哪沾的？", "tone": "calm, razor-sharp, understated"},
-        ],
-    ),
-    _scene(
-        idx=3, seed=77613, length=260, refs=["feng", "shen", "suhe"], emotion="climax",
-        sound="A sharp uneasy breath, wind rising across the courtyard, a horse snorting, low cello pulse rising.",
+        idx=2, seed=79612, length=243, refs=["suhe", "feng"], emotion="tension", lighting=DUSK_LIGHT,
+        sound="A heavy horse breathing, a leather pouch torn open, powder pouring, hurried breathing.",
         beats=[
             {"at": 0.0, "speaker": "feng", "focus": "feng",
-             "camera": "Handheld chest-up close-up of {feng}, his face large in frame; the camera arcs slowly left around him",
-             "action": "{feng}'s fury drains away: his brows unknit, his eyes drop to the red clay and widen, and he swallows hard",
-             "line": "赤土……这批草刚从效谷官仓调来，马也在那歇过！", "tone": "stunned, shaken realization"},
-            {"at": 5.2, "speaker": "shen", "focus": "shen", "scale": "medium_wide",
-             "camera": "Medium-wide low-angle shot; the camera dollies back slowly to reveal the courtyard",
-             "action": "{shen} turns toward the open western gate, {suhe} kneels behind him tending the horse and {feng} stands aside; {shen} raises his hand and gives the order",
-             "line": "苏合救马！封锁消息，今夜随我突袭效谷官仓！", "tone": "firm, commanding"},
+             "camera": "Chest-up close-up of {feng}, his face large in frame",
+             "action": "{feng}, still holding someone pinned off-screen with one arm, jerks his head around toward the horse and barks",
+             "line": "谁让你碰贡马！滚开！", "tone": "harsh, panicked"},
+            {"at": 2.8, "speaker": "suhe", "focus": "suhe",
+             "camera": "Low chest-up close-up of {suhe} kneeling at the horse's head, only part of the horse's muzzle at the frame edge, her face large in frame; the camera pushes in slowly",
+             "action": "{suhe} dabs the white foam on the horse's lips with two fingers, sniffs it, and snaps back without looking up",
+             "line": "再吵它就真死了！", "tone": "sharp, focused"},
+            {"at": 5.6, "no_face": True,
+             "camera": "Close-up insert on her hands and the horse's muzzle",
+             "action": "her hands tear open a small leather medicine pouch and press a fistful of yellow-brown antidote powder into the horse's mouth"},
+        ],
+    ),
+    _scene(
+        idx=3, seed=79613, length=243, refs=["shen"], emotion="reveal", lighting=DUSK_LIGHT,
+        sound="Shouting fades into a hush, a bronze knife scraping a hoof, straw crackling.",
+        beats=[
+            {"at": 0.0, "focus": "shen", "scale": "medium_wide", "id_check": False,
+             "camera": "Medium-wide shot from behind the kneeling horse; the camera tracks low as {shen} walks in through the dust and crouches at its hooves",
+             "action": "{shen} kneels calmly, lifts one hoof and scrapes the underside with a small bronze knife"},
+            {"at": 3.0, "no_face": True,
+             "camera": "Extreme close-up macro insert on the knife blade and hoof",
+             "action": "brick-red clay flakes off the hoof onto the blade beside white salt crystals and tiny dark-purple seeds"},
+            {"at": 5.0, "speaker": "shen", "focus": "shen",
+             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame, warm side light on one cheek",
+             "action": "{shen} rubs the red clay between his fingers, then looks up at Feng off-screen",
+             "line": "悬泉置全是黄沙碱土，马蹄上的赤泥，从哪来的？", "tone": "quiet, cutting through the noise"},
+        ],
+    ),
+    _scene(
+        idx=4, seed=79614, length=243, refs=["feng", "shen"], emotion="twist", lighting=DUSK_LIGHT,
+        sound="A sword lowered, a heavy exhale, distant wind.",
+        beats=[
+            {"at": 0.0, "speaker": "feng", "focus": "feng",
+             "camera": "Chest-up close-up of {feng}, his face large in frame; the camera arcs slowly around him",
+             "action": "{feng}'s arm drops as he releases his grip off-screen; he lowers his sword and stares at the red clay, his rage draining into dread",
+             "line": "赤土……效谷官仓！这批草就是那儿装的车！", "tone": "shaken, realizing"},
+            {"at": 5.4, "speaker": "shen", "focus": "shen",
+             "camera": "Over-the-shoulder chest-up close-up from behind Feng Biao onto {shen}, his face large in frame",
+             "action": "{shen} stands up slowly, wiping the knife on his sleeve, eyes fixed on Feng",
+             "line": "装车的人，知道贡马今夜宿在哪。", "tone": "low, ominous"},
+        ],
+    ),
+    _scene(
+        idx=5, seed=79615, length=260, refs=["suhe", "shen"], emotion="pause", lighting=BLUE_HOUR_LIGHT,
+        sound="The horse snorting and scrambling up, hooves on straw, a relieved breath.",
+        beats=[
+            {"at": 0.0, "id_check": False, "scale": "medium_wide",
+             "camera": "Medium shot; the camera tilts up as the horse rises",
+             "action": "the chestnut stallion heaves itself up onto its legs, snorting and shaking its mane, as {suhe} steadies its neck"},
+            {"at": 2.6, "speaker": "suhe", "focus": "suhe",
+             "camera": "Chest-up close-up of {suhe} in warm lantern light, her face large in frame",
+             "action": "{suhe} lets out a breath and wipes her hands, then her face turns grave and she looks at Shen off-screen",
+             "line": "命保住了。可毒混在草料里，要杀的是护马的人！", "tone": "tired, then grave"},
+            {"at": 8.0, "focus": "shen",
+             "camera": "Close-up of {shen}; the camera holds",
+             "action": "{shen}'s jaw tightens; his eyes move toward the dark western gate"},
+        ],
+    ),
+    _scene(
+        idx=6, seed=79616, length=243, refs=["shen", "zhao"], emotion="climax", lighting=BLUE_HOUR_LIGHT,
+        sound="A sword belt cinched, a sudden whoosh and thunk of a burning arrow, sparks, fire crackling, swords drawn.",
+        beats=[
+            {"at": 0.0, "speaker": "shen", "focus": "shen",
+             "camera": "Low-angle chest-up close-up of {shen} cinching his sword belt, his face large in frame; handheld",
+             "action": "{shen} buckles on his sword and turns to Zhao",
+             "line": "赵虎，备马！趁他们没毁毒草，连夜去效谷！", "tone": "firm, urgent"},
+            {"at": 4.6, "speaker": "zhao", "focus": "zhao",
+             "camera": "Chest-up close-up of {zhao}, his face large in frame",
+             "action": "{zhao} rubs his bruised throat and nods fiercely",
+             "line": "得令！", "tone": "eager"},
+            {"at": 5.9, "no_face": True,
+             "camera": "Close-up insert on the timber post",
+             "action": "a burning arrow streaks in and thunks deep into the timber post, sparks bursting, flames licking up the wood"},
+            {"at": 7.4, "focus": "shen",
+             "camera": "Medium close two-shot of {shen} and {zhao} lit by the orange firelight",
+             "action": "{shen} and {zhao} spin toward the dark wall and draw their swords"},
         ],
     ),
 ]
@@ -255,9 +310,11 @@ BGM_PROMPT = (
 )
 BGM_VOLUME = 0.25
 ROOM_TONE = "warm_indoor"
-COLOR_ANCHOR_SHOT = 6
+COLOR_ANCHOR_SHOT = None
 MOTION_STRIP_SPEAKER = "feng"
-MAX_TRIES = 2
+MAX_TRIES = 4
+MIN_TAKES = 4
+FACE_CLOSEUP_REFS = True
 
 
 if __name__ == "__main__":

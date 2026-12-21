@@ -155,7 +155,8 @@ class FilmSpec:
     foley_volume: float = 0.85
     prev_episode_script: Path | None = None
     characters_meta: list[dict[str, Any]] = field(default_factory=list)
-    face_closeup_refs: bool = False
+    face_closeup_refs: bool = True
+    min_takes: int = 1
 
     @property
     def raw_dir(self) -> Path:
@@ -235,7 +236,8 @@ class FilmSpec:
             foley_volume=float(g("FOLEY_VOLUME", 0.85)),
             prev_episode_script=(Path(g("PREV_EPISODE_SCRIPT")) if g("PREV_EPISODE_SCRIPT") else None),
             characters_meta=list(g("CHARACTERS_META") or []),
-            face_closeup_refs=bool(g("FACE_CLOSEUP_REFS", False)),
+            face_closeup_refs=bool(g("FACE_CLOSEUP_REFS", True)),
+            min_takes=int(g("MIN_TAKES", 1)),
         )
 
     def person(self, ref_key: str) -> str:
@@ -800,7 +802,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         must_events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
         tries: list[dict[str, Any]] = []
         last_fix_hint = ""
-        for attempt in range(max(1, spec.max_tries)):
+        for attempt in range(max(1, int(s.get("max_takes") or spec.max_tries), int(s.get("min_takes") or spec.min_takes or 1))):
             seed = int(s["seed"]) + attempt * 7919
             cand = spec.cand_dir / f"shot_{idx:02d}_t{attempt}.mp4"
             eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint) if (attempt > 0 and last_fix_hint) else prompt
@@ -855,7 +857,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             )
             log(f"[s{idx:02d}] QC scene try{attempt}: {per} | VLM={vlm_res.get('overall_score')} issues={vlm_res.get('issues')} | "
                 f"ASR={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')} | {'PASS' if judge['passed'] else '未过: ' + '；'.join(judge['reasons'])}")
-            if judge["passed"]:
+            if judge["passed"] and attempt + 1 >= int(s.get("min_takes") or getattr(spec, "min_takes", 1) or 1):
                 break
         best = dict(pick_best(tries))
         shutil.copy2(best["clip"], out_raw)
@@ -1940,6 +1942,39 @@ def rescore(spec: FilmSpec) -> list[dict[str, Any]]:
     return out
 
 
+def expand_scene_beats_for_review(shots: list[dict[str, Any]], cn_names: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """审稿时把整场戏按 beats 展开成虚拟分镜（画面描述 = 运镜 + 动作，时长 = 镜头时间窗），让五维审稿按真实镜头节奏打分。"""
+    from filmkit import cinematography as cine
+
+    out: list[dict[str, Any]] = []
+    n = 0
+    for s in shots:
+        if not cine.is_scene_shot(s):
+            n += 1
+            out.append({**s, "idx": n})
+            continue
+        names = dict(s.get("cast_names") or {})
+        cn = dict(cn_names or {})
+        for b, (st, en) in zip(s.get("beats") or [], cine.scene_beat_windows(s)):
+            n += 1
+            cam = str(b.get("camera") or "")
+            act = str(b.get("action") or "")
+            for k, nm in names.items():
+                cam = cam.replace("{" + k + "}", nm)
+                act = act.replace("{" + k + "}", nm)
+            spk = str(b.get("speaker") or "")
+            focus = str(b.get("focus") or spk)
+            out.append({
+                "idx": n, "speaker": spk, "line": str(b.get("line") or ""), "tone": str(b.get("tone") or ""),
+                "action": f"{cam}. {act}".strip(". "), "duration": round(en - st, 2),
+                "shot_scale": str(b.get("scale") or "") or cine.infer_shot_scale({"action": cam}),
+                "cast": [cn.get(focus) or names.get(focus, focus)] if focus else [], "refs": [focus] if focus else [],
+                "scene_id": s.get("scene_id"), "location": s.get("location"), "no_face": bool(b.get("no_face")),
+                "emotion": s.get("emotion"),
+            })
+    return out
+
+
 def review_script(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
     """开拍前 0-GPU 剧情与分镜审定：5 维结构化打分、语速/动作因果/设定一致性检查并写出审定报告。"""
     from filmkit import script_review as sr_mod
@@ -1955,8 +1990,15 @@ def review_script(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
     ]
     if use_llm:
         load_gemini_credentials()
+    # 整场戏的角色 key → 角色圣经中文名（按定妆描述对齐），避免审稿把英文名误报为未建档角色
+    cn_names: dict[str, str] = {}
+    for s in spec.shots:
+        for k, desc in dict(s.get("cast_desc") or {}).items():
+            for m in spec.characters_meta or []:
+                if str(m.get("look") or "") == str(desc) and m.get("name"):
+                    cn_names[k] = str(m["name"])
     report = sr_mod.audit_script_smart(
-        ep_meta, spec.shots,
+        ep_meta, expand_scene_beats_for_review(spec.shots, cn_names),
         characters=spec.characters_meta or None,
         scenes=scenes_meta or None,
         props=props_meta or None,
