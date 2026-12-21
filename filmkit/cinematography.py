@@ -569,6 +569,9 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
     face_of = {str(k): int(v) for k, v in dict(shot.get("_face_ref_index") or {}).items() if k in pic_of}
     for k, j in face_of.items():
         head.append(f"<Picture {j}> is a close-up of {names.get(k) or k}'s face — the same person as <Picture {pic_of[k]}>; match these exact facial features.")
+    angle_of = {str(k): int(v) for k, v in dict(shot.get("_angle_ref_index") or {}).items() if k in pic_of}
+    for k, j in angle_of.items():
+        head.append(f"<Picture {j}> is a 3/4 side-profile view of {names.get(k) or k} — the same person as <Picture {pic_of[k]}>; preserve their exact nose bridge, jawline and hairstyle from angled and over-the-shoulder shots.")
     for vi, vdesc in enumerate(list(shot.get("_motion_ref_descs") or []), start=1):
         head.append(f"<Video {vi}> is a motion reference: {vdesc}. Follow its body movement, timing and camera motion, but keep the characters, costumes and location described here.")
     if shot.get("_has_tail_guide"):
@@ -641,6 +644,52 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         + f"overall_soundscape: {sound}\n"
         + f"non_diegetic_music: {music}"
     )
+
+
+def generate_character_angle_ref(
+    portrait_path: Path,
+    dst_path: Path,
+    *,
+    character_desc: str = "",
+    angle: str = "three_quarter",
+    aspect: str = "vertical",
+    min_arcface: float = 0.52,
+) -> Path | None:
+    """基于角色正面定妆照生成同光影、同服化的 3/4 侧脸参考照，并用 512 维 ArcFace 拦截变脸废图。"""
+    src, dst = Path(portrait_path), Path(dst_path)
+    if not src.is_file():
+        return None
+    if dst.is_file() and dst.stat().st_mtime >= src.stat().st_mtime and dst.stat().st_size > 10_000:
+        return dst
+    from filmkit.pipeline import vlm_qc
+    from filmkit.serve import engines as srv_engines
+
+    ang_desc = (
+        "three-quarter 45-degree side-profile chest-up portrait turning slightly to the side (not staring into the camera)"
+        if angle == "three_quarter"
+        else "clean side-profile chest-up portrait"
+    )
+    prompt = (
+        f"Photorealistic high-budget Chinese cinema character turnaround reference of the EXACT same person in the reference image ({character_desc}). "
+        f"Show a {ang_desc}. Preserve the exact same facial bone structure, nose bridge, jawline, age, hair, headwear, wardrobe, and warm natural lighting as the reference portrait. "
+        "Dry natural matte skin with authentic pores, zero beauty filter, zero oily glare, ARRI Alexa 35 50mm lens, zero text or watermark."
+    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = dst.with_suffix(".tmp.jpg")
+    for attempt in range(2):
+        try:
+            srv_engines._generate_via_gemini_image(prompt, [src], {}, tmp_out, aspect=aspect)
+            if not tmp_out.is_file() or tmp_out.stat().st_size < 10_000:
+                continue
+            sim = vlm_qc._compute_arcface_via_local_facefusion(src, tmp_out, min_sim=float(min_arcface))
+            if sim is None or sim.get("passed"):
+                tmp_out.replace(dst)
+                return dst
+        except Exception:
+            continue
+        finally:
+            tmp_out.unlink(missing_ok=True)
+    return None
 
 
 def build_cinema_h3_prompt(

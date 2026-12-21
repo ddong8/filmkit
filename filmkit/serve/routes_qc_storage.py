@@ -647,7 +647,8 @@ def register_qc_storage_routes(
             room_tone_audio=rt_str, room_tone_volume=0.04,
             fade_out=1.0, video_fade_out=(0.0 if is_viral_skit else 0.5), total=total,
             crf=16, preset="fast", threads=4, loudnorm=True, target_lufs=-15.0,
-            film_finish=False, film_mastering=eff_mastering, output_fps=30, strip_metadata=True,
+            film_finish=False, film_mastering=eff_mastering,
+            output_fps=(30 if is_viral_skit else int(st.get("output_fps") or 24)), strip_metadata=True,
         )
         ok, errs, warns = verify_film(out_mp4, ff, fp)
         if not ok:

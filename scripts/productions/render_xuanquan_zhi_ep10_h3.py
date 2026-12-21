@@ -44,7 +44,8 @@ EP08_DIR = ROOT / "films" / "xuanquan_zhi_ep08"
 STRICT_CINEMATOGRAPHY = False
 AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
-FILM_FINISH = "natural"
+FILM_FINISH = "natural_2383"
+OUTPUT_FPS = 24
 TRIM_DEAD_AIR = True
 
 SCENE_BIBLE = {

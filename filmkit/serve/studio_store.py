@@ -433,6 +433,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "wan_steps": 20,                               # 本地开源 Wan 2.2 采样步数（12~35）
     "wan_cfg": 3.5,                                # 本地开源 Wan 2.2 CFG 引导系数
     "wan_shift": 5.0,                              # 本地开源 Wan 2.2 SD3 Shift 调度参数
+    "output_fps": 24,                              # 成片电影原生帧率（24fps 消除 24->30 硬复制卡顿，轻综艺可按需切 30）
+    "h3_scene_mode": True,                         # MiniMax-H3 演播台默认整场戏原生多镜头模式（10~15 秒防呆板拼凑）
+    "h3_face_closeup_refs": True,                  # 自动从定妆照裁出 1024x1024 大脸特写增强锁脸
+    "h3_multi_angle_refs": True,                   # 存在 3/4 侧脸参考照时自动挂载防转头/OTS 变脸
+    "h3_turbo_draft_takes": 4,                     # Turbo 8 步快抽草稿次数（0=关闭直出，4=4草稿挑优再精拍）
+    "h3_upscale_engine": "h3_latent",              # 确认剧情后 1080P 超分后端：h3_latent（H3原生3D潜空间超分）| seedvr2
 }
 
 

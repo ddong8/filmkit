@@ -281,10 +281,60 @@ def test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trai
     print("[PASS] 5) v4.1 5帧续拍 + 原生Latent3D超分 + FunControlNet + 滑窗 + 多LoRA + H3 LoRA训练管线全通")
 
 
+def test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity() -> None:
+    import tempfile
+    from filmkit import video as vid
+    from filmkit.pipeline import audio_post, film_lut
+    from filmkit.serve.studio_store import DEFAULT_SETTINGS
+
+    # 6a) 真实生成 Kodak 2383 33x33x33 .cube 3D LUT + 真实 FFmpeg Halation + 24fps 原生电影帧率 + ADR 人声精修与拟音侧链混音
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    with tempfile.TemporaryDirectory(prefix="filmkit_v42_test_") as td:
+        td_p = Path(td)
+        lut_p = film_lut.ensure_kodak_2383_lut(td_p / "k2383.cube", size=17)
+        assert lut_p.is_file() and "LUT_3D_SIZE 17" in lut_p.read_text()
+        src_v = td_p / "src24.mp4"
+        src_a = td_p / "src_a.m4a"
+        fl_a = td_p / "foley.m4a"
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x576:rate=24:duration=1.5",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src_v)])
+        vid.run([ff, "-y", "-v", "error", "-i", str(src_v), "-vn", "-c:a", "aac", str(src_a)])
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=1.5", "-c:a", "aac", str(fl_a)])
+
+        adr_a = td_p / "adr.m4a"
+        ap = audio_post.polish_cinema_dialogue_audio(ff, src_a, adr_a, use_demucs="off")
+        assert ap["applied"] and adr_a.is_file()
+        mix_a = audio_post.mix_foley_under_dialogue(ff, adr_a, fl_a, td_p / "mix.m4a")
+        assert mix_a.is_file() and mix_a.stat().st_size > 2048
+
+        out_24 = vid.finalize(
+            ff, td_p, "src24.mp4", "out24.mp4",
+            native_audio=str(mix_a), total=1.5, crf=20, preset="ultrafast",
+            film_finish=False, film_mastering="natural_2383", output_fps=24, strip_metadata=True,
+        )
+        assert Path(out_24).is_file() and vid.mp4_valid(Path(out_24), ff, fp)
+        fps_out = vid.probe_fps(Path(out_24), ff, fp)
+        assert abs(fps_out - 24.0) < 0.2, f"期望原生 24fps，实得 {fps_out}"
+
+    # 6b) 3/4 侧脸参考照提示词注入 + 神经拟音图（HunyuanVideo-Foley & MMAudio）+ Studio 默认设置对齐
+    s = prod.normalize_scene_shot(_scene())
+    p_ang = cine.build_cinema_h3_prompt({**s, "_face_ref_index": {"feng": 3}, "_angle_ref_index": {"feng": 4}})
+    assert "<Picture 4> is a 3/4 side-profile view of Feng Biao" in p_ang
+    gf1 = audio_post.build_foley_graph("hunyuan_foley", "clip.mp4", "sword steel ring and horse hooves")
+    gf2 = audio_post.build_foley_graph("mmaudio", "clip.mp4", "sword steel ring and horse hooves")
+    assert gf1["3"]["class_type"] == "HunyuanVideoFoleySampler" and gf2["5"]["class_type"] == "MMAudioSampler"
+    spec_def = prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
+    assert spec_def.output_fps == 24 and spec_def.cinema_audio_polish is True and spec_def.multi_angle_refs is True
+    assert DEFAULT_SETTINGS["output_fps"] == 24 and DEFAULT_SETTINGS["h3_scene_mode"] is True and DEFAULT_SETTINGS["h3_upscale_engine"] == "h3_latent"
+    print("[PASS] 6) v4.2 Kodak2383+Halation真实渲染 + 原生24fps + ADR人声精修&拟音侧链 + 3/4侧脸 + Studio整场设置全通")
+
+
 if __name__ == "__main__":
     test_multishot_prompt_and_normalize()
     test_scene_judge_and_reroll()
     test_ref2va_graph_multi_audio_scene_ref()
     test_v400_motion_ref_15s_hybrid_turbo_and_selective_refine()
     test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trainer()
-    print("=== ALL v4.1 SCENE MODE TESTS PASSED ===")
+    test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity()
+    print("=== ALL v4.2 OPTIMAL CINEMA PIPELINE TESTS PASSED ===")

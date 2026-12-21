@@ -176,6 +176,10 @@ class FilmSpec:
     extra_loras: list[Any] = field(default_factory=list)
     upscale_engine: str = "seedvr2"
     allow_long_scene_windows: bool = False
+    output_fps: int = 24
+    cinema_audio_polish: bool = True
+    multi_angle_refs: bool = True
+    auto_angle_refs: bool = False
 
     @property
     def raw_dir(self) -> Path:
@@ -210,7 +214,7 @@ class FilmSpec:
         lead_anchor = g("LEAD_ANCHOR")
         if lead_anchor and "lead" not in anchors:
             anchors["lead"] = Path(lead_anchor)
-        raw_finish = g("FILM_FINISH", "natural")
+        raw_finish = g("FILM_FINISH", "natural_2383")
         if raw_finish is False or raw_finish is None:
             film_finish_val = "none"
         elif raw_finish is True:
@@ -267,6 +271,10 @@ class FilmSpec:
             extra_loras=list(g("EXTRA_LORAS") or []),
             upscale_engine=str(g("UPSCALE_ENGINE") or os.environ.get("FILMKIT_UPSCALE_ENGINE") or "seedvr2").strip().lower(),
             allow_long_scene_windows=bool(g("ALLOW_LONG_SCENE_WINDOWS", False)),
+            output_fps=max(12, min(60, int(g("OUTPUT_FPS", int(os.environ.get("FILMKIT_OUTPUT_FPS") or 24))))),
+            cinema_audio_polish=bool(g("CINEMA_AUDIO_POLISH", True)),
+            multi_angle_refs=bool(g("MULTI_ANGLE_REFS", True)),
+            auto_angle_refs=bool(g("AUTO_ANGLE_REFS", False)),
         )
 
     def person(self, ref_key: str) -> str:
@@ -954,6 +962,21 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 ref_names.append(uploaded[fkey])
                 ref_locals.append(fr)
                 face_idx[k] = len(ref_names)
+        angle_idx: dict[str, int] = {}
+        if bool(s.get("multi_angle_refs", spec.multi_angle_refs)):
+            for k in refs:
+                if len(ref_names) >= 8:
+                    break
+                ang_p = spec.film_dir / "assets" / f"{k}_angle34.jpg"
+                if not ang_p.is_file():
+                    ang_p = spec.ref_files[k].parent / f"{spec.ref_files[k].stem}_angle34.jpg"
+                if ang_p.is_file() and ang_p.stat().st_size > 10_000:
+                    akey = f"angle34:{k}"
+                    if akey not in uploaded:
+                        uploaded[akey] = _upload(spec, client, ang_p, f"{spec.slug}_{k}_angle34{ang_p.suffix}")
+                    ref_names.append(uploaded[akey])
+                    ref_locals.append(ang_p)
+                    angle_idx[k] = len(ref_names)
         scene_idx = 0
         sk = str(s.get("scene_id") or "").strip()
         sinfo = (spec.scene_bible or {}).get(sk) or {}
@@ -1035,7 +1058,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     inp_src_remote = _upload(spec, client, inp_src_local, f"{spec.slug}_s{idx:02d}_inpsrc.mp4")
                     inp_mask_remote = _upload(spec, client, inp_mask_local, f"{spec.slug}_s{idx:02d}_inpmask.mp4")
         s_prompt = {**s, "_audio_speakers": spk_list, "_scene_ref_index": scene_idx, "_face_ref_index": face_idx,
-                    "_motion_ref_descs": motion_descs, "_has_tail_guide": bool(guide_vid_remote)}
+                    "_angle_ref_index": angle_idx, "_motion_ref_descs": motion_descs, "_has_tail_guide": bool(guide_vid_remote)}
         prompt = spec.h3_prompt(s_prompt, has_voice_anchor=bool(spk_list))
         ff_local = _resolve_shot_first_frame(spec, s)
         ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}") if ff_local else None
@@ -1584,6 +1607,14 @@ def _assemble(
         ff, work, segments, audio_durations, "_cat_audio.m4a", fp,
         room_tone=True, jcut_sec=0.10, lcut_sec=0.14, lip_sync_flags=lip_flags, normalize_shots=True,
     )
+    if spec.cinema_audio_polish and native_audio and Path(native_audio).is_file():
+        from filmkit.pipeline import audio_post
+
+        polished_aud = work / "_cat_audio_adr.m4a"
+        ap_res = audio_post.polish_cinema_dialogue_audio(ff, Path(native_audio), polished_aud)
+        if ap_res.get("applied") and polished_aud.is_file():
+            native_audio = str(polished_aud)
+            log(f"[AUDIO ADR] 电影人声分离与对白精修完成 ({ap_res.get('method')})")
     foley_track: Path | None = None
     if foley_timeline:
         foley_track = sfx_mod.build_foley_track(
@@ -1597,7 +1628,7 @@ def _assemble(
     bgm_flt = vid.build_emotion_bgm_filter(durations, [s.get("emotion") or "" for s in spec.shots], auto_arc=True)
     eff_mastering = spec.film_finish or "none"
     if eff_mastering != "none":
-        log(f"[FILM FINISH] 启用统一电影胶片母带调色与微颗粒收口: {eff_mastering}")
+        log(f"[FILM FINISH] 启用统一电影胶片母带调色与光学收口: {eff_mastering} (output_fps={spec.output_fps}fps)")
     out_mp4 = vid.finalize(
         ff, work, "_cat.mp4", out_name,
         subtitle_filter=vid.build_ass_filter(ass_name), native_audio=native_audio,
@@ -1605,7 +1636,8 @@ def _assemble(
         bgm=str(bgm) if bgm else None, bgm_volume=spec.bgm_volume, native_volume=1.0, duck_bgm=True,
         bgm_emotion_filter=bgm_flt, bgm_vocal_pocket=True, room_tone_audio=str(rt_path), room_tone_volume=0.04,
         fade_out=1.2, video_fade_out=0.7, total=total, crf=crf, preset="medium", threads=6,
-        loudnorm=True, target_lufs=-15.0, film_finish=False, film_mastering=eff_mastering, output_fps=30, strip_metadata=True,
+        loudnorm=True, target_lufs=-15.0, film_finish=False, film_mastering=eff_mastering,
+        output_fps=int(spec.output_fps or 24), strip_metadata=True,
     )
     ok, errs, warns = verify_film(out_mp4, ff, fp)
     log(f"[VERIFY] ok={ok} errors={errs} warnings={warns}")
@@ -1667,6 +1699,15 @@ def _publish(spec: FilmSpec, final_local: Path, label: str) -> None:
         log(f"[WARN] 演播台同步失败: {exc}")
 
 
+def _story_mp4_path(spec: FilmSpec) -> Path:
+    """解析 768P 剧情版文件路径（优先当前 output_fps，兼容历史 30fps 文件名）。"""
+    cur = spec.film_dir / f"{spec.slug}_h3_768p_{int(spec.output_fps or 24)}fps_story.mp4"
+    if cur.is_file():
+        return cur
+    legacy = spec.film_dir / f"{spec.slug}_h3_768p_30fps_story.mp4"
+    return legacy if legacy.is_file() else cur
+
+
 def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True) -> Path:
     failed = collect_failed(spec)
     if failed and not allow_qc_fail:
@@ -1676,7 +1717,8 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     missing = [str(p) for p in sources if not p.is_file()]
     if missing:
         raise SystemExit(f"还有镜头没拍完: {missing}")
-    out_name = f"{spec.slug}_h3_768p_30fps_story.mp4"
+    fps_tag = int(spec.output_fps or 24)
+    out_name = f"{spec.slug}_h3_768p_{fps_tag}fps_story.mp4"
     w_768, h_768 = spec.resolution_768p()
     out_mp4, total = _assemble(spec, sources, w_out=w_768, h_out=h_768, work=spec.work_dir("768p"), out_name=out_name, crf=16, sub_outline=10)
     final_local = spec.film_dir / out_name
@@ -1690,7 +1732,7 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     (spec.film_dir / STORY_CONFIRMED_MARK).unlink(missing_ok=True)
     if publish:
         _publish(spec, final_local, "768P剧情版")
-    log(f"[MASTER DONE] {final_local} ({total:.2f}s, {final_local.stat().st_size / 1024 / 1024:.2f} MB)")
+    log(f"[MASTER DONE] {final_local} ({total:.2f}s, {fps_tag}fps, {final_local.stat().st_size / 1024 / 1024:.2f} MB)")
     return final_local
 
 
@@ -1701,7 +1743,7 @@ def _story_snapshot(spec, story):
 
 
 def confirm_story(spec: FilmSpec, note: str = "") -> Path:
-    story = spec.film_dir / f"{spec.slug}_h3_768p_30fps_story.mp4"
+    story = _story_mp4_path(spec)
     if not story.is_file():
         raise SystemExit("还没有 768P 剧情版，先跑 master")
     snapshot = _story_snapshot(spec, story)
@@ -1718,7 +1760,7 @@ def _check_story_confirmed(spec: FilmSpec) -> None:
     if not mark.is_file():
         raise SystemExit("剧情尚未确认（R-STORY-BEFORE-UPSCALE）：用户确认 768P 剧情版后先跑 confirm 再超分")
     data = read_record(mark)
-    current = _story_snapshot(spec, spec.film_dir / f"{spec.slug}_h3_768p_30fps_story.mp4")
+    current = _story_snapshot(spec, _story_mp4_path(spec))
     if any(data.get(k) != value for k, value in current.items()):
         raise SystemExit("原片被重拍过或剧情版本发生变化，需要重新出 768P 剧情版给用户确认")
 
@@ -2010,7 +2052,8 @@ def upscale(
             _refine_upscaled_scene_faces(spec, s, mt, meta, ff, fp, min_sim=spec.face_refine_min_sim)
 
     sources = [up_matte / f"shot_{int(s['idx']):02d}_sr1080_matte.mp4" for s in spec.shots]
-    out_name = f"{spec.slug}_h3_1080p_30fps_final.mp4"
+    fps_tag = int(spec.output_fps or 24)
+    out_name = f"{spec.slug}_h3_1080p_{fps_tag}fps_final.mp4"
     work = spec.work_dir("1080p")
     w_1080, h_1080 = spec.resolution_1080p()
     out_mp4, total = _assemble(spec, sources, w_out=w_1080, h_out=h_1080, work=work, out_name=out_name, crf=15, sub_outline=12)
@@ -2361,6 +2404,19 @@ def preflight(spec: FilmSpec) -> None:
 
     for k, p in spec.ref_files.items():
         assert p.is_file() and p.stat().st_size > 10_000, f"缺少参考照 {k}: {p}"
+    if spec.auto_angle_refs and api_key:
+        for k, p in spec.ref_files.items():
+            ang_p = spec.film_dir / "assets" / f"{k}_angle34.jpg"
+            if ang_p.is_file() and ang_p.stat().st_size > 10_000:
+                continue
+            ch_desc = ""
+            for s in spec.shots:
+                if k in (s.get("cast_desc") or {}):
+                    ch_desc = str(s["cast_desc"][k])
+                    break
+            res_ang = cine.generate_character_angle_ref(p, ang_p, character_desc=ch_desc)
+            if res_ang and res_ang.is_file():
+                log(f"  [ANGLE34] {k} 3/4侧脸参考图就绪 -> {ang_p.name}")
     for spk, ap in spec.initial_anchors.items():
         assert Path(ap).is_file() and Path(ap).stat().st_size > 16_000, f"缺少声纹锚点 {spk}: {ap}"
     ff = vid.find_ffmpeg(None)

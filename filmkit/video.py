@@ -258,6 +258,41 @@ def probe_resolution(path, ffmpeg, ffprobe=None):
     return 0, 0
 
 
+def probe_fps(path, ffmpeg, ffprobe=None) -> float:
+    """读视频实际帧率（fps），读不到返回 0.0。"""
+    if ffprobe:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, errors="replace",
+        )
+        for tok in ((proc.stdout or "").strip().splitlines() or [""])[0].split(","):
+            tok = tok.strip()
+            if not tok or tok == "0/0":
+                continue
+            try:
+                if "/" in tok:
+                    a, b = tok.split("/", 1)
+                    if float(b) > 0:
+                        val = float(a) / float(b)
+                        if val > 0:
+                            return val
+                else:
+                    val = float(tok)
+                    if val > 0:
+                        return val
+            except ValueError:
+                continue
+    proc = subprocess.run([ffmpeg, "-hide_banner", "-i", str(path)],
+                          capture_output=True, text=True, errors="replace")
+    for line in (proc.stderr or "").splitlines():
+        if "Video:" in line:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*fps", line)
+            if m:
+                return float(m.group(1))
+    return 0.0
+
+
 def mp4_valid(path, ffmpeg, ffprobe=None):
     """mp4 是否完整可解码(有 moov atom)。
 
@@ -1202,6 +1237,12 @@ def build_film_mastering_filter(mode="cinema_35mm"):
             "noise=c0s=2.2:c0f=t+u:c1s=0:c2s=0,"
             "vignette=PI/9.0"
         )
+    if m in ("kodak_2383", "kodak_2383_halation", "natural_2383", "film_2383"):
+        from filmkit.pipeline import film_lut
+
+        lp = film_lut.ensure_kodak_2383_lut()
+        esc = film_lut.escape_ffmpeg_filter_path(lp)
+        return f"lut3d=file='{esc}':interp=tetrahedral,noise=c0s=1.8:c0f=t+u:c1s=0:c2s=0"
     if m in ("natural_doc", "natural", "live_action", "deai", "real", "matte", "matte_cinema"):
         return (
             "curves=master='0/0 0.58/0.58 0.78/0.755 0.92/0.875 1/0.96',"
@@ -2721,20 +2762,41 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
 
     chains, video_label = [], "0:v"
     # 电影统一母带收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出与可选帧率规整放在字幕之后
-    finish_filter = (
-        build_film_mastering_filter(film_mastering)
-        if film_mastering is not None
-        else resolve_film_finish_filter(film_finish)
-    )
+    fm_key = str(film_mastering if film_mastering is not None else (film_finish if isinstance(film_finish, str) else "")).strip().lower()
     vfade_filter = None
     vfade_dur = float(video_fade_out or 0.0)
     if vfade_dur > 0.05 and total and float(total) > vfade_dur + 0.1:
         vfade_filter = f"fade=t=out:st={float(total) - vfade_dur:.3f}:d={vfade_dur:.3f}"
     fps_filter = f"fps={int(output_fps)}" if (output_fps and int(output_fps) > 0) else None
-    vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter, vfade_filter, fps_filter) if x)
-    if vchain:
-        chains.append(f"[0:v]{vchain}[v]")
-        video_label = "[v]"
+    if fm_key in ("kodak_2383", "kodak_2383_halation", "natural_2383", "film_2383"):
+        from filmkit.pipeline import film_lut
+
+        cur_lbl = "[0:v]"
+        if transition_filter:
+            chains.append(f"{cur_lbl}{transition_filter}[v_tr]")
+            cur_lbl = "[v_tr]"
+        hal_op = 0.09 if fm_key == "natural_2383" else 0.13
+        chains.extend(
+            film_lut.build_kodak_2383_halation_chains(
+                cur_lbl, "[v_2383]", halation_opacity=hal_op, grain=1.8, vignette=(fm_key == "kodak_2383"),
+            )
+        )
+        post_chain = ",".join(x for x in (subtitle_filter, vfade_filter, fps_filter) if x)
+        if post_chain:
+            chains.append(f"[v_2383]{post_chain}[v]")
+            video_label = "[v]"
+        else:
+            video_label = "[v_2383]"
+    else:
+        finish_filter = (
+            build_film_mastering_filter(film_mastering)
+            if film_mastering is not None
+            else resolve_film_finish_filter(film_finish)
+        )
+        vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter, vfade_filter, fps_filter) if x)
+        if vchain:
+            chains.append(f"[0:v]{vchain}[v]")
+            video_label = "[v]"
 
     audio_label = None
     fade_start = max(0.0, (total or 0) - fade_out) if total else None

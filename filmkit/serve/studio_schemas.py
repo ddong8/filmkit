@@ -337,6 +337,12 @@ class SettingsPatchReq(BaseModel):
     wan_steps: int | None = None
     wan_cfg: float | None = None
     wan_shift: float | None = None
+    output_fps: int | None = None
+    h3_scene_mode: bool | None = None
+    h3_face_closeup_refs: bool | None = None
+    h3_multi_angle_refs: bool | None = None
+    h3_turbo_draft_takes: int | None = None
+    h3_upscale_engine: str | None = None
 
 
 class PublishPrepareReq(BaseModel):

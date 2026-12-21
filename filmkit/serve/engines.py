@@ -701,6 +701,13 @@ def run_ai_breakdown(
         "- EVERY episode MUST include at least: 1 wide/medium-wide establishing shot (`28mm`/`35mm`), 2 Over-The-Shoulder (`ots`) or off-camera 180-degree dialogue shots, 1 non-eye-level power angle (`low_angle` or `high_angle`), and 1 fast 2.0-3.2s tactile prop/action insert (`extreme_closeup`) or wordless reaction beat.\n"
         "- For sequel episodes (Ep 2+), MANDATORILY evolve the physical location, lighting atmosphere (e.g., daylight street / car interior / sunlit corridor / rainy night / rooftop), character wardrobe styling, and dramatic conflict beat order — strictly FORBID copy-pasting the previous episode's scene layout, outfit, or 9-shot formula.\n"
     )
+    if str(engine or "").strip().lower() == "h3" and bool(settings.get("h3_scene_mode", False)):
+        drama_addon += (
+            "\n[MiniMax-H3 Whole-Scene Native Multi-Shot Mode (10–15s per Scene)]\n"
+            "- Group consecutive same-location exchanges into 10–15 second native multi-shot scene entries instead of choppy 3-second single talking heads.\n"
+            "- For each scene entry, ALSO include a `beats` array of 2–5 timed cuts (`at` in seconds starting at `0.0`, `scale`, `camera`, `action`, `micro_acting`, `speaker`, `line`, `tone`) with explicit motivated camera moves (tracking, push-in, arc, OTS) and observable 3-beat micro-acting (baseline -> transition -> physical reaction).\n"
+            "- STRICTLY FORBID static/locked camera handcuffs or looking directly into the camera lens.\n"
+        )
     prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
         used_model, spec = _call_openai_compat_storyboard(prompt, settings)
@@ -1262,6 +1269,10 @@ def _animate_via_comfy_h3(
     last_frame_path: Path | None = None,
     scene_ref_path: Path | None = None,
     ref_video_paths: list[Path] | None = None,
+    guide_video_path: Path | None = None,
+    control_video_path: Path | None = None,
+    extra_loras: list[Any] | None = None,
+    beats: list[dict[str, Any]] | None = None,
     vlm_qc: bool | None = None,
     comfy_host: str | None = None,
     shot_scale: str = "",
@@ -1330,7 +1341,11 @@ def _animate_via_comfy_h3(
     uploaded_audios: list[str] = []
     uploaded_ref_imgs: list[str] = []
     uploaded_ref_videos: list[str] = []
+    uploaded_guide_video: str | None = None
+    uploaded_control_video: str | None = None
+    fun_ctrl_patch: str | None = None
     face_closeup_indices: list[tuple[int, int, str]] = []
+    angle34_indices: list[tuple[int, int, str]] = []
     if use_ref2va:
         if has_voice_ref and voice_ref_path:
             au_res = client.upload(Path(voice_ref_path))
@@ -1349,9 +1364,27 @@ def _animate_via_comfy_h3(
                     fr_res = client.upload(fr_p)
                     uploaded_ref_imgs.append(fr_res["name"] if isinstance(fr_res, dict) else str(fr_res))
                     face_closeup_indices.append((len(uploaded_ref_imgs), ci, lbl))
+        # 若同目录存在 3/4 侧脸参考照（{stem}_angle34.jpg），自动挂载防止转头与 OTS 侧脸漂移
+        if bool(settings.get("h3_multi_angle_refs", True)) and char_ref_items:
+            for ci, (cp, lbl) in enumerate(char_ref_items, 1):
+                if len(uploaded_ref_imgs) >= 9:
+                    break
+                ang_p = cp.parent / f"{cp.stem}_angle34.jpg"
+                if ang_p.is_file() and ang_p.stat().st_size > 10_000:
+                    ang_res = client.upload(ang_p)
+                    uploaded_ref_imgs.append(ang_res["name"] if isinstance(ang_res, dict) else str(ang_res))
+                    angle34_indices.append((len(uploaded_ref_imgs), ci, lbl))
         for vp in valid_ref_videos:
             rv_res = client.upload(vp)
             uploaded_ref_videos.append(rv_res["name"] if isinstance(rv_res, dict) else str(rv_res))
+        if guide_video_path and Path(guide_video_path).is_file():
+            gv_res = client.upload(Path(guide_video_path))
+            uploaded_guide_video = gv_res["name"] if isinstance(gv_res, dict) else str(gv_res)
+        if control_video_path and Path(control_video_path).is_file():
+            fun_ctrl_patch = graphs.resolve_h3_fun_controlnet(client)
+            if fun_ctrl_patch:
+                cv_res = client.upload(Path(control_video_path))
+                uploaded_control_video = cv_res["name"] if isinstance(cv_res, dict) else str(cv_res)
 
     dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
     fps = 24
@@ -1381,6 +1414,14 @@ def _animate_via_comfy_h3(
             ref_clauses.append(
                 f"<Picture {f_idx}> is a close-up of {lbl}'s face — the same person as <Picture {c_idx}>; match these exact facial features."
             )
+        for a_idx, c_idx, lbl in angle34_indices:
+            ref_clauses.append(
+                f"<Picture {a_idx}> is a 3/4 side-profile view of {lbl} — the same person as <Picture {c_idx}>; preserve their exact nose bridge, jawline and hairstyle from angled shots."
+            )
+        if uploaded_guide_video:
+            ref_clauses.append(
+                "Continue seamlessly from the opening guide frames' exact lighting, color temperature, wardrobe, and motion momentum with zero flash or jump cut."
+            )
         if uploaded_ref_videos:
             for vi in range(1, len(uploaded_ref_videos) + 1):
                 ref_clauses.append(
@@ -1409,6 +1450,22 @@ def _animate_via_comfy_h3(
         "h3_teacache": bool(use_tc and client.has_node("TeaCache")),
         "h3_teacache_thresh": tc_thresh,
     }
+    if extra_loras:
+        cfg["loras"] = list(extra_loras)
+    if beats and use_ref2va:
+        from filmkit import cinematography as cine
+
+        scene_shot = {
+            "refs": [lbl for _, lbl in char_ref_items],
+            "cast_names": {lbl: lbl for _, lbl in char_ref_items},
+            "beats": list(beats),
+            "location": prompt[:180],
+            "_audio_speakers": [char_ref_items[0][1]] if (uploaded_audios and char_ref_items) else [],
+            "_face_ref_index": {lbl: f_idx for f_idx, _, lbl in face_closeup_indices},
+            "_angle_ref_index": {lbl: a_idx for a_idx, _, lbl in angle34_indices},
+            "_has_tail_guide": bool(uploaded_guide_video),
+        }
+        h3_prompt = cine.build_multishot_scene_prompt(scene_shot)
     base_seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"
 
@@ -1418,8 +1475,13 @@ def _animate_via_comfy_h3(
                 return graphs.h3_reference_graph(
                     c_cfg, models, cur_prompt, cur_seed, snapped_len,
                     uploaded_ref_imgs, prefix,
-                    ref_audio_names=uploaded_audios, first_frame=uploaded, last_frame=uploaded_last,
+                    ref_audio_names=uploaded_audios,
+                    first_frame=(None if (beats or uploaded_guide_video) else uploaded),
+                    last_frame=uploaded_last,
                     ref_video_names=(uploaded_ref_videos or None),
+                    guide_video_name=uploaded_guide_video,
+                    control_video_name=uploaded_control_video,
+                    control_model_patch=(fun_ctrl_patch if uploaded_control_video else None),
                 )
             return graphs.h3_graph(
                 c_cfg, models, cur_prompt, cur_seed, snapped_len, prefix,
