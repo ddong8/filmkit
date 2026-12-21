@@ -592,7 +592,10 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
             + " — never cut to a different room, indoors elsewhere, or a different time of day."
         )
     if refs:
-        head.append("Every character's face must match their reference picture exactly in every shot.")
+        head.append(
+            "Every character's face must match their reference picture exactly in every shot; "
+            "ignore any room wall, window, candle, oil lamp, or background behind the person inside the reference pictures and stage every character strictly in the scene location below."
+        )
     for j, k in enumerate(audio_spk):
         if k in sid:
             head.append(f"The exact standard Mainland Mandarin voice timbre of <Audio {j + 1}> is strictly matched for (S{sid[k]}) {names.get(k) or k}.")
@@ -671,7 +674,8 @@ def generate_character_angle_ref(
     )
     prompt = (
         f"Photorealistic high-budget Chinese cinema character turnaround reference of the EXACT same person in the reference image ({character_desc}). "
-        f"Show a {ang_desc}. Preserve the exact same facial bone structure, nose bridge, jawline, age, hair, headwear, wardrobe, and warm natural lighting as the reference portrait. "
+        f"Show a {ang_desc}. Preserve the exact same facial bone structure, nose bridge, jawline, age, hair, headwear, and wardrobe as the reference portrait. "
+        "Place the subject against a clean, plain, soft out-of-focus neutral grey-taupe studio backdrop with strictly ZERO windows, ZERO oil lamps, ZERO candles, ZERO room furniture or architecture behind them. "
         "Dry natural matte skin with authentic pores, zero beauty filter, zero oily glare, ARRI Alexa 35 50mm lens, zero text or watermark."
     )
     dst.parent.mkdir(parents=True, exist_ok=True)
