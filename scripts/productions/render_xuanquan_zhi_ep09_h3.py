@@ -171,50 +171,92 @@ def _scene(**kw: Any) -> dict[str, Any]:
     return base
 
 
-# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
+# v4.0 整场戏模式（三轮编剧精修版）：障眼法草席空槽、油罐落地不穿帮、前后夹击闭环、东道驿骑火把视觉大钩子
 SHOTS: list[dict[str, Any]] = [
     _scene(
-        idx=1, seed=77911, length=260, refs=["feng", "shen"], emotion="tension",
-        sound="Soft footsteps on straw, a shutter banging open, lantern flare, night wind.",
+        idx=1, seed=77911, length=328, refs=["feng", "shen"], emotion="tension",
+        sound="Clay oil-jar seal cracking open in dead midnight silence, dark fire-oil sloshing, flint striker clicking, sudden bronze lantern flare.",
         beats=[
-            {"at": 0.0, "focus": "feng", "scale": "wide", "id_check": False,
-             "camera": "Wide shot in moonlight; the camera creeps forward slowly",
-             "action": "{feng} sneaks up to the empty horse trough clutching a small clay fire-oil flask, glancing over his shoulder"},
-            {"at": 2.4, "speaker": "shen", "focus": "shen",
-             "camera": "Low-angle chest-up close-up of {shen} as he steps into a sudden amber lantern beam, his face large in frame",
-             "action": "{shen} holds up the blackened bronze tally, eyes steady on Feng",
-             "line": "冯司马，火场掉的军粮铜牌，你腰上还缺一块！", "tone": "calm, cold, certain"},
-            {"at": 7.4, "speaker": "feng", "focus": "feng",
-             "camera": "Slightly high-angle chest-up close-up of {feng}, his face large in frame; handheld",
-             "action": "{feng} freezes, then his face hardens into bitter fury and he snorts",
-             "line": "一块破铜就想诈我？找死！", "tone": "low, venomous"},
+            {"at": 0.0, "focus": "feng", "scale": "medium",
+             "camera": "Tight moonlit handheld medium shot tracking {feng} crouched beside a straw-tarp-draped wooden horse stall",
+             "action": "{feng} pries the clay seal off a dark fire-oil jar beside the draped decoy stall, thick black oil glinting as his other hand draws a flint tinderbox"},
+            {"at": 3.0, "speaker": "shen", "focus": "shen", "scale": "medium",
+             "camera": "Low-angle medium shot pushing in sharply onto {shen} stepping out of the archway shadow beside an already glowing amber bronze lantern",
+             "action": "{shen} turns the soot-blackened bronze grain tally cleanly into the warm amber light, eyes calm and unwavering",
+             "line": "冯司马深夜提油，是在找腰上缺的那块铜牌？", "tone": "calm, cold, certain"},
+            {"at": 8.2, "speaker": "feng", "focus": "feng", "scale": "closeup",
+             "camera": "Tight handheld close-up spinning slightly onto {feng}; warm amber light catches his hardened eyes",
+             "action": "{feng} freezes mid-motion, sets the oil jar down heavily on the wooden trough edge, and drops all pretense into cold menace",
+             "line": "一块死物也想诈我？沈归，你真不怕死！", "tone": "low, venomous"},
         ],
     ),
     _scene(
-        idx=2, seed=77912, length=260, refs=["suhe", "zhao", "feng"], emotion="climax",
-        sound="A sword scraping from its sheath, boots planting, tense breathing.",
+        idx=2, seed=77912, length=345, refs=["suhe", "feng", "shen"], emotion="reveal",
+        sound="Coarse straw tarp ripping aside with a hollow slap, empty wooden stall echoing, cold desert wind howling through rafters.",
         beats=[
-            {"at": 0.0, "speaker": "suhe", "focus": "suhe",
-             "camera": "Chest-up close-up of {suhe} in lantern light, her face large in frame",
-             "action": "{suhe} steps out from behind the hay and points at the empty trough",
-             "line": "槽是空的！你毒马嫁祸都护府，早漏底了！", "tone": "clear, resolute"},
-            {"at": 4.6, "no_face": True,
-             "camera": "Close-up insert of a hand on a sword grip",
-             "action": "a weathered hand snaps an iron ring-pommel sword upward and the blade flashes in amber lantern light"},
-            {"at": 6.2, "speaker": "zhao", "focus": "zhao",
-             "camera": "Low-angle chest-up close-up of {zhao}, his face large in frame; the camera pushes in",
-             "action": "{zhao} plants his feet and levels the sword at Feng",
-             "line": "放下火油罐！敢动半步，老子卸了你胳膊！", "tone": "fearless, loud"},
+            {"at": 0.0, "speaker": "suhe", "focus": "suhe", "scale": "medium",
+             "camera": "Medium handheld shot gliding right as {suhe} steps out holding a glowing bronze lantern aloft and yanks the decoy straw tarp off the inner stall",
+             "action": "{suhe} sweeps amber light into the bare empty inner stall where no horse stands",
+             "line": "别白费火油了！贡马半个时辰前就换去西厢了！", "tone": "clear, sharp, resolute"},
+            {"at": 4.2, "no_face": True, "scale": "extreme_closeup",
+             "camera": "High-angle macro insert tilting smoothly across the uncovered empty wooden trough and scattered straw decoy",
+             "action": "amber lantern light washes across the bare empty wooden stall with only a bundle of rolled hay under the fallen tarp"},
+            {"at": 6.8, "speaker": "shen", "focus": "shen", "scale": "ots",
+             "camera": "Over-the-shoulder close-up from behind {feng} onto {shen}; the camera pushes in slowly",
+             "action": "{shen} steps forward one measured pace, his gaze pinning Feng down",
+             "line": "疏勒换草、驿站毒马，今晚还想一把火烧死账本？", "tone": "razor-calm, relentless"},
+            {"at": 11.2, "speaker": "feng", "focus": "feng", "scale": "closeup",
+             "camera": "Low-angle tight close-up of {feng}, eyes flashing dangerously in flickering amber glow",
+             "action": "{feng} shifts into a combat stance, both hands now empty as his right palm hovers above his waist sword hilt",
+             "line": "知道得越多，死得越快！", "tone": "fierce, ruthless"},
         ],
     ),
     _scene(
-        idx=3, seed=77913, length=158, refs=["feng"], emotion="climax",
-        sound="A clay flask thudding onto straw, a low chilling breath, wind.",
+        idx=3, seed=77913, length=328, refs=["zhao", "feng"], emotion="climax",
+        sound="Iron sword snapping out of its scabbard, sharp click of Han crossbows cocking from the darkened roof eaves, heavy boots stomping straw.",
         beats=[
-            {"at": 0.0, "speaker": "feng", "focus": "feng",
-             "camera": "Low-angle chest-up close-up of {feng}, his face large in frame; the camera pushes in slowly",
-             "action": "{feng} lets the oil flask drop from his fingers, then a cold fatalistic smile spreads across his face",
-             "line": "抓我又如何？长安要断河西粮，你挡不住！", "tone": "chilling, mocking"},
+            {"at": 0.0, "focus": "zhao", "scale": "medium",
+             "camera": "Fast handheld medium shot whipping up onto {zhao} in his brown soldier tunic and leather bracers rising from behind the hay stack",
+             "action": "{zhao} snaps his Han iron ring-pommel short sword free as steel crossbow bolts click into aim from the dark timber eaves behind him"},
+            {"at": 2.8, "speaker": "zhao", "focus": "zhao", "scale": "medium",
+             "camera": "Low-angle dynamic handheld shot holding tight on {zhao} planted solid in the straw right in front of {feng}, blade leveled across Feng's chest",
+             "action": "{zhao} holds the gleaming iron sword inches from {feng}'s throat while crossbow glints lock in from the dark rafters",
+             "line": "退后！敢拔半寸刀，老子卸了你胳膊！", "tone": "fearless, thunderous"},
+            {"at": 7.6, "speaker": "feng", "focus": "feng", "scale": "ots",
+             "camera": "Over-the-shoulder close-up past {zhao}'s gleaming iron blade onto {feng}'s taut face; handheld drift",
+             "action": "{feng}'s fingers freeze half an inch above his hilt as his eyes flick up to the aimed crossbows in the eaves, realizing he is completely surrounded",
+             "line": "好一个小啬夫……居然布这么深的局。", "tone": "hoarse, cornered, grudging"},
+        ],
+    ),
+    _scene(
+        idx=4, seed=77914, length=328, refs=["feng", "shen"], emotion="twist",
+        sound="Leather glove unclasping from sword hilt, chilling dry laugh, rising desert night wind.",
+        beats=[
+            {"at": 0.0, "focus": "feng", "scale": "medium",
+             "camera": "Steady medium shot of {feng} under warm amber lantern light as he slowly lowers his hand away from the hilt",
+             "action": "{feng} exhales sharply, releases his grip on the sword hilt, and raises both gloved palms slowly in calculated surrender"},
+            {"at": 3.4, "speaker": "feng", "focus": "feng", "scale": "ots",
+             "camera": "Over-the-shoulder low-angle close-up past {shen}'s shoulder onto {feng}; the camera pushes in slowly into sharp amber-and-shadow contrast",
+             "action": "{feng} leans slightly toward {shen}, a cold mocking smirk curling his weathered mouth",
+             "line": "抓我又如何？长安那位要断河西的脖子，你拿命挡吗？", "tone": "chilling, mocking, ominous"},
+            {"at": 9.2, "speaker": "shen", "focus": "shen", "scale": "closeup",
+             "camera": "Tight close-up of {shen}; steady unwavering eyes lit by warm lantern fire",
+             "action": "{shen} raises the blackened bronze grain tally calmly beside his chest, utterly unshaken",
+             "line": "长安账多深我不管——进了悬泉置，按汉律结账！", "tone": "resonant, iron-willed"},
+        ],
+    ),
+    _scene(
+        idx=5, seed=77915, length=277, refs=["zhao", "feng", "suhe"], emotion="climax",
+        sound="Rough hemp rope cinching tight around wrists, urgent distant galloping hooves and wooden watchtower clappers ringing out, ominous bronze chime.",
+        beats=[
+            {"at": 0.0, "speaker": "zhao", "focus": "zhao", "scale": "medium",
+             "camera": "Handheld medium shot following {zhao} pulling a thick hemp rope knot tight behind {feng}'s bound wrists",
+             "action": "{zhao} cinches the hemp knot hard and glances up with fierce resolve",
+             "line": "绑结实了！先押地牢，天亮就送敦煌郡府！", "tone": "firm, triumphant"},
+            {"at": 5.0, "speaker": "suhe", "focus": "suhe", "scale": "closeup",
+             "camera": "Tight moonlit close-up of {suhe} as night wind lifts loose strands of hair; behind her shoulder, a line of fast-moving orange torchlights streaks across the dark eastern Silk Road",
+             "action": "{suhe} turns sharply toward the sudden distant hoofbeats and approaching row of eastern rider torches, her eyes turning ice-grave",
+             "line": "冯彪只是条弃子……看东边，长安催命的驿骑到了！", "tone": "quiet, urgent, foreboding"},
         ],
     ),
 ]
@@ -240,9 +282,13 @@ BGM_PROMPT = (
 )
 BGM_VOLUME = 0.25
 ROOM_TONE = "warm_indoor"
-COLOR_ANCHOR_SHOT = 2
+COLOR_ANCHOR_SHOT = None
 MOTION_STRIP_SPEAKER = "feng"
-MAX_TRIES = 2
+FACE_CLOSEUP_REFS = True
+MIN_TAKES = 3
+DRAFT_TAKES = 4
+REFINE_TAKES = 1
+MAX_TRIES = 4
 
 
 if __name__ == "__main__":

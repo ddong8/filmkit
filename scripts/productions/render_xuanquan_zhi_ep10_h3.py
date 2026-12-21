@@ -24,7 +24,7 @@ EPISODE_SLUG = "ep10"
 EPISODE_NUM = 10
 ASPECT = "vertical"
 FILM_SLUG = "xuanquan_zhi_ep10"
-FILM_TITLE = "公堂验草，血马昭雪"
+FILM_TITLE = "余毒尽清，双节临门"
 FILM_DIR = ROOT / "films" / FILM_SLUG
 ASSETS_DIR = FILM_DIR / "assets"
 RAW_DIR = FILM_DIR / "clips_raw"
@@ -181,40 +181,87 @@ def _scene(**kw: Any) -> dict[str, Any]:
     return base
 
 
-# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
+# v4.0 整场戏模式（三轮编剧精修版）：汗血马咳出残毒昂首苏醒强钩子 + 简练平反 + 门外双汉节并立视觉奇观 + 完美收官新单元钩子
 SHOTS: list[dict[str, Any]] = [
     _scene(
-        idx=1, seed=78011, length=260, refs=["suhe", "qian"], emotion="setup",
-        sound="A horse snorting healthily, morning birds, gentle wind.",
+        idx=1, seed=78011, length=328, refs=["suhe", "qian"], emotion="setup",
+        sound="A stallion coughing sharply once then letting out a ringing triumphant neigh, hooves thudding golden dust, radiant sunrise breeze.",
         beats=[
-            {"at": 0.0, "focus": "suhe", "scale": "wide", "id_check": False,
-             "camera": "Wide shot in golden sunrise; the camera glides forward",
-             "action": "the chestnut stallion tosses its head, strong again, as {suhe} strokes its neck"},
-            {"at": 2.2, "speaker": "suhe", "focus": "suhe",
-             "camera": "Chest-up close-up of {suhe} in warm sunlight, her face large in frame",
-             "action": "{suhe} turns from the horse with a small relieved smile",
-             "line": "余毒全清了，三匹汗血马随时能上路！", "tone": "warm, relieved"},
-            {"at": 6.3, "speaker": "qian", "focus": "qian",
-             "camera": "Chest-up close-up of {qian}; the camera holds as he bows",
-             "action": "{qian} clasps his hands in a deep Han salute, eyes wet with gratitude",
-             "line": "沈啬夫明察！若非焦册，老朽百口莫辩！", "tone": "earnest, grateful"},
+            {"at": 0.0, "focus": "suhe", "scale": "medium_wide", "id_check": False,
+             "camera": "Dynamic low-angle sunrise shot pushing in fast toward the dark-chestnut Ferghana stallion beside the timber rail as {suhe} steadies its halter",
+             "action": "the prized stallion snorts out one final droplet of dark foam, then throws its proud head high into the golden morning light with a ringing neigh"},
+            {"at": 3.2, "speaker": "suhe", "focus": "suhe", "scale": "closeup",
+             "camera": "Warm golden-lit close-up of {suhe} turning from the stallion toward {qian}; the camera drifts gently left",
+             "action": "{suhe} wipes dust from her palm with a bright relieved smile",
+             "line": "最后一缕黑毒吐出来了！三匹汗血马随时能入关！", "tone": "warm, relieved, confident"},
+            {"at": 8.4, "speaker": "qian", "focus": "qian", "scale": "medium",
+             "camera": "Medium shot tracking smoothly as {qian} steps forward and performs a deep solemn Western Han clasped-hand bow",
+             "action": "{qian} bows low with eyes glistening in gratitude",
+             "line": "沈啬夫明察秋毫！若非抢出焦册，老朽百口莫辩！", "tone": "earnest, deeply grateful"},
         ],
     ),
     _scene(
-        idx=2, seed=78012, length=277, refs=["shen", "zhao"], emotion="climax",
-        sound="A bronze plaque set on wood, running footsteps, a gate creaking.",
+        idx=2, seed=78012, length=311, refs=["shen", "qian", "suhe"], emotion="heal",
+        sound="Wooden seal stamping cleanly onto a clay tablet, bamboo slips rustling, warm morning wind.",
         beats=[
-            {"at": 0.0, "no_face": True,
-             "camera": "Extreme close-up insert on the inspection table",
-             "action": "a weathered hand lays the bronze Chang'an grain tally down beside the scorched ledger"},
-            {"at": 2.2, "speaker": "shen", "focus": "shen",
-             "camera": "Slightly low-angle chest-up close-up of {shen} in sunlight, his face large in frame",
-             "action": "{shen} looks down at the tally, then raises his resolute eyes toward the east",
-             "line": "贡马活了，可长安军粮黑手——账才刚开！", "tone": "quiet, resolute"},
-            {"at": 6.8, "speaker": "zhao", "focus": "zhao",
-             "camera": "Handheld tracking chest-up shot of {zhao} running through the courtyard gate toward the camera",
-             "action": "{zhao} skids to a stop, staring back over his shoulder in disbelief",
-             "line": "啬夫！门外同时来了两支和亲使团，都持天子真节！", "tone": "stunned, shouting"},
+            {"at": 0.0, "no_face": True, "scale": "extreme_closeup",
+             "camera": "100mm macro insert tilting smoothly across the sunlit wooden inspection table",
+             "action": "a weathered hand stamps a fresh clay dispatch seal onto a clean wooden clearance slip beside the tied scorched bamboo ledger"},
+            {"at": 2.8, "speaker": "shen", "focus": "shen", "scale": "ots",
+             "camera": "Over-the-shoulder close-up from behind {qian} onto {shen} handing him the sealed clearance wooden slip",
+             "action": "{shen} passes the wooden slip across with calm dignity as {suhe} watches beside the table",
+             "line": "官仓清白还你了。今后草捆，务必双人核秤封签。", "tone": "measured, dignified"},
+            {"at": 8.0, "speaker": "suhe", "focus": "suhe", "scale": "closeup",
+             "camera": "Close-up of {suhe} gazing down at the blackened bronze Chang'an tally left on the wood, then up at {shen}",
+             "action": "{suhe} touches the bronze tally edge thoughtfully",
+             "line": "冯彪供出书吏，可长安背后那只手，真能挖出来？", "tone": "thoughtful, concerned"},
+        ],
+    ),
+    _scene(
+        idx=3, seed=78013, length=260, refs=["shen"], emotion="pause",
+        sound="Distant desert wind rising across the ramparts, soft metallic clink of the bronze tally tucked into hemp cloth.",
+        beats=[
+            {"at": 0.0, "no_face": True, "scale": "extreme_closeup",
+             "camera": "Macro close-up tracking {shen}'s hand lifting the blackened bronze tiger-and-grain tally from the table",
+             "action": "the weathered fingers close firmly around the bronze tally and tuck it cleanly inside the charcoal cross-collar robe"},
+            {"at": 2.6, "speaker": "shen", "focus": "shen", "scale": "closeup",
+             "camera": "Slightly low-angle close-up of {shen} turning his profile into the blazing eastern sunrise; the camera pushes in slowly",
+             "action": "{shen} lifts his resolute eyes toward the sunlit eastern Silk Road horizon",
+             "line": "贡马活了，可长安军粮黑手——这笔账，才刚起头！", "tone": "quiet, resonant, resolute"},
+        ],
+    ),
+    _scene(
+        idx=4, seed=78014, length=345, refs=["zhao", "shen", "suhe"], emotion="twist",
+        sound="Urgent distant bronze courier bells clanging, heavy wooden post gates groaning open, boots pounding across the courtyard.",
+        beats=[
+            {"at": 0.0, "focus": "zhao", "scale": "medium_wide", "id_check": False,
+             "camera": "Dynamic handheld tracking shot retreating rapidly ahead of {zhao} sprinting through the towering rammed-earth gate into the sunlit yard",
+             "action": "{zhao} skids to a dusty stop in front of {shen} and {suhe}, chest heaving as he points back toward the open eastern gateway"},
+            {"at": 3.0, "speaker": "zhao", "focus": "zhao", "scale": "closeup",
+             "camera": "Tight handheld close-up of {zhao}, eyes wide with urgent shock",
+             "action": "{zhao} thrusts two trembling fingers toward the blazing gateway",
+             "line": "啬夫大事不好！门外来了两支和亲使团，仪仗一模一样！", "tone": "stunned, breathless, shouting"},
+            {"at": 8.0, "no_face": True, "scale": "wide",
+             "camera": "Dramatic wide view framed through the sunlit post archway out into swirling golden desert dust",
+             "action": "two identical Western Han ceremonial yak-tail imperial staffs (Han Jie) and matching crimson silk envoy banners flutter side by side in the desert wind outside the gate"},
+            {"at": 10.6, "speaker": "suhe", "focus": "suhe", "scale": "closeup",
+             "camera": "Sharp close-up of {suhe} freezing beside {shen}, brows knitting instantly",
+             "action": "{suhe} glances from the twin banners to {shen} in genuine shock",
+             "line": "长安只发了一道出塞诏，怎会有两支使团？！", "tone": "sharp, astonished"},
+        ],
+    ),
+    _scene(
+        idx=5, seed=78015, length=277, refs=["zhao", "shen"], emotion="climax",
+        sound="Twin ceremonial yak-tail banners snapping in the desert wind, ominous imperial bronze bell tolling.",
+        beats=[
+            {"at": 0.0, "speaker": "zhao", "focus": "zhao", "scale": "ots",
+             "camera": "Over-the-shoulder close-up from behind {shen} onto {zhao} gripping his sword hilt",
+             "action": "{zhao} swallows hard, voice dropping with stunned urgency",
+             "line": "最要命的是——两队举的，全是验不出假的天子真节！", "tone": "urgent, stunned"},
+            {"at": 5.2, "speaker": "shen", "focus": "shen", "scale": "closeup",
+             "camera": "Low-angle tight close-up of {shen} turning slowly toward the blazing sunlit gateway; the camera pushes in dramatically",
+             "action": "{shen}'s calm eyes narrow into razor focus, a steady fearless breath lifting his shoulders as he steps forward",
+             "line": "双节并至，必有一真一鬼——开中门，请两队同堂验节！", "tone": "commanding, gripping, cliffhanger"},
         ],
     ),
 ]
@@ -241,9 +288,13 @@ BGM_PROMPT = (
 )
 BGM_VOLUME = 0.25
 ROOM_TONE = "warm_indoor"
-COLOR_ANCHOR_SHOT = 5
+COLOR_ANCHOR_SHOT = None
 MOTION_STRIP_SPEAKER = "shen"
-MAX_TRIES = 2
+FACE_CLOSEUP_REFS = True
+MIN_TAKES = 3
+DRAFT_TAKES = 4
+REFINE_TAKES = 1
+MAX_TRIES = 4
 
 
 if __name__ == "__main__":

@@ -233,6 +233,7 @@ def audit_action_causality(shots: list[dict[str, Any]]) -> dict[str, Any]:
     当单镜时长 >= 4.0s 且同时塞入长台词（>=10 字）与高难度爆发物理动作（开火/枪口焰/断旗/爆炸）时，
     单一视频模型极易只顾对口型而漏演物理爆点；建议拆分为 1.5-2.4s 纯无声动作爆点短镜 + 反应镜。
     """
+    shots = _flatten_scene_beats_for_audit(list(shots or []))
     overloaded: list[dict[str, Any]] = []
     fast_action_beats = 0
     recs: list[str] = []
@@ -269,6 +270,38 @@ def audit_action_causality(shots: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _flatten_scene_beats_for_audit(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """若输入包含整场戏条目（含 beats），按 beats 展开为逐镜头视图供多样性/因果审计，避免把 15s 多镜头整场误判为单一 medium 镜。"""
+    if not any(is_scene_shot(s) for s in shots):
+        return shots
+    flat: list[dict[str, Any]] = []
+    n = 0
+    for s in shots:
+        if not is_scene_shot(s):
+            n += 1
+            flat.append({**s, "idx": n})
+            continue
+        for b, (st, en) in zip(s.get("beats") or [], scene_beat_windows(s)):
+            n += 1
+            cam = str(b.get("camera") or "")
+            act = str(b.get("action") or "")
+            flat.append({
+                "idx": n,
+                "speaker": str(b.get("speaker") or ""),
+                "line": str(b.get("line") or ""),
+                "action": f"{cam}. {act}".strip(". "),
+                "duration": round(max(0.5, en - st), 2),
+                "shot_scale": str(b.get("scale") or "") or infer_shot_scale({"action": cam}),
+                "camera_angle": str(b.get("camera_angle") or "") or infer_camera_angle({"action": cam}),
+                "eyeline": str(b.get("eyeline") or "") or ("each_other" if len(s.get("refs") or []) >= 2 else "off_right"),
+                "location": s.get("location"),
+                "outfit": s.get("outfit"),
+                "weapon_action": bool(b.get("weapon_action") or s.get("weapon_action")),
+                "must_show_events": b.get("must_show_events") or [],
+            })
+    return flat
+
+
 def audit_storyboard_diversity(
     shots: list[dict[str, Any]],
     *,
@@ -279,6 +312,7 @@ def audit_storyboard_diversity(
     max_to_camera_ratio: float = 0.55,
 ) -> dict[str, Any]:
     """审计整集分镜是否陷入「站桩报幕模板」，返回 0-100 电影分镜多样性评分与具体缺陷列表。"""
+    shots = _flatten_scene_beats_for_audit(list(shots or []))
     n = len(shots)
     if n == 0:
         return {"passed": False, "score": 0, "issues": ["分镜列表为空"], "metrics": {}}
@@ -535,6 +569,8 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
     face_of = {str(k): int(v) for k, v in dict(shot.get("_face_ref_index") or {}).items() if k in pic_of}
     for k, j in face_of.items():
         head.append(f"<Picture {j}> is a close-up of {names.get(k) or k}'s face — the same person as <Picture {pic_of[k]}>; match these exact facial features.")
+    for vi, vdesc in enumerate(list(shot.get("_motion_ref_descs") or []), start=1):
+        head.append(f"<Video {vi}> is a motion reference: {vdesc}. Follow its body movement, timing and camera motion, but keep the characters, costumes and location described here.")
     location = str(shot.get("location_desc") or shot.get("location") or "").strip()
     lighting = str(shot.get("lighting") or "").strip()
     if scene_pic:

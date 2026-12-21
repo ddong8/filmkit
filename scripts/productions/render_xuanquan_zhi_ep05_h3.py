@@ -269,9 +269,11 @@ BGM_PROMPT = (
 )
 BGM_VOLUME = 0.25
 ROOM_TONE = "warm_indoor"
-COLOR_ANCHOR_SHOT = 7
+COLOR_ANCHOR_SHOT = None
 MOTION_STRIP_SPEAKER = "shen"
-MAX_TRIES = 2
+FACE_CLOSEUP_REFS = True
+MIN_TAKES = 3
+MAX_TRIES = 4
 
 
 if __name__ == "__main__":

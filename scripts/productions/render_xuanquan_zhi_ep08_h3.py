@@ -179,53 +179,93 @@ def _scene(**kw: Any) -> dict[str, Any]:
     return base
 
 
-# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
+# v4.0 整场戏模式（二轮编剧精修版）：修掉度量衡与火后湿墨硬伤（改西汉三十斤+刀刮新竹茬）、铜牌隐袖防穿帮、暗纹官印避乱码
 SHOTS: list[dict[str, Any]] = [
     _scene(
-        idx=1, seed=77811, length=260, refs=["zhao", "suhe"], emotion="setup",
-        sound="Smoldering wood crackle, coughing, ledgers thumping onto a table.",
+        idx=1, seed=77811, length=328, refs=["zhao", "suhe"], emotion="setup",
+        sound="Smoldering charred beams crackling, coughing in drifting grey woodsmoke, scorched bamboo ledgers slamming onto wood.",
         beats=[
-            {"at": 0.0, "focus": "zhao", "scale": "medium_wide", "id_check": False,
-             "camera": "Medium-wide handheld shot pushing in through drifting smoke",
-             "action": "{zhao} emerges from the smoke carrying scorched bamboo ledger bundles and drops them onto the tally table"},
-            {"at": 2.2, "speaker": "zhao", "focus": "zhao",
-             "camera": "Chest-up close-up of {zhao}, his soot-streaked face large in frame",
-             "action": "{zhao} wipes soot from his cheek and holds up a blackened bronze waist tally",
-             "line": "火压住了！纵火贼翻墙跑，掉下块铜牌！", "tone": "breathless, urgent"},
-            {"at": 6.4, "speaker": "suhe", "focus": "suhe",
-             "camera": "Over-the-shoulder chest-up close-up from behind Zhao Hu onto {suhe}, her face large in frame",
-             "action": "{suhe} hurries up wiping her hands, nods with relief",
-             "line": "头马灌过甘草汤保住命了！毒只放半捆！", "tone": "quick, clinical, relieved"},
+            {"at": 0.0, "speaker": "zhao", "focus": "zhao", "scale": "medium_wide",
+             "camera": "Dynamic handheld medium-wide shot pushing through drifting smoke and falling ash as {zhao} bursts into the charred yard",
+             "action": "{zhao} slams three scorched bamboo ledger bundles onto the wooden tally table, coughing in the haze",
+             "line": "火压住了！焦账抢出来了！", "tone": "breathless, urgent"},
+            {"at": 3.4, "speaker": "zhao", "focus": "zhao", "scale": "closeup",
+             "camera": "Tight handheld close-up of {zhao} wiping soot from his cheek and lowering his voice toward {suhe}",
+             "action": "{zhao} half-flashes a blackened bronze waist tally from inside his fist, then quickly tucks it into his tunic out of sight",
+             "line": "纵火贼翻墙跑时，灰堆里掉下块军牌！", "tone": "low, urgent"},
+            {"at": 8.0, "speaker": "suhe", "focus": "suhe", "scale": "ots",
+             "camera": "Over-the-shoulder close-up from behind {zhao} onto {suhe} stepping up to the table with her herbal satchel",
+             "action": "{suhe} wipes herb stain from her fingers, brow furrowing with sudden insight",
+             "line": "头马灌过甘草汤保住命了——可毒只放了半捆！", "tone": "quick, clinical, alert"},
         ],
     ),
     _scene(
-        idx=2, seed=77812, length=260, refs=["shen", "feng"], emotion="twist",
-        sound="Bamboo slips rustling, a finger tapping wood, tense breathing.",
+        idx=2, seed=77812, length=362, refs=["shen", "suhe"], emotion="tension",
+        sound="Charred bamboo slips unrolling with a dry clatter, fingernail scraping fresh pale bamboo fibers, bronze steelyard clinking.",
         beats=[
-            {"at": 0.0, "no_face": True,
-             "camera": "Extreme close-up insert of the scorched bamboo ledger; the camera tracks down slowly",
-             "action": "one weathered finger slides down the soot-rimmed bamboo slips and taps twice on a line of still-damp ink"},
-            {"at": 2.2, "speaker": "shen", "focus": "shen",
-             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame",
-             "action": "{shen} looks up from the ledger and his calm eyes sweep the yard",
-             "line": "每捆重三斗，墨色还潮——贼就在院里！", "tone": "calm, cutting"},
-            {"at": 6.4, "speaker": "feng", "focus": "feng",
-             "camera": "Over-the-shoulder chest-up close-up from behind Shen Gui onto {feng}, his face large in frame; the camera pushes in",
-             "action": "{feng} stiffens, his jaw tightens and he steps closer",
-             "line": "你怀疑有人冒我签押，偷换了贡草？！", "tone": "stunned, defensive"},
+            {"at": 0.0, "no_face": True, "scale": "extreme_closeup",
+             "camera": "100mm macro insert tracking slowly along the soot-blackened Western Han bamboo ledger slips",
+             "action": "a weathered thumb scrapes along one charred slip, exposing bright pale freshly knife-shaved bamboo wood where an old numeral was erased"},
+            {"at": 2.6, "speaker": "shen", "focus": "shen", "scale": "closeup",
+             "camera": "Slightly low-angle close-up of {shen} leaning over the scorched bamboo slips in hazy midday light; the camera pushes in smoothly",
+             "action": "{shen} tilts the scraped bamboo slip so {suhe} can see the pale fresh knife marks against the fire-blackened surface",
+             "line": "每捆三十斤，这行刀刮新竹茬还没熏黑——", "tone": "calm, cutting"},
+            {"at": 7.4, "speaker": "suhe", "focus": "suhe", "scale": "ots",
+             "camera": "Over-the-shoulder close-up from behind {shen} onto {suhe}; her eyes widen as the scheme clicks into focus",
+             "action": "{suhe} glances from the scraped slip to the bronze steelyard resting beside it",
+             "line": "毒马只为拖住商队，真要遮的是短斤军粮！", "tone": "sharp, realizing"},
+            {"at": 11.8, "speaker": "shen", "focus": "shen", "scale": "medium",
+             "camera": "Medium shot gliding smoothly left across the smoking ledger table framing {shen} and {suhe}",
+             "action": "{shen} rolls the scraped bamboo slip shut and lifts his calm gaze across the yard",
+             "line": "懂马毒又改官账——贼就在院里。", "tone": "ice-cold, certain"},
         ],
     ),
     _scene(
-        idx=3, seed=77813, length=175, refs=["shen", "feng"], emotion="climax",
-        sound="Wind rising through smoke, a low cello pulse.",
+        idx=3, seed=77813, length=328, refs=["shen", "feng"], emotion="twist",
+        sound="Heavy leather armor creaking, boots grinding ash, tense silence broken by dry desert wind.",
         beats=[
-            {"at": 0.0, "speaker": "shen", "focus": "shen",
-             "camera": "Low-angle chest-up close-up of {shen}; the camera pushes in slowly",
-             "action": "{shen} raises the blackened bronze tally into the hazy sunlight and turns it so the engraving catches the light",
-             "line": "这块铜牌属长安军粮署——今晚引蛇出洞！", "tone": "quiet, decisive"},
-            {"at": 4.8, "focus": "feng",
-             "camera": "Close-up of {feng}, handheld",
-             "action": "{feng}'s eyes flick down to his own belt for a split second, then he looks away"},
+            {"at": 0.0, "speaker": "feng", "focus": "feng", "scale": "medium",
+             "camera": "Medium handheld shot tracking {feng} striding up to the tally table, hand resting near his belt hilt",
+             "action": "{feng} plants one gloved palm on the table edge and glares across at {shen}",
+             "line": "刚灭火就盯着我——怀疑这火与护马队有关？", "tone": "loud, defensive, bristling"},
+            {"at": 4.6, "speaker": "shen", "focus": "shen", "scale": "ots",
+             "camera": "Over-the-shoulder close-up from behind {feng}'s armored shoulder onto {shen}; the camera pushes in steadily",
+             "action": "{shen} slides only the knife-scraped bamboo slip across the table toward Feng without blinking",
+             "line": "我只说账被人刮改过，还没提护马队——冯司马何必心急？", "tone": "measured, devastating"},
+            {"at": 9.4, "speaker": "feng", "focus": "feng", "scale": "closeup",
+             "camera": "Tight handheld close-up arcing slightly left around {feng}; his jaw locks hard",
+             "action": "{feng} snorts harshly, sweeps his cloak back, and turns sharply to stalk away across the dusty yard",
+             "line": "少跟我耍文官心眼！有实据再拿人！", "tone": "cornered, harsh"},
+        ],
+    ),
+    _scene(
+        idx=4, seed=77814, length=328, refs=["shen", "zhao", "suhe"], emotion="reveal",
+        sound="A bronze tally clinking softly on wood, low urgent whispers, footsteps fading across the courtyard.",
+        beats=[
+            {"at": 0.0, "no_face": True, "scale": "extreme_closeup",
+             "camera": "100mm macro insert as a thumb wipes grey soot off a dark Han bronze waist tally in hazy sunlight",
+             "action": "a distinctive carved Han imperial tiger-and-grain relief emblem emerges cleanly on the patinated bronze surface"},
+            {"at": 3.0, "speaker": "zhao", "focus": "zhao", "scale": "medium",
+             "camera": "Medium close-up of {zhao} leaning in beside {shen} and {suhe} after Feng walks out of earshot",
+             "action": "{zhao} points at the tiger-and-grain relief emblem and glances toward the courtyard gate",
+             "line": "啬夫，这是长安军粮署暗纹铜牌——冯彪腰上真少一副！", "tone": "urgent, low"},
+            {"at": 8.0, "speaker": "shen", "focus": "shen", "scale": "closeup",
+             "camera": "Tight low-angle close-up of {shen}; the camera glides slowly right",
+             "action": "{shen} tucks the bronze tally deep into his sleeve and turns to {zhao} and {suhe} with quiet resolve",
+             "line": "现在拿他，他定会咬死不认。今晚空槽设伏，引蛇出洞！", "tone": "quiet, decisive"},
+        ],
+    ),
+    _scene(
+        idx=5, seed=77815, length=277, refs=["feng", "shen"], emotion="climax",
+        sound="Distant woodsmoke crackling, slow tense cello pulse, leather belt creaking.",
+        beats=[
+            {"at": 0.0, "focus": "feng", "scale": "medium",
+             "camera": "Medium handheld shot drifting past stacked charred bales to frame {feng} alone beside the water trough",
+             "action": "{feng} drops his left hand to his waist belt, fingers brushing the empty leather thong where his bronze tally hung; his eyes snap wide and dart back toward the charred ash pile"},
+            {"at": 5.2, "speaker": "shen", "focus": "shen", "scale": "closeup",
+             "camera": "Tight close-up of {shen} watching silently from the doorway shadow; the camera pushes in slowly",
+             "action": "{shen}'s calm eyes lock onto {feng}'s empty belt loop, quiet certainty settling across his face",
+             "line": "发现铜牌丢了……今晚他必回来毁证，正好人赃并获。", "tone": "whisper-calm, absolute"},
         ],
     ),
 ]
@@ -251,9 +291,13 @@ BGM_PROMPT = (
 )
 BGM_VOLUME = 0.25
 ROOM_TONE = "warm_indoor"
-COLOR_ANCHOR_SHOT = 5
+COLOR_ANCHOR_SHOT = None
 MOTION_STRIP_SPEAKER = "shen"
-MAX_TRIES = 2
+FACE_CLOSEUP_REFS = True
+MIN_TAKES = 3
+DRAFT_TAKES = 4
+REFINE_TAKES = 1
+MAX_TRIES = 4
 
 
 if __name__ == "__main__":

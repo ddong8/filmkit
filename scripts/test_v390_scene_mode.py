@@ -111,8 +111,110 @@ def test_ref2va_graph_multi_audio_scene_ref() -> None:
     print("[PASS] 3) ref2va 图支持两段声纹 + 场景母图参考 + 243 帧整场戏")
 
 
+def test_v400_motion_ref_15s_hybrid_turbo_and_selective_refine() -> None:
+    # 4a) 参考视频动作/运镜驱动（LoadVideo + GetVideoComponents -> ref_videos + <Video 1> 提示词）
+    cfg = {"width": 768, "height": 1344, "fps": 24, "steps": 24, "ref_image_size": "max"}
+    models = {"diffusion": "ref2va.safetensors", "encoder": "enc.safetensors", "video_vae": "v.safetensors", "audio_vae": "a.safetensors"}
+    gm = graphs.h3_reference_graph(
+        {**cfg, **graphs.H3_TURBO_PRESET, "lora": "minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors"},
+        models, "p", 7, 362, ["feng.jpg", "shen.jpg"], "x_v4",
+        ref_audio_names=["feng.wav"], ref_video_names=["motion_a.mp4", "motion_b.mp4"],
+    )
+    assert gm["50"]["class_type"] == "LoadVideo" and gm["50"]["inputs"]["file"] == "motion_a.mp4"
+    assert gm["51"]["class_type"] == "GetVideoComponents" and gm["51"]["inputs"]["video"] == ["50", 0]
+    assert gm["5"]["inputs"]["ref_videos.ref_video_0"] == ["51", 0]
+    assert gm["5"]["inputs"]["ref_videos.ref_video_1"] == ["53", 0]
+    assert gm["5"]["inputs"]["length"] == 362
+    assert gm["15l"]["class_type"] == "LoraLoaderModelOnly"
+    assert gm["15l"]["inputs"]["strength_model"] == 1.0
+    assert gm["16"]["class_type"] == "MiniMaxH3SigmaShift" and gm["16"]["inputs"]["shift_video"] == 12.0 and gm["16"]["inputs"]["shift_audio"] == 3.0
+    assert gm["8"]["inputs"]["sampler_name"] == "euler" and gm["9"]["inputs"]["steps"] == 8
+
+    s = prod.normalize_scene_shot(_scene())
+    pm = cine.build_cinema_h3_prompt({**s, "_motion_ref_descs": ["rapid sword draw tracking arc"], "_scene_ref_index": 0})
+    assert "<Video 1> is a motion reference: rapid sword draw tracking arc." in pm
+
+    # 4b) 混合权重 & Turbo LoRA 自动解析（不改动默认 ref2va 优先级，显式 hybrid 命中混合权重）
+    class _FakeClient:
+        def has_node(self, name: str) -> bool:
+            return name in ("UNETLoader", "LoraLoaderModelOnly")
+
+        def combo_options(self, node: str, field: str) -> list[str]:
+            if node == "UNETLoader":
+                return [
+                    "minimax_h3_fl2va_pruned_bf16.safetensors",
+                    "minimax_h3_ref2va_pruned_bf16.safetensors",
+                    "minimax_h3_hybrid_fl2va_ref2va_b30-49_bf16.safetensors",
+                ]
+            if node == "LoraLoaderModelOnly":
+                return [
+                    "minimax_h3_ref2v_turbo_fusion_8step_v1.0_comfyui.safetensors",
+                    "minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors",
+                ]
+            return []
+
+    fc = _FakeClient()
+    assert graphs.resolve_ref2va_model(fc, wanted="ref2va_bf16") == "minimax_h3_ref2va_pruned_bf16.safetensors"
+    assert graphs.resolve_ref2va_model(fc, wanted="hybrid") == "minimax_h3_hybrid_fl2va_ref2va_b30-49_bf16.safetensors"
+    assert graphs.resolve_lora_model(fc, wanted="turbo_fusion") == "minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors"
+
+    # 4c) 15 秒整场戏（124~362 帧 17k+5 网格）与多镜多样性审计展开
+    s15 = prod.normalize_scene_shot({
+        **_scene(),
+        "duration": 15.0,
+        "beats": [
+            {"at": 0.0, "speaker": "feng", "focus": "feng", "scale": "wide", "camera": "Wide low-angle tracking shot", "action": "{feng} storms in"},
+            {"at": 3.0, "speaker": "shen", "focus": "shen", "scale": "ots", "camera": "Over-the-shoulder push-in onto {shen}", "action": "{shen} raises hand", "line": "且慢。"},
+            {"at": 6.2, "no_face": True, "scale": "extreme_closeup", "camera": "100mm macro high-angle close-up", "action": "red clay crumbles off the hoof"},
+            {"at": 8.6, "speaker": "feng", "focus": "feng", "scale": "closeup", "camera": "Tight handheld close-up arcing around {feng}", "action": "{feng} freezes", "line": "这泥……"},
+            {"at": 11.8, "speaker": "shen", "focus": "shen", "scale": "medium", "camera": "Medium two-shot drifting right", "action": "{shen} steps closer", "line": "是你自己带来的。"},
+        ],
+    })
+    assert s15["length"] == 362 and abs(s15["duration"] - 15.08) < 0.02, s15
+    assert prod.normalize_scene_shot({**_scene(), "duration": 22.0})["length"] == 362
+    assert prod.normalize_scene_shot({**_scene(), "duration": 3.0})["length"] == 124
+    ctx15 = prod.scene_qc_context(s15)
+    assert "Shot 5 (11.8-" in ctx15 and "planned hard cuts at 3.0s, 6.2s, 8.6s, 11.8s" in ctx15
+    div15 = cine.audit_storyboard_diversity([s15])
+    assert div15["score"] >= 80, div15
+
+    # 4d) 超分后定向人脸精修筛选：只挑非远景且 ArcFace < 0.72 的镜头段，绝不动已经很像（>=0.72）的镜头
+    targets = prod.select_beats_for_face_refine(
+        s15,
+        {"per_beat": [
+            {"beat": 1, "key": "feng", "mean": 0.55, "scale": "wide", "start": 0.0, "end": 3.0},
+            {"beat": 2, "key": "shen", "mean": 0.84, "scale": "ots", "start": 3.0, "end": 6.2},
+            {"beat": 3, "key": "", "skipped": True},
+            {"beat": 4, "key": "feng", "mean": 0.64, "scale": "closeup", "start": 8.6, "end": 11.8},
+            {"beat": 5, "key": "shen", "mean": 0.75, "scale": "medium", "start": 11.8, "end": 15.08},
+        ]},
+        min_sim=0.72,
+    )
+    assert [t["beat"] for t in targets] == [4] and targets[0]["key"] == "feng", targets
+
+    # 4e) 真实 FFmpeg 动作参考视频规整（24fps、短边<=768、无音轨、时长截断 2~15s）+ 审稿展开带多角色与非直视视线
+    import tempfile
+    from filmkit import video as vid
+
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    with tempfile.TemporaryDirectory(prefix="filmkit_mref_test_") as td:
+        td_p = Path(td)
+        src_v = td_p / "src.mp4"
+        norm_v = td_p / "norm.mp4"
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1080x1920:rate=30:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src_v)])
+        out_v = prod._normalize_motion_ref_video(ff, src_v, norm_v, start=0.0, duration=2.5)
+        assert out_v.is_file() and vid.mp4_valid(out_v, ff, fp)
+        w, h = vid.probe_resolution(out_v, ff, fp)
+        assert min(w, h) <= 768 and vid.probe_duration(out_v, ff, fp) >= 2.0, (w, h)
+    exp = prod.expand_scene_beats_for_review([s15], {"feng": "冯彪", "shen": "沈归"})
+    assert len(exp) == 5 and all(e["eyeline"] != "to_camera" for e in exp), exp
+    print("[PASS] 4) 参考视频真实规整 + 混合/Turbo LoRA 图解析 + 15 秒 362 帧整场 + 定向低分镜精修筛选")
+
+
 if __name__ == "__main__":
     test_multishot_prompt_and_normalize()
     test_scene_judge_and_reroll()
     test_ref2va_graph_multi_audio_scene_ref()
-    print("=== ALL v3.9.0 SCENE MODE TESTS PASSED ===")
+    test_v400_motion_ref_15s_hybrid_turbo_and_selective_refine()
+    print("=== ALL v4.0 SCENE MODE TESTS PASSED ===")

@@ -180,54 +180,94 @@ def _scene(**kw: Any) -> dict[str, Any]:
     return base
 
 
-# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
+# v4.0 整场戏模式（二轮编剧精修版）：每场 12~15 秒（277~345 帧），扣紧「马蹄红泥」前 3 秒钩子、青铜书刀挑盐霜、零物理过载
 SHOTS: list[dict[str, Any]] = [
     _scene(
-        idx=1, seed=77711, length=277, refs=["shen", "qian"], emotion="setup",
-        sound="Boots crunching red clay, wind through hay sheds, distant cart wheels.",
+        idx=1, seed=77711, length=328, refs=["shen", "qian", "feng"], emotion="setup",
+        sound="Heavy boots crunching brick-red clay ruts, wind rustling towering alfalfa stacks, nervous footsteps hurrying out.",
         beats=[
-            {"at": 0.0, "focus": "shen", "scale": "medium_wide", "id_check": False,
-             "camera": "Medium-wide handheld tracking shot following {shen} from the front as he strides across the red-clay wagon ruts",
-             "action": "{shen} walks briskly toward the towering alfalfa stacks while {qian} hurries after him, bowing and smiling nervously"},
-            {"at": 2.4, "speaker": "qian", "focus": "qian",
-             "camera": "Chest-up close-up of {qian}, his face large in frame; the camera drifts slightly with him",
-             "action": "{qian} spreads his hands toward the sealed bales with forced hospitality, blinking fast",
-             "line": "沈啬夫，官仓头等苜蓿都有封签，绝无差错！", "tone": "slick, over-eager, nervous"},
-            {"at": 6.6, "speaker": "shen", "focus": "shen",
-             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame; the camera pushes in slowly",
-             "action": "{shen} tugs one hemp knot on a bale, glances at it, then lifts his calm eyes to Qian",
-             "line": "官仓草捆都是死扣，为何贡马这一垛，全系活结？", "tone": "calm, razor-sharp"},
+            {"at": 0.0, "speaker": "shen", "focus": "shen", "scale": "medium_wide", "id_check": False,
+             "camera": "Low-angle handheld shot gliding up from vivid brick-red clay wagon ruts to {shen} crouching beside {feng}'s boots",
+             "action": "{shen} pinches a fresh clump of brick-red clay from the wheel rut and lifts his eyes straight at {qian} hurrying out",
+             "line": "疏勒官仓，怎会有玉门红泥的车辙？", "tone": "calm, razor-sharp"},
+            {"at": 4.2, "speaker": "qian", "focus": "qian", "scale": "ots",
+             "camera": "Over-the-shoulder shot from behind {shen} onto {qian}; the camera drifts right as Qian gestures eagerly",
+             "action": "{qian} spreads his hands toward the towering rope-bound alfalfa bales with a nervous oily smile, blinking fast",
+             "line": "沈啬夫明鉴！头等官草皆有封签，绝无差错！", "tone": "slick, over-eager, nervous"},
+            {"at": 8.8, "speaker": "shen", "focus": "shen", "scale": "medium",
+             "camera": "Slightly low-angle medium shot of {shen} standing beside the tribute bale; the camera pushes in smoothly",
+             "action": "{shen} lifts a small patinated bronze scribe knife and flicks open a loose hemp slip-knot on the bale, eyeing {qian} calmly",
+             "line": "官仓草捆向来死扣，为何贡马这垛全系活结？", "tone": "calm, cutting"},
         ],
     ),
     _scene(
-        idx=2, seed=77712, length=260, refs=["feng", "qian"], emotion="reveal",
-        sound="A blade slicing hemp rope, hay spilling, a sharp gasp.",
+        idx=2, seed=77712, length=345, refs=["feng", "qian", "shen"], emotion="tension",
+        sound="Iron sword scraping from its scabbard, taut hemp snapping, dry alfalfa cascading down, Qian gasping.",
         beats=[
-            {"at": 0.0, "speaker": "feng", "focus": "feng",
-             "camera": "Low-angle chest-up close-up of {feng}, his face large in frame; handheld",
-             "action": "{feng} shoulders forward and draws his iron ring-pommel sword with grim decisiveness",
-             "line": "少废话！老子一刀割开看个明白！", "tone": "gruff, impatient"},
-            {"at": 3.6, "no_face": True,
-             "camera": "Extreme close-up insert of the alfalfa bale; the camera pushes in slightly",
-             "action": "the iron blade slices the bale open and dry hay spills out, revealing brick-red clay and dark-purple seeds hidden inside"},
-            {"at": 5.8, "speaker": "qian", "focus": "qian",
-             "camera": "High-angle chest-up close-up of {qian}, his face large in frame; the camera shakes slightly as he stumbles back",
-             "action": "{qian} jolts backward, face draining pale, hands raised in panic",
-             "line": "冤枉啊！这批草昨夜原封进库，我根本没拆过！", "tone": "panicked, pleading"},
+            {"at": 0.0, "speaker": "feng", "focus": "feng", "scale": "medium",
+             "camera": "Low-angle handheld medium shot tracking {feng} stepping past {shen} toward {qian} and the bale",
+             "action": "{feng} yanks his iron ring-pommel short sword free with a sharp metallic ring and glares at the tribute bale",
+             "line": "少废话！老子一刀割开看个明白！", "tone": "gruff, explosive, impatient"},
+            {"at": 3.4, "no_face": True, "scale": "extreme_closeup",
+             "camera": "100mm macro insert pushing sharply into the slashed alfalfa core",
+             "action": "the forged iron blade splits the hemp cord; golden hay bursts open, exposing glistening white salt-frost crystals, brick-red clay crumbs, and dark-purple toxic pods"},
+            {"at": 6.4, "speaker": "qian", "focus": "qian", "scale": "closeup",
+             "camera": "High-angle handheld close-up of {qian} staggering back against a timber pillar",
+             "action": "{qian}'s face drains chalk-white, sweat beading along his temple as he throws both palms up in panic",
+             "line": "冤枉啊！这批草昨夜原封入库，我连绳都没碰！", "tone": "panicked, shrill, pleading"},
+            {"at": 10.6, "speaker": "shen", "focus": "shen", "scale": "ots",
+             "camera": "Over-the-shoulder tight shot from behind {qian} onto {shen} lifting a salt-frosted stalk on the tip of his bronze scribe knife",
+             "action": "{shen} holds the frost-coated purple pod up to the morning sunlight, eyes cold",
+             "line": "草心裹着冷盐霜——谁帮你拆的封？", "tone": "quiet, chilling"},
         ],
     ),
     _scene(
-        idx=3, seed=77713, length=243, refs=["zhao", "shen"], emotion="climax",
-        sound="Running footsteps, a sudden whoosh of fire, crackling flames, shouting.",
+        idx=3, seed=77713, length=328, refs=["feng", "qian", "shen"], emotion="reveal",
+        sound="Heavy leather armor creaking, trembling breath, dry hay rustling.",
         beats=[
-            {"at": 0.0, "speaker": "zhao", "focus": "zhao",
-             "camera": "Handheld chest-up close-up of {zhao} as he runs in and stops, his face large in frame",
-             "action": "{zhao} catches his breath and jerks his thumb back toward the rear storehouse",
-             "line": "啬夫，仓后有新火油痕，有人想烧仓灭口！", "tone": "urgent, breathless"},
-            {"at": 4.8, "speaker": "shen", "focus": "shen", "scale": "medium_wide",
-             "camera": "Medium-wide shot; the camera whips toward the rear shed then holds on {shen}",
-             "action": "dark smoke and orange flames burst from the rear timber shed behind the hay stacks; {shen} spins around and points at the fire",
-             "line": "钱仓曹是替罪羊——快抢出粮册！", "tone": "sharp, commanding"},
+            {"at": 0.0, "speaker": "feng", "focus": "feng", "scale": "medium",
+             "camera": "Handheld medium two-shot pushing in tight on {feng} already pinning {qian} firmly against the stacked alfalfa bales",
+             "action": "{feng} holds his fist inches from {qian}'s jaw, veins standing out on his neck in furious outrage",
+             "line": "敢毒天子汗血马！收了匈奴多少金子？！", "tone": "booming, furious"},
+            {"at": 4.2, "speaker": "qian", "focus": "qian", "scale": "closeup",
+             "camera": "Tight handheld close-up of {qian} trembling violently against dry hay",
+             "action": "{qian} clutches {feng}'s wrist and points shakily toward the rear tally office",
+             "line": "进库签押全在后仓粮册！押票上盖着军印！", "tone": "desperate, gasping"},
+            {"at": 8.8, "speaker": "shen", "focus": "shen", "scale": "closeup",
+             "camera": "Tight close-up of {shen}; the camera glides right as his gaze flicks from Qian's trembling finger to {feng}'s suddenly rigid jaw",
+             "action": "{shen} calmly lays a hand on {feng}'s armored forearm to ease him back, studying Feng's eyes",
+             "line": "冯司马别急着动私刑——去后仓核押票。", "tone": "measured, probing"},
+        ],
+    ),
+    _scene(
+        idx=4, seed=77714, length=328, refs=["zhao", "shen", "feng"], emotion="climax",
+        sound="Frantic running boots on red dirt, sudden muffled whoosh of ignited oil, roaring timber flames, shouting.",
+        beats=[
+            {"at": 0.0, "speaker": "zhao", "focus": "zhao", "scale": "medium_wide",
+             "camera": "Dynamic handheld tracking shot retreating ahead of {zhao} sprinting around the storehouse corner in red dust",
+             "action": "{zhao} skids to a stop beside {shen} and {feng}, pointing back furiously toward the rear timber shed",
+             "line": "啬夫不好了！后仓泼满火油，有人烧仓灭口！", "tone": "breathless, urgent, alarmed"},
+            {"at": 4.4, "no_face": True, "scale": "wide",
+             "camera": "Wide low-angle shot whipping fast toward the rear timber granary roof against the blue desert sky",
+             "action": "thick black oil smoke and fierce orange flames erupt through the wooden eaves of the rear ledger shed as sparks scatter in the wind"},
+            {"at": 7.6, "speaker": "shen", "focus": "shen", "scale": "medium",
+             "camera": "Medium handheld shot spinning back onto {shen} with orange firelight flickering across his resolute face",
+             "action": "{shen} snatches a water-soaked hemp cloak from a trough rail and turns fiercely toward the smoke",
+             "line": "钱仓曹是替罪羊！赵虎跟我冲进去抢粮册！", "tone": "sharp, commanding"},
+        ],
+    ),
+    _scene(
+        idx=5, seed=77715, length=277, refs=["zhao", "feng", "qian"], emotion="twist",
+        sound="Roaring distant fire, heavy timber creaking, dry wind, ominous bronze percussion.",
+        beats=[
+            {"at": 0.0, "speaker": "zhao", "focus": "zhao", "scale": "medium",
+             "camera": "Handheld tracking shot moving alongside {zhao} with his iron short blade already drawn as he dashes toward the swirling smoke",
+             "action": "{zhao} glances sharply back over his shoulder at {feng} before plunging into the billowing firelight",
+             "line": "冯司马，盯死钱仓曹，别让他跑了！", "tone": "fierce, loud"},
+            {"at": 4.6, "speaker": "feng", "focus": "feng", "scale": "closeup",
+             "camera": "Tight low-angle close-up of {feng} standing motionless as dark smoke drifts past behind him; the camera pushes in slowly",
+             "action": "with Shen and Zhao gone into the smoke, {feng} glances sidelong down at collapsed {qian}, his noisy rage cooling into dark calculating stillness",
+             "line": "火烧得这么快……这本账，怕是抢不出来了。", "tone": "low, cold, ominous"},
         ],
     ),
 ]
@@ -254,9 +294,13 @@ BGM_PROMPT = (
 )
 BGM_VOLUME = 0.25
 ROOM_TONE = "warm_indoor"
-COLOR_ANCHOR_SHOT = 3
+COLOR_ANCHOR_SHOT = None
 MOTION_STRIP_SPEAKER = "qian"
-MAX_TRIES = 2
+FACE_CLOSEUP_REFS = True
+MIN_TAKES = 3
+DRAFT_TAKES = 4
+REFINE_TAKES = 1
+MAX_TRIES = 4
 
 
 if __name__ == "__main__":

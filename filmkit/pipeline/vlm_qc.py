@@ -491,7 +491,7 @@ _QC_SYSTEM_PROMPT = (
     "The image shows panels left-to-right:\n"
     "- If 4 panels: [Panel 1: Target Keyframe Reference] | [Panel 2: Clip Start ~0.2s] | [Panel 3: Clip Mid 50%] | [Panel 4: Clip End].\n"
     "- If 6 panels: [Panel 1: Target Keyframe Reference] | [Panels 2-6: 5 evenly spaced frames from Clip Start (10%) to Clip End (90%)].\n"
-    "- If 3 or 5 panels (no keyframe reference): evenly spaced frames from Clip Start to Clip End.\n\n"
+    "- If 3 to 6 panels (no keyframe reference): frames sampled across the clip (or across each planned shot midpoint in a multi-shot scene) from Clip Start to Clip End.\n\n"
     "Evaluate strictly for visual continuity defects:\n"
     "1. identity_score (0-10): Face, hairstyle, outfit, and props stay consistent across all panels (if a character appears).\n"
     "2. style_score (0-10): Background environment, color palette, lighting, and art style remain consistent without sudden warm/cool or style shifts.\n"

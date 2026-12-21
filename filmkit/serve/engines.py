@@ -691,7 +691,7 @@ def run_ai_breakdown(
         "[Cinema Blocking & Eye-Line Rules (CRITICAL — NO Mugshot Lineups)]\n"
         "- NEVER place two characters standing stiffly side-by-side staring straight into the camera like cut-out portraits.\n"
         "- Use real television drama blocking with foreground/midground depth, natural interpersonal proximity (allies/couples stand close or angled together; rivals confront across a table via Over-The-Shoulder OTS framing where one character's blurred shoulder anchors the foreground edge while focus locks onto the speaker across from them).\n"
-        "- Enforce matched eye-lines (180-degree rule): characters look off-camera toward their scene partner or at each other — NEVER have a defeated rival stand awkwardly behind the seated protagonist staring blankly forward.\n"
+        "- Enforce matched eye-lines (180-degree rule): characters look off-camera toward their scene partner or at each other — NEVER into the camera lens, and NEVER have a defeated rival stand awkwardly behind the seated protagonist staring blankly forward.\n"
         "[Natural Live-Action De-AI Directing Rules]\n"
         "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
         "- Physical micro-actions while speaking: anchor characters in real lived-in spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
@@ -1261,6 +1261,7 @@ def _animate_via_comfy_h3(
     ref_image_labels: list[str] | None = None,
     last_frame_path: Path | None = None,
     scene_ref_path: Path | None = None,
+    ref_video_paths: list[Path] | None = None,
     vlm_qc: bool | None = None,
     comfy_host: str | None = None,
     shot_scale: str = "",
@@ -1302,8 +1303,10 @@ def _animate_via_comfy_h3(
     use_ref2va = False
     ref2va_unet = None
     has_voice_ref = bool(voice_ref_path and Path(voice_ref_path).is_file())
-    if has_voice_ref or extra_ref_paths:
-        ref2va_unet = graphs.resolve_ref2va_model(client, wanted=ref2va_alias)
+    valid_ref_videos = [Path(p) for p in (ref_video_paths or []) if p and Path(p).is_file()][:3]
+    if has_voice_ref or extra_ref_paths or valid_ref_videos:
+        wanted_ref2va = str(settings.get("h3_ref2va_model") or ref2va_alias).strip() or ref2va_alias
+        ref2va_unet = graphs.resolve_ref2va_model(client, wanted=wanted_ref2va)
         if ref2va_unet and client.has_node("MiniMaxH3ReferenceToVideo") and client.has_node("MiniMaxH3AddGuide"):
             use_ref2va = True
 
@@ -1326,6 +1329,8 @@ def _animate_via_comfy_h3(
         uploaded_last = ul_res["name"] if isinstance(ul_res, dict) else str(ul_res)
     uploaded_audios: list[str] = []
     uploaded_ref_imgs: list[str] = []
+    uploaded_ref_videos: list[str] = []
+    face_closeup_indices: list[tuple[int, int, str]] = []
     if use_ref2va:
         if has_voice_ref and voice_ref_path:
             au_res = client.upload(Path(voice_ref_path))
@@ -1333,6 +1338,20 @@ def _animate_via_comfy_h3(
         for rp in extra_ref_paths[:9]:
             ri_res = client.upload(rp)
             uploaded_ref_imgs.append(ri_res["name"] if isinstance(ri_res, dict) else str(ri_res))
+        # 自动从角色定妆照裁出 1024x1024 头肩大脸特写一并传入，实测可显著提升锁脸一致性（零重绘零漂移）
+        if bool(settings.get("h3_face_closeup_refs", True)) and char_ref_items:
+            for ci, (cp, lbl) in enumerate(char_ref_items, 1):
+                if len(uploaded_ref_imgs) >= 9:
+                    break
+                fr_dst = cp.parent / f"{cp.stem}_faceref.jpg"
+                fr_p = face_lock_mod.make_face_closeup_ref(cp, fr_dst)
+                if fr_p and fr_p.is_file():
+                    fr_res = client.upload(fr_p)
+                    uploaded_ref_imgs.append(fr_res["name"] if isinstance(fr_res, dict) else str(fr_res))
+                    face_closeup_indices.append((len(uploaded_ref_imgs), ci, lbl))
+        for vp in valid_ref_videos:
+            rv_res = client.upload(vp)
+            uploaded_ref_videos.append(rv_res["name"] if isinstance(rv_res, dict) else str(rv_res))
 
     dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
     fps = 24
@@ -1358,6 +1377,15 @@ def _animate_via_comfy_h3(
             ref_clauses.append(
                 f"<Picture {idx_c}> is the exact real-life facial identity, bone structure, age, hair, and clothing of {lbl}; strictly preserve the exact face of <Picture {idx_c}> across every frame without morphing or identity drift."
             )
+        for f_idx, c_idx, lbl in face_closeup_indices:
+            ref_clauses.append(
+                f"<Picture {f_idx}> is a close-up of {lbl}'s face — the same person as <Picture {c_idx}>; match these exact facial features."
+            )
+        if uploaded_ref_videos:
+            for vi in range(1, len(uploaded_ref_videos) + 1):
+                ref_clauses.append(
+                    f"<Video {vi}> is a motion reference: follow its natural body movement, timing and camera motion while preserving the characters, costumes and location described here."
+                )
         if scene_ref_idx and scene_ref_idx <= len(uploaded_ref_imgs):
             ref_clauses.append(
                 f"Preserve the exact environment architecture, lighting, and color palette of <Picture {scene_ref_idx}> throughout."
@@ -1391,6 +1419,7 @@ def _animate_via_comfy_h3(
                     c_cfg, models, cur_prompt, cur_seed, snapped_len,
                     uploaded_ref_imgs, prefix,
                     ref_audio_names=uploaded_audios, first_frame=uploaded, last_frame=uploaded_last,
+                    ref_video_names=(uploaded_ref_videos or None),
                 )
             return graphs.h3_graph(
                 c_cfg, models, cur_prompt, cur_seed, snapped_len, prefix,

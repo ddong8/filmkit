@@ -60,7 +60,8 @@ ALIASES = {
                   "ref2va": "ref2va_pruned_bf16", "ref2va_bf16": "ref2va_pruned_bf16",
                   "ref2va_full_bf16": "ref2va_bf16", "ref2va_int8": "ref2va_pruned_int8"},
     "ref2va_diffusion": {"ref2va": "ref2va_pruned_bf16", "ref2va_bf16": "ref2va_pruned_bf16",
-                         "ref2va_full_bf16": "ref2va_bf16", "ref2va_int8": "ref2va_pruned_int8"},
+                         "ref2va_full_bf16": "ref2va_bf16", "ref2va_int8": "ref2va_pruned_int8",
+                         "hybrid": "hybrid_fl2va_ref2va", "hybrid_bf16": "hybrid_fl2va_ref2va"},
     "encoder": {"int8": "minimax_h3_int8", "bf16": "minimax_h3_bf16", "nvfp4": "minimax_h3_nvfp4"},
     "upscale": {"7b_int8": "seedvr2_7b_int8", "3b_int8": "seedvr2_3b_int8",
                 "7b_sharp": "seedvr2_7b_sharp_int8", "7b_fp8": "seedvr2_7b_fp8",
@@ -80,7 +81,7 @@ ALIASES = {
 # 找不到指定的就在同族里退一个,按这个顺序挑（高精 BF16 / INT8 文本编码优先，24G 机自动平滑回退 INT8/NVFP4）
 FAMILIES = {
     "diffusion": (r"minimax_h3.*fl2va", ["pruned_bf16", "fl2va_bf16", "pruned_int8", "int8", "fp8", ""]),
-    "ref2va_diffusion": (r"minimax_h3.*ref2va", ["pruned_bf16", "ref2va_bf16", "pruned_int8", "int8", "fp8", ""]),
+    "ref2va_diffusion": (r"minimax_h3.*(?:ref2va|hybrid_fl2va_ref2va)", ["ref2va_pruned_bf16", "ref2va_bf16", "hybrid_fl2va_ref2va", "pruned_int8", "int8", "fp8", ""]),
     "encoder": (r"minimax_h3", ["int8", "bf16", "nvfp4", ""]),
     "video_vae": (r"minimax_h3_video_vae", [""]),
     "audio_vae": (r"minimax_h3_audio_vae", [""]),
@@ -125,13 +126,48 @@ def is_flashvsr_upscale(cfg) -> bool:
     return eng == "flashvsr" or mod.startswith("flashvsr")
 
 
+# LightX2V Minimax-H3 Turbo Fusion 8 步加速官方推荐参数（草稿快速抽卡阶段使用）
+H3_TURBO_PRESET = {
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "shift_video": 12.0,
+    "shift_audio": 3.0,
+    "lora_strength": 1.0,
+}
+
+
 def resolve_ref2va_model(client, wanted="ref2va"):
-    """探测服务端是否已安装 MiniMax-H3 ref2va 权重（未装返回 None，不抛异常）。"""
+    """探测服务端是否已安装 MiniMax-H3 ref2va（或 hybrid）权重（未装返回 None，不抛异常）。"""
     try:
         unets = client.combo_options("UNETLoader", "unet_name")
         picked, _ = resolve_model("ref2va_diffusion", wanted, unets)
         return picked
     except ModelMissing:
+        return None
+
+
+def resolve_lora_model(client, wanted="turbo_fusion"):
+    """探测服务端是否已安装指定 LoRA（默认匹配 LightX2V Turbo Fusion 8 步加速插件，未装返回 None）。"""
+    try:
+        if not client.has_node("LoraLoaderModelOnly"):
+            return None
+        loras = client.combo_options("LoraLoaderModelOnly", "lora_name")
+        if not loras:
+            return None
+        needle = str(wanted or "turbo_fusion").strip().lower()
+        if wanted in loras:
+            return wanted
+        for tok in (needle, "turbo_fusion", "turbo"):
+            if not tok:
+                continue
+            hits = [o for o in loras if tok in o.lower()]
+            if hits:
+                # 优先 pruned / comfui 兼容版本
+                hits.sort(key=lambda x: (0 if "pruned" in x.lower() else 1, x))
+                return hits[0]
+        return None
+    except Exception:
         return None
 
 
@@ -397,6 +433,7 @@ def h3_reference_graph(
     ref_audio_names=None,
     first_frame=None,
     last_frame=None,
+    ref_video_names=None,
 ):
     """ref2va 全模态参考图/声纹锁版: 支持参考图(<Picture i>) + 参考声纹(<Audio j>) + 首/尾帧锚定(MiniMaxH3AddGuide)。
 
@@ -425,6 +462,12 @@ def h3_reference_graph(
         nid = str(30 + j)
         graph[nid] = {"class_type": "LoadAudio", "inputs": {"audio": aname}}
         ref_inputs[f"ref_audios.ref_audio_{j}"] = [nid, 0]
+    # 参考视频（2~15 秒、24fps）：驱动动作、表情与运镜（提示词用 <Video k> 引用）
+    for v, vname in enumerate(list(ref_video_names or [])[:3]):
+        lid, cid = str(50 + 2 * v), str(51 + 2 * v)
+        graph[lid] = {"class_type": "LoadVideo", "inputs": {"file": vname}}
+        graph[cid] = {"class_type": "GetVideoComponents", "inputs": {"video": [lid, 0]}}
+        ref_inputs[f"ref_videos.ref_video_{v}"] = [cid, 0]
 
     cond_inputs = {
         "clip": ["2", 0], "vae": ["3", 0], "audio_vae": ["4", 0],
@@ -463,6 +506,11 @@ def h3_reference_graph(
         cond_out = ["43", 0]
 
     model_out = ["1", 0]
+    if cfg.get("lora"):
+        # 加速/风格 LoRA（如 LightX2V Turbo Fusion 8 步）：只作用于扩散主干
+        graph["15l"] = {"class_type": "LoraLoaderModelOnly",
+                         "inputs": {"model": model_out, "lora_name": cfg["lora"], "strength_model": float(cfg.get("lora_strength", 1.0))}}
+        model_out = ["15l", 0]
     if cfg.get("h3_safe_sage_attention"):
         graph["16b"] = {
             "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
