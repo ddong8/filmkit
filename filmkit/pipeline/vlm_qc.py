@@ -445,15 +445,26 @@ def balanced_candidate_score(
     identity_mean: float,
     vlm_overall: float = 8.0,
     performance_score: float | None = None,
+    *,
+    framing_score: float | None = None,
+    style_score: float | None = None,
 ) -> float:
-    """平衡「像本人」与「表演自然度」的综合选片分（0~10）：
+    """平衡「像本人」与「表演自然度 + 画面/景别连贯度」的综合选片分（0~10）：
     - ArcFace 在 0.80 处封顶饱和（12.5x 映射），避免僵硬呆滞的 0.84 静态脸压过 0.76 但生动自然的真人表演；
-    - 权重：身份 50% + 表演自然度 30% + 画面综合 20%。
+    - 权重：身份 45% + 画面综合 30% + 表演自然度 25%；
+    - 当 framing/style 低于 5.5（存在镜内硬切跳景别或昼夜/室内外背景突变）时施加硬惩罚，杜绝靠突然切大头拉高 ArcFace 的残次镜压过平滑稳镜。
     """
     id_norm = max(0.0, min(10.0, float(identity_mean or 0.0) * 12.5))
     vlm_norm = max(0.0, min(10.0, float(vlm_overall or 0.0)))
     perf_norm = max(0.0, min(10.0, float(performance_score if performance_score is not None else vlm_norm)))
-    return round(0.50 * id_norm + 0.30 * perf_norm + 0.20 * vlm_norm, 3)
+    base = 0.45 * id_norm + 0.30 * vlm_norm + 0.25 * perf_norm
+    cont_vals = [float(x) for x in (framing_score, style_score) if x is not None]
+    penalty = 0.0
+    if cont_vals:
+        worst = min(cont_vals)
+        if worst < 5.5:
+            penalty = (5.5 - worst) * 1.15
+    return round(max(0.0, base - penalty), 3)
 
 
 def pick_best_identity_candidate(

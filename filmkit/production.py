@@ -380,10 +380,14 @@ def pick_best(tries: list[dict[str, Any]]) -> dict[str, Any]:
         vlm = t.get("vlm") or {}
         scores = vlm.get("scores") or {}
         perf = scores.get("performance")
+        framing = scores.get("framing")
+        style = scores.get("style")
         bal = balanced_candidate_score(
             float(t["judge"]["primary_mean"]),
             float(vlm.get("overall_score") or 0.0),
             float(perf) if perf is not None else None,
+            framing_score=float(framing) if framing is not None else None,
+            style_score=float(style) if style is not None else None,
         )
         return (
             1 if t["judge"]["passed"] else 0,

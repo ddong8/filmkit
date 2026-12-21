@@ -137,6 +137,14 @@ def test_portrait_harmonize_and_balanced_pick() -> None:
          "vlm": {"overall_score": 7.8, "scores": {"performance": 8.5}}},
     ])
     assert picked["attempt"] == 1
+    # 防硬切跳景别反超：平滑中景(0.75 id, framing=6.5, style=7.5) 必须胜过突然切室内大头(0.79 id, framing=3.0, style=3.5)
+    picked_steady = prod_mod.pick_best([
+        {"attempt": 0, "judge": {"passed": False, "primary_mean": 0.75}, "asr_ok": True, "vlm_ok": False,
+         "vlm": {"overall_score": 6.4, "scores": {"performance": 6.5, "framing": 6.5, "style": 7.5}}},
+        {"attempt": 1, "judge": {"passed": False, "primary_mean": 0.79}, "asr_ok": True, "vlm_ok": False,
+         "vlm": {"overall_score": 5.1, "scores": {"performance": 6.0, "framing": 3.0, "style": 3.5}}},
+    ])
+    assert picked_steady["attempt"] == 0, picked_steady
     print("[PASS] portrait 5200K anchor harmonization & balanced identity+performance candidate ranking verified")
 
 
