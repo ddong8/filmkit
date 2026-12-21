@@ -205,6 +205,7 @@ def test_single_dialogue_subtitle_only_default() -> None:
 
     prod_src = (ROOT / "filmkit" / "production.py").read_text(encoding="utf-8")
     assert 'FILMKIT_ENABLE_OVERLAY_OUTRO' in prod_src
+    assert 'skip_prop_refs = bool(ff_local and not s.get("include_prop_refs_with_ff"))' in prod_src
     assemble_src = (ROOT / "filmkit" / "pipeline" / "assemble.py").read_text(encoding="utf-8")
     assert 'show_extra_overlays = bool(cfg.get("show_overlays", False))' in assemble_src
     qc_src = (ROOT / "filmkit" / "serve" / "routes_qc_storage.py").read_text(encoding="utf-8")

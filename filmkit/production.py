@@ -602,8 +602,9 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         if ff_local and ff_local.is_file():
             ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}")
         no_face_insert = cine.is_no_face_shot(s)
-        # 无脸微距道具镜已锁定首帧时，默认跳过棚拍白/黑底道具参考图（防画风割裂与意外切镜），并默认首尾双帧同锁（FL2VA）
-        skip_prop_refs = bool(no_face_insert and ff_local and not s.get("include_prop_refs_with_ff"))
+        # 只要首帧图（ff_local）已锁入道具构图，H3 视频阶段默认不再重复喂棚拍道具单图（无论有脸文戏镜还是无脸微距镜，
+        # 都避免道具近景板抢占人脸权重、诱发中段硬拉镜头或画风割裂；特例可设 include_prop_refs_with_ff=True）
+        skip_prop_refs = bool(ff_local and not s.get("include_prop_refs_with_ff"))
         shot_ref_keys = list(s.get("refs") or [])
         if not skip_prop_refs:
             shot_ref_keys += [pk for pk in (s.get("prop_refs") or []) if pk not in shot_ref_keys]
