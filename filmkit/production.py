@@ -1026,6 +1026,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         _extract_scene_anchors(s, out_raw)
         return best
 
+    from filmkit import cinematography as cine
+
     results: list[dict[str, Any]] = []
     cache = RenderCache(cfg, None, spec.film_dir, lambda p: p.is_file() and vid.mp4_valid(p, ff, fp), False)
     for s in spec.shots:
@@ -1034,12 +1036,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         meta_file = spec.raw_dir / f"shot_{idx:02d}_meta.json"
         if only is not None and idx not in only:
             if out_raw.is_file() and vid.mp4_valid(out_raw, ff, fp):
-                _extract_anchor(s, out_raw)
+                if cine.is_scene_shot(s):
+                    _extract_scene_anchors(s, out_raw)
+                else:
+                    _extract_anchor(s, out_raw)
             if meta_file.is_file():
                 results.append(read_record(meta_file))
             continue
-
-        from filmkit import cinematography as cine
 
         if cine.is_scene_shot(s):
             results.append(_render_scene(s, idx, out_raw, meta_file))
