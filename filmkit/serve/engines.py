@@ -1565,11 +1565,34 @@ def _animate_via_comfy_h3(
                 if do_asr_qc
                 else {"passed": True, "skipped": True, "match_ratio": 1.0}
             )
+            from filmkit.pipeline import motion_qc as motion_qc_mod
+
+            dyn = (
+                motion_qc_mod.evaluate_clip_dynamics(cand_file, has_speech=bool(_spoken_chk))
+                if do_vlm_qc
+                else {"ok": True, "skipped": True, "dynamics_score": 0.75}
+            )
+            gnm_info = (dyn.get("gnm_face") or {}) if not dyn.get("skipped") else {}
+            gnm_active = bool(gnm_info and not gnm_info.get("skipped"))
+            gnm_hard_fail = bool(
+                gnm_active and (
+                    gnm_info.get("lip_frozen_flag")
+                    or gnm_info.get("dead_stare_flag")
+                    or gnm_info.get("face_distortion_flag")
+                )
+            )
             v_score = float(qc.get("overall_score") or (10.0 if qc.get("passed") else 0.0))
             a_score = float(asr.get("match_ratio") or 1.0) * 10.0
             score = v_score if asr.get("skipped") else (a_score if qc.get("skipped") else round(0.6 * v_score + 0.4 * a_score, 2))
-            all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True))
-            all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True))
+            if not dyn.get("skipped"):
+                dyn_delta = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 2.0
+                if dyn.get("stiff_flag"):
+                    dyn_delta -= 1.2
+                if gnm_hard_fail:
+                    dyn_delta -= 1.2
+                score = round(score + dyn_delta, 2)
+            all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True)) and (not gnm_hard_fail) and (not bool(dyn.get("stiff_flag")))
+            all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True)) and bool(dyn.get("skipped", True))
             # 合格候选永远优先于不合格的，分数只在同一档里比；标签记录选中候选自己的结论
             rank = (1 if all_passed else 0, score)
             if best_tmp is None or rank >= best_rank:
@@ -1583,9 +1606,11 @@ def _animate_via_comfy_h3(
                     tags.append(f"+qc{v_score:.1f}" + (f"r{attempt}" if attempt > 0 else ""))
                 if not asr.get("skipped"):
                     tags.append(f"+asr{float(asr.get('match_ratio') or 0):.2f}")
+                if gnm_active:
+                    tags.append(f"+gnm{float(gnm_info.get('gnm_face_score') or 0):.2f}")
                 # 末尾 ! = 重抽用完仍未通过质检，演播台据此标红、成片前拦截
                 qc_suffix = "".join(tags) + ("" if (all_passed or all_skipped) else "!")
-                best_issues = list(qc.get("issues") or []) + list(asr.get("issues") or [])
+                best_issues = list(qc.get("issues") or []) + list(asr.get("issues") or []) + (list(dyn.get("issues") or []) if not dyn.get("skipped") else [])
             if all_passed or all_skipped or attempt >= max_qc_retries:
                 break
             next_prompt = h3_prompt
@@ -1593,6 +1618,9 @@ def _animate_via_comfy_h3(
                 next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, str(qc.get("fix_hint") or ""))
             if not asr.get("passed") and not asr.get("skipped"):
                 next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
+            if gnm_hard_fail or bool(dyn.get("stiff_flag")):
+                gnm_hint = "Natural eye gaze away from camera lens, vivid facial micro-expressions, clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
+                next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
             cur_prompt = next_prompt
         if best_tmp and best_tmp != raw_best and best_tmp.is_file():
             shutil.move(str(best_tmp), str(raw_best))

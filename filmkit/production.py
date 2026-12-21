@@ -558,6 +558,42 @@ def build_scene_reroll_prompt(original_prompt: str, fix_hint: str = "") -> str:
     return base + add
 
 
+def _dynamics_rank_bonus(dyn: dict[str, Any] | None) -> float:
+    """将客观动态自然度与 Google GNM 729 点演艺/口型异常折算为候选排序加减分。"""
+    if not dyn or dyn.get("skipped"):
+        return 0.0
+    bonus = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 0.22
+    if dyn.get("stiff_flag"):
+        bonus -= 0.14
+    gnm = dyn.get("gnm_face") or {}
+    if gnm and not gnm.get("skipped"):
+        if gnm.get("lip_frozen_flag"):
+            bonus -= 0.12
+        if gnm.get("dead_stare_flag"):
+            bonus -= 0.10
+        if gnm.get("flat_expression_flag"):
+            bonus -= 0.08
+        if gnm.get("face_distortion_flag"):
+            bonus -= 0.10
+    return round(bonus, 4)
+
+
+def _format_dynamics_log(dyn_res: dict[str, Any] | None) -> str:
+    if not dyn_res or dyn_res.get("skipped"):
+        return ""
+    txt = (
+        f" | DYN={dyn_res.get('dynamics_score', 0):.2f}"
+        f"(动={dyn_res.get('dynamic_degree', 0):.2f}/滑={dyn_res.get('motion_smoothness', 0):.2f}/口型={dyn_res.get('av_sync_score', 0):.2f})"
+    )
+    gnm = dyn_res.get("gnm_face") or {}
+    if gnm and not gnm.get("skipped"):
+        txt += (
+            f" GNM(神态={gnm.get('expression_liveliness', 0):.2f}/盯镜={float(gnm.get('gaze_stare_ratio', 0)) * 100:.0f}%"
+            f"/完整={gnm.get('face_integrity', 0):.2f})"
+        )
+    return txt
+
+
 def pick_best(tries: list[dict[str, Any]]) -> dict[str, Any]:
     """合格优先；同档位综合平衡「像本人（0.80 饱和）+ 表演自然度 + 画面综合分」，防止偏呆高分压过生动自然表演。"""
     from filmkit.pipeline.vlm_qc import balanced_candidate_score
@@ -575,13 +611,7 @@ def pick_best(tries: list[dict[str, Any]]) -> dict[str, Any]:
             framing_score=float(framing) if framing is not None else None,
             style_score=float(style) if style is not None else None,
         )
-        dyn = t.get("dynamics") or {}
-        if dyn and not dyn.get("skipped"):
-            # 融合客观光流动态自然度/平滑度/口型同步分，显式惩罚僵死站桩镜头
-            dyn_bonus = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 0.22
-            if dyn.get("stiff_flag"):
-                dyn_bonus -= 0.14
-            bal = round(bal + dyn_bonus, 4)
+        bal = round(bal + _dynamics_rank_bonus(t.get("dynamics")), 4)
         return (
             1 if t["judge"]["passed"] else 0,
             1 if t["asr_ok"] else 0,
@@ -847,12 +877,7 @@ def _candidate_rank_key(t: dict[str, Any]) -> tuple[int, int, int, float, float]
         framing_score=float(framing) if framing is not None else None,
         style_score=float(style) if style is not None else None,
     )
-    dyn = t.get("dynamics") or {}
-    if dyn and not dyn.get("skipped"):
-        dyn_bonus = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 0.22
-        if dyn.get("stiff_flag"):
-            dyn_bonus -= 0.14
-        bal = round(bal + dyn_bonus, 4)
+    bal = round(bal + _dynamics_rank_bonus(t.get("dynamics")), 4)
     return (
         1 if t["judge"]["passed"] else 0,
         1 if t["asr_ok"] else 0,
@@ -1195,10 +1220,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 f"镜{pb['beat']}:{pb['key']}={float(pb.get('mean') or 0):.3f}/露脸{float(pb.get('presence') or 0) * 100:.0f}%"
                 for pb in ident["per_beat"] if not pb.get("skipped")
             )
-            dyn_txt = (
-                f" | DYN={dyn_res.get('dynamics_score', 0):.2f}(动={dyn_res.get('dynamic_degree', 0):.2f}/滑={dyn_res.get('motion_smoothness', 0):.2f}/口型={dyn_res.get('av_sync_score', 0):.2f})"
-                if not dyn_res.get("skipped") else ""
-            )
+            dyn_txt = _format_dynamics_log(dyn_res)
             log(f"[s{idx:02d}] QC scene {tag}: {per} | VLM={vlm_res.get('overall_score')} issues={vlm_res.get('issues')}{dyn_txt} | "
                 f"ASR={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')} | {'PASS' if judge['passed'] else '未过: ' + '；'.join(judge['reasons'])}")
             return rec
@@ -1386,20 +1408,24 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             events_ok = bool(vlm_res.get("events_ok", True))
             missing_events = list(vlm_res.get("missing_events") or [])
             last_fix_hint = str(vlm_res.get("fix_hint") or "").strip()
+            from filmkit.pipeline import motion_qc
+
+            dyn_res = motion_qc.evaluate_clip_dynamics(cand, ffmpeg=ff, has_speech=bool(line_text))
             judge = judge_candidate(s, ident, face_keys, vlm_ok=vlm_ok, asr_ok=asr_ok,
                                     events_ok=events_ok, missing_events=missing_events,
                                     costar_min_id=spec.costar_min_id, presence_min=spec.presence_min)
             rec = {
                 "shot": idx, "speaker": s.get("speaker", ""), "attempt": attempt, "seed": seed, "clip": str(cand),
                 "face_keys": face_keys, "identity": ident, "vlm": vlm_res, "asr": asr_res,
-                "asr_ok": asr_ok, "vlm_ok": vlm_ok, "judge": judge,
+                "dynamics": dyn_res, "asr_ok": asr_ok, "vlm_ok": vlm_ok, "judge": judge,
             }
             tries.append(rec)
             per = " ".join(
                 f"{face_keys[i]}={float(p.get('mean') or 0):.3f}/在画{float(p.get('presence') or 0) * 100:.0f}%"
                 for i, p in enumerate(ident.get("per_ref") or [])
             )
-            log(f"[s{idx:02d}] QC try{attempt}: {per} | VLM={vlm_res.get('overall_score')} issues={vlm_res.get('issues')} | "
+            dyn_txt = _format_dynamics_log(dyn_res)
+            log(f"[s{idx:02d}] QC try{attempt}: {per} | VLM={vlm_res.get('overall_score')} issues={vlm_res.get('issues')}{dyn_txt} | "
                 f"ASR={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')} | {'PASS' if judge['passed'] else '未过: ' + '；'.join(judge['reasons'])}")
             if judge["passed"]:
                 break

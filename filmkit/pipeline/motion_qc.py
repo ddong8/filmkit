@@ -1,12 +1,14 @@
-"""客观运动自然度、防闪烁与音画口型同步评估器（v4.4，0-GPU 极速版）。
+"""客观运动自然度、防闪烁与 Google GNM 729 点演艺/口型同步评估器（v4.5，0-GPU 极速版）。
 
 弥补静态 5 帧 VLM 质检的盲区：
 1) 致密光流动态度（dynamic_degree）：基于 Farneback 光流测算非切镜帧间的真实画面与表演动态幅度，
    自动识破「脸似雕塑一动不动」的呆板抽卡（stiff_flag=True）；
 2) 运动平滑度与防闪烁（motion_smoothness / flicker_score）：对齐 VBench 运动平滑度思想，
    先剔除整场戏计划内硬切帧（避免误罚 `[Shot N]` 正常切镜），再测算二阶运动加速度抖动与亮度频闪；
-3) 音画口型同步相关度（av_sync_score / av_lag_ms）：把 220~3200Hz 普通话人声包络与人物中上部面部区域视觉变化
-   做 [-250ms, +250ms] 互相关，拦截「有声音但嘴型僵死不动或严重声画错拍」的废片。
+3) Google GNM v4 GLR（edge_xxs 33MB，纯 CPU ~11ms/帧）729 点面部与口腔解剖学质检：
+   当环境可用 TFLite 运行时（ai_edge_litert / tflite_runtime）时，自动把音画同步从 2D 粗光流升级为
+   内唇张合度 vs 220~3200Hz 普通话人声包络互相关，并同步量化微表情鲜活度、眨眼、虹膜死盯镜头与
+   面部几何完整度；不可用时无缝 fail-open 回退至 Farneback 光流基线。
 """
 from __future__ import annotations
 
@@ -55,8 +57,9 @@ def evaluate_clip_dynamics(
     sample_fps: float = 8.0,
     has_speech: bool = True,
     max_width: int = 192,
+    use_gnm: bool = True,
 ) -> dict[str, Any]:
-    """零 GPU 测算单段视频的动态自然度、运动平滑度、防闪烁分与音画口型同步相关度。"""
+    """零 GPU 测算单段视频的动态自然度、运动平滑度、防闪烁分与 GNM 729 点演艺/口型同步。"""
     p = Path(clip_path)
     if not p.is_file():
         return {"ok": False, "skipped": True, "reason": "missing_file", "dynamics_score": 0.5}
@@ -77,6 +80,7 @@ def evaluate_clip_dynamics(
     eff_fps = src_fps / float(step)
 
     grays: list[Any] = []
+    rgbs_for_gnm: list[Any] = []
     luma_means: list[float] = []
     frame_idx = 0
     try:
@@ -86,10 +90,19 @@ def evaluate_clip_dynamics(
                 break
             if frame_idx % step == 0:
                 h, w = bgr.shape[:2]
+                if use_gnm and len(rgbs_for_gnm) < 160:
+                    if max(h, w) > 960:
+                        sc = 960.0 / float(max(h, w))
+                        bgr_gnm = cv2.resize(bgr, (int(round(w * sc)), int(round(h * sc))), interpolation=cv2.INTER_AREA)
+                    else:
+                        bgr_gnm = bgr
+                    rgbs_for_gnm.append(cv2.cvtColor(bgr_gnm, cv2.COLOR_BGR2RGB))
                 if w > max_width:
                     nh = max(32, int(round(h * (max_width / float(w)))))
-                    bgr = cv2.resize(bgr, (max_width, nh), interpolation=cv2.INTER_AREA)
-                g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                    bgr_small = cv2.resize(bgr, (max_width, nh), interpolation=cv2.INTER_AREA)
+                else:
+                    bgr_small = bgr
+                g = cv2.cvtColor(bgr_small, cv2.COLOR_BGR2GRAY)
                 grays.append(g)
                 luma_means.append(float(np.mean(g)))
             frame_idx += 1
@@ -118,6 +131,7 @@ def evaluate_clip_dynamics(
     med = float(np.median(arr)) + 1e-6
     # 识别整场戏内部计划硬切点（单帧跳变 > 4.5x 中位数且 > 3.5px），计算平滑度与闪烁时剔除硬切，避免误罚正常切镜
     cut_mask = (arr > max(3.5, med * 4.5))
+    cut_indices = {int(idx) + 1 for idx in np.flatnonzero(cut_mask).tolist()}
     non_cut = arr[~cut_mask]
     if non_cut.size < 3:
         non_cut = arr
@@ -150,13 +164,17 @@ def evaluate_clip_dynamics(
     mean_flicker = float(np.mean(ld_nc))
     flicker_score = max(0.0, min(1.0, 1.0 - max(0.0, mean_flicker - 1.2) / 14.0))
 
-    # 4) 音画口型同步相关度（0..1 + lag_ms）
+    # 4) 音画口型同步相关度（先提取共享人声包络，再做光流基线 + GNM 729 点精算）
     av_sync_score = 0.80
     av_lag_ms = 0
+    av_sync_method = "none"
+    vocal_env: list[float] = []
     if has_speech:
-        env = _extract_vocal_envelope(p, ff, eff_fps, len(face_band_mags))
-        if len(env) == len(face_band_mags) and len(env) >= 8:
-            e_arr = np.asarray(env, dtype=np.float32)
+        vocal_env = _extract_vocal_envelope(p, ff, eff_fps, len(grays))
+        env_pair = vocal_env[: len(face_band_mags)]
+        if len(env_pair) == len(face_band_mags) and len(env_pair) >= 8:
+            av_sync_method = "optical_flow"
+            e_arr = np.asarray(env_pair, dtype=np.float32)
             v_arr = np.asarray(face_band_mags, dtype=np.float32)
             # 切镜帧钳位避免拉偏相关性
             v_clean = np.where(cut_mask, float(np.median(v_arr)), v_arr)
@@ -178,27 +196,71 @@ def evaluate_clip_dynamics(
                     if not math.isnan(c) and c > best_corr:
                         best_corr, best_lag = c, lag
                 av_lag_ms = int(round(best_lag * 1000.0 / eff_fps))
-                # 正常真实说话镜头面部活动与语音包络呈正相关（0.15~0.65），映射至 0.45~1.0；极端反相或零活动压低
                 lag_penalty = max(0.0, (abs(av_lag_ms) - 130.0) / 300.0)
                 av_sync_score = max(0.25, min(1.0, 0.58 + best_corr * 0.52 - lag_penalty))
             elif e_std > 1e-3 and v_std <= 1e-4:
                 av_sync_score = 0.25
 
-    stiff_flag = dynamic_degree < 0.22
+    # 5) Google GNM v4 GLR 729 点面部与口腔解剖学精算（0-GPU CPU ~11ms/帧；不可用自动 fail-open）
+    gnm_face: dict[str, Any] = {"ok": True, "enabled": False, "skipped": True, "reason": "disabled_by_arg"}
+    if use_gnm and rgbs_for_gnm:
+        try:
+            from filmkit.pipeline import gnm_face_qc
+
+            gnm_face = gnm_face_qc.evaluate_clip_face_gnm(
+                p,
+                frames_rgb=rgbs_for_gnm,
+                eff_fps=eff_fps,
+                cut_indices=cut_indices,
+                vocal_env=(vocal_env[: len(rgbs_for_gnm)] if vocal_env else None),
+                ffmpeg=ff,
+                sample_fps=sample_fps,
+                has_speech=has_speech,
+            )
+        except Exception as exc:
+            gnm_face = {"ok": True, "enabled": False, "skipped": True, "reason": f"gnm_error:{type(exc).__name__}"}
+
+    gnm_active = bool(gnm_face and not gnm_face.get("skipped"))
+    if gnm_active and has_speech:
+        # 729 点内唇张合度直接替换噪声较大的 2D 面部区粗光流口型同步
+        av_sync_score = float(gnm_face.get("lip_sync_score", av_sync_score))
+        av_lag_ms = int(gnm_face.get("lip_lag_ms", av_lag_ms))
+        av_sync_method = "gnm_glr_729"
+
+    stiff_flag = (dynamic_degree < 0.22) or (
+        gnm_active
+        and bool(gnm_face.get("flat_expression_flag"))
+        and (bool(gnm_face.get("dead_stare_flag")) or bool(gnm_face.get("lip_frozen_flag")))
+    )
     issues: list[str] = []
-    if stiff_flag:
+    if dynamic_degree < 0.22:
         issues.append(f"stiff_static_motion(dyn={dynamic_degree:.2f})")
     if motion_smoothness < 0.52:
         issues.append(f"temporal_jitter(smooth={motion_smoothness:.2f})")
     if flicker_score < 0.65:
         issues.append(f"luma_flicker(score={flicker_score:.2f})")
-    if has_speech and av_sync_score < 0.48:
+    if has_speech and av_sync_score < 0.48 and not (gnm_active and gnm_face.get("lip_frozen_flag")):
         issues.append(f"weak_av_lip_sync(sync={av_sync_score:.2f},lag={av_lag_ms}ms)")
+    if gnm_active:
+        for gi in (gnm_face.get("issues") or []):
+            if gi not in issues:
+                issues.append(str(gi))
 
-    dynamics_score = round(
-        0.38 * dynamic_degree + 0.27 * motion_smoothness + 0.15 * flicker_score + 0.20 * av_sync_score,
-        4,
-    )
+    if gnm_active:
+        gnm_score = float(gnm_face.get("gnm_face_score", 0.75))
+        dynamics_score = round(
+            0.28 * dynamic_degree
+            + 0.20 * motion_smoothness
+            + 0.10 * flicker_score
+            + 0.20 * av_sync_score
+            + 0.22 * gnm_score,
+            4,
+        )
+    else:
+        dynamics_score = round(
+            0.38 * dynamic_degree + 0.27 * motion_smoothness + 0.15 * flicker_score + 0.20 * av_sync_score,
+            4,
+        )
     return {
         "ok": True,
         "skipped": False,
@@ -207,9 +269,11 @@ def evaluate_clip_dynamics(
         "flicker_score": round(flicker_score, 4),
         "av_sync_score": round(av_sync_score, 4),
         "av_lag_ms": int(av_lag_ms),
+        "av_sync_method": av_sync_method,
         "detected_cuts": int(np.sum(cut_mask)),
         "mean_flow_px": round(mean_flow, 3),
         "stiff_flag": bool(stiff_flag),
+        "gnm_face": gnm_face,
         "dynamics_score": dynamics_score,
         "issues": issues,
     }

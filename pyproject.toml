@@ -28,6 +28,9 @@ dev = [
 publisher = [
     "playwright>=1.49.0,<2.0",
 ]
+gnm = [
+    "ai-edge-litert>=2.0.0,<3.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["scripts"]
