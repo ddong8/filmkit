@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 11（✅ 11 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 12（✅ 12 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L86 |
 | 2. 关键流程 | L88-L121 |
-| 3. 业务规则 | L123-L202 |
-| 4. 状态归属 | L204-L262 |
-| 自动核对 (Auto Check) | L265-L311 |
+| 3. 业务规则 | L123-L209 |
+| 4. 状态归属 | L211-L269 |
+| 自动核对 (Auto Check) | L272-L319 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -201,6 +201,13 @@
 - 要求: `FILMKIT_ENABLE_OVERLAY_OUTRO` @ `filmkit/production.py`; `show_extra_overlays = bool(cfg.get("show_overlays", False))` @ `filmkit/pipeline/assemble.py`; `show_extra_overlays = bool(ep.get("show_overlays", False))` @ `filmkit/serve/routes_qc_storage.py`
 - 说明: 1) 全片成片只保留底部单一对白字幕样式（`cinema_sub` 白字黑边），不叠加顶部/画面中的剧情解说文字贴片（`overlay` / `overlay_text`）及片尾“全篇完”“第一集完”“大结局”等完结花字（`outro`）；2) `filmkit/production.py` 默认关闭 `overlay` 和 `outro`（仅在显式设置 `FILMKIT_ENABLE_OVERLAY_OUTRO=1` 时启用），且同步到 Studio 的分镜 `overlay_text` 一律置空；3) `filmkit/pipeline/assemble.py` 与 `filmkit/serve/routes_qc_storage.py` 默认关闭 `overlays`（仅在显式 `show_overlays=True` 时启用），同时保留显式 `viral_skit` 预设兼容，避免误伤历史去短剧指纹测试。
 
+### R-SCENE-MODE-NO-STIFF 制片默认用整场戏拍法，杜绝表情动作运镜呆板与拼凑感
+- 来源: 用户 2026-12-21「人物表情、动作以及运镜都好呆板啊。拼凑感太强了」「根本达不到持械入宋的水准」「后续拍其它剧集也会出现这个情况吗」
+- 代码: `filmkit/cinematography.py#build_multishot_scene_prompt`, `filmkit/production.py#normalize_scene_shot`, `filmkit/production.py#judge_scene_candidate`, `filmkit/production.py#score_scene_identity`, `filmkit/production.py#expand_scene_beats_for_review`, `filmkit/pipeline/face_lock.py#make_face_closeup_ref`
+- 测试: `scripts/test_v390_scene_mode.py#test_multishot_prompt_and_normalize`, `scripts/test_v390_scene_mode.py#test_scene_judge_and_reroll`
+- 要求: `def build_multishot_scene_prompt` @ `filmkit/cinematography.py`; `never into the camera lens` @ `filmkit/cinematography.py`; `face_closeup_refs: bool = True` @ `filmkit/production.py`; `min_takes: int = 3` @ `filmkit/production.py`
+- 说明: 1) 制片脚本一场戏写成一个带 beats 的条目，一次生成 6~12 秒，同一段生成里用官方 `[Shot N]` 加时间点硬切、多人同框对戏、写明速度幅度的运镜，不再一句台词一个单镜硬拼，提示词禁用锁机位/单人限制/克制类措辞，所有角色不直视镜头；2) 锁脸只传角色定妆图并自动附带从定妆照裁出的大脸特写（实测赵虎 0.545→0.821），场景母图不作参考图（会把人脸拉低到 0.46），地点与光线改由提示词锁定；3) 每场默认至少抽 3 次（样板集 4 次）、合格也不提前停，按镜头分段查脸、质检按每镜中段取样并认可计划切点；4) 开拍前审稿把整场戏展开为逐镜审；5) 已知未覆盖：演播台 Studio 的 AI 拆镜与单镜图生视频仍是逐镜模式，待样板集确认后接入。
+
 ## 4. 状态归属
 
 ### S-STORY-SHOTS 剧情文本与分镜
@@ -266,7 +273,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 11（✅ 11 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 12（✅ 12 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -296,6 +303,7 @@
 | `R-NATIVE-AUDIO-SUBTITLE-SYNC` | 原生有声视频必须标准普通话发声且字幕与真实语音起止毫秒对齐 | 6/6 | 3/3 | 3/3 | ✅ |
 | `R-SCRIPT-REVIEW-PRE-SHOOT` | 开拍前支持 0-GPU 剧本与分镜五维审定、逐镜批注、一键修订及可选开拍硬门禁 | 11/11 | 2/2 | 4/4 | ✅ |
 | `R-SINGLE-DIALOGUE-SUBTITLE` | 成片只保留一种对白字幕，默认不压制剧情解说贴片与大结局/完结字幕 | 4/4 | 1/1 | 3/3 | ✅ |
+| `R-SCENE-MODE-NO-STIFF` | 制片默认用整场戏拍法，杜绝表情动作运镜呆板与拼凑感 | 6/6 | 2/2 | 4/4 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 7/7 | 2/2 | — | ✅ |

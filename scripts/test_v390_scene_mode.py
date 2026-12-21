@@ -65,6 +65,9 @@ def test_multishot_prompt_and_normalize() -> None:
     assert "<Picture 3> is a close-up of Feng Biao's face — the same person as <Picture 1>" in p_face
     assert "<Picture 4> is a close-up of Shen Gui's face — the same person as <Picture 2>" in p_face
     assert prod._resolve_shot_first_frame(prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: ""), s) is None
+    _spec_default = prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
+    assert _spec_default.face_closeup_refs is True and _spec_default.min_takes >= 3, "整场戏默认须开启大脸特写锁脸并每场至少抽 3 次"
+    assert "never into the camera lens" in p
     wins = cine.scene_beat_windows(s, 10.12)
     assert wins[0][0] == 0.0 and wins[1][0] == 4.0 and wins[2] == (8.2, 10.12)
     print("[PASS] 1) 多镜头提示词、条目规范化与首帧默认不锁")

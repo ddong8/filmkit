@@ -156,7 +156,7 @@ class FilmSpec:
     prev_episode_script: Path | None = None
     characters_meta: list[dict[str, Any]] = field(default_factory=list)
     face_closeup_refs: bool = True
-    min_takes: int = 1
+    min_takes: int = 3
 
     @property
     def raw_dir(self) -> Path:
@@ -237,7 +237,7 @@ class FilmSpec:
             prev_episode_script=(Path(g("PREV_EPISODE_SCRIPT")) if g("PREV_EPISODE_SCRIPT") else None),
             characters_meta=list(g("CHARACTERS_META") or []),
             face_closeup_refs=bool(g("FACE_CLOSEUP_REFS", True)),
-            min_takes=int(g("MIN_TAKES", 1)),
+            min_takes=int(g("MIN_TAKES", 3)),
         )
 
     def person(self, ref_key: str) -> str:
