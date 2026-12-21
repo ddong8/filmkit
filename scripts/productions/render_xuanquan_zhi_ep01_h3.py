@@ -156,7 +156,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
         "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "黄昏风沙破门急入",
         "line": "",
-        "overlay": "公元前102年 · 敦煌悬泉置 · 大汉通往西域最后一座孤驿",
         "first_frame_prompt": (
             "Dramatic 28mm wide low-angle prestige historical cinema opening shot inside the shadowy ochre rammed-earth Western Han courier post hall at golden desert dusk: "
             "ONLY ONE person in frame — the heavy wooden doorway stands ALREADY flung wide open with golden-amber Gobi desert wind and swirling dust pouring in, "
@@ -240,7 +239,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "单手青铜书刀挑开湿封泥露血痕",
         "line": "",
-        "overlay": "青铜书刀挑开潮湿封泥，绳结底下竟藏着未干血痕",
         "must_show_events": [
             "a single steady hand holding the patinated bronze ring-handled Han scribe knife tip piercing into the damp terracotta clay seal on the wooden passport slip and smoothly prying loose a soft clay chunk to uncover the dark-crimson dried bloodstain and sharp blade nick hidden on the hemp cord and wood groove beneath, with zero human face"
         ],
@@ -348,7 +346,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
         "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "匈奴羽箭破门钉柱孤驿合围",
         "line": "",
-        "outro": "第一集完 · 箭落孤驿，匈奴压境",
         "foley_cues": [{"type": "banner_snap", "at": 0.08, "gain": 0.90}, {"type": "battle_horn", "at": 0.42, "gain": 0.65}],
         "must_show_events": [
             "with the overturned wooden desk and scattered bamboo slips lying directly on the earth floor after Shen Gui and Zhao Hu sidestepped it, two heavy dark-feathered steppe war arrows shot through the wide-open doorway from the approaching cavalry outside slam with sharp impact deep into the foreground wooden hall pillar sending splinters and dust scattering while ONLY Shen Gui and Zhao Hu brace facing the galloping horsemen on the sunset horizon"

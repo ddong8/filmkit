@@ -202,7 +202,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
         "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "亥时闩死重门",
         "line": "",
-        "overlay": "第二集 · 亥时入夜 · 黑沙锁门",
         "first_frame_prompt": (
             "Dramatic 28mm wide low-angle prestige historical cinema night opening shot inside the ochre rammed-earth Western Han courier post hall lit by flickering bronze oil lamps: "
             "ONLY ONE person in frame — resolute young soldier Zhao Hu in earthy brown coarse hemp tunic slamming the thick dark timber crossbar firmly down into the iron brackets across the heavy closed wooden doors as warm enemy torchlight flickers ominously through the narrow door cracks and a violent blow from outside rattles the wooden door frame shaking loose ceiling dust, "
@@ -264,7 +263,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "青铜书刀蘸毒入草药汤骤黑",
         "line": "",
-        "overlay": "书刀蘸粉点入试毒草药汤，清汤骤黑起沫——狼毒混黑戈壁苦碱",
         "must_show_events": [
             "a single slender weathered hand holding the patinated bronze ring-handled Han scribe knife tip already loaded with white alkali salt and dark herb powder dipping straight into a shallow clay bowl of clear golden herbal test broth, which instantly blooms into pitch-black ink with fine chemical bubbles in flickering lamplight, with zero human face"
         ],
@@ -372,7 +370,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "high_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
         "scene_id": "xuanquan_courtyard_night", "location": "悬泉置月夜后院马槽", "outfit": "灯照马槽惊现玄鸟密简",
         "line": "草料动过了——这玄鸟密简，竟落在这儿！",
-        "outro": "第二集完 · 暗影留密简，玄鸟初现",
         "foley_cues": [{"type": "low_drone", "at": 0.15, "gain": 0.72}],
         "must_show_events": [
             "in the moonlit rear stable courtyard right after the saboteur fled, ONLY Shen Gui holding a warm glowing bronze lantern and Su He beside him halt sharply by the overturned hay trough where spilled white poison powder and a stark black-lacquered Han wooden slip bearing a crimson-and-gold Blackbird emblem gleam in the lantern pool"

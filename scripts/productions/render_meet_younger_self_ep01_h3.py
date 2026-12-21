@@ -127,7 +127,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
         "scene_id": "old_alley_corner_sunset", "location": "老城巷口夕阳小卖部石阶", "outfit": "暮色老巷跨时空相遇",
         "line": "",
-        "overlay": "加班崩溃那晚，我走回老家巷口，撞见了十岁的自己",
         "first_frame_prompt": (
             "28mm wide low-angle nostalgic cinema establishing shot at the old mainland Chinese brick alley corner bathed in warm golden autumn sunset: "
             "on the left worn concrete steps outside the faded neighborhood shop sits 32-year-old Chen Mo in charcoal jacket with his black backpack resting beside him, head bowed quietly looking down in silent exhaustion; "
@@ -189,7 +188,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "old_alley_corner_sunset", "location": "老城巷口夕阳小卖部石阶", "outfit": "跨越二十年递冰棍微距",
         "line": "",
-        "overlay": "十岁的自己，递来一颗没被生活磨平的糖",
         "must_show_events": [
             "a small child's hand in blue-and-white sleeve gently releasing the pale-blue wrapped popsicle into an adult man's weathered open palm in warm golden sunset light with strictly zero camera cut and zero human face"
         ],
@@ -276,7 +274,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_out", "eyeline": "off_right",
         "scene_id": "old_alley_corner_sunset", "location": "老城巷口夕阳小卖部石阶", "outfit": "夕阳挥别治愈定格",
         "line": "",
-        "outro": "全篇完 · 别怕，你已经很了不起了",
         "first_frame_prompt": (
             "28mm wide low-angle nostalgic cinema closing shot at the exact same old mainland Chinese brick alley corner matching Shot 1's layout in rich golden sunset: "
             "on the left worn concrete steps outside the faded corner shop still sits 32-year-old Chen Mo in charcoal jacket, now sitting tall and healed holding the pale-blue wrapped popsicle with a warm peaceful smile; "

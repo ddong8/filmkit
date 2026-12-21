@@ -161,7 +161,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
         "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "子夜潜入空马槽摸毒囊",
         "line": "",
-        "overlay": "第九集 · 子夜三更 · 夜设空槽",
         "must_show_events": [
             "creeping silently through stark blue moonlight into the quiet rear stable yard, burly escort captain Feng Biao alone steps up beside the wooden fodder trough drawing a dark oilskin flask from inside his leather armor — suddenly halting as bright warm lantern light floods across his stunned face from off-screen"
         ],
@@ -241,7 +240,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
         "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "环首刀锋寒光拦路",
         "line": "",
-        "overlay": "四名驿卒刀锋合围，进退无路",
         "must_show_events": [
             "a single resolute hand slamming the forged dark-iron ring-pommel Han short sword squarely forward into the amber lantern beam so cold sharpened steel gleams razor-sharp across the dark courtyard frame, with zero awkward distortion"
         ],
@@ -282,7 +280,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
         "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "汉代皮甲反派冷笑",
         "line": "抓我又如何？长安要断河西粮，你挡不住！",
-        "outro": "第九集完 · 冯彪落网，幕后黑手直指长安",
         "foley_cues": [{"type": "low_drone", "at": 0.25, "gain": 0.72}],
         "first_frame_prompt": (
             "Dramatic 85mm low-angle chest-up cinema closing close-up in harsh warm lantern light against deep midnight indigo shadows: "

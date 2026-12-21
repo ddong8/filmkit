@@ -185,7 +185,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "xuanquan_courtyard_dawn", "location": "悬泉置五更破晓后院", "outfit": "单手拭尘显玄鸟暗记",
         "line": "",
-        "overlay": "第三集 · 五更破晓 · 孤灯算局",
         "must_show_events": [
             "as distant pounding on the front gate shakes fine dust through the air, a single weathered male thumb swiftly wipes pale hay dust off the black-lacquered Han secret wooden slip in warm flickering pre-dawn lantern light, uncovering the sharp crimson-and-gold archaic Blackbird seal mark, with zero human face"
         ],
@@ -270,7 +269,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_out", "eyeline": "off_left",
         "scene_id": "xuanquan_courtyard_dawn", "location": "悬泉置高墙下隐蔽火灶", "outfit": "墙下密点湿药草伪造狼烟",
         "line": "",
-        "overlay": "湿药草混胡杨柴入灶，直烟冲霄假作玉门关急援狼烟",
         "foley_cues": [{"type": "banner_snap", "at": 0.12, "gain": 0.85}],
         "must_show_events": [
             "crouched safely below the sheltered high ochre rammed-earth courtyard wall out of enemy archer sight, resolute soldier Zhao Hu plunges a blazing Han hemp torch straight into a clay fire pit stacked with damp dark medicinal herbs and dry tamarisk brush as orange flames roar and a towering thick straight column of dense black smoke surges vertically high above the earthen wall into the crimson dawn sky"
@@ -356,7 +354,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_out", "eyeline": "off_right",
         "scene_id": "xuanquan_beacon_dawn", "location": "悬泉置夯土城垣与丝路朝阳", "outfit": "孤驿朝阳内鬼现形终章",
         "line": "天亮了——去玉门关，把这只鬼揪出来！",
-        "outro": "第一单元中篇完 · 孤驿破围，直指玉门内鬼",
         "foley_cues": [{"type": "battle_horn", "at": 0.25, "gain": 0.55}],
         "must_show_events": [
             "bathed in blazing golden Gobi sunrise atop the ochre rammed-earth parapet of Xuanquan Post, lone magistrate Shen Gui rests his hand firmly on his forged iron ring-pommel Han sword hilt gripping the black-lacquered slip while retreating cavalry dust fades along the vast Silk Road horizon and dark beacon smoke curls skyward"

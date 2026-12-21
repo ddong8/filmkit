@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 10（✅ 10 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 11（✅ 11 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L86 |
 | 2. 关键流程 | L88-L121 |
-| 3. 业务规则 | L123-L195 |
-| 4. 状态归属 | L197-L255 |
-| 自动核对 (Auto Check) | L258-L303 |
+| 3. 业务规则 | L123-L202 |
+| 4. 状态归属 | L204-L262 |
+| 自动核对 (Auto Check) | L265-L311 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -194,6 +194,13 @@
 - 要求: `def audit_script_deterministic` @ `filmkit/script_review.py`; `def build_zero_gpu_animatic` @ `filmkit/serve/routes_script_review.py`; `"require_script_approval_before_shoot": False` @ `filmkit/serve/studio_store.py`; `def _enforce_script_approval_gate` @ `filmkit/serve/studio_api.py`
 - 说明: 1) 开拍前 0-GPU 阶段提供五维审稿（叙事结构与冲突、台词语速与口语自然度、角色/道具/场景/跨集昼夜伤势连戏、动作因果链、电影分镜语言），离线确定性引擎零延迟出分并可选叠加 LLM 深度语义审查；2) 支持逐镜人工批注、AI 一键修订（先 `dry_run` 看逐镜 Diff 再应用，自动留档快照可任意回滚）与纯 CPU FFmpeg 动态有声分镜预演（Animatic）；3) 剧本审定状态机为 `draft -> reviewing -> changes_requested -> approved` 并按内容哈希校验新鲜度：改剧情或改镜台词/画面描述/出场角色自动重置为 `draft`，单纯生图或生成视频候选绝不误撤销已通过的剧本审定；4) `require_script_approval_before_shoot` 可在设置中按需开启，开启后未审定通过的剧集调用 `batch-generate` / `batch-animate` 返回 HTTP 409 拦截，杜绝坏剧本浪费 GPU 算力。
 
+### R-SINGLE-DIALOGUE-SUBTITLE 成片只保留一种对白字幕，默认不压制剧情解说贴片与大结局/完结字幕
+- 来源: 用户 2026-12-21「能不要加那些剧情解说的字幕吗，还有那些大结局等」「保持一种字幕就好」
+- 代码: `filmkit/production.py#_assemble`, `filmkit/production.py#_build_studio_shots_payload`, `filmkit/pipeline/assemble.py#assemble`, `filmkit/serve/routes_qc_storage.py#register_qc_storage_routes`
+- 测试: `scripts/test_v380_google_models_and_acting.py#test_single_dialogue_subtitle_only_default`
+- 要求: `FILMKIT_ENABLE_OVERLAY_OUTRO` @ `filmkit/production.py`; `show_extra_overlays = bool(cfg.get("show_overlays", False))` @ `filmkit/pipeline/assemble.py`; `show_extra_overlays = bool(ep.get("show_overlays", False))` @ `filmkit/serve/routes_qc_storage.py`
+- 说明: 1) 全片成片只保留底部单一对白字幕样式（`cinema_sub` 白字黑边），不叠加顶部/画面中的剧情解说文字贴片（`overlay` / `overlay_text`）及片尾“全篇完”“第一集完”“大结局”等完结花字（`outro`）；2) `filmkit/production.py` 默认关闭 `overlay` 和 `outro`（仅在显式设置 `FILMKIT_ENABLE_OVERLAY_OUTRO=1` 时启用），且同步到 Studio 的分镜 `overlay_text` 一律置空；3) `filmkit/pipeline/assemble.py` 与 `filmkit/serve/routes_qc_storage.py` 默认关闭 `overlays`（仅在显式 `show_overlays=True` 时启用），同时保留显式 `viral_skit` 预设兼容，避免误伤历史去短剧指纹测试。
+
 ## 4. 状态归属
 
 ### S-STORY-SHOTS 剧情文本与分镜
@@ -259,7 +266,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 10（✅ 10 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 11（✅ 11 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -288,6 +295,7 @@
 | `R-STUDIO-MOBILE-ADAPT` | 演播台网页手机端完整适配，窄屏不横向溢出 | 7/7 | — | 2/2 | ✅ |
 | `R-NATIVE-AUDIO-SUBTITLE-SYNC` | 原生有声视频必须标准普通话发声且字幕与真实语音起止毫秒对齐 | 6/6 | 3/3 | 3/3 | ✅ |
 | `R-SCRIPT-REVIEW-PRE-SHOOT` | 开拍前支持 0-GPU 剧本与分镜五维审定、逐镜批注、一键修订及可选开拍硬门禁 | 11/11 | 2/2 | 4/4 | ✅ |
+| `R-SINGLE-DIALOGUE-SUBTITLE` | 成片只保留一种对白字幕，默认不压制剧情解说贴片与大结局/完结字幕 | 4/4 | 1/1 | 3/3 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 7/7 | 2/2 | — | ✅ |

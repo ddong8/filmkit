@@ -183,7 +183,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "silk_road_ambush_day", "location": "悬泉西亭大漠古驿道", "outfit": "单手勘验断鞍与朱砂残泥",
         "line": "",
-        "overlay": "第四集 · 血简追踪 · 悬泉西亭十里驿道",
         "must_show_events": [
             "a single weathered male hand on dry Gobi gravel gently lifting a cleanly sliced leather horse saddle strap beside a cracked terracotta seal shard flecked with vivid crimson cinnabar resin and dried blood in harsh desert noon light, with zero human face"
         ],
@@ -267,7 +266,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
         "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂", "outfit": "午日堂内铜炉毁证",
         "line": "",
-        "overlay": "玉门关都尉府 · 主簿堂",
         "must_show_events": [
             "alone inside the sunbeam-slashed dusty ochre Yumen Pass Garrison Records Hall, austere chief clerk Zhou Yan stands beside a heavy timber archive desk calmly feeding a narrow bamboo dispatch slip into a glowing patinated bronze charcoal brazier curling thin grey smoke into the midday shafts of light"
         ],
@@ -311,7 +309,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂铜炉", "outfit": "铜炉边缘残简现朱砂字迹",
         "line": "",
-        "overlay": "铜炉残简尚未烧尽：朱砂封胶与「悬泉置·酉时」字迹清晰可辨",
         "must_show_events": [
             "resting caught half-unburned on the patinated rim of the bronze charcoal brazier with wisps of grey smoke rising from its blackened bottom tip, a narrow Han wooden dispatch slip clearly reveals fresh crimson cinnabar clay smudge and sharp black-ink Han script on its top half, with zero human face"
         ],
@@ -356,7 +353,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
         "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂", "outfit": "主簿暴怒拍案反咬",
         "line": "来人！此人勾结匈奴，就地拿下！",
-        "outro": "第四集完 · 铜炉露马脚，反咬夺命局",
         "foley_cues": [{"type": "banner_snap", "at": 0.15, "gain": 0.85}],
         "first_frame_prompt": (
             "Dramatic 50mm low-angle waist-up cinema medium shot inside the sunbeam-lit Yumen Pass Records Hall: "

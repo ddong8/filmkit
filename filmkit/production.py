@@ -823,8 +823,12 @@ def _assemble(
         else:
             log(f"[VISUAL s{idx:02d}] 无台词视觉/反应/道具镜 ({dur:.2f}s)，跳过 ASR 字幕")
         shot_subs.append(rel_subs)
-        shot_overlays.append((0.25, max(0.45, dur - 0.2), str(s["overlay"])) if s.get("overlay") else None)
-        if s.get("outro"):
+        # 用户铁律：全片只保留一种对白字幕，默认不压制剧情解说贴片（overlay）与大结局/本集完结字幕（outro）
+        _allow_extra_captions = os.environ.get("FILMKIT_ENABLE_OVERLAY_OUTRO", "").strip() == "1"
+        shot_overlays.append(
+            (0.25, max(0.45, dur - 0.2), str(s["overlay"])) if (_allow_extra_captions and s.get("overlay")) else None
+        )
+        if _allow_extra_captions and s.get("outro"):
             shot_outro = (si, max(0.0, dur - 2.6), dur, str(s["outro"]))
         rel_cues: list[dict[str, Any]] = []
         for fc in (s.get("foley_cues") or []):
@@ -1018,7 +1022,7 @@ def _build_studio_shots_payload(spec: FilmSpec, *, prefer_1080p: bool = False) -
             "subtitle": str(s.get("line") or s.get("dialogue") or ""),
             "prompt": str(s.get("action") or s.get("prompt") or ""),
             "acting": str(s.get("tone") or s.get("acting") or ""),
-            "overlay_text": str(s.get("overlay") or ""),
+            "overlay_text": "",
             "shot_scale": cine.infer_shot_scale(s),
             "camera_angle": cine.infer_camera_angle(s),
             "camera_move": str(s.get("camera_move") or s.get("motion") or "dolly_in"),

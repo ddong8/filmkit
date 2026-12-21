@@ -594,7 +594,9 @@ def register_qc_storage_routes(
             else None
         )
         use_karaoke = False if is_clean_film else bool(st.get("subtitle_karaoke", True))
-        title_banner = None if (is_clean_film or is_viral_skit) else ((ep.get("title_banner") or "").strip() or None)
+        # 全片只保留单一对白字幕，不再默认叠加剧情解说贴片（overlays）或片头标题横幅
+        show_extra_overlays = bool(ep.get("show_overlays", False))
+        title_banner = (ep.get("title_banner") or "").strip() or None if (show_extra_overlays and not is_clean_film and not is_viral_skit) else None
 
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
         ass_name = f"{slug}_fast_{int(time.time())}.ass"
@@ -603,7 +605,7 @@ def register_qc_storage_routes(
             ass_path, subs, width=w_out, height=h_out, preset=sub_preset,
             title_banner=title_banner, split_sentences=False,
             strip_speaker=True, karaoke=use_karaoke,
-            overlays=[] if (is_clean_film or is_viral_skit) else overlays,
+            overlays=overlays if (show_extra_overlays and not is_clean_film and not is_viral_skit) else [],
             top_badge=top_badge or None,
             outro_badge=outro_badge,
         )

@@ -169,7 +169,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
         "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "汗血头马骤然软倒马槽",
         "line": "",
-        "overlay": "第六集 · 第二单元《贡马绝粮案》· 汗血骤毙",
         "must_show_events": [
             "inside the golden-dusk ochre stable courtyard of Xuanquan Post, armored escort captain Feng Biao rushes to kneel beside a prized dark-chestnut Ferghana tribute stallion that has suddenly collapsed trembling onto the straw beside an overturned wooden fodder trough with faint foam at its muzzle"
         ],
@@ -252,7 +251,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "书刀挑验毒苜蓿盐霜与马蹄赤土",
         "line": "",
-        "overlay": "苜蓿夹着芒硝白霜与紫毒籽 · 槽边更遗落一团疏勒河赤土",
         "must_show_events": [
             "a single weathered male hand using the patinated bronze ring-handled Han scribe knife tip to part white salt-crusted dry alfalfa stalks on the wooden tray, revealing dark purple toxic locoweed seeds right beside a stark clump of dried brick-red oasis clay scraped from the stallion's hoof, with zero human face"
         ],
@@ -313,7 +311,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
         "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "玄褐麻布汉代公服",
         "line": "苏合救马！封锁消息，今夜随我突袭效谷官仓！",
-        "outro": "第六集完 · 赤泥指西路，毒草藏官仓",
         "foley_cues": [{"type": "low_drone", "at": 0.20, "gain": 0.65}],
         "first_frame_prompt": (
             "Atmospheric 28mm wide low-angle prestige cinema closing shot inside the glowing lantern-lit ochre stable courtyard at deep twilight: "

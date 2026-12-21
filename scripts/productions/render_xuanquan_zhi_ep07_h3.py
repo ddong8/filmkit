@@ -170,7 +170,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
         "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓晨间大院", "outfit": "沈归步入赤土官仓勘验草垛",
         "line": "",
-        "overlay": "第七集 · 疏勒河赤土官粮仓 · 辰时",
         "must_show_events": [
             "walking steadily across distinctive brick-red clay wagon ruts inside the sunlit Shule River Han official granary yard, lone magistrate Shen Gui halts beside towering stacked golden alfalfa fodder bales gazing keenly at the freshly retied hemp cords"
         ],
@@ -252,7 +251,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "shule_granary_day", "location": "疏勒河官粮仓草垛", "outfit": "割开草捆惊现夹层紫花毒草",
         "line": "",
-        "overlay": "苜蓿草捆芯部暗塞西域疯马紫花与苦硝白霜",
         "must_show_events": [
             "a single weathered hand gently parting the freshly sliced center seam of the golden alfalfa fodder bale in crisp morning sunlight, clearly exposing a hidden core stuffed with dried dark-purple locoweed flowers and white salt crystals, with zero human face"
         ],
@@ -312,7 +310,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
         "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓大院", "outfit": "玄褐麻布汉代公服",
         "line": "钱仓曹是替罪羊——快抢出粮册！",
-        "outro": "第七集完 · 夹层藏疯马草，火起官粮仓",
         "foley_cues": [{"type": "banner_snap", "at": 0.15, "gain": 0.85}],
         "first_frame_prompt": (
             "Dramatic 28mm wide low-angle prestige cinema morning cliffhanger shot inside the Shule River red-clay official granary yard: "

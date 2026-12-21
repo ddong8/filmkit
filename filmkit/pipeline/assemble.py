@@ -140,15 +140,17 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         f"FontName={vid.default_font()},FontSize=24,PrimaryColour=&H00FFFFFF,"
         "OutlineColour=&HDD000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=45")
 
-    # 收集逐镜顶部安全区规则/高能徽章贴片 (overlay_text)
+    # 收集逐镜顶部安全区规则/高能徽章贴片 (overlay_text)：默认关闭，遵循单一对白字幕规则，仅在 show_overlays=True 时启用
+    show_extra_overlays = bool(cfg.get("show_overlays", False))
     overlays = []
-    ov_clock = 0.0
-    for i, d in enumerate(durations):
-        if i < len(raw_shots) and isinstance(raw_shots[i], dict):
-            ov = (raw_shots[i].get("overlay_text") or "").strip()
-            if ov:
-                overlays.append((ov_clock + 0.25, ov_clock + max(1.5, d - 0.35), ov))
-        ov_clock += d
+    if show_extra_overlays:
+        ov_clock = 0.0
+        for i, d in enumerate(durations):
+            if i < len(raw_shots) and isinstance(raw_shots[i], dict):
+                ov = (raw_shots[i].get("overlay_text") or "").strip()
+                if ov:
+                    overlays.append((ov_clock + 0.25, ov_clock + max(1.5, d - 0.35), ov))
+            ov_clock += d
 
     subtitle_filter = None
     sub_preset = (cfg.get("subtitle_preset") or "").strip()

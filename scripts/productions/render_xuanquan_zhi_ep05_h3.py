@@ -183,7 +183,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
         "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂", "outfit": "赵虎拔刀横身护主",
         "line": "",
-        "overlay": "第五集 · 玉门对簿，半符定罪",
         "must_show_events": [
             "inside the sunbeam-slashed Yumen Pass Records Hall as heavy boots halt outside the open doorway, resolute soldier Zhao Hu steps sharply forward planting his stance with forged iron ring-pommel Han short sword drawn steadily in defensive guard"
         ],
@@ -245,7 +244,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "yumen_office_day", "location": "玉门关都尉府公案", "outfit": "单手合符木纹严丝合缝",
         "line": "",
-        "overlay": "半枚染血符传与都尉府存根严丝合缝 · 签押正是主簿周严亲笔",
         "must_show_events": [
             "a single weathered male hand on the sunlit dark timber desk smoothly sliding the bloodstained split wooden Han passport half snug against its jagged archive counterfoil half until the wood grain, carved tally notches and crimson cinnabar seal smudge lock together in perfect millimeter alignment, with zero human face"
         ],
@@ -328,7 +326,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_out", "eyeline": "off_right",
         "scene_id": "yumen_gate_sunset", "location": "玉门关雄关外丝路晚霞贡马道", "outfit": "雄关晚霞贡马入关新危机",
         "line": "",
-        "outro": "第一单元《半枚假符》完 · 下单元《贡马绝粮案》",
         "foley_cues": [{"type": "battle_horn", "at": 0.25, "gain": 0.50}],
         "must_show_events": [
             "outside the monumental ochre rammed-earth gate of Yumen Pass bathed in blazing golden desert sunset, lone magistrate Shen Gui stands beside the towering gateway watching a long Silk Road imperial caravan of sleek Ferghana tribute horses approaching across dusty golden dunes — just as the lead dark chestnut horse stumbles visibly in a burst of sunlit sand"

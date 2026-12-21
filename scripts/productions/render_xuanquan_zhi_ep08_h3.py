@@ -169,7 +169,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
         "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓扑火大院", "outfit": "赵虎冒烟冲出抢回焦边粮册",
         "line": "",
-        "overlay": "第八集 · 火抢粮册，账目露贼",
         "must_show_events": [
             "emerging through drifting grey woodsmoke from the smoldering granary shed, soot-streaked soldier Zhao Hu strides swiftly to the sunlit courtyard table and sets down a scorched bamboo accounting ledger bundle intact"
         ],
@@ -232,7 +231,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓公案", "outfit": "微距指认粮册刮改秤重与墨迹",
         "line": "",
-        "overlay": "粮册「每捆三石二斗」被书刀刮改重添 · 实秤竟多出三斗夹层",
         "must_show_events": [
             "a single weathered male forefinger tapping squarely beside a visibly scraped-and-overwritten Han ink weight column on the scorched-edge wooden bamboo accounting ledger under hazy bright sunlight, with zero human face"
         ],
@@ -293,7 +291,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
         "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓大院", "outfit": "玄褐麻布汉代公服",
         "line": "这块铜牌属长安军粮署——今晚引蛇出洞！",
-        "outro": "第八集完 · 焦册算缺口，铜牌指长安",
         "foley_cues": [{"type": "low_drone", "at": 0.20, "gain": 0.72}],
         "first_frame_prompt": (
             "Dramatic 50mm low-angle waist-up cinema closing medium shot in hazy sunlit granary yard: "

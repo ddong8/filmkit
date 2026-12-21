@@ -171,7 +171,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
         "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿院马槽", "outfit": "汗血头马康复昂首嘶鸣",
         "line": "",
-        "overlay": "第十集 · 第二单元大结局 · 公堂验草，血马昭雪",
         "must_show_events": [
             "bathed in radiant golden desert sunrise inside the Xuanquan Post courtyard, the recovered gleaming dark-chestnut Ferghana tribute stallion stands tall shaking its mane proudly beside gentle apothecary Su He resting a steady palm on its neck"
         ],
@@ -231,7 +230,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
         "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿院公案", "outfit": "焦册与长安铜牌并置铁证",
         "line": "",
-        "overlay": "焦边粮册、夹层毒草、长安铜牌三证俱全 · 冯彪押送敦煌郡府",
         "must_show_events": [
             "a single weathered male hand resting calmly atop the sunlit timber table placing the blackened bronze Chang'an grain tally squarely beside the scorched bamboo accounting ledger in crisp golden morning light, with zero human face"
         ],
@@ -272,7 +270,6 @@ SHOTS: list[dict[str, Any]] = [
         "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "dolly_in", "eyeline": "off_left",
         "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿门", "outfit": "汉代短褐惊报新案",
         "line": "啬夫！门外同时来了两支和亲使团，都持天子真节！",
-        "outro": "第二单元《贡马绝粮案》完 · 下单元《假和亲使团》敬请期待",
         "foley_cues": [{"type": "battle_horn", "at": 0.18, "gain": 0.60}],
         "first_frame_prompt": (
             "Dynamic 50mm sunlit waist-up cinema closing cliffhanger medium shot inside the golden morning courtyard doorway of Xuanquan Post: "

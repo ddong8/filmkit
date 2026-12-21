@@ -177,8 +177,44 @@ def test_natural_acting_and_prop_guard_and_studio_endpoint() -> None:
     print("[PASS] 3) 自然微表演与防硬切守卫、文戏道具去火星修复及 /api/studio/google-models 全通")
 
 
+def test_single_dialogue_subtitle_only_default() -> None:
+    """验证默认仅保留单一对白字幕，关闭剧情解说贴片（overlay）与大结局/本集完结字幕（outro）。"""
+    from filmkit import production as prod
+
+    spec = prod.FilmSpec(
+        slug="single_sub_test",
+        title="单字幕校验",
+        ref_files={},
+        h3_prompt=lambda _s: "",
+        shots=[
+            {
+                "idx": 1,
+                "id": "s01",
+                "speaker": "shen",
+                "line": "敦煌封泥干得快。",
+                "overlay": "这段剧情解说不应出现",
+                "outro": "第一集完 · 大结局",
+                "action": "medium close-up",
+            }
+        ],
+    )
+    studio_shots = prod._build_studio_shots_payload(spec)
+    assert len(studio_shots) == 1
+    assert studio_shots[0]["overlay_text"] == "", "Studio 分镜载荷默认不得写入剧情解说 overlay_text"
+    assert studio_shots[0]["subtitle"] == "敦煌封泥干得快。"
+
+    prod_src = (ROOT / "filmkit" / "production.py").read_text(encoding="utf-8")
+    assert 'FILMKIT_ENABLE_OVERLAY_OUTRO' in prod_src
+    assemble_src = (ROOT / "filmkit" / "pipeline" / "assemble.py").read_text(encoding="utf-8")
+    assert 'show_extra_overlays = bool(cfg.get("show_overlays", False))' in assemble_src
+    qc_src = (ROOT / "filmkit" / "serve" / "routes_qc_storage.py").read_text(encoding="utf-8")
+    assert 'show_extra_overlays = bool(ep.get("show_overlays", False))' in qc_src
+    print("[PASS] 4) 默认仅保留单一对白字幕（禁用剧情解说 overlay 与大结局 outro）校验通过")
+
+
 if __name__ == "__main__":
     test_dynamic_google_stack_ranking_and_future_upgrade()
     test_gemini4_thought_extraction_and_tts_wav_compat()
     test_natural_acting_and_prop_guard_and_studio_endpoint()
+    test_single_dialogue_subtitle_only_default()
     print("=== ALL v3.8.0 GOOGLE STACK & NATURAL ACTING TESTS PASSED ===")
