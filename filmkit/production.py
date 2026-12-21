@@ -1702,7 +1702,15 @@ def _assemble(
         ff, work, segments, audio_durations, "_cat_audio.m4a", fp,
         room_tone=True, jcut_sec=0.10, lcut_sec=0.14, lip_sync_flags=lip_flags, normalize_shots=True,
     )
-    if spec.cinema_audio_polish and native_audio and Path(native_audio).is_file():
+
+    def _resolve_work_audio(aud_ref: str | Path | None) -> Path | None:
+        if not aud_ref:
+            return None
+        p = Path(aud_ref)
+        return p if p.is_absolute() else (work / p)
+
+    native_audio_path = _resolve_work_audio(native_audio)
+    if spec.cinema_audio_polish and native_audio_path and native_audio_path.is_file():
         from filmkit.pipeline import audio_post
 
         ctrl_u, ctrl_t = "", ""
@@ -1715,12 +1723,13 @@ def _assemble(
                 pass
         polished_aud = work / "_cat_audio_adr.m4a"
         ap_res = audio_post.polish_cinema_dialogue_audio(
-            ff, Path(native_audio), polished_aud, control_url=ctrl_u, control_token=ctrl_t,
+            ff, native_audio_path, polished_aud, control_url=ctrl_u, control_token=ctrl_t,
         )
         if ap_res.get("applied") and polished_aud.is_file():
-            native_audio = str(polished_aud)
+            native_audio = polished_aud.name
+            native_audio_path = polished_aud
             log(f"[AUDIO ADR] 电影人声分离与对白精修完成 ({ap_res.get('method')})")
-    if spec.neural_foley and native_audio and Path(native_audio).is_file() and os.environ.get("FILMKIT_NEURAL_FOLEY", "1") not in ("0", "false", "off"):
+    if spec.neural_foley and native_audio_path and native_audio_path.is_file() and os.environ.get("FILMKIT_NEURAL_FOLEY", "1") not in ("0", "false", "off"):
         from filmkit.pipeline import audio_post
 
         try:
@@ -1751,9 +1760,10 @@ def _assemble(
                 nf_cat = work / "_neural_foley_full.m4a"
                 vid.run([ff, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(nf_list), "-c:a", "aac", "-b:a", "192k", str(nf_cat)])
                 mixed_nf = work / "_cat_audio_adr_foley.m4a"
-                audio_post.mix_foley_under_dialogue(ff, Path(native_audio), nf_cat, mixed_nf, foley_volume=0.30)
+                audio_post.mix_foley_under_dialogue(ff, native_audio_path, nf_cat, mixed_nf, foley_volume=0.30)
                 if mixed_nf.is_file() and mixed_nf.stat().st_size > 4096:
-                    native_audio = str(mixed_nf)
+                    native_audio = mixed_nf.name
+                    native_audio_path = mixed_nf
                     log(f"[NEURAL FOLEY] 已叠加 {len(nf_parts)} 场 {_fb} 帧级神经拟音（含人声频段侧链避让）")
     foley_track: Path | None = None
     if foley_timeline:

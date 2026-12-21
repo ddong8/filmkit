@@ -22,6 +22,18 @@ from typing import Any
 from filmkit import video as vid
 
 
+def _audio_codec_args(out_p: Path) -> list[str]:
+    """按输出文件后缀匹配真实音频编码器，避免向 .wav/.flac/.mp3 误写 AAC 裸流。"""
+    ext = Path(out_p).suffix.lower()
+    if ext == ".wav":
+        return ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+    if ext == ".flac":
+        return ["-c:a", "flac", "-ar", "48000", "-ac", "2"]
+    if ext == ".mp3":
+        return ["-c:a", "libmp3lame", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    return ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+
+
 def has_demucs() -> bool:
     return shutil.which("demucs") is not None
 
@@ -81,7 +93,7 @@ def _enhance_via_remote_gpu(
             )
             vid.run([
                 ffmpeg, "-y", "-v", "error", "-i", str(enh_wav), "-i", str(src_p),
-                "-filter_complex", fc, "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_p),
+                "-filter_complex", fc, "-map", "[out]", *_audio_codec_args(out_p), str(out_p),
             ])
             if out_p.is_file() and out_p.stat().st_size > 4096:
                 return {"applied": True, "method": f"remote_{data.get('model', 'clearvoice_48k')}", "output": str(out_p)}
@@ -146,7 +158,7 @@ def polish_cinema_dialogue_audio(
                     )
                     vid.run([
                         ffmpeg, "-y", "-v", "error", "-i", str(wav_enh), "-i", str(src_p),
-                        "-filter_complex", fc, "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_p),
+                        "-filter_complex", fc, "-map", "[out]", *_audio_codec_args(out_p), str(out_p),
                     ])
                     if out_p.is_file() and out_p.stat().st_size > 4096:
                         return {"applied": True, "method": "local_clearvoice_48k", "output": str(out_p)}
@@ -173,7 +185,7 @@ def polish_cinema_dialogue_audio(
                     )
                     vid.run([
                         ffmpeg, "-y", "-v", "error", "-i", str(vocals), "-i", str(no_vocals),
-                        "-filter_complex", fc, "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_p),
+                        "-filter_complex", fc, "-map", "[out]", *_audio_codec_args(out_p), str(out_p),
                     ])
                     if out_p.is_file() and out_p.stat().st_size > 4096:
                         return {"applied": True, "method": "demucs_adr", "output": str(out_p)}
@@ -184,7 +196,7 @@ def polish_cinema_dialogue_audio(
     af = f"aformat=sample_rates=48000:channel_layouts=stereo,afftdn=nf={float(denoise_nf):.1f}:tn=1,{vocal_eq}"
     vid.run([
         ffmpeg, "-y", "-v", "error", "-i", str(src_p),
-        "-af", af, "-c:a", "aac", "-b:a", "192k", str(out_p),
+        "-af", af, *_audio_codec_args(out_p), str(out_p),
     ])
     return {"applied": out_p.is_file() and out_p.stat().st_size > 2048, "method": "ffmpeg_adr", "output": str(out_p)}
 
@@ -307,7 +319,7 @@ def generate_neural_foley_clip(
         vid.run([
             ffmpeg, "-y", "-v", "error", "-i", str(raw_aud),
             "-af", "aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=45",
-            "-t", f"{max(0.5, float(duration)):.3f}", "-c:a", "aac", "-b:a", "192k", str(out_p),
+            "-t", f"{max(0.5, float(duration)):.3f}", *_audio_codec_args(out_p), str(out_p),
         ])
     return out_p if out_p.is_file() and out_p.stat().st_size > 2048 else None
 
@@ -331,7 +343,7 @@ def mix_foley_under_dialogue(
     out_audio.parent.mkdir(parents=True, exist_ok=True)
     vid.run([
         ffmpeg, "-y", "-v", "error", "-i", str(dialogue_audio), "-i", str(foley_audio),
-        "-filter_complex", fc, "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_audio),
+        "-filter_complex", fc, "-map", "[out]", *_audio_codec_args(out_audio), str(out_audio),
     ])
     return out_audio
 

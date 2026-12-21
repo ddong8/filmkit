@@ -287,6 +287,7 @@ def test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trai
 
 
 def test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity() -> None:
+    import subprocess
     import tempfile
     from filmkit import video as vid
     from filmkit.pipeline import audio_post, film_lut
@@ -310,6 +311,14 @@ def test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity()
         adr_a = td_p / "adr.m4a"
         ap = audio_post.polish_cinema_dialogue_audio(ff, src_a, adr_a, use_demucs="off")
         assert ap["applied"] and adr_a.is_file()
+        # 校验 .wav 后缀写真实 PCM（不向 .wav 误写 AAC 裸流）
+        adr_wav = td_p / "adr.wav"
+        ap_w = audio_post.polish_cinema_dialogue_audio(ff, src_a, adr_wav, use_demucs="off")
+        assert ap_w["applied"] and adr_wav.is_file()
+        wav_codec = subprocess.check_output(
+            [fp, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", str(adr_wav)]
+        ).decode().strip()
+        assert wav_codec == "pcm_s16le", f".wav 输出必须为 pcm_s16le，实得 {wav_codec}"
         mix_a = audio_post.mix_foley_under_dialogue(ff, adr_a, fl_a, td_p / "mix.m4a")
         assert mix_a.is_file() and mix_a.stat().st_size > 2048
 
