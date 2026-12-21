@@ -36,7 +36,10 @@ st["calls"].append(args)
 st["https_proxy"] = os.environ.get("HTTPS_PROXY", "")
 mode = st.get("mode", {})
 def save():
-    json.dump(st, open(state_path, "w"))
+    tmp = f"{state_path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+    os.replace(tmp, state_path)
 def opt(name):
     return args[args.index(name) + 1] if name in args else ""
 cfg_path = ""
