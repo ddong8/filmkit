@@ -36,8 +36,8 @@ STAGE_DIR = FILM_DIR / "_upload_stage"
 SESSION_FILE = Path("/tmp/colab_g4_live_session.json")
 ARTIFACT_DIR = Path("/Users/haixingdong/.gemini/antigravity/brain/a4a7f9c5-6ebe-4320-b86a-e92697a15efa")
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -140,7 +140,7 @@ CHARACTERS_META = [
 STYLE_XUANQUAN = (
     "Prestige Chinese historical suspense cinema cinematography (ARRI Alexa 35, natural 35mm filmic texture, gritty authentic Western Han Silk Road desert realism), "
     "inside the weathered ochre rammed-earth hall of Dunhuang Xuanquan Frontier Courier Post at golden sunset with warm flickering oil lamp light, bamboo scrolls and drifting desert dust motes "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and subtle restrained prestige-drama micro-expressions, zero AI plastic smoothness and zero glossy studio lighting)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and subtle vivid lived-in natural acting with real body movement, zero AI plastic smoothness and zero glossy studio lighting)"
 )
 
 VOICE_SPECS = {
@@ -149,220 +149,76 @@ VOICE_SPECS = {
     "zhao": "firm, earnest, resolute 24-year-old mainland Chinese young frontier soldier voice speaking crisp standard Mainland Mandarin with loyal urgency and fearless grit, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "kang": "Kang the merchant", "zhou": "Registrar Zhou Yan"}
+CAST_DESC = {k: v for k, v in (("shen", globals().get("LOOK_SHEN")), ("zhao", globals().get("LOOK_ZHAO")), ("suhe", globals().get("LOOK_SUHE")),
+                                ("kang", globals().get("LOOK_KANG")), ("zhou", globals().get("LOOK_ZHOU"))) if v}
+SCENE_LOCS = {'xuanquan_post_dusk': ('the hall of Xuanquan courier post: thick ochre rammed-earth walls, a rough timber desk with bamboo scrolls, heavy wooden doors open to the desert', 'warm flickering bronze oil-lamp light mixed with slanting golden desert sunset')}
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    loc, light = SCENE_LOCS[kw["scene_id"]]
+    base = {
+        "location": loc, "lighting": light,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 77101, "speaker": "", "cast": ["康商"], "refs": [], "keyframe_refs": ["kang"], "prop_refs": ["prop_han_passport"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 45, "duration": 1.88,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "黄昏风沙破门急入",
-        "line": "",
-        "first_frame_prompt": (
-            "Dramatic 28mm wide low-angle prestige historical cinema opening shot inside the shadowy ochre rammed-earth Western Han courier post hall at golden desert dusk: "
-            "ONLY ONE person in frame — the heavy wooden doorway stands ALREADY flung wide open with golden-amber Gobi desert wind and swirling dust pouring in, "
-            "as dust-stained cloaked desert trader Kang strides sharply across the threshold toward the rough foreground timber desk holding a split-half hemp-bound wooden Han passport slip with damp red clay seal prominently in his right hand beside warm glowing bronze oil-lamp light — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS high-impact 28mm WIDE OPENING SHOT with ZERO jump cuts and ONLY ONE character in frame: "
-            "starting with the heavy wooden doors already flung open to swirling golden desert dust (urgent galloping hooves skidding outside via sound), cloaked Silk Road trader Kang strides sharply across the threshold straight toward the foreground rough timber desk, thrusting the split-half wooden passport slip forward in his right hand through slanting sunset beams."
-        ),
-        "sound": "Urgent galloping hoofbeats skidding outside clay walls, heavy wooden door banging open in howling desert wind, swift heavy leather boots striding across packed earth.",
-        "emotion": "setup",
-    },
-    {
-        "idx": 2, "seed": 77102, "speaker": "kang", "cast": ["康商"], "refs": ["kang"], "prop_refs": ["prop_han_passport"],
-        "arcface_ref": "kang", "min_id": 0.65, "extract_anchor": "kang", "length": 109, "duration": 4.5,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "风沙土褐毛毡披风",
-        "line": "军侯遇袭托我送急檄，符传在此！速换快马！",
-        "first_frame_prompt": (
-            "Steady 50mm waist-up cinema medium shot inside the dusty rammed-earth Western Han courier post hall: "
-            "shrewd bearded desert trader Kang in dust-stained heavy ochre wool cloak standing at the wooden desk, "
-            "pressing his weathered palm forcefully over the hemp-bound wooden Han passport slip with red clay seal just slapped squarely onto the dark wood surface while glancing off-screen left with calculated urgency, "
-            "warm sunset light streaming from the doorway behind him"
-        ),
-        "ref_desc": f"<Picture 1> is trader Kang ({LOOK_KANG}); <Picture 2> is the Western Han wooden passport slip with terracotta clay seal.",
-        "action": (
-            "Steady 50mm medium shot holding exact framing from frame 1 to final frame with ZERO zoom jumps: "
-            "Kang (<Picture 1>) slaps and presses his weathered palm down squarely beside the sealed wooden passport slip (<Picture 2>) on the timber desk, "
-            "blinks naturally and leans slightly forward toward off-screen left delivering his urgent official demand with practiced composure."
-        ),
-        "tone": "smooth, urgent, practiced official haste masking quiet calculation",
-        "sound": "Crisp hollow wooden tap of bamboo slip laid onto heavy timber desk, faint desert wind outside.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 3, "seed": 77103, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"],
-        "arcface_ref": "zhao", "min_id": 0.65, "extract_anchor": "zhao", "length": 105, "duration": 4.4,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "汉代粗布短褐与黑帻",
-        "line": "啬夫，符传印泥都不假！误了军情咱担不起！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the Western Han rammed-earth courier post hall: "
-            "young frontier soldier Zhao Hu in earthy brown coarse hemp Han tunic and black soldier cloth cap standing against softly blurred wooden bamboo-scroll pigeonholes, "
-            "looking urgently off-screen left toward Shen Gui with honest anxious concern and natural brows"
-        ),
-        "ref_desc": f"<Picture 1> is young garrison soldier Zhao Hu ({LOOK_ZHAO}).",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Zhao Hu (<Picture 1>) glances briefly down toward the desk then snaps his earnest gaze off-screen left toward his magistrate, "
-            "blinking nervously as he warns him in a hushed urgent undertone."
-        ),
-        "tone": "earnest, tense, hushed anxious frontier-soldier urgency",
-        "sound": "Quiet dusty room tone, urgent hushed Mandarin speech.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 4, "seed": 77104, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"], "prop_refs": ["prop_han_passport"],
-        "arcface_ref": "shen", "min_id": 0.66, "extract_anchor": "shen", "length": 109, "duration": 4.5,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "玄褐麻布汉代公服",
-        "line": "敦煌封泥干得快，你这泥怎么还潮着？",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the warm oil-lit Western Han rammed-earth courier post hall: "
-            "composed frontier magistrate Shen Gui in dark charcoal hemp Han robe and brown cloth head wrap framed strictly from chest up against softly blurred clay wall and bamboo scroll shelves, "
-            "calm penetrating gaze angled off-screen right with quiet understated authority and relaxed natural brows"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO zoom jumps: "
-            "Shen Gui (<Picture 1>) first looks down briefly with a calm unhurried blink, then raises his sharp tranquil eyes straight off-screen right toward Kang and asks his razor-sharp question without raising his voice — "
-            "restrained prestige historical drama acting, natural blinks and quiet poise."
-        ),
-        "tone": "calm, unhurried, incisive scholarly stillness carrying quiet danger",
-        "sound": "Sudden tense stillness inside the earth-walled hall, faint oil-lamp crackle.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 5, "seed": 77105, "speaker": "", "cast": ["沈归"], "refs": [], "prop_refs": ["prop_han_passport", "prop_han_knife"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 73, "duration": 3.0,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "单手青铜书刀挑开湿封泥露血痕",
-        "line": "",
-        "must_show_events": [
-            "a single steady hand holding the patinated bronze ring-handled Han scribe knife tip piercing into the damp terracotta clay seal on the wooden passport slip and smoothly prying loose a soft clay chunk to uncover the dark-crimson dried bloodstain and sharp blade nick hidden on the hemp cord and wood groove beneath, with zero human face"
+    _scene(
+        idx=1, seed=77111, scene_id="xuanquan_post_dusk", length=277, refs=["kang", "zhao"], emotion="setup",
+        sound="Doors banging open, desert wind and dust, hurried boots, a palm slapping wood.",
+        beats=[
+            {"at": 0.0, "focus": "kang", "scale": "wide", "id_check": False,
+             "camera": "Wide handheld shot from inside the hall; the camera pushes in toward the doors",
+             "action": "the heavy doors fly open in swirling golden dust and {kang} strides in, breathing hard, clutching a sealed wooden passport slip"},
+            {"at": 2.2, "speaker": "kang", "focus": "kang",
+             "camera": "Chest-up close-up of {kang} at the desk, his face large in frame; handheld",
+             "action": "{kang} slaps the passport slip onto the desk and leans in urgently",
+             "line": "军侯遇袭托我送急檄，符传在此！速换快马！", "tone": "urgent, commanding"},
+            {"at": 6.9, "speaker": "zhao", "focus": "zhao",
+             "camera": "Chest-up close-up of {zhao}, his face large in frame; the camera pushes in slowly",
+             "action": "{zhao} glances down at the seal, then turns to his magistrate off-screen, anxious",
+             "line": "啬夫，符传印泥都不假！误了军情咱担不起！", "tone": "earnest, anxious"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro cinema insert shot on the rough dark wooden desk bathed in warm bronze oil-lamp glow: "
-            "ONLY ONE weathered male right hand enters cleanly from the left holding a patinated dark-bronze Western Han ring-handled scraping knife (Shu Dao), "
-            "its sharp bronze tip pressed firmly into the edge of the slightly damp dark-terracotta clay seal lump on the hemp-bound wooden passport slip just starting to lift a cracked clay edge with a stark dried dark-crimson bloodstain and blade nick beginning to peek underneath on the hemp cord — STRICTLY NO second hand and NO human face"
-        ),
-        "ref_desc": "<Picture 1> is the exact weathered Western Han wooden passport slip with damp terracotta seal; <Picture 2> is the Western Han bronze ring-handled scribe knife.",
-        "action": (
-            "Locked-off 100mm static macro cinema insert shot on the rough timber desk with ZERO camera cuts and ONLY ONE steady hand: "
-            "starting from the hairline crack already seeping dark crimson beneath the damp terracotta clay seal on the wooden passport slip (<Picture 1>), the single right hand presses the patinated bronze ring-handled Han scribe knife (<Picture 2>) tip firmly into the crack and laterally flakes off one small damp clay chip, "
-            "cleanly exposing the chilling dried dark-crimson bloodstain and fresh blade nick hidden beneath the hemp cord groove in warm flickering bronze lamplight."
-        ),
-        "sound": "Crisp tactile scrape and soft wet crumble of bronze knife prying damp terracotta clay off aged wood in dead silence.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 6, "seed": 77106, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 113, "duration": 4.7,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "玄褐麻布汉代公服",
-        "line": "新泥盖旧血，封口重撬过——你截杀了信使！",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up inside the warm oil-lit Western Han courier hall: "
-            "magistrate Shen Gui in dark charcoal hemp Han robe framed cleanly from chest up against shadowed timber beams and bamboo scroll racks, "
-            "warm bronze lamplight catching one cheekbone as he locks a calm unshakeable gaze off-screen right with stern quiet resolve"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm slight low-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) blinks once slowly, squares his shoulders slightly and pronounces the indictment off-screen right in a cold steady voice — "
-            "restrained steel-nerved magistrate gravitas, zero shouting."
-        ),
-        "tone": "cold, steady, piercing iron conviction",
-        "sound": "Quiet desert wind howling softly outside, clear commanding Mandarin delivery.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 7, "seed": 77107, "speaker": "kang", "cast": ["康商"], "refs": ["kang"],
-        "arcface_ref": "kang", "use_anchor": "kang", "min_id": 0.65, "length": 105, "duration": 4.4,
-        "shot_scale": "closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "风沙土褐毛毡披风",
-        "line": "眼挺毒。可惜这驿里，留不得活口了！",
-        "first_frame_prompt": (
-            "Locked 85mm slight high-angle chest-up cinema close-up inside the Western Han courier post hall: "
-            "disguised spy Kang in dusty dark-ochre wool cloak framed strictly from chest up against the golden sunlit sandy doorway in soft bokeh, "
-            "his merchant facade vanished into cold narrowed eyes and a grim dangerous half-smile with his weathered right hand already lifting a dark bone signal whistle hanging from his neck cord"
-        ),
-        "ref_desc": f"<Picture 1> is disguised Xiongnu spy Kang ({LOOK_KANG}).",
-        "action": (
-            "Kang (<Picture 1>) delivers his icy line off-screen left then in the final beat briskly lifts the dark bone signal whistle to his lips ready to blow (sharp whistle sound bridges straight into next shot) — "
-            "locked 85mm slight high-angle chest-up close-up holding exact framing throughout with ZERO jump cuts, grounded dangerous villain restraint."
-        ),
-        "tone": "icy, low, dangerously amused ruthless confidence",
-        "sound": "Subtle wool cloak rustle followed at the end of the line by a sharp piercing bone-whistle blast slicing through the hall.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 8, "seed": 77108, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"], "prop_refs": ["prop_han_dagger"],
-        "arcface_ref": "zhao", "use_anchor": "zhao", "min_id": 0.65, "length": 85, "duration": 3.5,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "汉代短褐按刀戒备",
-        "line": "啬夫小心，门外有铁骑！退后！",
-        "first_frame_prompt": (
-            "Steady 50mm low-angle waist-up cinema medium shot inside the Western Han courier post hall: "
-            "resolute young frontier soldier Zhao Hu in earthy brown coarse hemp tunic and black cloth cap stepping firmly forward beside the wooden pillar, "
-            "his weathered right hand drawing the authentic forged iron ring-pommel Han short sword two inches out of its dark leather scabbard showing cold glinting steel, "
-            "turning his tense alert gaze toward the sunlit doorway off-screen right in warm sunset rim light"
-        ),
-        "ref_desc": f"<Picture 1> is young frontier soldier Zhao Hu ({LOOK_ZHAO}); <Picture 2> is the Western Han iron ring-pommel short sword.",
-        "action": (
-            "Steady 50mm low-angle medium shot holding exact framing throughout with ZERO jump cuts: "
-            "Zhao Hu (<Picture 1>) hears the piercing whistle and thundering hooves answering outside, plants his stance squarely and thumbs two inches of cold iron blade cleanly out of the scabbard of his ring-pommel Han short sword (<Picture 2>) as he shouts an urgent defensive warning to protect Shen Gui."
-        ),
-        "tone": "tense, crisp, gritty frontier-garrison defensive alert",
-        "sound": "Distant thundering cavalry hooves surging closer outside, crisp cold metallic rasp of iron sword blade sliding two inches out of leather scabbard.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 9, "seed": 77109, "speaker": "", "cast": ["康商"], "refs": [], "keyframe_refs": ["kang"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 57, "duration": 2.4,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_out", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "反派掀案砸阻撞门汇合骑兵",
-        "line": "",
-        "must_show_events": [
-            "cloaked spy Kang violently overturning the edge of the rough wooden desk forward to block pursuit and sprinting swiftly out through the wide-open sunlit doorway into swirling golden desert dust to link up with his approaching horsemen, leaving the wooden doorway flung wide open as a firing lane"
+    ),
+    _scene(
+        idx=2, seed=77112, scene_id="xuanquan_post_dusk", length=277, refs=["shen", "kang"], emotion="reveal",
+        sound="A bronze knife prying clay, a sharp crack, lamp flame hissing, tense silence.",
+        beats=[
+            {"at": 0.0, "speaker": "shen", "focus": "shen",
+             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame; gentle handheld",
+             "action": "{shen} presses a thumb into the clay seal, then lifts his calm eyes to Kang",
+             "line": "敦煌封泥干得快，你这泥怎么还潮着？", "tone": "calm, quietly probing"},
+            {"at": 4.0, "no_face": True,
+             "camera": "Extreme close-up macro insert on the clay seal; the camera pushes in slightly",
+             "action": "a bronze scribe knife pries the damp terracotta seal and a hairline crack beneath seeps dark crimson blood"},
+            {"at": 6.2, "speaker": "shen", "focus": "shen",
+             "camera": "Low-angle chest-up close-up of {shen}; the camera pushes in slowly",
+             "action": "{shen} straightens up, squares his shoulders and points the knife at Kang",
+             "line": "新泥盖旧血，封口重撬过——你截杀了信使！", "tone": "cold, decisive"},
         ],
-        "first_frame_prompt": (
-            "Dynamic 35mm low-angle medium-wide prestige cinema action shot inside the Western Han rammed-earth courier post hall: "
-            "ONLY ONE person in frame — disguised spy Kang in billowing dark-ochre wool cloak aggressively tipping the heavy rough wooden desk sideways to scatter bamboo scrolls and block pursuit, "
-            "pivoting fast to sprint straight out through the wide-open sunlit desert doorway behind him to join his approaching steppe cavalry in swirling golden dust — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 35mm TACTICAL BREAKOUT SHOT with ZERO jump cuts and ONLY ONE character in frame: "
-            "to clear a firing lane for his ambushing cavalry outside, spy Kang violently tips the rough wooden desk forward sending bamboo scrolls sliding across the earth floor, then spins and sprints swiftly out through the wide-open wooden doorway into the blinding golden desert dust, leaving the doorway completely open."
-        ),
-        "sound": "Heavy timber desk slamming tilted onto packed earth, clattering bamboo scrolls, swift heavy boots sprinting out the wide-open doorway into howling desert wind.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 10, "seed": 77110, "speaker": "", "cast": ["沈归", "赵虎"], "refs": [], "keyframe_refs": ["shen", "zhao"], "prop_refs": ["prop_han_passport", "prop_han_dagger"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 85, "duration": 3.5,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
-        "scene_id": "xuanquan_post_dusk", "location": "敦煌悬泉置夯土孤驿正堂", "outfit": "匈奴羽箭破门钉柱孤驿合围",
-        "line": "",
-        "foley_cues": [{"type": "banner_snap", "at": 0.08, "gain": 0.90}, {"type": "battle_horn", "at": 0.42, "gain": 0.65}],
-        "must_show_events": [
-            "with the overturned wooden desk and scattered bamboo slips lying directly on the earth floor after Shen Gui and Zhao Hu sidestepped it, two heavy dark-feathered steppe war arrows shot through the wide-open doorway from the approaching cavalry outside slam with sharp impact deep into the foreground wooden hall pillar sending splinters and dust scattering while ONLY Shen Gui and Zhao Hu brace facing the galloping horsemen on the sunset horizon"
+    ),
+    _scene(
+        idx=3, seed=77113, scene_id="xuanquan_post_dusk", length=277, refs=["kang", "zhao", "shen"], emotion="climax",
+        sound="A piercing bone whistle, thundering hooves outside, a desk crashing over, arrows thudding into wood.",
+        beats=[
+            {"at": 0.0, "speaker": "kang", "focus": "kang",
+             "camera": "Chest-up close-up of {kang}, his face large in frame; handheld",
+             "action": "{kang}'s face turns icy, a thin smile, and he lifts a dark bone whistle to his lips",
+             "line": "眼挺毒。可惜这驿里，留不得活口了！", "tone": "icy, menacing"},
+            {"at": 4.6, "speaker": "zhao", "focus": "zhao",
+             "camera": "Low-angle chest-up close-up of {zhao}; the camera pushes in",
+             "action": "{zhao} hears hooves thunder outside, draws his sword and steps in front of his magistrate",
+             "line": "啬夫小心，门外有铁骑！退后！", "tone": "alarmed, protective"},
+            {"at": 8.0, "focus": "shen", "scale": "wide", "id_check": False,
+             "camera": "Wide shot of the hall; the camera holds",
+             "action": "{kang} flips the desk sending scrolls flying and bolts out the door; two arrows thud into the timber pillar as {shen} and {zhao} brace behind it, cavalry silhouettes outside"},
         ],
-        "first_frame_prompt": (
-            "Dramatic 28mm wide low-angle prestige historical cinema cliffhanger shot inside the exact same ochre rammed-earth Western Han courier post hall at blood-orange desert dusk: "
-            "on the foreground earth floor lies the heavy wooden desk overturned askew with scattered bamboo scrolls from Kang's breakout; in the crisp left-foreground, two heavy iron-tipped feathered steppe war arrows just shot through the wide-open doorway slam deep into the rough timber hall pillar with wood splinters and dust scattering on impact; "
-            "ONLY TWO Han defenders stand braced behind the overturned desk — calm magistrate Shen Gui clutching the bloodstained wooden passport slip and resolute soldier Zhao Hu beside him with forged iron ring-pommel Han sword drawn, both having just steadied from dodging the desk and locking steely gazes straight out the wide-open doorway where dark silhouettes of approaching Xiongnu steppe cavalry gallop through rising amber dust clouds across the sunset desert horizon — STRICTLY NO third person inside the hall"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE CLIFFHANGER SHOT pushing gently forward with ZERO jump cuts and ONLY TWO defenders inside: "
-            "standing braced right beside the desk scattered with bamboo scrolls from Kang's violent shove, magistrate Shen Gui and sword-drawn soldier Zhao Hu lock steely gazes toward the wide-open doorway as two heavy feathered steppe war arrows loosed by Kang's cavalry outside shudder with violent impact deep inside the foreground wooden pillar — kicking loose wood splinters and dusk dust while dark Xiongnu horsemen thunder closer across the blood-orange Gobi horizon."
-        ),
-        "sound": "Sharp whistling flight and twin violent impacts of heavy war arrows slamming into timber pillar, booming steppe war horn echoing across the desert and thundering cavalry hooves in howling wind.",
-        "emotion": "climax",
-    },
+    ),
 ]
 
 

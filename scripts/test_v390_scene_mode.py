@@ -61,6 +61,9 @@ def test_multishot_prompt_and_normalize() -> None:
     p_noplate = cine.build_cinema_h3_prompt({**s, "_audio_speakers": ["feng", "shen"], "_scene_ref_index": 0})
     assert "<Picture 3>" not in p_noplate and "ALL shots take place in the same location (dusty golden-dusk stable courtyard" in p_noplate
     assert "never cut to a different room" in p_noplate
+    p_face = cine.build_cinema_h3_prompt({**s, "_audio_speakers": [], "_scene_ref_index": 0, "_face_ref_index": {"feng": 3, "shen": 4}})
+    assert "<Picture 3> is a close-up of Feng Biao's face — the same person as <Picture 1>" in p_face
+    assert "<Picture 4> is a close-up of Shen Gui's face — the same person as <Picture 2>" in p_face
     assert prod._resolve_shot_first_frame(prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: ""), s) is None
     wins = cine.scene_beat_windows(s, 10.12)
     assert wins[0][0] == 0.0 and wins[1][0] == 4.0 and wins[2] == (8.2, 10.12)

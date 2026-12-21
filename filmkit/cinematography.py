@@ -532,6 +532,9 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
     head: list[str] = []
     for k in refs:
         head.append(f"<Picture {pic_of[k]}> is {names.get(k) or k}" + (f" ({cast_desc[k]})" if cast_desc.get(k) else "") + ".")
+    face_of = {str(k): int(v) for k, v in dict(shot.get("_face_ref_index") or {}).items() if k in pic_of}
+    for k, j in face_of.items():
+        head.append(f"<Picture {j}> is a close-up of {names.get(k) or k}'s face — the same person as <Picture {pic_of[k]}>; match these exact facial features.")
     location = str(shot.get("location_desc") or shot.get("location") or "").strip()
     lighting = str(shot.get("lighting") or "").strip()
     if scene_pic:

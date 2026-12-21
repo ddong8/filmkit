@@ -38,8 +38,8 @@ ARTIFACT_DIR = Path("/Users/haixingdong/.gemini/antigravity/brain/a4a7f9c5-6ebe-
 EP01_DIR = ROOT / "films" / "xuanquan_zhi_ep01"
 EP02_DIR = ROOT / "films" / "xuanquan_zhi_ep02"
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -107,7 +107,7 @@ LOOK_ZHAO = (
 )
 LOOK_SUHE = (
     "26-year-old sharp composed Western Han Dynasty Hexi frontier female apothecary Su He, "
-    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and restrained frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
+    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and composed frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
     "dark hair neatly parted and tied in a practical low braided Han knot wrapped with plain undyed hemp cloth, "
     "wearing authentic muted indigo-grey coarse linen Western Han cross-collar tunic with dark brown cloth sash"
 )
@@ -152,7 +152,7 @@ REF_FILES = {
 
 INITIAL_ANCHORS: dict[str, Path] = {}
 for _k, _d in (("shen", EP01_DIR), ("zhao", EP01_DIR), ("suhe", EP02_DIR)):
-    _p = _d / "voice_anchors" / f"{_k}.wav"
+    _p = _d / "voice_anchors" / f"{_k}_voice_anchor.wav"
     if _p.exists():
         INITIAL_ANCHORS[_k] = _p
 
@@ -166,7 +166,7 @@ CHARACTERS_META = [
 STYLE_XUANQUAN_DAY = (
     "Prestige Chinese historical suspense cinema cinematography (ARRI Alexa 35, natural 35mm filmic grain, gritty authentic Western Han Dunhuang & Yumen Pass daytime realism), "
     "spanning the windswept Gobi courier trail and the dramatic sunbeam-slashed ochre records hall of Yumen Pass Garrison "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and restrained prestige-drama micro-expressions, zero AI plastic smoothness and zero glossy studio lighting)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and vivid lived-in natural acting with real body movement, zero AI plastic smoothness and zero glossy studio lighting)"
 )
 
 VOICE_SPECS = {
@@ -176,199 +176,82 @@ VOICE_SPECS = {
     "zhou": "cold, haughty, razor-edged 45-year-old mainland Chinese senior military bureaucrat voice speaking crisp standard Mainland Mandarin with icy arrogance shifting to venomous panic, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "kang": "Kang the merchant", "zhou": "Registrar Zhou Yan"}
+CAST_DESC = {k: v for k, v in (("shen", globals().get("LOOK_SHEN")), ("zhao", globals().get("LOOK_ZHAO")), ("suhe", globals().get("LOOK_SUHE")),
+                                ("kang", globals().get("LOOK_KANG")), ("zhou", globals().get("LOOK_ZHOU"))) if v}
+SCENE_LOCS = {'silk_road_ambush_day': ('a Silk Road desert courier trail beside a weathered ochre roadside milepost, a dead courier horse on the sand', 'crisp high-desert midday sunlight'), 'yumen_office_day': ('the Yumen Pass records hall: ochre rammed-earth walls, dark timber columns, shelves of bamboo scrolls, a bronze brazier beside an official desk', 'slanting midday sunbeams through high windows')}
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    loc, light = SCENE_LOCS[kw["scene_id"]]
+    base = {
+        "location": loc, "lighting": light,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 77401, "speaker": "", "cast": ["沈归"], "refs": [],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 53, "duration": 2.2,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "silk_road_ambush_day", "location": "悬泉西亭大漠古驿道", "outfit": "单手勘验断鞍与朱砂残泥",
-        "line": "",
-        "must_show_events": [
-            "a single weathered male hand on dry Gobi gravel gently lifting a cleanly sliced leather horse saddle strap beside a cracked terracotta seal shard flecked with vivid crimson cinnabar resin and dried blood in harsh desert noon light, with zero human face"
+    _scene(
+        idx=1, seed=77411, scene_id="silk_road_ambush_day", length=277, refs=["zhao", "suhe"], emotion="reveal",
+        sound="Desert wind, sand hissing, leather creaking.",
+        beats=[
+            {"at": 0.0, "focus": "zhao", "scale": "medium_wide", "id_check": False,
+             "camera": "Medium-wide handheld shot; the camera pushes in",
+             "action": "{zhao} kneels by the dead courier horse beside the milepost and lifts a cleanly cut saddle strap"},
+            {"at": 2.2, "speaker": "zhao", "focus": "zhao",
+             "camera": "Chest-up close-up of {zhao}, his face large in frame",
+             "action": "{zhao} holds up the strap, showing the clean cut",
+             "line": "啬夫，鞍带从背后一刀割断，是汉军环首刀！", "tone": "grim, certain"},
+            {"at": 6.8, "speaker": "suhe", "focus": "suhe",
+             "camera": "Chest-up close-up of {suhe}, her face large in frame; the camera pushes in slowly",
+             "action": "{suhe} rubs a crumb of red seal clay between her fingers and sniffs it",
+             "line": "封泥混着玉门官署朱砂胶，只有主簿房能领！", "tone": "sharp, analytical"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro forensic insert shot on pale sunlit Gobi desert gravel beside a dusty wooden milepost base: "
-            "ONLY ONE weathered male hand gently lifting the razor-clean sliced edge of a worn dark-leather Han horse saddle strap resting right next to a shattered dark-terracotta seal clay shard flecked with vivid crimson cinnabar resin and dark dried blood — STRICTLY NO second hand and NO human face"
-        ),
-        "ref_desc": "",
-        "action": (
-            "Locked-off 100mm static macro forensic opening shot with ZERO camera cuts and ONLY ONE steady hand: "
-            "under stark sunlit Gobi desert air as fine sand drifts over pale gravel, the weathered male hand tilts the cleanly sliced thick leather saddle strap slightly toward the sun beside the crimson-flecked broken clay seal shard, highlighting the straight razor-like blade cut."
-        ),
-        "sound": "Dry desert midday wind sweeping over loose gravel, stiff creak of aged leather lifted in taut silence.",
-        "emotion": "setup",
-    },
-    {
-        "idx": 2, "seed": 77402, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"], "prop_refs": ["prop_han_dagger"],
-        "arcface_ref": "zhao", "use_anchor": "zhao", "min_id": 0.65, "length": 101, "duration": 4.2,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "silk_road_ambush_day", "location": "悬泉西亭大漠古驿道", "outfit": "汉代短褐勘验现场",
-        "line": "啬夫，鞍带从背后一刀割断，是汉军环首刀！",
-        "first_frame_prompt": (
-            "Steady 50mm waist-up cinema medium shot on the sunlit Gobi desert courier road beside the weathered earthen milepost: "
-            "young frontier soldier Zhao Hu in earthy brown coarse hemp Han tunic and black cloth cap crouching slightly holding the blade edge of his forged iron ring-pommel Han short sword beside the sliced leather strap, "
-            "looking grimly off-screen left toward Shen Gui in crisp dry midday sunlight"
-        ),
-        "ref_desc": f"<Picture 1> is young frontier soldier Zhao Hu ({LOOK_ZHAO}); <Picture 2> is the Western Han forged iron ring-pommel short sword.",
-        "action": (
-            "Steady 50mm sunlit medium shot holding exact framing throughout with ZERO zoom jumps: "
-            "Zhao Hu (<Picture 1>) compares the clean blade-cut leather angle against his own regulation ring-pommel Han sword (<Picture 2>), "
-            "blinks sharply against desert glare and reports his chilling discovery off-screen left."
-        ),
-        "tone": "grim, urgent, stunned frontier-soldier conviction",
-        "sound": "Dry desert midday breeze, faint leather rustle.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 3, "seed": 77403, "speaker": "suhe", "cast": ["苏合"], "refs": ["suhe"],
-        "arcface_ref": "suhe", "use_anchor": "suhe", "min_id": 0.65, "length": 105, "duration": 4.4,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "silk_road_ambush_day", "location": "悬泉西亭大漠古驿道", "outfit": "靛灰粗麻汉代医女服",
-        "line": "封泥混着玉门官署朱砂胶，只有主簿房能领！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up on the windswept sunlit Gobi desert courier road: "
-            "frontier apothecary Su He in muted indigo-grey coarse linen Han tunic framed strictly from chest up against blurred golden desert hills and pale blue sky, "
-            "her calm sharp eyes focused intently off-screen right as natural desert wind lifts loose strands beside her plain cloth head tie"
-        ),
-        "ref_desc": f"<Picture 1> is frontier apothecary Su He ({LOOK_SUHE}).",
-        "action": (
-            "Locked 85mm sunlit chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Su He (<Picture 1>) examines a speck of crimson resin on her fingertip then lifts her clear analytical gaze straight off-screen right toward Shen Gui, "
-            "blinking naturally as she names the exact official office that holds that rare cinnabar-clay mix."
-        ),
-        "tone": "clear, sharp, decisive clinical authority",
-        "sound": "Dry Gobi daytime breeze, crisp Mandarin delivery.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 4, "seed": 77404, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"], "prop_refs": ["prop_blackbird_slip"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 101, "duration": 4.2,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "silk_road_ambush_day", "location": "悬泉西亭大漠古驿道", "outfit": "玄褐麻布汉代公服",
-        "line": "难怪康商掐准时辰——直接进玉门关，找周主簿！",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up on the sunlit Gobi courier road: "
-            "composed magistrate Shen Gui in dark charcoal hemp Han robe and brown cloth head wrap framed strictly from chest up holding the dark black-lacquered Blackbird slip near his chest, "
-            "dry midday sunlight chiseling cold unwavering resolve across his weathered face as he gazes firmly off-screen right toward Yumen Pass"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}); <Picture 2> is the black-lacquered Blackbird secret slip.",
-        "action": (
-            "Locked 85mm slight low-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) tightens his calm grip around the black-lacquered Blackbird secret slip (<Picture 2>), narrows his eyes slightly against desert sun and pronounces the target name with ice-cold certainty."
-        ),
-        "tone": "cold, calm, resolute hunter clarity",
-        "sound": "Desert wind sweeping across gravel, distant horse hooves breaking into a brisk trot.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 5, "seed": 77405, "speaker": "", "cast": ["周严"], "refs": [], "keyframe_refs": ["zhou"], "prop_refs": ["prop_cinnabar_slip"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 57, "duration": 2.4,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
-        "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂", "outfit": "午日堂内铜炉毁证",
-        "line": "",
-        "must_show_events": [
-            "alone inside the sunbeam-slashed dusty ochre Yumen Pass Garrison Records Hall, austere chief clerk Zhou Yan stands beside a heavy timber archive desk calmly feeding a narrow bamboo dispatch slip into a glowing patinated bronze charcoal brazier curling thin grey smoke into the midday shafts of light"
+    ),
+    _scene(
+        idx=2, seed=77412, scene_id="silk_road_ambush_day", length=141, refs=["shen"], emotion="tension",
+        sound="Wind rising, a horse snorting.",
+        beats=[
+            {"at": 0.0, "speaker": "shen", "focus": "shen",
+             "camera": "Low-angle chest-up close-up of {shen}; the camera pushes in slowly",
+             "action": "{shen} looks east toward Yumen Pass and swings up toward his horse",
+             "line": "难怪康商掐准时辰——直接进玉门关，找周主簿！", "tone": "cold, decisive"},
         ],
-        "first_frame_prompt": (
-            "Atmospheric 28mm wide low-angle prestige historical cinema shot inside the monumental dusty ochre Yumen Pass Garrison Records Hall lit by stark slanting midday sunbeams: "
-            "ONLY ONE person in frame — austere 45-year-old Chief Clerk Zhou Yan in deep slate-black Han official robe and tall black official cap standing behind the heavy archive desk piled with bamboo scroll racks, "
-            "calmly holding a narrow wooden dispatch slip over a patinated bronze charcoal brazier as thin grey smoke rises lazily through bright dusty sunbeams — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE REVEAL SHOT pushing smoothly closer with ZERO jump cuts and ONLY ONE character in frame: "
-            "inside the towering silent Yumen Pass Records Hall slashed by golden noon sunbeams, austere Chief Clerk Zhou Yan quietly drops a narrow bamboo dispatch slip onto the glowing charcoal inside his bronze brazier, watching thin grey smoke curl upward — then pauses sharply as heavy doors swing open off-screen."
-        ),
-        "sound": "Soft dry crackle of bamboo wood charring on hot charcoal, sudden heavy creak of wooden hall doors swinging open.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 6, "seed": 77406, "speaker": "zhou", "cast": ["周严"], "refs": ["zhou"],
-        "arcface_ref": "zhou", "min_id": 0.65, "extract_anchor": "zhou", "length": 105, "duration": 4.4,
-        "shot_scale": "medium", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂", "outfit": "墨黑汉代主簿官服",
-        "line": "百石小啬夫，凭半块破简，也敢闯玉门都尉府？",
-        "first_frame_prompt": (
-            "Steady 50mm slight high-angle waist-up cinema medium shot inside the dusty sunbeam-lit Yumen Pass Records Hall: "
-            "austere Chief Clerk Zhou Yan in formal deep slate-black Han official robe and black tall cap standing haughtily behind his timber archive desk beside tall bamboo scroll shelves, "
-            "looking coldly off-screen left with aristocratic bureaucratic disdain and veiled alertness"
-        ),
-        "ref_desc": f"<Picture 1> is Yumen Pass Chief Clerk Zhou Yan ({LOOK_ZHOU}).",
-        "action": (
-            "Steady 50mm medium shot holding exact framing throughout with ZERO zoom jumps: "
-            "Zhou Yan (<Picture 1>) smoothly tucks his hands into his wide dark sleeves to hide his haste, lifts his chin slightly with icy bureaucratic contempt and rebukes the intruder off-screen left — "
-            "restrained senior official arrogance, natural blinks, zero melodrama."
-        ),
-        "tone": "icy, haughty, cutting aristocratic bureaucratic disdain",
-        "sound": "Quiet echoing hall room tone, faint charcoal hiss off-screen.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 7, "seed": 77407, "speaker": "", "cast": [], "refs": [], "prop_refs": ["prop_cinnabar_slip"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 53, "duration": 2.2,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂铜炉", "outfit": "铜炉边缘残简现朱砂字迹",
-        "line": "",
-        "must_show_events": [
-            "resting caught half-unburned on the patinated rim of the bronze charcoal brazier with wisps of grey smoke rising from its blackened bottom tip, a narrow Han wooden dispatch slip clearly reveals fresh crimson cinnabar clay smudge and sharp black-ink Han script on its top half, with zero human face"
+    ),
+    _scene(
+        idx=3, seed=77413, scene_id="yumen_office_day", length=226, refs=["zhou"], emotion="tension",
+        sound="Footsteps echoing, a wooden slip dropped onto coals, crackling.",
+        beats=[
+            {"at": 0.0, "focus": "zhou", "scale": "wide", "id_check": False,
+             "camera": "Wide shot of the records hall; the camera glides forward",
+             "action": "{zhou} hastily drops a wooden dispatch slip into the bronze brazier as the doors open"},
+            {"at": 2.2, "speaker": "zhou", "focus": "zhou",
+             "camera": "Chest-up close-up of {zhou}, his face large in frame",
+             "action": "{zhou} tucks his hands into his sleeves and lifts his chin with icy contempt",
+             "line": "百石小啬夫，凭半块破简，也敢闯玉门都尉府？", "tone": "icy, contemptuous"},
+            {"at": 7.2, "no_face": True,
+             "camera": "Close-up insert on the brazier",
+             "action": "grey smoke curls up from the half-charred slip with a crimson seal smudge on the glowing coals"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro cinema insert shot inside the sunbeam-lit Yumen Pass Records Hall: "
-            "caught unburned against the patinated rim of the bronze charcoal brazier with thin wisps of grey smoke curling up from glowing embers below, "
-            "a narrow wooden Han dispatch slip clearly displays a bright crimson cinnabar resin seal smudge and crisp black-ink Han clerical brushwork along its intact upper half — STRICTLY ZERO human hands or faces"
-        ),
-        "ref_desc": "<Picture 1> is the exact half-charred wooden dispatch slip with crimson cinnabar smudge resting on the bronze brazier rim.",
-        "action": (
-            "Locked-off 100mm static macro smoking-gun insert shot with ZERO camera cuts: "
-            "wisps of pale grey smoke curl steadily upward past the half-charred wooden Han dispatch slip (<Picture 1>) perched on the bronze brazier rim, "
-            "keeping the unmistakable crimson cinnabar clay smudge and sharp black-ink characters in razor focus under slanting midday dust beams."
-        ),
-        "sound": "Tiny dry crackle of glowing charcoal embers in dead hall silence.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 8, "seed": 77408, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 105, "duration": 4.4,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂", "outfit": "玄褐麻布汉代公服",
-        "line": "大白天铜炉急烧朱砂封简——酉时驿程，是你漏的吧！",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up inside the sunbeam-lit Yumen Pass Records Hall: "
-            "magistrate Shen Gui in dark charcoal hemp Han robe framed strictly from chest up against blurred towering bamboo archive shelves, "
-            "a sharp slanting midday sunbeam catching his tranquil unblinking eyes angled off-screen right with devastating calm certainty"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm slight low-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) glances briefly down toward the smoking bronze brazier then locks his razor-sharp tranquil eyes squarely off-screen right onto Zhou Yan, "
-            "delivering his surgical checkmate indictment without raising his voice."
-        ),
-        "tone": "calm, razor-sharp, quiet devastating precision",
-        "sound": "Sudden suffocating hall silence, soft charcoal ember snap.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 9, "seed": 77409, "speaker": "zhou", "cast": ["周严"], "refs": ["zhou"],
-        "arcface_ref": "zhou", "use_anchor": "zhou", "min_id": 0.65, "length": 85, "duration": 3.5,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
-        "scene_id": "yumen_office_day", "location": "玉门关都尉府主簿堂", "outfit": "主簿暴怒拍案反咬",
-        "line": "来人！此人勾结匈奴，就地拿下！",
-        "foley_cues": [{"type": "banner_snap", "at": 0.15, "gain": 0.85}],
-        "first_frame_prompt": (
-            "Dramatic 50mm low-angle waist-up cinema medium shot inside the sunbeam-lit Yumen Pass Records Hall: "
-            "Chief Clerk Zhou Yan in deep slate-black Han official robe slamming his open right palm sharply down onto his heavy timber desk scattering wooden slips, "
-            "his composed aristocratic mask shattered into cold murderous fury staring off-screen left as dust bursts into the sunbeam"
-        ),
-        "ref_desc": f"<Picture 1> is Yumen Pass Chief Clerk Zhou Yan ({LOOK_ZHOU}).",
-        "action": (
-            "Dramatic 50mm low-angle medium shot pushing slightly closer with ZERO jump cuts: "
-            "Zhou Yan (<Picture 1>) jolts in trapped fury, slams his palm forcefully onto the wooden official desk shaking loose dust into the sunbeam and barks a venomous command off-screen left to summon armed guards — "
-            "grounded ruthless villain escalation."
-        ),
-        "tone": "venomous, snapped, ruthless trapped-authority fury",
-        "sound": "Sharp loud palm slap slamming timber desk, immediate clatter of heavy iron halberds and armored boots rushing outside the doorway.",
-        "emotion": "climax",
-    },
+    ),
+    _scene(
+        idx=4, seed=77414, scene_id="yumen_office_day", length=226, refs=["shen", "zhou"], emotion="climax",
+        sound="A palm slamming the desk, dust shaking down, armored guards rushing.",
+        beats=[
+            {"at": 0.0, "speaker": "shen", "focus": "shen",
+             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame",
+             "action": "{shen} glances at the smoking brazier, then locks eyes with Zhou",
+             "line": "大白天铜炉急烧朱砂封简——酉时驿程，是你漏的吧！", "tone": "calm, cutting"},
+            {"at": 5.6, "speaker": "zhou", "focus": "zhou",
+             "camera": "Low-angle chest-up close-up of {zhou}; the camera pushes in",
+             "action": "{zhou} slams his palm onto the desk, dust shaking loose, and shouts for the guards",
+             "line": "来人！此人勾结匈奴，就地拿下！", "tone": "furious, trapped"},
+        ],
+    ),
 ]
 
 

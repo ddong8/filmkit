@@ -55,6 +55,87 @@ def resolve_adaptive_enhancer_blend(base_blend: int, shot_scale: str = "", *, an
     return blend
 
 
+_FACE_BBOX_PROBE = r'''
+import json, os, sys
+sys.path.insert(0, sys.argv[1]); os.chdir(sys.argv[1])
+from facefusion import state_manager
+from facefusion.vision import read_static_image
+for k, v in (('execution_providers', ['cpu']), ('execution_device_ids', ['0']), ('execution_thread_count', 4),
+    ('download_providers', ['github', 'huggingface']), ('download_scope', 'lite'),
+    ('face_detector_model', 'yolo_face'), ('face_detector_size', '640x640'), ('face_detector_score', 0.35),
+    ('face_detector_angles', [0]), ('face_detector_margin', [0, 0, 0, 0]),
+    ('face_landmarker_model', '2dfan4'), ('face_landmarker_score', 0.35)):
+    state_manager.init_item(k, v)
+from facefusion.face_creator import get_many_faces
+out = {}
+for p in sys.argv[2:]:
+    fs = list(get_many_faces([read_static_image(p)]) or [])
+    if not fs:
+        out[p] = None
+        continue
+    f = max(fs, key=lambda x: float((x.bounding_box[2] - x.bounding_box[0]) * (x.bounding_box[3] - x.bounding_box[1])))
+    out[p] = [float(x) for x in f.bounding_box]
+print(json.dumps(out))
+'''
+
+
+def detect_largest_face_bbox(image_paths: list[Path], facefusion_dir: str = "") -> dict[str, list[float] | None]:
+    """用本机 FaceFusion yolo_face 检测每张图里最大的人脸框 [x1, y1, x2, y2]；环境缺失或异常时返回空字典。"""
+    env_pair = resolve_facefusion_env(facefusion_dir)
+    paths = [str(Path(p).resolve()) for p in image_paths if Path(p).is_file()]
+    if env_pair is None or not paths:
+        return {}
+    ff_dir, py_bin = env_pair
+    try:
+        r = subprocess.run([str(py_bin), "-c", _FACE_BBOX_PROBE, str(ff_dir), *paths], cwd=str(ff_dir),
+                           capture_output=True, text=True, timeout=60 + 20 * len(paths))
+        lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
+        return json.loads(lines[-1]) if (r.returncode == 0 and lines) else {}
+    except Exception:
+        return {}
+
+
+def make_face_closeup_ref(
+    src: Path,
+    dst: Path,
+    *,
+    bbox: list[float] | None = None,
+    context: float = 2.2,
+    out_size: int = 1024,
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
+) -> Path | None:
+    """从角色定妆照直接裁出头肩大脸特写参考图（只裁剪放大、不重新生成，身份零漂移）。
+
+    实测：定妆照里脸越小，MiniMax-H3 在整场戏里锁脸越差（脸高 262px 的角色 ArcFace 0.80+，185px 的只有 0.53），
+    把大脸特写与全身照一起作为同一人的参考传入可补足五官细节。
+    """
+    src, dst = Path(src), Path(dst)
+    if not src.is_file():
+        return None
+    if dst.is_file() and dst.stat().st_mtime >= src.stat().st_mtime and dst.stat().st_size > 10_000:
+        return dst
+    if bbox is None:
+        bbox = (detect_largest_face_bbox([src]) or {}).get(str(src.resolve()))
+    if not bbox:
+        return None
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = ffprobe or vid.find_ffprobe(ff)
+    iw, ih = vid.probe_resolution(src, ff, fp)
+    x1, y1, x2, y2 = [float(v) for v in bbox]
+    fw, fh = x2 - x1, y2 - y1
+    side = min(float(iw), float(ih), max(fw, fh) * float(context))
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0 + fh * 0.18  # 略往下带上脖颈与衣领，保留服装轮廓线索
+    left = int(round(max(0.0, min(iw - side, cx - side / 2.0))))
+    top = int(round(max(0.0, min(ih - side, cy - side / 2.0))))
+    s = int(round(side))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    vid.run([ff, "-y", "-v", "error", "-i", str(src), "-vf",
+             f"crop={s}:{s}:{left}:{top},scale={out_size}:{out_size}:flags=lanczos", "-q:v", "2", str(dst)])
+    return dst if dst.is_file() and dst.stat().st_size > 10_000 else None
+
+
 def default_execution_providers() -> list[str]:
     """按运行平台自动选择最稳定高速的推理后端：NVIDIA 用 cuda，其余（含 macOS Apple Silicon）用 cpu（规避 CoreML 编译 gpen_bfr_512 失败）。"""
     if shutil.which("nvidia-smi"):

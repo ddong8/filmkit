@@ -38,8 +38,8 @@ ARTIFACT_DIR = Path("/Users/haixingdong/.gemini/antigravity/brain/a4a7f9c5-6ebe-
 
 EP01_DIR = ROOT / "films" / "xuanquan_zhi_ep01"
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -131,7 +131,7 @@ LOOK_ZHAO = (
 )
 LOOK_SUHE = (
     "26-year-old sharp composed Western Han Dynasty Hexi frontier female apothecary Su He, "
-    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and restrained frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter or modern makeup, "
+    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and composed frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter or modern makeup, "
     "dark hair neatly parted and tied in a practical low braided Han knot wrapped with plain undyed hemp cloth, "
     "wearing authentic muted indigo-grey coarse linen Western Han cross-collar tunic with dark brown cloth sash and small woven leather herb pouch"
 )
@@ -185,7 +185,7 @@ CHARACTERS_META = [
 STYLE_XUANQUAN_NIGHT = (
     "Prestige Chinese historical suspense cinema cinematography (ARRI Alexa 35, natural 35mm filmic grain, gritty authentic Western Han Silk Road desert night realism), "
     "inside the weathered ochre rammed-earth hall and moonlit rear courtyard of Dunhuang Xuanquan Frontier Courier Post under flickering warm bronze oil-lamp light and cold silver desert moonlight "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and restrained prestige-drama micro-expressions, zero AI plastic smoothness and zero glossy beauty filters)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and vivid lived-in natural acting with real body movement, zero AI plastic smoothness and zero glossy beauty filters)"
 )
 
 VOICE_SPECS = {
@@ -195,201 +195,84 @@ VOICE_SPECS = {
     "suhe": "clear, calm, intelligent 26-year-old mainland Chinese female apothecary voice speaking crisp standard Mainland Mandarin with clinical poise and quiet frontier steadiness, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "kang": "Kang the merchant", "zhou": "Registrar Zhou Yan"}
+CAST_DESC = {k: v for k, v in (("shen", globals().get("LOOK_SHEN")), ("zhao", globals().get("LOOK_ZHAO")), ("suhe", globals().get("LOOK_SUHE")),
+                                ("kang", globals().get("LOOK_KANG")), ("zhou", globals().get("LOOK_ZHOU"))) if v}
+SCENE_LOCS = {'xuanquan_post_night': ('the barred hall of Xuanquan courier post at night: ochre rammed-earth walls, a timber desk, arrows stuck in the door', 'warm flickering bronze oil-lamp light against cold moonlight through cracks'), 'xuanquan_courtyard_night': ('the rear earthen courtyard and timber stable stalls of Xuanquan Post at night, a wooden hay trough', 'cold silver moonlight with warm amber lantern glow')}
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    loc, light = SCENE_LOCS[kw["scene_id"]]
+    base = {
+        "location": loc, "lighting": light,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 77201, "speaker": "", "cast": ["赵虎"], "refs": [], "keyframe_refs": ["zhao"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 57, "duration": 2.4,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "亥时闩死重门",
-        "line": "",
-        "first_frame_prompt": (
-            "Dramatic 28mm wide low-angle prestige historical cinema night opening shot inside the ochre rammed-earth Western Han courier post hall lit by flickering bronze oil lamps: "
-            "ONLY ONE person in frame — resolute young soldier Zhao Hu in earthy brown coarse hemp tunic slamming the thick dark timber crossbar firmly down into the iron brackets across the heavy closed wooden doors as warm enemy torchlight flickers ominously through the narrow door cracks and a violent blow from outside rattles the wooden door frame shaking loose ceiling dust, "
-            "while two dark-feathered steppe war arrows from the dusk attack remain visibly embedded in the foreground left timber pillar — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE NIGHT OPENING SHOT with ZERO jump cuts and ONLY ONE character in frame: "
-            "resolute frontier soldier Zhao Hu slams the heavy dark wooden crossbar solidly into the iron brackets locking the thick courier post doors shut — immediately a violent thudding impact from enemy riders outside rattles the heavy timber doors and shakes dust down from the door frame while flickering enemy torchlight glints through the door cracks beside the two feathered arrows embedded in the left pillar."
-        ),
-        "sound": "Heavy timber crossbar thudding into iron brackets, sudden loud violent battering impact shaking the wooden doors, fierce howling Gobi night wind and distant war cries.",
-        "emotion": "setup",
-    },
-    {
-        "idx": 2, "seed": 77202, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"], "prop_refs": ["prop_han_dagger"],
-        "arcface_ref": "zhao", "use_anchor": "zhao", "min_id": 0.65, "length": 101, "duration": 4.2,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "汉代短褐持刀守门",
-        "line": "啬夫，门外马蹄声乱箭封门，咱只有八个人！",
-        "first_frame_prompt": (
-            "Steady 50mm waist-up cinema medium shot inside the oil-lit Western Han rammed-earth courier post hall at night: "
-            "young frontier soldier Zhao Hu in earthy brown coarse hemp tunic and black cloth cap standing tense beside the barred wooden door gripping his drawn forged iron ring-pommel Han short sword, "
-            "glancing urgently off-screen left toward Shen Gui in warm flickering bronze lamplight"
-        ),
-        "ref_desc": f"<Picture 1> is young frontier soldier Zhao Hu ({LOOK_ZHAO}); <Picture 2> is the Western Han forged iron ring-pommel short sword.",
-        "action": (
-            "Steady 50mm medium shot holding exact framing throughout with ZERO zoom jumps: "
-            "Zhao Hu (<Picture 1>) catches his breath beside the barred door gripping his iron ring-pommel Han short sword (<Picture 2>), "
-            "blinks tensely and turns urgently off-screen left to report the dire odds to his magistrate."
-        ),
-        "tone": "urgent, breathless, loyal frontier-soldier alarm",
-        "sound": "Howling night wind beyond barred wooden doors, quiet tense breathing.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 3, "seed": 77203, "speaker": "suhe", "cast": ["苏合"], "refs": ["suhe"], "prop_refs": ["prop_poison_arrow"],
-        "arcface_ref": "suhe", "min_id": 0.65, "extract_anchor": "suhe", "length": 101, "duration": 4.2,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "靛灰粗麻汉代医女服",
-        "line": "慢着！箭杆粗糙杂乱，绝非匈奴主力，先验毒！",
-        "first_frame_prompt": (
-            "Steady 50mm waist-up cinema medium shot inside the warm oil-lit Western Han rammed-earth courier hall at night: "
-            "calm observant 26-year-old frontier female apothecary Su He in muted indigo-grey coarse linen Han cross-collar tunic with braided hair in plain cloth standing beside the timber desk, "
-            "carefully holding the extracted dark-feathered steppe iron arrow wrapped in a scrap of coarse linen cloth near the warm bronze oil lamp while glancing steadily off-screen right with calm clinical assurance"
-        ),
-        "ref_desc": f"<Picture 1> is frontier apothecary Su He ({LOOK_SUHE}); <Picture 2> is the alkali-crusted steppe iron arrowhead.",
-        "action": (
-            "Steady 50mm medium shot holding exact framing throughout with ZERO jump cuts: "
-            "Su He (<Picture 1>) tilts the extracted steppe arrow (<Picture 2>) closer to the warm bronze oil lamp so the pale crust glints, "
-            "blinks calmly and looks up off-screen right delivering her cool-headed observation with understated authority."
-        ),
-        "tone": "calm, clear, incisive frontier-healer poise cutting through panic",
-        "sound": "Soft rustle of coarse hemp cloth, faint crackle of bronze oil lamp.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 4, "seed": 77204, "speaker": "", "cast": ["苏合"], "refs": [], "prop_refs": ["prop_poison_arrow", "prop_han_knife"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 69, "duration": 2.88,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "青铜书刀蘸毒入草药汤骤黑",
-        "line": "",
-        "must_show_events": [
-            "a single slender weathered hand holding the patinated bronze ring-handled Han scribe knife tip already loaded with white alkali salt and dark herb powder dipping straight into a shallow clay bowl of clear golden herbal test broth, which instantly blooms into pitch-black ink with fine chemical bubbles in flickering lamplight, with zero human face"
+    _scene(
+        idx=1, seed=77211, scene_id="xuanquan_post_night", length=277, refs=["zhao", "suhe"], emotion="tension",
+        sound="A heavy crossbar slamming into brackets, arrows thudding into wood, hooves outside.",
+        beats=[
+            {"at": 0.0, "focus": "zhao", "scale": "wide", "id_check": False,
+             "camera": "Wide handheld shot; the camera pushes toward the door",
+             "action": "{zhao} slams the heavy wooden crossbar into the iron brackets as arrows thud into the door"},
+            {"at": 2.0, "speaker": "zhao", "focus": "zhao",
+             "camera": "Chest-up close-up of {zhao} by the barred door, his face large in frame",
+             "action": "{zhao} catches his breath, gripping his sword, and turns to the room",
+             "line": "啬夫，门外马蹄声乱箭封门，咱只有八个人！", "tone": "tense, urgent"},
+            {"at": 6.6, "speaker": "suhe", "focus": "suhe",
+             "camera": "Chest-up close-up of {suhe}, her face large in frame; the camera pushes in slowly",
+             "action": "{suhe} pulls an arrow from the door, turns it in the lamplight and frowns",
+             "line": "慢着！箭杆粗糙杂乱，绝非匈奴主力，先验毒！", "tone": "sharp, analytical"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro cinema insert shot on the dark rough timber desk lit warmly by flickering bronze oil lamp: "
-            "ONLY ONE slender weathered female right hand enters cleanly from the left holding the patinated dark-bronze Western Han ring-handled scribe knife tip dipped right into a small rough clay bowl of pale clear herbal test broth beside the forged steppe arrowhead, "
-            "where pitch-black ink-like clouds and fine bubbles bloom immediately outward through the liquid on contact — STRICTLY NO second hand and NO human face"
-        ),
-        "ref_desc": "<Picture 1> is the exact forged steppe iron arrowhead crusted with white alkali frost; <Picture 2> is the Western Han bronze ring-handled scribe knife.",
-        "action": (
-            "Locked-off 100mm static macro herbal-forensic insert shot with ZERO camera cuts and ONLY ONE steady hand: "
-            "the single hand lightly scrapes powdery white alkali frost and dark herb grime off the iron steppe arrowhead (<Picture 1>) with the bronze Han scribe knife (<Picture 2>) tip and dips it straight into the shallow clay dish of clear herbal test broth — "
-            "the clear herbal broth instantly blooms into swirling pitch-black ink with fine fizzing bubbles under warm flickering bronze lamplight."
-        ),
-        "sound": "Soft crisp hiss as dark powder dissolves into clear herbal test broth, gentle crackle of bronze oil lamp.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 5, "seed": 77205, "speaker": "suhe", "cast": ["苏合"], "refs": ["suhe"],
-        "arcface_ref": "suhe", "use_anchor": "suhe", "min_id": 0.65, "length": 113, "duration": 4.7,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "靛灰粗麻汉代医女服",
-        "line": "汤黑起沫！箭沾枯水滩苦碱，是小股越境死士！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the warm oil-lit Western Han courier hall at night: "
-            "frontier apothecary Su He in muted indigo-grey coarse linen Han tunic framed strictly from chest up against softly blurred clay wall and bamboo scroll racks, "
-            "warm amber oil lamplight illuminating her sharp intelligent eyes as she looks intently off-screen left toward Shen Gui with quiet analytical precision"
-        ),
-        "ref_desc": f"<Picture 1> is frontier apothecary Su He ({LOOK_SUHE}).",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Su He (<Picture 1>) glances briefly down at the darkened herbal test dish then locks her calm incisive eyes off-screen left toward Shen Gui, "
-            "blinking naturally as she delivers her decisive herbal-forensic verdict with cool composure."
-        ),
-        "tone": "sharp, calm, clinical certainty",
-        "sound": "Quiet dusty room tone, soft flicker of oil lamp flame.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 6, "seed": 77206, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"], "prop_refs": ["prop_ledger_slips"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 105, "duration": 4.4,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "玄褐麻布汉代公服",
-        "line": "人少敢封门必是虚招！他们要毒后院官马！",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up inside the warm oil-lit Western Han courier hall at night: "
-            "composed magistrate Shen Gui in dark charcoal hemp Han robe and dark cloth head wrap framed strictly from chest up with one finger resting firmly on the unrolled wooden bamboo horse-ration ledger on the lower desk edge, "
-            "his keen eyes lighting up with sudden razor-sharp realization angled off-screen right in warm bronze oil-lamp light"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}); <Picture 2> is the Western Han bamboo courier ledger.",
-        "action": (
-            "Locked 85mm slight low-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) taps his forefinger sharply once on the imperial courier horse-ration entry on the bamboo ledger (<Picture 2>) as the deduction clicks into place, "
-            "then snaps his calm penetrating gaze up off-screen right announcing Kang's true target — poisoning the relay horses in the rear stable trough — with quiet lethal clarity."
-        ),
-        "tone": "incisive, sudden calm epiphany carrying steel urgency",
-        "sound": "Crisp dry clatter of wooden bamboo slip ledger tapped once against timber desk.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 7, "seed": 77208, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 97, "duration": 4.0,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_post_night", "location": "敦煌悬泉置深夜正堂", "outfit": "玄褐麻布汉代公服",
-        "line": "赵虎守前门，苏合跟我去后院，抓活口！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the warm oil-lit Western Han courier hall at night: "
-            "magistrate Shen Gui in dark charcoal hemp Han robe framed cleanly from chest up against shadowed timber beams and bamboo scroll shelves, "
-            "warm bronze lamplight carving steady decisive resolve across his weathered face as he delivers swift orders off-screen left"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) gives one crisp decisive nod, glances swiftly from left to right and issues his battle plan in a low unshakeable voice — "
-            "restrained prestige historical drama gravitas, natural blinks."
-        ),
-        "tone": "decisive, low, commanding tactical resolve",
-        "sound": "Firm footsteps shifting on packed earth, quiet crackling oil lamp.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 8, "seed": 77207, "speaker": "", "cast": [], "refs": [],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 57, "duration": 2.4,
-        "shot_scale": "closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置月夜后院马槽旁", "outfit": "黑衣暗手倾倒毒粉",
-        "line": "",
-        "must_show_events": [
-            "a single dark-sleeved gloved hand emerging in stark silver moonlight right over the wooden rear horse fodder trough, swiftly shaking pale white wolfbane poison powder from an unlaced leather pouch onto the fresh hay before jerking back into shadow as hurrying boots approach, with zero human face revealed"
+    ),
+    _scene(
+        idx=2, seed=77212, scene_id="xuanquan_post_night", length=277, refs=["suhe", "shen"], emotion="reveal",
+        sound="A knife tip touching broth, a faint fizz, lamp crackle.",
+        beats=[
+            {"at": 0.0, "no_face": True,
+             "camera": "Extreme close-up macro insert on a clay bowl; the camera pushes in slightly",
+             "action": "a knife tip coated with white powder dips into golden herbal broth, which instantly blooms pitch-black with fine bubbles"},
+            {"at": 2.2, "speaker": "suhe", "focus": "suhe",
+             "camera": "Chest-up close-up of {suhe}, her face large in frame",
+             "action": "{suhe} looks up from the blackened broth, eyes sharp",
+             "line": "汤黑起沫！箭沾枯水滩苦碱，是小股越境死士！", "tone": "quick, certain"},
+            {"at": 6.8, "speaker": "shen", "focus": "shen",
+             "camera": "Slightly low-angle chest-up close-up of {shen}; the camera pushes in",
+             "action": "{shen} narrows his eyes, thinking fast, then turns toward the rear of the post",
+             "line": "人少敢封门必是虚招！他们要毒后院官马！", "tone": "calm, cutting"},
         ],
-        "first_frame_prompt": (
-            "Tense 50mm high-angle moonlit stealth insert shot inside the shadowed rear stable stall of the Western Han courier post under cold silver desert moonlight: "
-            "STRICTLY NO human face — ONLY ONE dark-sleeved gloved male hand tilting an unlaced dark leather pouch over the rough wooden horse fodder trough, shaking pale white poison powder across fresh golden hay beside a startled horse shadow — eerie moonlight shadows"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 50mm MOONLIT SABOTAGE INSERT with ZERO jump cuts and ZERO human face revealed: "
-            "a single dark-sleeved gloved hand swiftly shakes pale white poison powder from an unlaced leather pouch across the fresh hay inside the wooden horse trough under cold silver moonlight, then jerks back into shadow as approaching boots crunch outside."
-        ),
-        "sound": "Eerie whistling Gobi night wind, soft rustle of hay and powder pouring, nervous horse snort, crunch of hurrying boots.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 9, "seed": 77209, "speaker": "shen", "cast": ["沈归", "苏合"], "refs": ["shen"], "keyframe_refs": ["shen", "suhe"], "prop_refs": ["prop_blackbird_slip"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.62, "length": 97, "duration": 4.0,
-        "shot_scale": "wide", "camera_angle": "high_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置月夜后院马槽", "outfit": "灯照马槽惊现玄鸟密简",
-        "line": "草料动过了——这玄鸟密简，竟落在这儿！",
-        "foley_cues": [{"type": "low_drone", "at": 0.15, "gain": 0.72}],
-        "must_show_events": [
-            "in the moonlit rear stable courtyard right after the saboteur fled, ONLY Shen Gui holding a warm glowing bronze lantern and Su He beside him halt sharply by the overturned hay trough where spilled white poison powder and a stark black-lacquered Han wooden slip bearing a crimson-and-gold Blackbird emblem gleam in the lantern pool"
+    ),
+    _scene(
+        idx=3, seed=77213, scene_id="xuanquan_post_night", length=141, refs=["shen"], emotion="tension",
+        sound="Swords drawn, quick footsteps.",
+        beats=[
+            {"at": 0.0, "speaker": "shen", "focus": "shen",
+             "camera": "Chest-up close-up of {shen}, handheld, the camera follows him as he moves",
+             "action": "{shen} grabs a bronze lantern and points toward the front door, then the back",
+             "line": "赵虎守前门，苏合跟我去后院，抓活口！", "tone": "firm, commanding"},
         ],
-        "first_frame_prompt": (
-            "Atmospheric 28mm slight high-angle wide prestige historical cinema night cliffhanger shot inside the moonlit rear timber stable yard of the Western Han courier post: "
-            "ONLY TWO people in frame — calm magistrate Shen Gui halting sharply beside the rough wooden horse fodder trough holding a warm flickering bronze oil lantern low and apothecary Su He tensing alertly beside him in her indigo-grey linen tunic; "
-            "inside the golden pool of lantern light among spilled white poison powder and freshly overturned hay gleams a dropped black-lacquered Western Han secret wooden slip bearing an archaic crimson-and-gold Blackbird emblem — STRICTLY NO third person in frame"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}); <Picture 2> is the black-lacquered Blackbird secret slip.",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm NIGHT CLIFFHANGER SHOT pushing sharply closer with ZERO jump cuts and ONLY TWO characters in frame: "
-            "magistrate Shen Gui (<Picture 1>) and apothecary Su He halt abruptly beside the freshly disturbed horse trough — "
-            "lowering the flickering bronze oil lantern, Shen Gui freezes in stark shock pointing at the scattered white poison powder and the dropped black-lacquered Blackbird secret slip (<Picture 2>) gleaming amid windblown hay as he voices his chilling realization."
-        ),
-        "tone": "hushed, startled, razor-sharp chilling realization",
-        "sound": "Dry rustle of hay shifting in howling desert night wind, ominous deep low cello and bronze chime resonance building suspense.",
-        "emotion": "climax",
-    },
+    ),
+    _scene(
+        idx=4, seed=77214, scene_id="xuanquan_courtyard_night", length=192, refs=["shen", "suhe"], emotion="twist",
+        sound="Powder hissing onto hay, hurried boots, lantern rattling.",
+        beats=[
+            {"at": 0.0, "no_face": True,
+             "camera": "Close-up insert on the moonlit hay trough",
+             "action": "a gloved hand shakes white poison powder from a leather pouch onto the hay, then jerks back into shadow"},
+            {"at": 2.6, "speaker": "shen", "focus": "shen",
+             "camera": "Medium close shot of {shen} holding a lantern with {suhe} beside him, faces clearly lit",
+             "action": "{shen} and {suhe} halt at the overturned trough; {shen} crouches and picks up a black-lacquered slip with a crimson-gold Blackbird emblem",
+             "line": "草料动过了——这玄鸟密简，竟落在这儿！", "tone": "stunned, low"},
+        ],
+    ),
 ]
+
 
 def h3_prompt(s: dict[str, Any], *, has_voice_anchor: bool) -> str:
     spk = str(s.get("speaker") or "")

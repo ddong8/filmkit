@@ -155,6 +155,7 @@ class FilmSpec:
     foley_volume: float = 0.85
     prev_episode_script: Path | None = None
     characters_meta: list[dict[str, Any]] = field(default_factory=list)
+    face_closeup_refs: bool = False
 
     @property
     def raw_dir(self) -> Path:
@@ -234,6 +235,7 @@ class FilmSpec:
             foley_volume=float(g("FOLEY_VOLUME", 0.85)),
             prev_episode_script=(Path(g("PREV_EPISODE_SCRIPT")) if g("PREV_EPISODE_SCRIPT") else None),
             characters_meta=list(g("CHARACTERS_META") or []),
+            face_closeup_refs=bool(g("FACE_CLOSEUP_REFS", False)),
         )
 
     def person(self, ref_key: str) -> str:
@@ -744,6 +746,22 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         refs = [k for k in (s.get("refs") or []) if k in uploaded]
         ref_names = [uploaded[k] for k in refs]
         ref_locals: list[Path] = [spec.ref_files[k] for k in refs]
+        face_idx: dict[str, int] = {}
+        if bool(s.get("face_closeups", spec.face_closeup_refs)):
+            from filmkit.pipeline import face_lock
+
+            for k in refs:
+                if len(ref_names) >= 8:
+                    break
+                fr = face_lock.make_face_closeup_ref(spec.ref_files[k], spec.film_dir / "assets" / f"{k}_faceref.jpg", ffmpeg=ff, ffprobe=fp)
+                if not fr:
+                    continue
+                fkey = f"face:{k}"
+                if fkey not in uploaded:
+                    uploaded[fkey] = _upload(spec, client, fr, f"{spec.slug}_{k}_faceref{fr.suffix}")
+                ref_names.append(uploaded[fkey])
+                ref_locals.append(fr)
+                face_idx[k] = len(ref_names)
         scene_idx = 0
         sk = str(s.get("scene_id") or "").strip()
         sinfo = (spec.scene_bible or {}).get(sk) or {}
@@ -762,7 +780,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 spk_list.append(spk)
         spk_list = spk_list[:3]
         aud_names = [anchors_remote[k] for k in spk_list]
-        s_prompt = {**s, "_audio_speakers": spk_list, "_scene_ref_index": scene_idx}
+        s_prompt = {**s, "_audio_speakers": spk_list, "_scene_ref_index": scene_idx, "_face_ref_index": face_idx}
         prompt = spec.h3_prompt(s_prompt, has_voice_anchor=bool(spk_list))
         ff_local = _resolve_shot_first_frame(spec, s)
         ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}") if ff_local else None
@@ -793,7 +811,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 )
                 t0 = time.time()
                 pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                log(f"[s{idx:02d}] SUBMIT scene try{attempt} beats={len(s.get('beats') or [])} refs={refs}{'+scene' if scene_idx else ''} "
+                log(f"[s{idx:02d}] SUBMIT scene try{attempt} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+scene' if scene_idx else ''} "
                     f"voices={spk_list} len={s['length']}f seed={seed} pid={pid}")
                 entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                 outs = client.outputs(entry, kinds=("videos", "gifs", "images"))

@@ -39,8 +39,8 @@ ARTIFACT_DIR = Path("/Users/haixingdong/.gemini/antigravity/brain/a4a7f9c5-6ebe-
 EP01_DIR = ROOT / "films" / "xuanquan_zhi_ep01"
 EP02_DIR = ROOT / "films" / "xuanquan_zhi_ep02"
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -114,7 +114,7 @@ LOOK_ZHAO = (
 )
 LOOK_SUHE = (
     "26-year-old sharp composed Western Han Dynasty Hexi frontier female apothecary Su He, "
-    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and restrained frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter or modern makeup, "
+    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and composed frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter or modern makeup, "
     "dark hair neatly parted and tied in a practical low braided Han knot wrapped with plain undyed hemp cloth, "
     "wearing authentic muted indigo-grey coarse linen Western Han cross-collar tunic with dark brown cloth sash and small woven leather herb pouch"
 )
@@ -154,7 +154,7 @@ REF_FILES = {
 
 INITIAL_ANCHORS: dict[str, Path] = {}
 for _k, _d in (("shen", EP01_DIR), ("zhao", EP01_DIR), ("kang", EP01_DIR), ("suhe", EP02_DIR)):
-    _p = _d / "voice_anchors" / f"{_k}.wav"
+    _p = _d / "voice_anchors" / f"{_k}_voice_anchor.wav"
     if _p.exists():
         INITIAL_ANCHORS[_k] = _p
 
@@ -168,7 +168,7 @@ CHARACTERS_META = [
 STYLE_XUANQUAN_DAWN = (
     "Prestige Chinese historical suspense cinema cinematography (ARRI Alexa 35, natural 35mm filmic texture, gritty authentic Western Han Silk Road desert dawn realism), "
     "at the weathered ochre rammed-earth courtyard and watchtower beacon of Dunhuang Xuanquan Frontier Courier Post transitioning from cold pre-dawn lantern light to blazing golden Gobi sunrise "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and restrained prestige-drama micro-expressions, zero AI plastic smoothness and zero glossy beauty filters)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and vivid lived-in natural acting with real body movement, zero AI plastic smoothness and zero glossy beauty filters)"
 )
 
 VOICE_SPECS = {
@@ -178,201 +178,84 @@ VOICE_SPECS = {
     "suhe": "clear, calm, intelligent 26-year-old mainland Chinese female apothecary voice speaking crisp standard Mainland Mandarin with clinical poise and quiet steadiness, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "kang": "Kang the merchant", "zhou": "Registrar Zhou Yan"}
+CAST_DESC = {k: v for k, v in (("shen", globals().get("LOOK_SHEN")), ("zhao", globals().get("LOOK_ZHAO")), ("suhe", globals().get("LOOK_SUHE")),
+                                ("kang", globals().get("LOOK_KANG")), ("zhou", globals().get("LOOK_ZHOU"))) if v}
+SCENE_LOCS = {'xuanquan_courtyard_dawn': ('the rear earthen courtyard and ochre rammed-earth battlements of Xuanquan Post at pre-dawn', 'cool slate-blue pre-dawn light with warm lantern glow'), 'xuanquan_beacon_outside': ('the open desert just outside the walls of Xuanquan Post below its beacon tower at dawn', 'blazing golden-crimson desert sunrise'), 'xuanquan_beacon_dawn': ('the ochre rammed-earth beacon platform atop Xuanquan Post overlooking the desert at dawn', 'blazing golden-crimson desert sunrise')}
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    loc, light = SCENE_LOCS[kw["scene_id"]]
+    base = {
+        "location": loc, "lighting": light,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 77301, "speaker": "", "cast": ["沈归"], "refs": [], "prop_refs": ["prop_blackbird_slip"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 45, "duration": 1.88,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "xuanquan_courtyard_dawn", "location": "悬泉置五更破晓后院", "outfit": "单手拭尘显玄鸟暗记",
-        "line": "",
-        "must_show_events": [
-            "as distant pounding on the front gate shakes fine dust through the air, a single weathered male thumb swiftly wipes pale hay dust off the black-lacquered Han secret wooden slip in warm flickering pre-dawn lantern light, uncovering the sharp crimson-and-gold archaic Blackbird seal mark, with zero human face"
+    _scene(
+        idx=1, seed=77311, scene_id="xuanquan_courtyard_dawn", length=277, refs=["shen", "suhe"], emotion="reveal",
+        sound="Distant pounding on the gate, dust falling, a thumb rubbing lacquer.",
+        beats=[
+            {"at": 0.0, "no_face": True,
+             "camera": "Extreme close-up macro insert on a black-lacquered wooden slip",
+             "action": "a weathered thumb wipes hay dust off the slip, uncovering a crimson-and-gold Blackbird seal"},
+            {"at": 2.2, "speaker": "shen", "focus": "shen",
+             "camera": "Chest-up close-up of {shen}, his face large in frame; gentle handheld",
+             "action": "{shen} looks up from the slip toward the pounding at the gate",
+             "line": "玄鸟急简！外头的人，冲着断绝军情来的！", "tone": "grave, urgent"},
+            {"at": 6.8, "speaker": "suhe", "focus": "suhe",
+             "camera": "Chest-up close-up of {suhe}, her face large in frame; the camera pushes in slowly",
+             "action": "{suhe} hurries up wiping her hands and shakes her head",
+             "line": "马槽保住了，可外头全是刀弓，冲不出去！", "tone": "worried, quick"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro cinema insert shot in tense pre-dawn blue-amber courtyard light beside a warm glowing bronze oil lantern: "
-            "ONLY ONE weathered male hand holds the dark black-lacquered Western Han secret wooden slip dusted with pale hay specks and shaking windblown dust, "
-            "his steady thumb resting right beside the gleaming archaic crimson-and-gold Blackbird emblem (Xuan Niao) carved near the top — STRICTLY NO second hand and NO human face"
-        ),
-        "ref_desc": "<Picture 1> is the exact Western Han black-lacquered secret slip engraved with the crimson-and-gold Blackbird emblem.",
-        "action": (
-            "Locked-off 100mm static macro opening shot with ZERO camera cuts and ONLY ONE steady hand: "
-            "as muffled pounding echoes off the front gate shaking fine dust motes through the lantern beam, the weathered male thumb swiftly wipes hay dust clean off the dark black-lacquered Han wooden slip (<Picture 1>), "
-            "making the archaic crimson-and-gold Blackbird emblem glint sharply in warm lamplight."
-        ),
-        "sound": "Distant urgent thudding on wooden front gates, horse whinny outside walls, crisp dry brush of thumb wiping dust off lacquered wood.",
-        "emotion": "setup",
-    },
-    {
-        "idx": 2, "seed": 77302, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"], "prop_refs": ["prop_blackbird_slip"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 109, "duration": 4.5,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_dawn", "location": "悬泉置五更破晓后院", "outfit": "玄褐麻布汉代公服",
-        "line": "玄鸟急简！外头的人，冲着断绝军情来的！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the windswept rammed-earth rear courtyard with pre-dawn cold blue twilight seeping over the walls mixing with warm dying bronze oil-lantern glow: "
-            "magistrate Shen Gui in dark charcoal hemp Han robe and brown cloth head wrap framed strictly from chest up holding the dark black-lacquered Han slip low near his chest, "
-            "cool blue pre-dawn light meeting warm amber lamp light across his weathered face as he looks sharply off-screen right with intense quiet clarity"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}); <Picture 2> is the black-lacquered Blackbird secret slip.",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) glances briefly down at the black-lacquered secret slip (<Picture 2>) in his palm then fixes his keen eyes off-screen right, "
-            "blinking steadily as he unveils the true motive behind the siege in a calm penetrating voice."
-        ),
-        "tone": "sharp, calm, penetrating realization",
-        "sound": "Cold pre-dawn desert wind brushing rammed-earth walls, quiet tense stillness.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 3, "seed": 77303, "speaker": "suhe", "cast": ["苏合"], "refs": ["suhe"],
-        "arcface_ref": "suhe", "use_anchor": "suhe", "min_id": 0.65, "length": 101, "duration": 4.2,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_courtyard_dawn", "location": "悬泉置五更破晓后院", "outfit": "靛灰粗麻汉代医女服",
-        "line": "马槽保住了，可外头全是刀弓，冲不出去！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the pre-dawn rear courtyard of the Western Han courier post: "
-            "frontier apothecary Su He in muted indigo-grey coarse linen Han tunic framed strictly from chest up against softly blurred timber stable beams and cool blue pre-dawn sky, "
-            "warm lantern glow touching her cheekbone as she looks urgently off-screen left toward Shen Gui with tense frontier realism"
-        ),
-        "ref_desc": f"<Picture 1> is frontier apothecary Su He ({LOOK_SUHE}).",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Su He (<Picture 1>) glances toward the outer perimeter wall then snaps her urgent steady eyes off-screen left toward Shen Gui warning that enemy archers hold the watchtower and gate under fire."
-        ),
-        "tone": "urgent, tense, crisp frontier pragmatism",
-        "sound": "Chilly dawn breeze rustling dry stable hay, ominous distant bowstring creak and hooves outside walls.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 4, "seed": 77304, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 113, "duration": 4.7,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_dawn", "location": "悬泉置五更破晓后院", "outfit": "玄褐麻布汉代公服",
-        "line": "烽台被弓手封死了！拿湿麻黄在墙角点假狼烟！",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up inside the pre-dawn cold blue twilight courtyard with flickering warm bronze oil lantern: "
-            "magistrate Shen Gui in dark charcoal hemp Han robe framed strictly from chest up, "
-            "his calm eyes sharpening into bold strategic ingenuity angled off-screen right toward Zhao Hu and Su He"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm slight low-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) lets a sharp strategist glint cross his calm eyes, nods decisively off-screen right and lays out his clever ruse — burning damp medicinal herbs right behind the sheltered courtyard wall to mimic official straight Han beacon smoke without exposing anyone to enemy archers on the watchtower."
-        ),
-        "tone": "calm, sharp, decisive masterstroke ingenuity",
-        "sound": "Rising dawn desert wind, hurried scrape of dried herbs and brush piled inside sheltered courtyard fire pit.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 5, "seed": 77305, "speaker": "", "cast": ["赵虎"], "refs": [], "keyframe_refs": ["zhao"], "prop_refs": ["prop_han_torch"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 69, "duration": 2.9,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_out", "eyeline": "off_left",
-        "scene_id": "xuanquan_courtyard_dawn", "location": "悬泉置高墙下隐蔽火灶", "outfit": "墙下密点湿药草伪造狼烟",
-        "line": "",
-        "foley_cues": [{"type": "banner_snap", "at": 0.12, "gain": 0.85}],
-        "must_show_events": [
-            "crouched safely below the sheltered high ochre rammed-earth courtyard wall out of enemy archer sight, resolute soldier Zhao Hu plunges a blazing Han hemp torch straight into a clay fire pit stacked with damp dark medicinal herbs and dry tamarisk brush as orange flames roar and a towering thick straight column of dense black smoke surges vertically high above the earthen wall into the crimson dawn sky"
+    ),
+    _scene(
+        idx=2, seed=77312, scene_id="xuanquan_courtyard_dawn", length=243, refs=["shen", "zhao"], emotion="climax",
+        sound="A torch hissing into damp herbs, roaring flames, thick smoke.",
+        beats=[
+            {"at": 0.0, "speaker": "shen", "focus": "shen",
+             "camera": "Low-angle chest-up close-up of {shen}; the camera pushes in",
+             "action": "{shen} points up at the beacon tower, then down at the corner of the wall",
+             "line": "烽台被弓手封死了！拿湿麻黄在墙角点假狼烟！", "tone": "sharp, decisive"},
+            {"at": 5.0, "focus": "zhao", "scale": "medium_wide",
+             "camera": "Medium-wide shot; the camera tilts up following the smoke",
+             "action": "{zhao} crouches below the wall and plunges a blazing torch into a clay pit of damp herbs; orange flames roar and a thick column of black smoke rises above the wall"},
         ],
-        "first_frame_prompt": (
-            "Epic 35mm low-angle medium-wide prestige historical cinema shot crouched safely behind the high weathered ochre rammed-earth courtyard parapet under cold blue pre-dawn twilight: "
-            "ONLY ONE person in frame — resolute young frontier soldier Zhao Hu keeping low under wall cover as he plunges a blazing resin-soaked Han hemp torch firmly into a clay hearth piled with damp dark ephedra medicinal herbs and tamarisk wood, "
-            "bright orange flames erupting while a massive dense straight black pillar of fake beacon smoke surges violently upward past the tall wall straight into the cold dawn sky — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 35mm BEACON-RUSE SHOT pulling slightly back with ZERO jump cuts and ONLY ONE character in frame: "
-            "keeping safely shielded behind the tall ochre rammed-earth courtyard wall, soldier Zhao Hu drives his blazing Han torch squarely into the damp medicinal herb brush pile — vivid roaring orange flames catch immediately and a thick straight dark pillar of dense beacon smoke rockets vertically above the battlements into the crimson sunrise sky."
-        ),
-        "sound": "Whoosh and loud sizzling roar of damp medicinal herbs igniting into dense towering smoke column, snapping dawn wind.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 6, "seed": 77306, "speaker": "", "cast": ["康商"], "refs": [], "keyframe_refs": ["kang"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 57, "duration": 2.4,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
-        "scene_id": "xuanquan_beacon_dawn", "location": "悬泉置外戈壁沙梁", "outfit": "沙梁惊望直烟冲霄",
-        "line": "",
-        "must_show_events": [
-            "out on the windswept Gobi desert ridge below the distant ochre courier post, cloaked spy Kang freezes in stark shock staring upward as a massive straight jet-black pillar of Han beacon smoke climbs soaring straight into the glowing orange dawn sky above the distant earthen battlements"
+    ),
+    _scene(
+        idx=3, seed=77313, scene_id="xuanquan_beacon_outside", length=175, refs=["kang"], emotion="twist",
+        sound="Horses snorting, wind, distant war drums.",
+        beats=[
+            {"at": 0.0, "focus": "kang", "scale": "wide", "id_check": False,
+             "camera": "Wide shot; the camera tilts up from the riders to the black smoke column",
+             "action": "{kang} reins in his horse outside the walls and stares up at the rising black smoke"},
+            {"at": 2.4, "speaker": "kang", "focus": "kang",
+             "camera": "Chest-up close-up of {kang} on horseback, his face large in frame; handheld",
+             "action": "{kang}'s face twists with alarm and he wheels his horse around",
+             "line": "狼烟起了！五里外亭燧轻骑一盏茶就到，撤！", "tone": "alarmed, barking"},
         ],
-        "first_frame_prompt": (
-            "Dramatic 28mm wide low-angle prestige historical cinema shot on the windswept ochre Gobi gravel ridge outside the courier post at breaking sunrise: "
-            "ONLY ONE person in frame — cloaked spy Kang standing tense in the right foreground gripping his cloak as wind whips dust past him, freezing in stark shock staring back and upward toward the distant rammed-earth courier post silhouette on the left where an unmistakable towering straight jet-black pillar of beacon smoke climbs high into the glowing orange dawn sky — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE REACTION SHOT pushing gently closer with ZERO jump cuts and ONLY ONE character in frame: "
-            "standing on the windswept Gobi desert ridge in crisp golden-amber dawn light, disguised spy Kang jolts in visible shock and cranes his gaze upward as the towering straight black pillar of beacon smoke climbs steadily into the open morning sky above the distant earthen courier post."
-        ),
-        "sound": "Howling Gobi desert dawn wind, distant muffled war drum echo, panicked horse whinny off-screen.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 7, "seed": 77307, "speaker": "kang", "cast": ["康商"], "refs": ["kang"],
-        "arcface_ref": "kang", "use_anchor": "kang", "min_id": 0.65, "length": 109, "duration": 4.5,
-        "shot_scale": "closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_beacon_dawn", "location": "悬泉置外戈壁沙梁", "outfit": "风沙土褐毛毡披风",
-        "line": "狼烟起了！五里外亭燧轻骑一盏茶就到，撤！",
-        "first_frame_prompt": (
-            "Locked 85mm slight high-angle chest-up cinema close-up on the windswept Gobi desert ridge at golden sunrise: "
-            "disguised spy Kang in dusty dark-ochre wool cloak framed strictly from chest up against blurred golden desert horizon and faint drifting sand, "
-            "his calculating face clenched in bitter shock and grim defeat as he glares toward the distant post before snapping his head aside to order retreat"
-        ),
-        "ref_desc": f"<Picture 1> is disguised Xiongnu spy Kang ({LOOK_KANG}).",
-        "action": (
-            "Locked 85mm slight high-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Kang (<Picture 1>) clenches his jaw in stark stunned defeat staring upward off-screen left at the rising black smoke column, blinks harshly against desert wind, then whips his gaze sideward barking a clipped furious order to pull back immediately."
-        ),
-        "tone": "bitter, clipped, furious tactical defeat forcing immediate retreat",
-        "sound": "Howling desert wind, urgent clatter of retreating horse hooves pounding across Gobi gravel.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 8, "seed": 77308, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"], "prop_refs": ["prop_blackbird_slip"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "chain_prev": False, "length": 121, "duration": 5.0,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_beacon_dawn", "location": "悬泉置夯土城垣晨曦", "outfit": "玄褐麻布汉代公服",
-        "line": "玄鸟印只有都尉知晓！匈奴精准截杀——关内有内鬼！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up prestige cinema close-up atop the sunlit ochre rammed-earth parapet of the Western Han courier post bathed in blazing golden desert sunrise: "
-            "magistrate Shen Gui in dark charcoal hemp Han robe framed strictly from chest up holding the dark black-lacquered Blackbird secret slip turned over in crisp morning light, "
-            "his normally tranquil face freezing in stark chilling realization as golden sunlight reveals the hidden commander seal on its back"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}); <Picture 2> is the exact black-lacquered Blackbird secret slip.",
-        "action": (
-            "Locked 85mm sunlit close-up holding exact framing throughout with ZERO zoom jumps: "
-            "Shen Gui (<Picture 1>) turns the exact black-lacquered Blackbird secret slip (<Picture 2>) into the crisp golden morning light, freezes in stark chilling shock as he reads the official seal on its reverse, "
-            "and raises his razor-sharp pale gaze off-screen right delivering the devastating conspiracy twist in a hushed breathless undertone."
-        ),
-        "tone": "chilling, hushed, stunned realization revealing betrayal from within",
-        "sound": "Sudden breathless stillness over distant fading hooves, low ominous bronze chime resonance.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 9, "seed": 77309, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"], "prop_refs": ["prop_han_dagger"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.62, "length": 73, "duration": 3.0,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_out", "eyeline": "off_right",
-        "scene_id": "xuanquan_beacon_dawn", "location": "悬泉置夯土城垣与丝路朝阳", "outfit": "孤驿朝阳内鬼现形终章",
-        "line": "天亮了——去玉门关，把这只鬼揪出来！",
-        "foley_cues": [{"type": "battle_horn", "at": 0.25, "gain": 0.55}],
-        "must_show_events": [
-            "bathed in blazing golden Gobi sunrise atop the ochre rammed-earth parapet of Xuanquan Post, lone magistrate Shen Gui rests his hand firmly on his forged iron ring-pommel Han sword hilt gripping the black-lacquered slip while retreating cavalry dust fades along the vast Silk Road horizon and dark beacon smoke curls skyward"
+    ),
+    _scene(
+        idx=4, seed=77314, scene_id="xuanquan_beacon_dawn", length=243, refs=["shen"], emotion="climax",
+        sound="Retreating hooves fading, wind over the parapet, a low cello pulse.",
+        beats=[
+            {"at": 0.0, "speaker": "shen", "focus": "shen",
+             "camera": "Chest-up close-up of {shen} on the parapet, his face large in frame; the camera arcs slowly",
+             "action": "{shen} grips the Blackbird slip, watching the riders flee",
+             "line": "玄鸟印只有都尉知晓！匈奴精准截杀——关内有内鬼！", "tone": "grim, realizing"},
+            {"at": 5.4, "speaker": "shen", "focus": "shen", "scale": "medium_wide",
+             "camera": "Medium-wide shot; the camera dollies back slowly to reveal the sunrise",
+             "action": "{shen} turns toward the rising sun, hand on his sword hilt",
+             "line": "天亮了——去玉门关，把这只鬼揪出来！", "tone": "resolute"},
         ],
-        "first_frame_prompt": (
-            "Breathtaking 28mm wide low-angle prestige historical cinema finale shot atop the weathered ochre rammed-earth battlement of Dunhuang Xuanquan Courier Post under blazing golden-amber Gobi sunrise: "
-            "ONLY ONE figure in frame — lone magistrate Shen Gui in wind-swept charcoal hemp Han robe standing steadfast on the left parapet resting one weathered hand firmly on his iron ring-pommel Han sword hilt, "
-            "gazing fiercely west toward Yumen Pass as distant trails of retreating rider dust dissolve into morning mist and a proud straight column of dark beacon smoke curls steadily into the glowing golden sky behind the watchtower — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}); <Picture 2> is the forged iron ring-pommel Han sword.",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm EPIC SUNRISE FINALE SHOT pulling slowly backward with ZERO jump cuts and ONLY ONE heroic figure in frame: "
-            "bathed in glorious golden Gobi sunrise atop the ochre earthen parapet, magistrate Shen Gui (<Picture 1>) clamps his hand firmly onto his ring-pommel Han sword hilt (<Picture 2>) and declares his vow gazing west toward Yumen Pass as retreating dust plumes fade across the vast Silk Road horizon."
-        ),
-        "tone": "cold, steely, unstoppable resolve launching the hunt for the traitor",
-        "sound": "Soaring noble Chinese xiao flute and sweeping cinematic strings swelling with vast warm Gobi desert morning wind.",
-        "emotion": "climax",
-    },
+    ),
 ]
+
 
 def h3_prompt(s: dict[str, Any], *, has_voice_anchor: bool) -> str:
     spk = str(s.get("speaker") or "")
