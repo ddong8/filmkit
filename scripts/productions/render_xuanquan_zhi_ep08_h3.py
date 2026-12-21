@@ -39,8 +39,8 @@ EP02_DIR = ROOT / "films" / "xuanquan_zhi_ep02"
 EP06_DIR = ROOT / "films" / "xuanquan_zhi_ep06"
 EP07_DIR = ROOT / "films" / "xuanquan_zhi_ep07"
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -93,7 +93,7 @@ LOOK_ZHAO = (
 )
 LOOK_SUHE = (
     "26-year-old sharp composed Western Han Dynasty Hexi frontier female apothecary Su He, "
-    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and restrained frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
+    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and composed frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
     "dark hair neatly parted and tied in a practical low braided Han knot wrapped with plain undyed hemp cloth, "
     "wearing authentic muted indigo-grey coarse linen Western Han cross-collar tunic with dark brown cloth sash"
 )
@@ -138,7 +138,7 @@ REF_FILES = {
 
 INITIAL_ANCHORS: dict[str, Path] = {}
 for _k, _d in (("shen", EP01_DIR), ("zhao", EP01_DIR), ("suhe", EP02_DIR), ("feng", EP06_DIR)):
-    _p = _d / "voice_anchors" / f"{_k}.wav"
+    _p = _d / "voice_anchors" / f"{_k}_voice_anchor.wav"
     if _p.exists():
         INITIAL_ANCHORS[_k] = _p
 
@@ -152,7 +152,7 @@ CHARACTERS_META = [
 STYLE_GRANARY_SMOKE = (
     "Prestige Chinese historical investigative cinema cinematography (ARRI Alexa 35, natural 35mm filmic texture, gritty authentic Western Han Hexi frontier noon realism), "
     "inside the hazy smoke-drifting Shule River red-clay granary yard immediately after an arson attack "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and restrained prestige-drama micro-expressions, zero AI plastic smoothness)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and vivid lived-in natural acting with real body movement, zero AI plastic smoothness)"
 )
 
 VOICE_SPECS = {
@@ -162,150 +162,72 @@ VOICE_SPECS = {
     "feng": "gruff, loud, defensive 38-year-old mainland Chinese cavalry escort officer voice shifting from righteous bluff to cornered alarm, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "feng": "Feng Biao", "qian": "Quartermaster Qian"}
+CAST_DESC = {k: v for k, v in (("shen", globals().get("LOOK_SHEN")), ("zhao", globals().get("LOOK_ZHAO")), ("suhe", globals().get("LOOK_SUHE")),
+                                ("feng", globals().get("LOOK_FENG")), ("qian", globals().get("LOOK_QIAN"))) if v}
+SCENE_LOCATION = 'the Shule River granary yard right after an arson fire: charred timber beams, thin grey smoke, a wooden tally table with a bronze steelyard and soot-smudged bamboo ledgers'
+SCENE_LIGHT = 'hazy bright desert midday sun through drifting grey woodsmoke'
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    base = {
+        "scene_id": 'shule_granary_smoke', "location": SCENE_LOCATION, "lighting": SCENE_LIGHT,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 77801, "speaker": "", "cast": ["赵虎"], "refs": [], "keyframe_refs": ["zhao"], "prop_refs": ["prop_soot_ledger"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 53, "duration": 2.2,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
-        "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓扑火大院", "outfit": "赵虎冒烟冲出抢回焦边粮册",
-        "line": "",
-        "must_show_events": [
-            "emerging through drifting grey woodsmoke from the smoldering granary shed, soot-streaked soldier Zhao Hu strides swiftly to the sunlit courtyard table and sets down a scorched bamboo accounting ledger bundle intact"
+    _scene(
+        idx=1, seed=77811, length=260, refs=["zhao", "suhe"], emotion="setup",
+        sound="Smoldering wood crackle, coughing, ledgers thumping onto a table.",
+        beats=[
+            {"at": 0.0, "focus": "zhao", "scale": "medium_wide", "id_check": False,
+             "camera": "Medium-wide handheld shot pushing in through drifting smoke",
+             "action": "{zhao} emerges from the smoke carrying scorched bamboo ledger bundles and drops them onto the tally table"},
+            {"at": 2.2, "speaker": "zhao", "focus": "zhao",
+             "camera": "Chest-up close-up of {zhao}, his soot-streaked face large in frame",
+             "action": "{zhao} wipes soot from his cheek and holds up a blackened bronze waist tally",
+             "line": "火压住了！纵火贼翻墙跑，掉下块铜牌！", "tone": "breathless, urgent"},
+            {"at": 6.4, "speaker": "suhe", "focus": "suhe",
+             "camera": "Over-the-shoulder chest-up close-up from behind Zhao Hu onto {suhe}, her face large in frame",
+             "action": "{suhe} hurries up wiping her hands, nods with relief",
+             "line": "头马灌过甘草汤保住命了！毒只放半捆！", "tone": "quick, clinical, relieved"},
         ],
-        "first_frame_prompt": (
-            "Dramatic 35mm low-angle medium-wide prestige historical cinema opening shot inside the hazy smoky Shule River red-clay granary yard: "
-            "ONLY ONE person in frame — resolute young soldier Zhao Hu coughing lightly with soot streaks on his earthy hemp tunic striding boldly out of drifting grey smoke, "
-            "slamming a scorched-edge Western Han bamboo accounting ledger bundle safely onto the sunlit foreground wooden table — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 35mm RESCUE OPENING SHOT pushing gently closer with ZERO jump cuts and ONLY ONE character in frame: "
-            "emerging briskly from curling grey woodsmoke behind the charred timber shed, soldier Zhao Hu lays the scorched-edge bamboo accounting ledger squarely onto the courtyard timber table in bright hazy sun."
-        ),
-        "sound": "Crackling dying embers, heavy boots halting on red clay, solid thump of scorched bamboo scroll bundle dropped on wood.",
-        "emotion": "setup",
-    },
-    {
-        "idx": 2, "seed": 77802, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"], "prop_refs": ["prop_copper_tally"],
-        "arcface_ref": "zhao", "use_anchor": "zhao", "min_id": 0.65, "length": 101, "duration": 4.2,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓大院", "outfit": "汉代短褐带烟尘",
-        "line": "火压住了！纵火贼翻墙跑，掉下块铜牌！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up in hazy smoky desert sunlight: "
-            "earnest young soldier Zhao Hu with faint fire soot on his cheek raising a blackened patinated Han bronze waist tally plaque clearly at chest level, "
-            "looking urgently off-screen left toward Shen Gui"
-        ),
-        "ref_desc": f"<Picture 1> is young frontier soldier Zhao Hu ({LOOK_ZHAO}); <Picture 2> is the soot-blackened Han bronze grain tally plaque.",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Zhao Hu (<Picture 1>) catches his breath, holds up the soot-stained bronze waist tally (<Picture 2>) recovered from the fleeing arsonist and reports briskly off-screen left."
-        ),
-        "tone": "breathless, urgent, proud frontier-soldier report",
-        "sound": "Drifting smoky courtyard breeze, faint dying fire crackle.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 3, "seed": 77803, "speaker": "suhe", "cast": ["苏合"], "refs": ["suhe"],
-        "arcface_ref": "suhe", "use_anchor": "suhe", "min_id": 0.65, "length": 105, "duration": 4.4,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓大院", "outfit": "靛灰粗麻汉代医女服",
-        "line": "头马灌过甘草汤保住命了！毒只放半捆！",
-        "first_frame_prompt": (
-            "Steady 50mm waist-up cinema medium shot in hazy sunlit granary courtyard: "
-            "calm frontier apothecary Su He in muted indigo-grey coarse linen Han tunic having just ridden up from Xuanquan Post, "
-            "warm relief mixing with sharp clinical warning in her eyes as she speaks straight off-screen right toward Shen Gui"
-        ),
-        "ref_desc": f"<Picture 1> is frontier apothecary Su He ({LOOK_SUHE}).",
-        "action": (
-            "Steady 50mm sunlit medium shot holding exact framing throughout with ZERO jump cuts: "
-            "Su He (<Picture 1>) reports swiftly with calm clinical authority that the Ferghana tribute stallion survived thanks to licorice antidote, noting the exact lethal dosage was intentionally calculated only for the lead horse."
-        ),
-        "tone": "clear, relieved yet razor-sharp clinical warning",
-        "sound": "Hazy desert wind, faint hoof scrape off-screen.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 4, "seed": 77804, "speaker": "", "cast": ["沈归"], "refs": [], "prop_refs": ["prop_soot_ledger"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 61, "duration": 2.5,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓公案", "outfit": "微距指认粮册刮改秤重与墨迹",
-        "line": "",
-        "must_show_events": [
-            "a single weathered male forefinger tapping squarely beside a visibly scraped-and-overwritten Han ink weight column on the scorched-edge wooden bamboo accounting ledger under hazy bright sunlight, with zero human face"
+    ),
+    _scene(
+        idx=2, seed=77812, length=260, refs=["shen", "feng"], emotion="twist",
+        sound="Bamboo slips rustling, a finger tapping wood, tense breathing.",
+        beats=[
+            {"at": 0.0, "no_face": True,
+             "camera": "Extreme close-up insert of the scorched bamboo ledger; the camera tracks down slowly",
+             "action": "one weathered finger slides down the soot-rimmed bamboo slips and taps twice on a line of still-damp ink"},
+            {"at": 2.2, "speaker": "shen", "focus": "shen",
+             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame",
+             "action": "{shen} looks up from the ledger and his calm eyes sweep the yard",
+             "line": "每捆重三斗，墨色还潮——贼就在院里！", "tone": "calm, cutting"},
+            {"at": 6.4, "speaker": "feng", "focus": "feng",
+             "camera": "Over-the-shoulder chest-up close-up from behind Shen Gui onto {feng}, his face large in frame; the camera pushes in",
+             "action": "{feng} stiffens, his jaw tightens and he steps closer",
+             "line": "你怀疑有人冒我签押，偷换了贡草？！", "tone": "stunned, defensive"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro forensic insert shot on the sunlit courtyard timber table: "
-            "ONLY ONE weathered male forefinger pointing decisively beside a freshly scraped pale wood patch and darker overwritten black-ink weight tally column on the scorched-edge Western Han bamboo accounting ledger — STRICTLY NO second hand and NO human face"
-        ),
-        "ref_desc": "<Picture 1> is the exact scorched-edge Western Han bamboo accounting ledger showing scraped-and-overwritten weight figures.",
-        "action": (
-            "Locked-off 100mm static macro forensic accounting insert shot with ZERO camera cuts and ONLY ONE steady hand: "
-            "the weathered male forefinger slides calmly down the soot-rimmed Han bamboo accounting ledger (<Picture 1>) and taps twice right beside the freshly scraped and overwritten weight entry."
-        ),
-        "sound": "Two crisp dry wooden finger taps on scorched bamboo slip in tense courtyard quiet.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 5, "seed": 77805, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 109, "duration": 4.5,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓大院", "outfit": "玄褐麻布汉代公服",
-        "line": "每捆重三斗，墨色还潮——贼就在院里！",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up in hazy smoky desert midday sun: "
-            "composed magistrate Shen Gui in dark charcoal hemp Han robe framed strictly from chest up against blurred drifting grey smoke and ochre walls, "
-            "calm piercing gaze swinging squarely off-screen right with chilling arithmetic precision"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm slight low-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) looks calmly up from the scorched ledger and locks his razor-sharp eyes squarely off-screen right, pronouncing the damning arithmetic contradiction without raising his voice."
-        ),
-        "tone": "calm, surgical, devastating courtroom-math precision",
-        "sound": "Sudden tense courtyard silence, soft drift of smoky wind.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 6, "seed": 77806, "speaker": "feng", "cast": ["冯彪"], "refs": ["feng"],
-        "arcface_ref": "feng", "use_anchor": "feng", "min_id": 0.65, "length": 101, "duration": 4.2,
-        "shot_scale": "closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓大院", "outfit": "汉代皮甲押马校尉",
-        "line": "你怀疑有人冒我签押，偷换了贡草？！",
-        "first_frame_prompt": (
-            "Locked 85mm slight high-angle chest-up cinema close-up in hazy smoky midday light: "
-            "burly escort captain Feng Biao in dark leather Han armor framed strictly from chest up, heavy brows furrowing sharply in startled realization and wary tension staring off-screen left"
-        ),
-        "ref_desc": f"<Picture 1> is escort captain Feng Biao ({LOOK_FENG}).",
-        "action": (
-            "Locked 85mm slight high-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Feng Biao (<Picture 1>) blinks in sudden stunned realization, jaw tightening as he demands off-screen left whether someone inside his own escort forged his handover tally."
-        ),
-        "tone": "gruff, shaken, fierce growing realization",
-        "sound": "Heavy leather armor creaking as shoulders tense.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 7, "seed": 77807, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"], "prop_refs": ["prop_copper_tally"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 105, "duration": 4.4,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
-        "scene_id": "shule_granary_smoke", "location": "疏勒河官粮仓大院", "outfit": "玄褐麻布汉代公服",
-        "line": "这块铜牌属长安军粮署——今晚引蛇出洞！",
-        "foley_cues": [{"type": "low_drone", "at": 0.20, "gain": 0.72}],
-        "first_frame_prompt": (
-            "Dramatic 50mm low-angle waist-up cinema closing medium shot in hazy sunlit granary yard: "
-            "magistrate Shen Gui in dark charcoal hemp Han robe holding up the soot-blackened patinated bronze Chang'an grain-bureau tally plaque squarely into a shaft of smoky midday sun, "
-            "his steely penetrating eyes locking fiercely forward as thin smoke curls past behind him"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}); <Picture 2> is the soot-blackened Han bronze Chang'an grain tally plaque.",
-        "action": (
-            "Dramatic 50mm low-angle closing medium shot pushing slowly closer with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) elevates the blackened bronze Chang'an grain tally (<Picture 2>) cleanly into hazy midday sunlight, unveiling the Chang'an conspiracy behind the poisoned tribute horses and declaring his trap for tonight."
-        ),
-        "tone": "cold, steely, electrifying grand-conspiracy conviction",
-        "sound": "Deep resonant bronze bell strike swelling into ominous low cello and Chinese drums.",
-        "emotion": "climax",
-    },
+    ),
+    _scene(
+        idx=3, seed=77813, length=175, refs=["shen", "feng"], emotion="climax",
+        sound="Wind rising through smoke, a low cello pulse.",
+        beats=[
+            {"at": 0.0, "speaker": "shen", "focus": "shen",
+             "camera": "Low-angle chest-up close-up of {shen}; the camera pushes in slowly",
+             "action": "{shen} raises the blackened bronze tally into the hazy sunlight and turns it so the engraving catches the light",
+             "line": "这块铜牌属长安军粮署——今晚引蛇出洞！", "tone": "quiet, decisive"},
+            {"at": 4.8, "focus": "feng",
+             "camera": "Close-up of {feng}, handheld",
+             "action": "{feng}'s eyes flick down to his own belt for a split second, then he looks away"},
+        ],
+    ),
 ]
 
 

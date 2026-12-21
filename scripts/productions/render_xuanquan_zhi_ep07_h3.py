@@ -38,8 +38,8 @@ EP01_DIR = ROOT / "films" / "xuanquan_zhi_ep01"
 EP02_DIR = ROOT / "films" / "xuanquan_zhi_ep02"
 EP06_DIR = ROOT / "films" / "xuanquan_zhi_ep06"
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -139,7 +139,7 @@ REF_FILES = {
 
 INITIAL_ANCHORS: dict[str, Path] = {}
 for _k, _d in (("shen", EP01_DIR), ("zhao", EP01_DIR), ("feng", EP06_DIR)):
-    _p = _d / "voice_anchors" / f"{_k}.wav"
+    _p = _d / "voice_anchors" / f"{_k}_voice_anchor.wav"
     if _p.exists():
         INITIAL_ANCHORS[_k] = _p
 
@@ -153,7 +153,7 @@ CHARACTERS_META = [
 STYLE_SHULE_DAY = (
     "Prestige Chinese historical investigative cinema cinematography (ARRI Alexa 35, natural 35mm filmic texture, gritty authentic Western Han Hexi frontier morning realism), "
     "at the Shule River red-clay official fodder granary yard bathed in bright crisp morning desert sunlight "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and restrained prestige-drama micro-expressions, zero AI plastic smoothness)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and vivid lived-in natural acting with real body movement, zero AI plastic smoothness)"
 )
 
 VOICE_SPECS = {
@@ -163,167 +163,73 @@ VOICE_SPECS = {
     "qian": "slick, evasive, slightly shrill 48-year-old mainland Chinese petty granary clerk voice speaking crisp standard Mainland Mandarin masking nervous guilt, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "feng": "Feng Biao", "qian": "Quartermaster Qian"}
+CAST_DESC = {k: v for k, v in (("shen", globals().get("LOOK_SHEN")), ("zhao", globals().get("LOOK_ZHAO")), ("suhe", globals().get("LOOK_SUHE")),
+                                ("feng", globals().get("LOOK_FENG")), ("qian", globals().get("LOOK_QIAN"))) if v}
+SCENE_LOCATION = 'the Shule River official fodder granary yard: brick-red clay wagon ruts, ochre rammed-earth storehouses, open timber sheds stacked with rope-bound alfalfa bales'
+SCENE_LIGHT = 'bright crisp golden-white morning desert sunlight'
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    base = {
+        "scene_id": 'shule_granary_day', "location": SCENE_LOCATION, "lighting": SCENE_LIGHT,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 77701, "speaker": "", "cast": ["沈归"], "refs": [], "keyframe_refs": ["shen"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 53, "duration": 2.2,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
-        "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓晨间大院", "outfit": "沈归步入赤土官仓勘验草垛",
-        "line": "",
-        "must_show_events": [
-            "walking steadily across distinctive brick-red clay wagon ruts inside the sunlit Shule River Han official granary yard, lone magistrate Shen Gui halts beside towering stacked golden alfalfa fodder bales gazing keenly at the freshly retied hemp cords"
+    _scene(
+        idx=1, seed=77711, length=277, refs=["shen", "qian"], emotion="setup",
+        sound="Boots crunching red clay, wind through hay sheds, distant cart wheels.",
+        beats=[
+            {"at": 0.0, "focus": "shen", "scale": "medium_wide", "id_check": False,
+             "camera": "Medium-wide handheld tracking shot following {shen} from the front as he strides across the red-clay wagon ruts",
+             "action": "{shen} walks briskly toward the towering alfalfa stacks while {qian} hurries after him, bowing and smiling nervously"},
+            {"at": 2.4, "speaker": "qian", "focus": "qian",
+             "camera": "Chest-up close-up of {qian}, his face large in frame; the camera drifts slightly with him",
+             "action": "{qian} spreads his hands toward the sealed bales with forced hospitality, blinking fast",
+             "line": "沈啬夫，官仓头等苜蓿都有封签，绝无差错！", "tone": "slick, over-eager, nervous"},
+            {"at": 6.6, "speaker": "shen", "focus": "shen",
+             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame; the camera pushes in slowly",
+             "action": "{shen} tugs one hemp knot on a bale, glances at it, then lifts his calm eyes to Qian",
+             "line": "官仓草捆都是死扣，为何贡马这一垛，全系活结？", "tone": "calm, razor-sharp"},
         ],
-        "first_frame_prompt": (
-            "Crisp 28mm wide low-angle prestige historical cinema morning opening shot inside the sunlit Shule River Western Han official fodder granary yard: "
-            "ONLY ONE figure in frame — calm magistrate Shen Gui in dark charcoal hemp Han robe striding across vivid brick-red damp clay wagon ruts straight toward towering timber sheds stacked with corded golden alfalfa bales in bright morning sun — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE MORNING OPENING SHOT pushing smoothly forward with ZERO jump cuts and ONLY ONE figure in frame: "
-            "magistrate Shen Gui walks briskly across brick-red clay wagon tracks inside the Shule River official granary yard and halts beside a towering stack of newly corded golden alfalfa bales, eyes locking onto the hemp binding."
-        ),
-        "sound": "Crisp boot steps crunching over dry red-clay gravel, morning desert wind rustling stacked dry hay.",
-        "emotion": "setup",
-    },
-    {
-        "idx": 2, "seed": 77702, "speaker": "qian", "cast": ["钱仓曹"], "refs": ["qian"],
-        "arcface_ref": "qian", "min_id": 0.65, "extract_anchor": "qian", "length": 105, "duration": 4.4,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓大院", "outfit": "橄榄褐粗麻仓曹吏服",
-        "line": "沈啬夫，官仓头等苜蓿都有封签，绝无差错！",
-        "first_frame_prompt": (
-            "Steady 50mm waist-up cinema medium shot inside the sunlit Shule River granary yard: "
-            "slick nervous 48-year-old granary quartermaster Qian in dusty olive-brown linen Han clerk robe standing defensively in front of towering stacked alfalfa bales, "
-            "forcing an overly eager polite smile toward off-screen left while his eyes dart warily in crisp morning sunlight"
-        ),
-        "ref_desc": f"<Picture 1> is granary quartermaster Qian ({LOOK_QIAN}).",
-        "action": (
-            "Steady 50mm sunlit medium shot holding exact framing throughout with ZERO zoom jumps: "
-            "Quartermaster Qian (<Picture 1>) gestures briskly toward the stamped hay stacks with forced hospitality, blinking fast as he insists off-screen left that every bale is spotless."
-        ),
-        "tone": "slick, defensive, overly smooth petty-bureaucrat evasion",
-        "sound": "Morning desert breeze rustling dry alfalfa stacks.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 3, "seed": 77703, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 105, "duration": 4.4,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓大院", "outfit": "玄褐麻布汉代公服",
-        "line": "官仓草捆都是死扣，为何贡马这一垛，全系活结？",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up inside the bright sunlit Shule River granary yard: "
-            "composed magistrate Shen Gui in dark charcoal hemp Han robe framed strictly from chest up against blurred golden hay bales and ochre clay wall, "
-            "calm penetrating gaze angled squarely off-screen right catching Quartermaster Qian completely off-guard"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm slight low-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) glances briefly down at the hemp bale knots then fixes his calm razor-sharp eyes off-screen right onto Qian, delivering his surgical factual question in an unhurried tone."
-        ),
-        "tone": "calm, surgical, quietly deadly observational sharpness",
-        "sound": "Sudden tense quiet in morning granary yard.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 4, "seed": 77704, "speaker": "feng", "cast": ["冯彪"], "refs": ["feng"], "prop_refs": ["prop_han_dagger"],
-        "arcface_ref": "feng", "use_anchor": "feng", "min_id": 0.65, "length": 85, "duration": 3.5,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓大院", "outfit": "汉代皮甲拔刀劈草捆",
-        "line": "少废话！老子一刀割开看个明白！",
-        "first_frame_prompt": (
-            "Steady 50mm low-angle waist-up cinema medium shot inside the sunlit Shule River granary yard: "
-            "burly escort captain Feng Biao in dark leather Han armor stepping decisively forward gripping his drawn forged iron ring-pommel Han short sword squarely at waist level, "
-            "glaring fiercely off-screen right toward the stacked fodder bales"
-        ),
-        "ref_desc": f"<Picture 1> is escort captain Feng Biao ({LOOK_FENG}); <Picture 2> is the forged iron ring-pommel Han sword.",
-        "action": (
-            "Steady 50mm low-angle medium shot holding exact framing throughout with ZERO jump cuts: "
-            "Feng Biao (<Picture 1>) steps forward with grim military decisiveness, lifts his drawn iron ring-pommel Han sword (<Picture 2>) firmly and barks his order to slice the suspect bale open immediately."
-        ),
-        "tone": "gruff, decisive, explosive cavalry-officer impatience",
-        "sound": "Sharp metallic draw of iron blade, firm heavy boot stride on red clay.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 5, "seed": 77705, "speaker": "", "cast": ["沈归"], "refs": [], "prop_refs": ["prop_fodder_bale"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 61, "duration": 2.5,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "shule_granary_day", "location": "疏勒河官粮仓草垛", "outfit": "割开草捆惊现夹层紫花毒草",
-        "line": "",
-        "must_show_events": [
-            "a single weathered hand gently parting the freshly sliced center seam of the golden alfalfa fodder bale in crisp morning sunlight, clearly exposing a hidden core stuffed with dried dark-purple locoweed flowers and white salt crystals, with zero human face"
+    ),
+    _scene(
+        idx=2, seed=77712, length=260, refs=["feng", "qian"], emotion="reveal",
+        sound="A blade slicing hemp rope, hay spilling, a sharp gasp.",
+        beats=[
+            {"at": 0.0, "speaker": "feng", "focus": "feng",
+             "camera": "Low-angle chest-up close-up of {feng}, his face large in frame; handheld",
+             "action": "{feng} shoulders forward and draws his iron ring-pommel sword with grim decisiveness",
+             "line": "少废话！老子一刀割开看个明白！", "tone": "gruff, impatient"},
+            {"at": 3.6, "no_face": True,
+             "camera": "Extreme close-up insert of the alfalfa bale; the camera pushes in slightly",
+             "action": "the iron blade slices the bale open and dry hay spills out, revealing brick-red clay and dark-purple seeds hidden inside"},
+            {"at": 5.8, "speaker": "qian", "focus": "qian",
+             "camera": "High-angle chest-up close-up of {qian}, his face large in frame; the camera shakes slightly as he stumbles back",
+             "action": "{qian} jolts backward, face draining pale, hands raised in panic",
+             "line": "冤枉啊！这批草昨夜原封进库，我根本没拆过！", "tone": "panicked, pleading"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro forensic insert shot in bright morning desert sunlight: "
-            "ONLY ONE weathered male hand parting the freshly cut center seam of a golden corded alfalfa fodder bale, cleanly exposing an unmistakable hidden inner core packed with dried dark-purple Western Regions toxic locoweed blossoms and glistening white bitter-salt crystals — STRICTLY NO second hand and NO human face"
-        ),
-        "ref_desc": "<Picture 1> is the exact sliced golden alfalfa fodder bale hiding dark-purple toxic locoweed inside its core.",
-        "action": (
-            "Locked-off 100mm static macro forensic reveal shot with ZERO camera cuts and ONLY ONE steady hand: "
-            "the weathered hand smoothly pulls open the cut center seam of the alfalfa fodder bale (<Picture 1>) in bright morning sun, showering white bitter-salt flakes off hidden dried purple toxic locoweed blossoms buried inside."
-        ),
-        "sound": "Crisp dry crackle of golden alfalfa splitting apart, fine salt crystals showering down in dead silence.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 6, "seed": 77706, "speaker": "qian", "cast": ["钱仓曹"], "refs": ["qian"],
-        "arcface_ref": "qian", "use_anchor": "qian", "min_id": 0.65, "length": 101, "duration": 4.2,
-        "shot_scale": "closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓大院", "outfit": "橄榄褐粗麻仓曹吏服",
-        "line": "冤枉啊！这批草昨夜原封进库，我根本没拆过！",
-        "first_frame_prompt": (
-            "Locked 85mm high-angle chest-up cinema close-up inside the sunlit Shule River granary yard: "
-            "granary quartermaster Qian in dusty olive-brown linen Han clerk robe framed strictly from chest up, face drained pale with panicked sweat sheen staring desperately off-screen left"
-        ),
-        "ref_desc": f"<Picture 1> is granary quartermaster Qian ({LOOK_QIAN}).",
-        "action": (
-            "Locked 85mm high-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Quartermaster Qian (<Picture 1>) jolts backward in visible pale panic, blinking wildly as he frantically swears off-screen left that the bales arrived sealed last night."
-        ),
-        "tone": "panicked, high-pitched, terrified scapegoat desperation",
-        "sound": "Nervous stammering breath, rustling linen robe.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 7, "seed": 77707, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"],
-        "arcface_ref": "zhao", "use_anchor": "zhao", "min_id": 0.65, "length": 93, "duration": 3.9,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓大院", "outfit": "汉代粗布短褐",
-        "line": "啬夫，仓后有新火油痕，有人想烧仓灭口！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the sunlit Shule River granary yard: "
-            "alert young frontier soldier Zhao Hu hurrying up from the rear timber shed against blurred ochre walls, eyes widened in urgent alarm looking off-screen left toward Shen Gui"
-        ),
-        "ref_desc": f"<Picture 1> is young frontier soldier Zhao Hu ({LOOK_ZHAO}).",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Zhao Hu (<Picture 1>) catches his breath sharply, points thumb briefly backward toward the rear storehouse wall and warns Shen Gui urgently off-screen left."
-        ),
-        "tone": "urgent, breathless, immediate danger alert",
-        "sound": "Rapid crunch of boots halting on red clay, sudden crackling sound of fire catching far off-screen.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 8, "seed": 77708, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 85, "duration": 3.5,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
-        "scene_id": "shule_granary_day", "location": "疏勒河赤土官粮仓大院", "outfit": "玄褐麻布汉代公服",
-        "line": "钱仓曹是替罪羊——快抢出粮册！",
-        "foley_cues": [{"type": "banner_snap", "at": 0.15, "gain": 0.85}],
-        "first_frame_prompt": (
-            "Dramatic 28mm wide low-angle prestige cinema morning cliffhanger shot inside the Shule River red-clay official granary yard: "
-            "ONLY ONE foreground figure — magistrate Shen Gui spinning sharply toward the rear timber granary shed where first plumes of thick dark smoke and orange flames burst suddenly upward behind the dry alfalfa stacks against bright blue desert sky — STRICTLY NO crowded faces"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE CLIFFHANGER SHOT pushing sharply forward with ZERO jump cuts: "
-            "as sudden dark smoke and bright orange arson flames erupt from the rear timber granary shed behind the towering hay stacks, magistrate Shen Gui (<Picture 1>) snaps around in sharp realization shouting to save the granary accounting ledgers immediately."
-        ),
-        "tone": "urgent, piercing, sudden high-stakes command",
-        "sound": "Sudden roaring whoosh of oil-fed flames catching dry alfalfa stacks, shouting chaos and driving war drums.",
-        "emotion": "climax",
-    },
+    ),
+    _scene(
+        idx=3, seed=77713, length=243, refs=["zhao", "shen"], emotion="climax",
+        sound="Running footsteps, a sudden whoosh of fire, crackling flames, shouting.",
+        beats=[
+            {"at": 0.0, "speaker": "zhao", "focus": "zhao",
+             "camera": "Handheld chest-up close-up of {zhao} as he runs in and stops, his face large in frame",
+             "action": "{zhao} catches his breath and jerks his thumb back toward the rear storehouse",
+             "line": "啬夫，仓后有新火油痕，有人想烧仓灭口！", "tone": "urgent, breathless"},
+            {"at": 4.8, "speaker": "shen", "focus": "shen", "scale": "medium_wide",
+             "camera": "Medium-wide shot; the camera whips toward the rear shed then holds on {shen}",
+             "action": "dark smoke and orange flames burst from the rear timber shed behind the hay stacks; {shen} spins around and points at the fire",
+             "line": "钱仓曹是替罪羊——快抢出粮册！", "tone": "sharp, commanding"},
+        ],
+    ),
 ]
 
 

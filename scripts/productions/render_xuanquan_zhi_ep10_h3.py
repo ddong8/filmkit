@@ -41,8 +41,8 @@ EP06_DIR = ROOT / "films" / "xuanquan_zhi_ep06"
 EP07_DIR = ROOT / "films" / "xuanquan_zhi_ep07"
 EP08_DIR = ROOT / "films" / "xuanquan_zhi_ep08"
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -95,7 +95,7 @@ LOOK_ZHAO = (
 )
 LOOK_SUHE = (
     "26-year-old sharp composed Western Han Dynasty Hexi frontier female apothecary Su He, "
-    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and restrained frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
+    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and composed frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
     "dark hair neatly parted and tied in a practical low braided Han knot wrapped with plain undyed hemp cloth, "
     "wearing authentic muted indigo-grey coarse linen Western Han cross-collar tunic with dark brown cloth sash"
 )
@@ -140,7 +140,7 @@ REF_FILES = {
 
 INITIAL_ANCHORS: dict[str, Path] = {}
 for _k, _d in (("shen", EP01_DIR), ("zhao", EP01_DIR), ("suhe", EP02_DIR), ("qian", EP07_DIR)):
-    _p = _d / "voice_anchors" / f"{_k}.wav"
+    _p = _d / "voice_anchors" / f"{_k}_voice_anchor.wav"
     if _p.exists():
         INITIAL_ANCHORS[_k] = _p
 
@@ -154,7 +154,7 @@ CHARACTERS_META = [
 STYLE_SUNRISE_TRIUMPH = (
     "Prestige Chinese historical triumph cinema cinematography (ARRI Alexa 35, natural 35mm filmic texture, authentic Western Han Dunhuang golden sunrise realism), "
     "inside the radiant morning courtyard of Xuanquan Post overlooking the boundless Silk Road desert "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and restrained prestige-drama micro-expressions, zero AI plastic smoothness)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and vivid lived-in natural acting with real body movement, zero AI plastic smoothness)"
 )
 
 VOICE_SPECS = {
@@ -164,126 +164,59 @@ VOICE_SPECS = {
     "qian": "earnest, deeply grateful, humbled 48-year-old mainland Chinese granary clerk voice speaking crisp standard Mainland Mandarin, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "feng": "Feng Biao", "qian": "Quartermaster Qian"}
+CAST_DESC = {k: v for k, v in (("shen", globals().get("LOOK_SHEN")), ("zhao", globals().get("LOOK_ZHAO")), ("suhe", globals().get("LOOK_SUHE")),
+                                ("feng", globals().get("LOOK_FENG")), ("qian", globals().get("LOOK_QIAN"))) if v}
+SCENE_LOCATION = 'the ochre rammed-earth main courtyard of Xuanquan Post: a wooden inspection table with scorched ledgers and a bronze tally, a healthy dark-chestnut Ferghana stallion by the timber rail'
+SCENE_LIGHT = 'clear radiant golden sunrise light'
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    base = {
+        "scene_id": 'xuanquan_courtyard_sunrise', "location": SCENE_LOCATION, "lighting": SCENE_LIGHT,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 78001, "speaker": "", "cast": ["苏合"], "refs": [], "keyframe_refs": ["suhe"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 53, "duration": 2.2,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿院马槽", "outfit": "汗血头马康复昂首嘶鸣",
-        "line": "",
-        "must_show_events": [
-            "bathed in radiant golden desert sunrise inside the Xuanquan Post courtyard, the recovered gleaming dark-chestnut Ferghana tribute stallion stands tall shaking its mane proudly beside gentle apothecary Su He resting a steady palm on its neck"
+    _scene(
+        idx=1, seed=78011, length=260, refs=["suhe", "qian"], emotion="setup",
+        sound="A horse snorting healthily, morning birds, gentle wind.",
+        beats=[
+            {"at": 0.0, "focus": "suhe", "scale": "wide", "id_check": False,
+             "camera": "Wide shot in golden sunrise; the camera glides forward",
+             "action": "the chestnut stallion tosses its head, strong again, as {suhe} strokes its neck"},
+            {"at": 2.2, "speaker": "suhe", "focus": "suhe",
+             "camera": "Chest-up close-up of {suhe} in warm sunlight, her face large in frame",
+             "action": "{suhe} turns from the horse with a small relieved smile",
+             "line": "余毒全清了，三匹汗血马随时能上路！", "tone": "warm, relieved"},
+            {"at": 6.3, "speaker": "qian", "focus": "qian",
+             "camera": "Chest-up close-up of {qian}; the camera holds as he bows",
+             "action": "{qian} clasps his hands in a deep Han salute, eyes wet with gratitude",
+             "line": "沈啬夫明察！若非焦册，老朽百口莫辩！", "tone": "earnest, grateful"},
         ],
-        "first_frame_prompt": (
-            "Glorious 28mm wide low-angle prestige cinema morning opening shot inside the radiant sunrise courtyard of Xuanquan Post: "
-            "ONLY ONE human figure in frame — calm frontier apothecary Su He in muted indigo-grey coarse linen Han tunic standing beside the recovered magnificent gleaming dark-chestnut Ferghana tribute stallion standing proud and strong in golden morning light — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE SUNRISE OPENING SHOT pushing gently forward with ZERO jump cuts and ONLY ONE human character in frame: "
-            "bathed in radiant golden Gobi morning light, the recovered majestic dark-chestnut Ferghana tribute stallion lifts its head tossing its mane vigorously beside smiling apothecary Su He resting her palm calmly on its warm shoulder."
-        ),
-        "sound": "Proud resonant healthy stallion whinny ringing across the crisp sunlit courtyard, gentle morning desert breeze.",
-        "emotion": "heal",
-    },
-    {
-        "idx": 2, "seed": 78002, "speaker": "suhe", "cast": ["苏合"], "refs": ["suhe"],
-        "arcface_ref": "suhe", "use_anchor": "suhe", "min_id": 0.65, "length": 97, "duration": 4.0,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿院", "outfit": "靛灰粗麻汉代医女服",
-        "line": "余毒全清了，三匹汗血马随时能上路！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up bathed in warm golden desert sunrise inside Xuanquan Post courtyard: "
-            "frontier apothecary Su He framed strictly from chest up with quiet serene pride shining in her calm intelligent eyes angled off-screen left"
-        ),
-        "ref_desc": f"<Picture 1> is frontier apothecary Su He ({LOOK_SUHE}).",
-        "action": (
-            "Locked 85mm sunlit chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Su He (<Picture 1>) lets a subtle warm relieved smile touch her lips, blinks softly in golden morning sun and reports off-screen left that every tribute stallion is completely cured."
-        ),
-        "tone": "warm, clear, quietly triumphant medical relief",
-        "sound": "Crisp peaceful desert morning breeze, distant happy horse snort.",
-        "emotion": "heal",
-    },
-    {
-        "idx": 3, "seed": 78003, "speaker": "qian", "cast": ["钱仓曹"], "refs": ["qian"],
-        "arcface_ref": "qian", "use_anchor": "qian", "min_id": 0.65, "length": 97, "duration": 4.0,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿院", "outfit": "橄榄褐粗麻仓曹吏服",
-        "line": "沈啬夫明察！若非焦册，老朽百口莫辩！",
-        "first_frame_prompt": (
-            "Steady 50mm waist-up cinema medium shot inside the radiant golden sunrise courtyard: "
-            "deeply relieved granary quartermaster Qian in dusty olive-brown linen Han clerk robe bowing respectfully with clasped hands toward off-screen right, sincere gratitude etched on his weathered face"
-        ),
-        "ref_desc": f"<Picture 1> is granary quartermaster Qian ({LOOK_QIAN}).",
-        "action": (
-            "Steady 50mm sunlit medium shot holding exact framing throughout with ZERO jump cuts: "
-            "Quartermaster Qian (<Picture 1>) clasps his weathered hands in an earnest Han salute bowing respectfully off-screen right, thanking Shen Gui sincerely for clearing his name."
-        ),
-        "tone": "earnest, deeply humbled, heartfelt gratitude",
-        "sound": "Soft rustle of coarse linen robe, warm sunlit morning quiet.",
-        "emotion": "heal",
-    },
-    {
-        "idx": 4, "seed": 78004, "speaker": "", "cast": ["沈归"], "refs": [], "prop_refs": ["prop_soot_ledger", "prop_copper_tally"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 57, "duration": 2.4,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿院公案", "outfit": "焦册与长安铜牌并置铁证",
-        "line": "",
-        "must_show_events": [
-            "a single weathered male hand resting calmly atop the sunlit timber table placing the blackened bronze Chang'an grain tally squarely beside the scorched bamboo accounting ledger in crisp golden morning light, with zero human face"
+    ),
+    _scene(
+        idx=2, seed=78012, length=277, refs=["shen", "zhao"], emotion="climax",
+        sound="A bronze plaque set on wood, running footsteps, a gate creaking.",
+        beats=[
+            {"at": 0.0, "no_face": True,
+             "camera": "Extreme close-up insert on the inspection table",
+             "action": "a weathered hand lays the bronze Chang'an grain tally down beside the scorched ledger"},
+            {"at": 2.2, "speaker": "shen", "focus": "shen",
+             "camera": "Slightly low-angle chest-up close-up of {shen} in sunlight, his face large in frame",
+             "action": "{shen} looks down at the tally, then raises his resolute eyes toward the east",
+             "line": "贡马活了，可长安军粮黑手——账才刚开！", "tone": "quiet, resolute"},
+            {"at": 6.8, "speaker": "zhao", "focus": "zhao",
+             "camera": "Handheld tracking chest-up shot of {zhao} running through the courtyard gate toward the camera",
+             "action": "{zhao} skids to a stop, staring back over his shoulder in disbelief",
+             "line": "啬夫！门外同时来了两支和亲使团，都持天子真节！", "tone": "stunned, shouting"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro cinema insert shot on the sunlit rough wooden courtyard table: "
-            "ONLY ONE weathered male hand gently setting the patinated dark-bronze Chang'an grain-bureau waist tally cleanly beside the scorched-edge Western Han bamboo accounting ledger in rich golden morning sun — STRICTLY NO second hand and NO human face"
-        ),
-        "ref_desc": "<Picture 1> is the scorched bamboo accounting ledger; <Picture 2> is the bronze Chang'an grain tally plaque.",
-        "action": (
-            "Locked-off 100mm static macro case-closed insert shot with ZERO camera cuts and ONLY ONE steady hand: "
-            "in clear golden desert morning light, the weathered male hand lays the bronze Chang'an grain tally (<Picture 2>) firmly beside the scorched bamboo accounting ledger (<Picture 1>) on the wooden table with decisive finality."
-        ),
-        "sound": "Crisp heavy metallic clink of bronze plaque set squarely onto wooden desk.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 5, "seed": 78005, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 105, "duration": 4.4,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿院", "outfit": "玄褐麻布汉代公服",
-        "line": "贡马活了，可长安军粮黑手——账才刚开！",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up bathed in radiant golden morning sun inside Xuanquan Post courtyard: "
-            "composed magistrate Shen Gui in dark charcoal hemp Han robe framed cleanly from chest up, calm steely eyes glistening with quiet unshakeable resolve angled off-screen right"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm slight low-angle sunlit close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) glances briefly down at the Chang'an tally then raises his calm resolute eyes off-screen right promising to audit the Chang'an grain syndicate to the very end."
-        ),
-        "tone": "calm, resonant, steel-willed quiet determination",
-        "sound": "Warm soaring morning strings suddenly interrupted by urgent galloping bells outside the gate.",
-        "emotion": "heal",
-    },
-    {
-        "idx": 6, "seed": 78006, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"],
-        "arcface_ref": "zhao", "use_anchor": "zhao", "min_id": 0.65, "length": 117, "duration": 4.9,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "dolly_in", "eyeline": "off_left",
-        "scene_id": "xuanquan_courtyard_sunrise", "location": "悬泉置朝阳驿门", "outfit": "汉代短褐惊报新案",
-        "line": "啬夫！门外同时来了两支和亲使团，都持天子真节！",
-        "foley_cues": [{"type": "battle_horn", "at": 0.18, "gain": 0.60}],
-        "first_frame_prompt": (
-            "Dynamic 50mm sunlit waist-up cinema closing cliffhanger medium shot inside the golden morning courtyard doorway of Xuanquan Post: "
-            "young frontier soldier Zhao Hu rushing in from the bright desert gateway with eyes wide in utter astonishment pointing back toward the open sunlit Silk Road horizon, urgent wind whipping his dark cloth cap ties"
-        ),
-        "ref_desc": f"<Picture 1> is young frontier soldier Zhao Hu ({LOOK_ZHAO}).",
-        "action": (
-            "Dynamic 50mm sunlit cliffhanger shot pushing briskly closer with ZERO jump cuts: "
-            "Zhao Hu (<Picture 1>) hurries through the bright morning courtyard gate staring in utter stunned disbelief off-screen left as he shouts the impossible news — two identical imperial marriage envoys carrying authentic Han imperial staffs have arrived at Xuanquan Post simultaneously."
-        ),
-        "tone": "breathless, astonished, electrifying next-arc cliffhanger urgency",
-        "sound": "Rhythmic imperial carriage bells and double bronze chimes approaching outside the earthen gate, dramatic sweeping string cliffhanger sting.",
-        "emotion": "climax",
-    },
+    ),
 ]
 
 

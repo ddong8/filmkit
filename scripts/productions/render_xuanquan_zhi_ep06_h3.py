@@ -37,8 +37,8 @@ ARTIFACT_DIR = Path("/Users/haixingdong/.gemini/antigravity/brain/a4a7f9c5-6ebe-
 EP01_DIR = ROOT / "films" / "xuanquan_zhi_ep01"
 EP02_DIR = ROOT / "films" / "xuanquan_zhi_ep02"
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -93,7 +93,7 @@ LOOK_ZHAO = (
 )
 LOOK_SUHE = (
     "26-year-old sharp composed Western Han Dynasty Hexi frontier female apothecary Su He, "
-    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and restrained frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
+    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and composed frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
     "dark hair neatly parted and tied in a practical low braided Han knot wrapped with plain undyed hemp cloth, "
     "wearing authentic muted indigo-grey coarse linen Western Han cross-collar tunic with dark brown cloth sash"
 )
@@ -138,7 +138,7 @@ REF_FILES = {
 
 INITIAL_ANCHORS: dict[str, Path] = {}
 for _k, _d in (("shen", EP01_DIR), ("zhao", EP01_DIR), ("suhe", EP02_DIR)):
-    _p = _d / "voice_anchors" / f"{_k}.wav"
+    _p = _d / "voice_anchors" / f"{_k}_voice_anchor.wav"
     if _p.exists():
         INITIAL_ANCHORS[_k] = _p
 
@@ -152,7 +152,7 @@ CHARACTERS_META = [
 STYLE_XUANQUAN_UNIT2 = (
     "Prestige Chinese historical suspense cinema cinematography (ARRI Alexa 35, natural 35mm filmic texture, gritty authentic Western Han Dunhuang Silk Road realism), "
     "inside the dusty ochre rammed-earth imperial horse stable courtyard of Xuanquan Post under warm sunset dusk and flickering bronze wall lanterns "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and restrained prestige-drama micro-expressions, zero AI plastic smoothness)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and vivid lived-in natural acting with real body movement, zero AI plastic smoothness)"
 )
 
 VOICE_SPECS = {
@@ -162,169 +162,75 @@ VOICE_SPECS = {
     "feng": "gruff, booming, hot-tempered 38-year-old mainland Chinese frontier cavalry officer voice speaking crisp standard Mainland Mandarin with fierce protective anger, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "feng": "Feng Biao"}
+CAST_DESC = {"shen": LOOK_SHEN, "zhao": LOOK_ZHAO, "suhe": LOOK_SUHE, "feng": LOOK_FENG}
+STABLE_LOCATION = (
+    "the dusty ochre rammed-earth stable courtyard of Xuanquan Post, timber hitching rails, stacked alfalfa bales, "
+    "a prized dark-chestnut Ferghana tribute stallion on scattered straw beside a wooden fodder trough"
+)
+STABLE_LIGHT = "warm golden-red desert dusk with flickering bronze wall lanterns"
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    base = {
+        "scene_id": "xuanquan_stable_dusk", "location": STABLE_LOCATION, "lighting": STABLE_LIGHT,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"]},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成 10~11 秒，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 77601, "speaker": "", "cast": ["冯彪"], "refs": [], "keyframe_refs": ["feng"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 53, "duration": 2.2,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
-        "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "汗血头马骤然软倒马槽",
-        "line": "",
-        "must_show_events": [
-            "inside the golden-dusk ochre stable courtyard of Xuanquan Post, armored escort captain Feng Biao rushes to kneel beside a prized dark-chestnut Ferghana tribute stallion that has suddenly collapsed trembling onto the straw beside an overturned wooden fodder trough with faint foam at its muzzle"
+    _scene(
+        idx=1, seed=77611, length=243, refs=["feng", "zhao"], emotion="tension",
+        sound="Heavy horse whinny and thud into straw, leather armor creaking, boots crunching dry straw, dusk wind.",
+        beats=[
+            {"at": 0.0, "focus": "feng", "scale": "medium_wide", "id_check": False,
+             "camera": "Medium-wide handheld shot pushing in at medium speed toward the fodder trough",
+             "action": "the chestnut stallion staggers and collapses onto the straw with foam at its muzzle; {feng} rushes in, drops to one knee and grips its bridle, chest heaving"},
+            {"at": 2.6, "speaker": "feng", "focus": "feng",
+             "camera": "Low-angle chest-up close-up of {feng}, his face large in frame; the camera tilts up with him as he rises",
+             "action": "{feng} springs to his feet, clamps his right hand onto his iron sword hilt and jabs his left hand toward {zhao} standing a few steps away, jaw clenched",
+             "line": "贡马一进驿就倒！是不是你们投的毒？！", "tone": "furious, booming accusation"},
+            {"at": 6.2, "speaker": "zhao", "focus": "zhao",
+             "camera": "Over-the-shoulder chest-up close-up from behind Feng Biao's armored shoulder onto {zhao}, his face large and sharp in frame; the camera pushes in slowly with small amplitude",
+             "action": "{zhao} steps forward without flinching, shakes his head hard and points at the clay water trough, eyes indignant",
+             "line": "放屁！饮马水咱自己喝，草料刚拆封！", "tone": "indignant, honest, loud"},
         ],
-        "first_frame_prompt": (
-            "Dramatic 28mm wide low-angle prestige historical cinema opening shot inside the dusty ochre rammed-earth stable courtyard of Xuanquan Post at golden desert dusk: "
-            "ONLY ONE human figure in frame — burly leather-armored Han escort captain Feng Biao rushing down on one knee beside a majestic dark-chestnut Ferghana tribute horse slumped weakly onto scattered straw beside a wooden fodder trough, "
-            "warm sunset light and flickering bronze stable lanterns catching swirling straw dust — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE CRISIS OPENING SHOT pushing sharply closer with ZERO jump cuts and ONLY ONE human character in frame: "
-            "burly escort captain Feng Biao drops swiftly to one knee gripping the bridle of the prized dark-chestnut Ferghana tribute stallion as it shudders weakly onto the straw beside the timber fodder trough in swirling dusk dust."
-        ),
-        "sound": "Distressed heavy horse whinny and muffled thud into straw, clatter of leather armor kneeling rapidly.",
-        "emotion": "setup",
-    },
-    {
-        "idx": 2, "seed": 77602, "speaker": "feng", "cast": ["冯彪"], "refs": ["feng"], "prop_refs": ["prop_han_dagger"],
-        "arcface_ref": "feng", "min_id": 0.65, "extract_anchor": "feng", "length": 105, "duration": 4.4,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "汉代皮甲押马校尉",
-        "line": "大宛汗血贡马一进驿就倒！你投的毒？！",
-        "first_frame_prompt": (
-            "Steady 50mm low-angle waist-up cinema medium shot inside the dusty golden-dusk stable courtyard: "
-            "burly fierce escort captain Feng Biao in dark leather Han armor striding upright gripping his iron sword hilt, "
-            "glaring furiously off-screen left toward Shen Gui in warm dusk lantern light"
-        ),
-        "ref_desc": f"<Picture 1> is escort captain Feng Biao ({LOOK_FENG}); <Picture 2> is the forged iron ring-pommel Han sword.",
-        "action": (
-            "Steady 50mm low-angle medium shot holding exact framing throughout with ZERO zoom jumps: "
-            "Feng Biao (<Picture 1>) clamps a rough hand onto his iron sword hilt (<Picture 2>) and glares furiously off-screen left accusing Xuanquan Post of poisoning the imperial tribute stallion."
-        ),
-        "tone": "gruff, furious, accusing military panic",
-        "sound": "Heavy leather armor creak, tense dusk courtyard wind.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 3, "seed": 77603, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"],
-        "arcface_ref": "zhao", "use_anchor": "zhao", "min_id": 0.65, "length": 97, "duration": 4.0,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "汉代粗布短褐",
-        "line": "放屁！饮马水咱自己喝，草料刚拆封没上槽！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the warm dusk stable courtyard: "
-            "earnest young soldier Zhao Hu in earthy brown coarse hemp Han tunic and black cloth cap stepping defensively forward against blurred wooden stable posts, "
-            "indignant loyal eyes locked sharply off-screen right"
-        ),
-        "ref_desc": f"<Picture 1> is young frontier soldier Zhao Hu ({LOOK_ZHAO}).",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Zhao Hu (<Picture 1>) bristles in honest indignation, shakes his head firmly and snaps back off-screen right defending the courier post's innocence."
-        ),
-        "tone": "indignant, crisp, honest frontier-soldier defiance",
-        "sound": "Restless horse snorts in stable background, dusk courtyard breeze.",
-        "emotion": "tension",
-    },
-    {
-        "idx": 4, "seed": 77604, "speaker": "suhe", "cast": ["苏合"], "refs": ["suhe"], "prop_refs": ["prop_hoof_clay"],
-        "arcface_ref": "suhe", "use_anchor": "suhe", "min_id": 0.65, "length": 105, "duration": 4.4,
-        "shot_scale": "medium", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "靛灰粗麻汉代医女服",
-        "line": "别吵！马还有救！但毒不在水里，在草料盐霜里！",
-        "first_frame_prompt": (
-            "Steady 50mm waist-up cinema medium shot inside the golden-dusk stable courtyard lit by warm bronze lantern: "
-            "calm observant frontier apothecary Su He in muted indigo-grey coarse linen Han tunic holding a wooden inspection tray containing white salt-crusted dried alfalfa stalks and dark purple seed pods, "
-            "looking sharply off-screen left with urgent clinical authority"
-        ),
-        "ref_desc": f"<Picture 1> is frontier apothecary Su He ({LOOK_SUHE}); <Picture 2> is the wooden tray with salt-crusted alfalfa and red hoof clay.",
-        "action": (
-            "Steady 50mm medium shot holding exact framing throughout with ZERO jump cuts: "
-            "Su He (<Picture 1>) raises the wooden inspection tray (<Picture 2>) cleanly into the warm lantern light, cuts cleanly through the argument and delivers her urgent veterinary diagnosis."
-        ),
-        "tone": "urgent, calm, commanding medical authority",
-        "sound": "Dry rustle of crisp salted alfalfa stalks, flickering lantern warmth.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 5, "seed": 77605, "speaker": "", "cast": ["沈归"], "refs": [], "prop_refs": ["prop_hoof_clay", "prop_han_knife"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 61, "duration": 2.5,
-        "shot_scale": "extreme_closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "at_prop",
-        "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "书刀挑验毒苜蓿盐霜与马蹄赤土",
-        "line": "",
-        "must_show_events": [
-            "a single weathered male hand using the patinated bronze ring-handled Han scribe knife tip to part white salt-crusted dry alfalfa stalks on the wooden tray, revealing dark purple toxic locoweed seeds right beside a stark clump of dried brick-red oasis clay scraped from the stallion's hoof, with zero human face"
+    ),
+    _scene(
+        idx=2, seed=77612, length=277, refs=["suhe", "shen"], emotion="reveal",
+        sound="Dry rustle of salted alfalfa stalks, a bronze knife blade scraping a wooden tray, the horse breathing heavily, lantern crackle.",
+        beats=[
+            {"at": 0.0, "speaker": "suhe", "focus": "suhe",
+             "camera": "Handheld chest-up close-up of {suhe} kneeling by the horse, her face large in frame; the camera arcs slowly right",
+             "action": "{suhe} presses two fingers to the horse's neck, then lifts a wooden tray of white salt-crusted alfalfa into the lantern light and looks up sharply",
+             "line": "别吵！马还有救，毒在草料盐霜里！", "tone": "urgent, calm medical authority"},
+            {"at": 4.2, "no_face": True,
+             "camera": "Extreme close-up macro insert of the wooden tray, the camera pushes in slightly",
+             "action": "one weathered male hand parts the salt-crusted alfalfa with a small bronze ring-handled knife, revealing tiny dark-purple seeds right beside a clump of brick-red clay scraped from the hoof"},
+            {"at": 6.4, "speaker": "shen", "focus": "shen",
+             "camera": "Slightly low-angle chest-up close-up of {shen}, his face large in frame; gentle handheld breathing",
+             "action": "{shen} straightens up holding the red clay between two fingers, glances at it once, then lifts his calm eyes off-screen toward Feng Biao",
+             "line": "悬泉置全是黄沙碱土，马蹄底下的赤泥，从哪沾的？", "tone": "calm, razor-sharp, understated"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 100mm locked macro forensic insert shot on a rough weathered wooden tray in warm golden bronze lantern light: "
-            "ONLY ONE weathered male hand holding the patinated dark-bronze Han ring-handled scribe knife parting glistening white salt-crusted dry alfalfa stalks to cleanly expose tiny dark-purple toxic desert seed pods lying directly beside a vivid clump of brick-red dried oasis clay — STRICTLY NO second hand and NO human face"
-        ),
-        "ref_desc": "<Picture 1> is the exact wooden tray holding brick-red hoof clay and salt-crusted alfalfa; <Picture 2> is the bronze Han scribe knife.",
-        "action": (
-            "Locked-off 100mm static macro forensic insert shot with ZERO camera cuts and ONLY ONE steady hand: "
-            "the weathered hand smoothly parts the glistening white salt-crusted alfalfa stalks (<Picture 1>) with the bronze Han scribe knife (<Picture 2>) tip, revealing dark-purple toxic seeds right beside the vivid clump of brick-red clay under warm flickering lantern glow."
-        ),
-        "sound": "Dry crisp crackle of salted alfalfa stalks parted by bronze knife blade in sudden hush.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 6, "seed": 77606, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 109, "duration": 4.5,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "玄褐麻布汉代公服",
-        "line": "悬泉置全是黄沙碱土，马蹄底下的赤泥，从哪沾的？",
-        "first_frame_prompt": (
-            "Locked 85mm slight low-angle chest-up cinema close-up inside the dusk-lit stable courtyard: "
-            "composed magistrate Shen Gui in dark charcoal hemp Han robe framed strictly from chest up against shadowed timber beams and glowing wall lantern, "
-            "calm piercing gaze angled squarely off-screen right putting escort captain Feng Biao on the defensive"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "Locked 85mm slight low-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Shen Gui (<Picture 1>) glances down once at the red clay clump then lifts his razor-calm penetrating eyes straight off-screen right, asking his devastating factual question without raising his voice."
-        ),
-        "tone": "calm, razor-sharp, understated courtroom-grade questioning",
-        "sound": "Sudden tense courtyard stillness, flickering oil lantern crackle.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 7, "seed": 77607, "speaker": "feng", "cast": ["冯彪"], "refs": ["feng"],
-        "arcface_ref": "feng", "use_anchor": "feng", "min_id": 0.65, "length": 97, "duration": 4.0,
-        "shot_scale": "closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "汉代皮甲押马校尉",
-        "line": "赤土……这批草刚从效谷官仓调来，马也在那歇过！",
-        "first_frame_prompt": (
-            "Locked 85mm slight high-angle chest-up cinema close-up inside the dusk-lit stable courtyard: "
-            "escort captain Feng Biao in dark leather Han armor framed strictly from chest up, his earlier rage freezing into stark stunned disbelief as his heavy brows knit staring off-screen left"
-        ),
-        "ref_desc": f"<Picture 1> is escort captain Feng Biao ({LOOK_FENG}).",
-        "action": (
-            "Locked 85mm slight high-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Feng Biao (<Picture 1>) drops his hostility in sudden shock, eyes widening as he realizes the unmistakable red clay comes only from the official grain relay station twenty miles west."
-        ),
-        "tone": "stunned, gruff, suddenly shaken realization",
-        "sound": "Heavy breath escaping in quiet twilight wind.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 8, "seed": 77608, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 93, "duration": 3.9,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_right",
-        "scene_id": "xuanquan_stable_dusk", "location": "悬泉置黄昏驿马大院", "outfit": "玄褐麻布汉代公服",
-        "line": "苏合救马！封锁消息，今夜随我突袭效谷官仓！",
-        "foley_cues": [{"type": "low_drone", "at": 0.20, "gain": 0.65}],
-        "first_frame_prompt": (
-            "Atmospheric 28mm wide low-angle prestige cinema closing shot inside the glowing lantern-lit ochre stable courtyard at deep twilight: "
-            "ONLY ONE commanding foreground figure — magistrate Shen Gui standing resolutely beside the stacked alfalfa bales gazing west toward the open desert twilight gate as amber lantern light catches his dark charcoal hemp Han robe — STRICTLY NO crowded faces"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}).",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE CLOSING SHOT pushing gently forward with ZERO jump cuts: "
-            "standing resolutely amid stacked fodder bales bathed in deep twilight bronze lantern light, magistrate Shen Gui (<Picture 1>) turns steadily toward the western desert horizon and delivers his crisp investigation order."
-        ),
-        "tone": "firm, steady, commanding investigative momentum",
-        "sound": "Deep resonant Chinese cello pulse rising over twilight desert wind.",
-        "emotion": "climax",
-    },
+    ),
+    _scene(
+        idx=3, seed=77613, length=260, refs=["feng", "shen", "suhe"], emotion="climax",
+        sound="A sharp uneasy breath, wind rising across the courtyard, a horse snorting, low cello pulse rising.",
+        beats=[
+            {"at": 0.0, "speaker": "feng", "focus": "feng",
+             "camera": "Handheld chest-up close-up of {feng}, his face large in frame; the camera arcs slowly left around him",
+             "action": "{feng}'s fury drains away: his brows unknit, his eyes drop to the red clay and widen, and he swallows hard",
+             "line": "赤土……这批草刚从效谷官仓调来，马也在那歇过！", "tone": "stunned, shaken realization"},
+            {"at": 5.2, "speaker": "shen", "focus": "shen", "scale": "medium_wide",
+             "camera": "Medium-wide low-angle shot; the camera dollies back slowly to reveal the courtyard",
+             "action": "{shen} turns toward the open western gate, {suhe} kneels behind him tending the horse and {feng} stands aside; {shen} raises his hand and gives the order",
+             "line": "苏合救马！封锁消息，今夜随我突袭效谷官仓！", "tone": "firm, commanding"},
+        ],
+    ),
 ]
 
 

@@ -561,6 +561,7 @@ def build_qc_strip(
     sample_frames: int = 3,
     ffmpeg: str | None = None,
     ffprobe: str | None = None,
+    sample_times: list[float] | None = None,
 ) -> Path:
     """抽取视频首/中/尾 3 帧（或 5 帧高密动作抽样，若有首帧图则拼在最左侧）生成紧凑横向 JPEG 质检条。"""
     ff = ffmpeg or vid.find_ffmpeg(None)
@@ -588,6 +589,9 @@ def build_qc_strip(
             round(dur * 0.5, 3),
             round(max(0.25, dur - 0.22), 3),
         ]
+    if sample_times:
+        # 整场戏：按每个镜头中段取样，避免均匀抽帧漏掉 2 秒的插入镜头
+        times = [round(max(0.05, min(max(0.06, dur - 0.06), float(t))), 3) for t in sample_times][:6]
 
     with tempfile.TemporaryDirectory(prefix="filmkit_vlmqc_") as td:
         td_p = Path(td)
@@ -870,6 +874,8 @@ def evaluate_shot_clip(
     ffprobe: str | None = None,
     vision_caller: Callable[[Path, str], str] | None = None,
     log: Callable[[str], None] | None = None,
+    sample_frames: int | None = None,
+    sample_times: list[float] | None = None,
 ) -> dict[str, Any]:
     """对刚生成的单镜 mp4 做热卡在线 VLM 视觉一致性打分 + 可选生物特征人脸余弦相似度门禁。异常时安全降级为 skipped+passed。
 
@@ -924,8 +930,8 @@ def evaluate_shot_clip(
             build_qc_strip(
                 Path(clip_path), strip_jpg,
                 first_frame_path=first_frame_path,
-                sample_frames=(5 if req_events else 3),
-                ffmpeg=ffmpeg, ffprobe=ffprobe,
+                sample_frames=(int(sample_frames) if sample_frames else (5 if req_events else 3)),
+                ffmpeg=ffmpeg, ffprobe=ffprobe, sample_times=sample_times,
             )
             eff_preset = (preset or str(st.get("preset_key") or "")).strip()
             effective_ctx = build_qc_prompt_context(prompt_context, eff_preset, must_show_events=req_events)

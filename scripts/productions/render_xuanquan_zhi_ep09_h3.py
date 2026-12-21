@@ -38,8 +38,8 @@ EP01_DIR = ROOT / "films" / "xuanquan_zhi_ep01"
 EP02_DIR = ROOT / "films" / "xuanquan_zhi_ep02"
 EP06_DIR = ROOT / "films" / "xuanquan_zhi_ep06"
 
-STRICT_CINEMATOGRAPHY = True
-AUTO_FIRST_FRAME = True
+STRICT_CINEMATOGRAPHY = False
+AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural"
 TRIM_DEAD_AIR = True
@@ -85,7 +85,7 @@ LOOK_ZHAO = (
 )
 LOOK_SUHE = (
     "26-year-old sharp composed Western Han Dynasty Hexi frontier female apothecary Su He, "
-    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and restrained frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
+    "authentic natural mainland Han Chinese features with intelligent calm dark eyes and composed frontier poise, natural sun-kissed dry matte skin with subtle freckles and zero beauty filter, "
     "dark hair neatly parted and tied in a practical low braided Han knot wrapped with plain undyed hemp cloth, "
     "wearing authentic muted indigo-grey coarse linen Western Han cross-collar tunic with dark brown cloth sash"
 )
@@ -130,7 +130,7 @@ REF_FILES = {
 
 INITIAL_ANCHORS: dict[str, Path] = {}
 for _k, _d in (("shen", EP01_DIR), ("zhao", EP01_DIR), ("suhe", EP02_DIR), ("feng", EP06_DIR)):
-    _p = _d / "voice_anchors" / f"{_k}.wav"
+    _p = _d / "voice_anchors" / f"{_k}_voice_anchor.wav"
     if _p.exists():
         INITIAL_ANCHORS[_k] = _p
 
@@ -144,7 +144,7 @@ CHARACTERS_META = [
 STYLE_NIGHT_TRAP = (
     "Prestige Chinese historical noir-suspense cinema cinematography (ARRI Alexa 35, natural 35mm filmic grain, gritty authentic Western Han desert midnight realism), "
     "inside the moonlit shadowed rear stable yard of Xuanquan Post cut sharply by warm amber bronze ambush lanterns "
-    "(100% authentic weathered dry-matte natural skin with realistic pores and restrained prestige-drama micro-expressions, zero AI plastic smoothness)"
+    "(100% authentic weathered dry-matte natural skin with realistic pores and vivid lived-in natural acting with real body movement, zero AI plastic smoothness)"
 )
 
 VOICE_SPECS = {
@@ -154,146 +154,69 @@ VOICE_SPECS = {
     "feng": "gruff, menacing, cornered 38-year-old mainland Chinese cavalry officer voice dropping all pretense into bitter dangerous ruthlessness, zero regional accent",
 }
 
+CAST_NAMES = {"shen": "Shen Gui", "zhao": "Zhao Hu", "suhe": "Su He", "feng": "Feng Biao", "qian": "Quartermaster Qian"}
+CAST_DESC = {k: v for k, v in (("shen", globals().get("LOOK_SHEN")), ("zhao", globals().get("LOOK_ZHAO")), ("suhe", globals().get("LOOK_SUHE")),
+                                ("feng", globals().get("LOOK_FENG")), ("qian", globals().get("LOOK_QIAN"))) if v}
+SCENE_LOCATION = 'the shadowed rear stable yard of Xuanquan Post at midnight: a rough wooden horse trough laid as bait, dark ochre rammed-earth walls, stacked hay'
+SCENE_LIGHT = 'cold silver-blue moonlight with sudden warm amber lantern light'
+
+
+def _scene(**kw: Any) -> dict[str, Any]:
+    base = {
+        "scene_id": 'xuanquan_courtyard_night', "location": SCENE_LOCATION, "lighting": SCENE_LIGHT,
+        "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
+        "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
+    }
+    base.update(kw)
+    return base
+
+
+# v3.9 整场戏模式：一场戏一次生成，同一段生成里原生多镜头切换、多人同框对戏、有动机的运镜
 SHOTS: list[dict[str, Any]] = [
-    {
-        "idx": 1, "seed": 77901, "speaker": "", "cast": ["冯彪"], "refs": [], "keyframe_refs": ["feng"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 57, "duration": 2.4,
-        "shot_scale": "wide", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "at_prop",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "子夜潜入空马槽摸毒囊",
-        "line": "",
-        "must_show_events": [
-            "creeping silently through stark blue moonlight into the quiet rear stable yard, burly escort captain Feng Biao alone steps up beside the wooden fodder trough drawing a dark oilskin flask from inside his leather armor — suddenly halting as bright warm lantern light floods across his stunned face from off-screen"
+    _scene(
+        idx=1, seed=77911, length=260, refs=["feng", "shen"], emotion="tension",
+        sound="Soft footsteps on straw, a shutter banging open, lantern flare, night wind.",
+        beats=[
+            {"at": 0.0, "focus": "feng", "scale": "wide", "id_check": False,
+             "camera": "Wide shot in moonlight; the camera creeps forward slowly",
+             "action": "{feng} sneaks up to the empty horse trough clutching a small clay fire-oil flask, glancing over his shoulder"},
+            {"at": 2.4, "speaker": "shen", "focus": "shen",
+             "camera": "Low-angle chest-up close-up of {shen} as he steps into a sudden amber lantern beam, his face large in frame",
+             "action": "{shen} holds up the blackened bronze tally, eyes steady on Feng",
+             "line": "冯司马，火场掉的军粮铜牌，你腰上还缺一块！", "tone": "calm, cold, certain"},
+            {"at": 7.4, "speaker": "feng", "focus": "feng",
+             "camera": "Slightly high-angle chest-up close-up of {feng}, his face large in frame; handheld",
+             "action": "{feng} freezes, then his face hardens into bitter fury and he snorts",
+             "line": "一块破铜就想诈我？找死！", "tone": "low, venomous"},
         ],
-        "first_frame_prompt": (
-            "Atmospheric 28mm wide low-angle prestige cinema midnight ambush opening shot inside the shadowed moonlit rear stable yard of Xuanquan Post: "
-            "ONLY ONE figure in frame — burly escort captain Feng Biao in dark leather armor creeping stealthily beside the wooden horse trough pulling a dark pottery fire-oil flask from beneath his cloak in cold silver moonlight — STRICTLY NO other people in frame"
-        ),
-        "ref_desc": "",
-        "action": (
-            "STRICT SINGLE CONTINUOUS 28mm WIDE MIDNIGHT AMBUSH SHOT pushing smoothly closer with ZERO jump cuts and ONLY ONE character in frame: "
-            "escort captain Feng Biao creeps up to the silent wooden horse trough under cold silver moonlight, lifts a dark pottery fire-oil flask to pour onto the hay — then freezes rigidly as warm amber lantern shutters suddenly snap open illuminating his guilt."
-        ),
-        "sound": "Dead desert midnight quiet, soft stealthy leather boots on straw, sudden sharp click of bronze lantern shutters snapping open.",
-        "emotion": "setup",
-    },
-    {
-        "idx": 2, "seed": 77902, "speaker": "shen", "cast": ["沈归"], "refs": ["shen"], "prop_refs": ["prop_copper_tally"],
-        "arcface_ref": "shen", "use_anchor": "shen", "min_id": 0.66, "length": 105, "duration": 4.4,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "玄褐麻布汉代公服",
-        "line": "冯司马，火场掉的军粮铜牌，你腰上还缺一块！",
-        "first_frame_prompt": (
-            "Steady 50mm low-angle waist-up cinema medium shot inside the moonlit rear stable yard warmly lit by an open bronze lantern: "
-            "composed magistrate Shen Gui in dark charcoal hemp Han robe stepping calmly out from behind the timber post holding up the blackened bronze Chang'an grain tally plaque, "
-            "tranquil piercing eyes locked straight off-screen right onto Feng Biao"
-        ),
-        "ref_desc": f"<Picture 1> is magistrate Shen Gui ({LOOK_SHEN}); <Picture 2> is the blackened Han bronze grain tally plaque.",
-        "action": (
-            "Steady 50mm low-angle medium shot holding exact framing throughout with ZERO zoom jumps: "
-            "Shen Gui (<Picture 1>) steps calmly into the amber lantern beam holding up the blackened bronze waist tally (<Picture 2>), blinking steadily as he nails Feng Biao red-handed."
-        ),
-        "tone": "calm, icy, devastating midnight checkmate poise",
-        "sound": "Quiet desert midnight wind, soft metallic clink of bronze tally.",
-        "emotion": "twist",
-    },
-    {
-        "idx": 3, "seed": 77903, "speaker": "feng", "cast": ["冯彪"], "refs": ["feng"],
-        "arcface_ref": "feng", "use_anchor": "feng", "min_id": 0.65, "length": 101, "duration": 4.2,
-        "shot_scale": "closeup", "camera_angle": "high_angle", "camera_move": "static", "eyeline": "off_left",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "汉代皮甲现原形",
-        "line": "一块破铜就想诈我？找死！",
-        "first_frame_prompt": (
-            "Locked 85mm slight high-angle chest-up cinema close-up bathed in harsh warm ambush lantern light against cold moonlit shadows: "
-            "escort captain Feng Biao dropping his blustering loyal facade completely into grim cold ruthless fury staring off-screen left"
-        ),
-        "ref_desc": f"<Picture 1> is escort captain Feng Biao ({LOOK_FENG}).",
-        "action": (
-            "Locked 85mm slight high-angle chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Feng Biao (<Picture 1>) drops all pretense in cold bitter fury, lets out a dark low snort and glares venomously off-screen left as his shoulder shifts toward his sword hilt."
-        ),
-        "tone": "bitter, gruff, icy cornered-wolf menace",
-        "sound": "Sharp creak of heavy leather armor shifting, tense midnight stillness.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 4, "seed": 77904, "speaker": "suhe", "cast": ["苏合"], "refs": ["suhe"],
-        "arcface_ref": "suhe", "use_anchor": "suhe", "min_id": 0.65, "length": 101, "duration": 4.2,
-        "shot_scale": "closeup", "camera_angle": "eye_level", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "靛灰粗麻汉代医女服",
-        "line": "槽是空的！你毒马嫁祸都护府，早漏底了！",
-        "first_frame_prompt": (
-            "Locked 85mm chest-up cinema close-up inside the lantern-lit moonlit stable yard: "
-            "calm frontier apothecary Su He in muted indigo-grey coarse linen Han tunic standing firmly beside Shen Gui, amber lamplight catching her clear righteous eyes angled off-screen right"
-        ),
-        "ref_desc": f"<Picture 1> is frontier apothecary Su He ({LOOK_SUHE}).",
-        "action": (
-            "Locked 85mm chest-up close-up holding exact framing throughout with ZERO jump cuts: "
-            "Su He (<Picture 1>) fixes her clear resolute eyes off-screen right on Feng Biao and lays bare the entire political scheme behind poisoning the imperial tribute horses."
-        ),
-        "tone": "clear, sharp, righteous clinical condemnation",
-        "sound": "Quiet desert midnight breeze, faint lantern flame flicker.",
-        "emotion": "reveal",
-    },
-    {
-        "idx": 5, "seed": 77905, "speaker": "", "cast": ["赵虎"], "refs": [], "keyframe_refs": ["zhao"], "prop_refs": ["prop_han_dagger"],
-        "arcface_ref": "", "no_face": True, "lock_first_last": False, "length": 53, "duration": 2.2,
-        "shot_scale": "extreme_closeup", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "环首刀锋寒光拦路",
-        "line": "",
-        "must_show_events": [
-            "a single resolute hand slamming the forged dark-iron ring-pommel Han short sword squarely forward into the amber lantern beam so cold sharpened steel gleams razor-sharp across the dark courtyard frame, with zero awkward distortion"
+    ),
+    _scene(
+        idx=2, seed=77912, length=260, refs=["suhe", "zhao", "feng"], emotion="climax",
+        sound="A sword scraping from its sheath, boots planting, tense breathing.",
+        beats=[
+            {"at": 0.0, "speaker": "suhe", "focus": "suhe",
+             "camera": "Chest-up close-up of {suhe} in lantern light, her face large in frame",
+             "action": "{suhe} steps out from behind the hay and points at the empty trough",
+             "line": "槽是空的！你毒马嫁祸都护府，早漏底了！", "tone": "clear, resolute"},
+            {"at": 4.6, "no_face": True,
+             "camera": "Close-up insert of a hand on a sword grip",
+             "action": "a weathered hand snaps an iron ring-pommel sword upward and the blade flashes in amber lantern light"},
+            {"at": 6.2, "speaker": "zhao", "focus": "zhao",
+             "camera": "Low-angle chest-up close-up of {zhao}, his face large in frame; the camera pushes in",
+             "action": "{zhao} plants his feet and levels the sword at Feng",
+             "line": "放下火油罐！敢动半步，老子卸了你胳膊！", "tone": "fearless, loud"},
         ],
-        "first_frame_prompt": (
-            "Ultra-clean 85mm locked macro weapon-draw insert shot in warm bronze lantern light against dark moonlit stable shadows: "
-            "ONLY ONE weathered frontier-soldier right hand gripping the hemp-wrapped hilt of the authentic Western Han forged dark-iron ring-pommel short sword, raising the gleaming cold iron blade steadily across the lantern beam to cut off escape — STRICTLY NO human face"
-        ),
-        "ref_desc": "<Picture 1> is the exact Western Han forged iron ring-pommel short sword.",
-        "action": (
-            "Locked-off 85mm static blade-gleam insert shot with ZERO camera cuts and ONLY ONE steady hand: "
-            "the soldier's weathered grip snaps the forged iron ring-pommel Han short sword (<Picture 1>) briskly upward into the warm amber lantern beam, sending a razor flash of cold steel gliding across the dark night frame."
-        ),
-        "sound": "Razor-sharp ringing metallic slide of iron Han sword clearing leather scabbard.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 6, "seed": 77906, "speaker": "zhao", "cast": ["赵虎"], "refs": ["zhao"], "prop_refs": ["prop_han_dagger"],
-        "arcface_ref": "zhao", "use_anchor": "zhao", "min_id": 0.65, "length": 85, "duration": 3.5,
-        "shot_scale": "medium", "camera_angle": "low_angle", "camera_move": "static", "eyeline": "off_right",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "汉代短褐持刀合围",
-        "line": "放下火油罐！敢动半步，老子卸了你胳膊！",
-        "first_frame_prompt": (
-            "Steady 50mm low-angle waist-up cinema medium shot inside the lantern-lit moonlit stable yard: "
-            "fierce young soldier Zhao Hu planted squarely blocking the courtyard exit with drawn forged iron ring-pommel Han short sword aimed firmly off-screen right"
-        ),
-        "ref_desc": f"<Picture 1> is young frontier soldier Zhao Hu ({LOOK_ZHAO}); <Picture 2> is the forged iron ring-pommel Han sword.",
-        "action": (
-            "Steady 50mm low-angle medium shot holding exact framing throughout with ZERO jump cuts: "
-            "Zhao Hu (<Picture 1>) steps in solidly pointing his drawn iron ring-pommel Han sword (<Picture 2>) off-screen right, shouting his fearless arrest command."
-        ),
-        "tone": "fierce, crisp, unyielding frontier-soldier steel",
-        "sound": "Firm boots planting on courtyard gravel, tense midnight wind.",
-        "emotion": "climax",
-    },
-    {
-        "idx": 7, "seed": 77907, "speaker": "feng", "cast": ["冯彪"], "refs": ["feng"],
-        "arcface_ref": "feng", "use_anchor": "feng", "min_id": 0.65, "length": 97, "duration": 4.0,
-        "shot_scale": "closeup", "camera_angle": "low_angle", "camera_move": "dolly_in", "eyeline": "off_left",
-        "scene_id": "xuanquan_courtyard_night", "location": "悬泉置子夜后院马厩", "outfit": "汉代皮甲反派冷笑",
-        "line": "抓我又如何？长安要断河西粮，你挡不住！",
-        "foley_cues": [{"type": "low_drone", "at": 0.25, "gain": 0.72}],
-        "first_frame_prompt": (
-            "Dramatic 85mm low-angle chest-up cinema closing close-up in harsh warm lantern light against deep midnight indigo shadows: "
-            "cornered captain Feng Biao slowly lowering his empty hands while a chilling defiant half-smile twists across his rugged face staring straight off-screen left"
-        ),
-        "ref_desc": f"<Picture 1> is escort captain Feng Biao ({LOOK_FENG}).",
-        "action": (
-            "Dramatic 85mm low-angle closing close-up pushing gently closer with ZERO jump cuts: "
-            "Feng Biao (<Picture 1>) stops resisting, drops the fire-oil flask with a hollow thud off-screen and smiles with chilling fatalistic malice delivering his warning about the towering power waiting in Chang'an."
-        ),
-        "tone": "chilling, defiant, ominous dark warning",
-        "sound": "Dull thud of pottery flask dropping onto straw, deep ominous Chinese bronze bell and low strings.",
-        "emotion": "twist",
-    },
+    ),
+    _scene(
+        idx=3, seed=77913, length=158, refs=["feng"], emotion="climax",
+        sound="A clay flask thudding onto straw, a low chilling breath, wind.",
+        beats=[
+            {"at": 0.0, "speaker": "feng", "focus": "feng",
+             "camera": "Low-angle chest-up close-up of {feng}, his face large in frame; the camera pushes in slowly",
+             "action": "{feng} lets the oil flask drop from his fingers, then a cold fatalistic smile spreads across his face",
+             "line": "抓我又如何？长安要断河西粮，你挡不住！", "tone": "chilling, mocking"},
+        ],
+    ),
 ]
 
 

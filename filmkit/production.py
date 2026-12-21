@@ -32,6 +32,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -198,7 +199,7 @@ class FilmSpec:
         return cls(
             slug=slug,
             title=str(g("FILM_TITLE")),
-            shots=list(g("SHOTS")),
+            shots=[normalize_scene_shot(s) for s in list(g("SHOTS"))],
             ref_files={k: Path(v) for k, v in dict(g("REF_FILES")).items()},
             h3_prompt=g("h3_prompt"),
             project_slug=str(g("PROJECT_SLUG") or slug),
@@ -263,6 +264,30 @@ class FilmSpec:
             seen.add(p)
             out.append(k)
         return out
+
+
+def normalize_scene_shot(s: dict[str, Any]) -> dict[str, Any]:
+    """整场戏条目（含 beats）补齐通用字段：台词合并、首位说话人、默认不裁剪、时长对齐 H3 的 17k+5 帧网格。"""
+    from filmkit import cinematography as cine
+
+    if not isinstance(s, dict) or not cine.is_scene_shot(s):
+        return s
+    out = dict(s)
+    beats = list(out.get("beats") or [])
+    if not str(out.get("line") or "").strip():
+        out["line"] = cine.scene_line_text(out)
+    first_spk = next((str(b.get("speaker") or "").strip() for b in beats if str(b.get("speaker") or "").strip()), "")
+    out.setdefault("speaker", first_spk)
+    first_focus = next((str(b.get("focus") or b.get("speaker") or "").strip() for b in beats if str(b.get("focus") or b.get("speaker") or "").strip()), "")
+    out.setdefault("arcface_ref", first_focus)
+    out.setdefault("no_trim", True)
+    out.setdefault("shot_scale", "medium")
+    if not out.get("length"):
+        sec = float(out.get("duration") or 10.0)
+        k = max(7, int(round((sec * 24 - 5) / 17.0)))
+        out["length"] = 17 * k + 5
+    out.setdefault("duration", round(int(out["length"]) / 24.0, 2))
+    return out
 
 
 def load_spec(script_path: str | Path) -> tuple[FilmSpec, ModuleType]:
@@ -370,6 +395,115 @@ def judge_candidate(
         "cinematic_push_in": cinematic_push_in,
         "shot_scale": scale,
     }
+
+
+def judge_scene_candidate(
+    shot: dict[str, Any],
+    scene_ident: dict[str, Any],
+    *,
+    vlm_ok: bool,
+    asr_ok: bool,
+    events_ok: bool = True,
+    missing_events: list[str] | None = None,
+) -> dict[str, Any]:
+    """整场戏判定：按镜头分段查脸（每段只查该镜的主体角色），远景小脸自动放宽；全部镜头达标 + ASR + 画面质检才算合格。"""
+    reasons: list[str] = []
+    if not asr_ok:
+        reasons.append("ASR 台词未达标")
+    if not events_ok:
+        miss = [str(x).strip() for x in (missing_events or []) if str(x).strip()]
+        reasons.append("未演出必达物理动作：" + "、".join(miss) if miss else "未演出必达物理动作")
+    if not vlm_ok:
+        reasons.append("画面质检未通过")
+    base_min = float(shot.get("min_id", 0.65))
+    means: list[float] = []
+    for pb in scene_ident.get("per_beat") or []:
+        if pb.get("skipped"):
+            continue
+        scale = str(pb.get("scale") or "").strip().lower()
+        min_id = float(pb.get("min_id") or base_min)
+        pres_min = 0.5
+        if scale in ("wide", "medium_wide"):
+            min_id = min(min_id, 0.50)
+            pres_min = 0.34
+        elif scale in ("medium", "ots"):
+            min_id = min(min_id, 0.58)
+        mean_v = float(pb.get("mean") or 0.0)
+        pres_v = float(pb.get("presence") or 0.0)
+        means.append(mean_v)
+        if pres_v < pres_min:
+            reasons.append(f"镜{pb['beat']}[{pb['key']}]只在 {pres_v * 100:.0f}% 的抽帧里露脸")
+        elif mean_v < min_id:
+            reasons.append(f"镜{pb['beat']}[{pb['key']}]相似度 {mean_v:.3f} < {min_id:.2f}")
+    return {
+        "passed": not reasons,
+        "reasons": reasons,
+        "primary_mean": round(min(means), 4) if means else 0.0,
+        "cinematic_push_in": False,
+        "shot_scale": "scene",
+    }
+
+
+def score_scene_identity(spec: "FilmSpec", shot: dict[str, Any], clip: Path, ff: str, fp: str) -> dict[str, Any]:
+    """整场戏按 beats 时间窗切段，每段用该镜主体角色的定妆照做多帧 ArcFace，避免远景小脸或对手入画拉低均值。"""
+    from filmkit import cinematography as cine
+    from filmkit.pipeline import vlm_qc
+
+    total = float(vid.probe_duration(clip, ff, fp) or (int(shot.get("length") or 243) / 24.0))
+    per_beat: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="filmkit_scene_id_") as td:
+        for bi, (b, (st, en)) in enumerate(zip(shot.get("beats") or [], cine.scene_beat_windows(shot, total)), start=1):
+            key = str(b.get("focus") or b.get("speaker") or "").strip()
+            scale = str(b.get("scale") or "").strip().lower() or cine.infer_shot_scale({"action": str(b.get("camera") or "")})
+            if b.get("no_face") or b.get("id_check") is False or not key or key not in spec.ref_files:
+                per_beat.append({"beat": bi, "key": key, "skipped": True})
+                continue
+            a, z = st + 0.25, en - 0.2
+            if z - a < 0.6:
+                a, z = st, en
+            seg = Path(td) / f"beat_{bi:02d}.mp4"
+            vid.run([ff, "-y", "-v", "error", "-ss", f"{a:.3f}", "-to", f"{z:.3f}", "-i", str(clip), "-an", "-c:v", "libx264", "-crf", "16", str(seg)])
+            r = vlm_qc.score_clip_identity_multi([spec.ref_files[key]], seg, frames=6, ffmpeg=ff, ffprobe=fp)
+            pr = (r.get("per_ref") or [{}])[0]
+            per_beat.append({
+                "beat": bi, "key": key, "start": st, "end": en,
+                "mean": float(pr.get("mean") or 0.0), "presence": float(pr.get("presence") or 0.0),
+                "scale": scale, "min_id": b.get("min_id"),
+                "skipped": bool(pr.get("skipped")) and not pr.get("mean"),
+            })
+    return {"per_beat": per_beat}
+
+
+def scene_qc_context(shot: dict[str, Any]) -> str:
+    """给视觉质检说明这是计划内多镜头整场戏：计划切点与有动机的运镜是正确的，只罚计划外的跳切、跨镜换景、人脸服装漂移与崩坏。"""
+    from filmkit import cinematography as cine
+
+    wins = cine.scene_beat_windows(shot)
+    cuts = ", ".join(f"{w[0]:.1f}s" for w in wins[1:]) or "none"
+    lines = []
+    for i, (b, w) in enumerate(zip(shot.get("beats") or [], wins), start=1):
+        lines.append(f"Shot {i} ({w[0]:.1f}-{w[1]:.1f}s): {str(b.get('camera') or '')[:110]}")
+    return (
+        f"[PLANNED MULTI-SHOT SCENE] This single clip intentionally contains {len(wins)} shots with planned hard cuts at {cuts}. "
+        "These planned cuts and motivated camera moves (tracking, push-in, arc, handheld drift) are CORRECT: do NOT lower framing_score for them. "
+        "Score framing only within each shot. Penalize: unplanned extra cuts, location or time-of-day jumps between shots (e.g. outdoor dusk suddenly indoors or daytime), "
+        "face/costume drift of the same character across shots, crossfade ghosting, artifacts, stiff mannequin faces. "
+        f"Location: {str(shot.get('location_desc') or shot.get('location') or '')[:160]}.\n" + "\n".join(lines)
+    )[:1750]
+
+
+def build_scene_reroll_prompt(original_prompt: str, fix_hint: str = "") -> str:
+    """整场戏重抽：只补充「同一地点、人脸与定妆一致」和质检修正，绝不追加锁机位约束（保留运镜与表演幅度）。"""
+    base = (original_prompt or "").rstrip()
+    add = " Keep every shot in the same location and lighting, keep every character's face and costume identical to their reference picture, no crossfades."
+    hint = (fix_hint or "").strip()
+    if hint:
+        add += f" QC correction: {hint}."
+    marker = "\noverall_soundscape:"
+    if marker in base:
+        head, tail = base.split(marker, 1)
+        return head.rstrip() + add + marker + tail
+    return base + add
 
 
 def pick_best(tries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -513,6 +647,9 @@ def _resolve_shot_first_frame(spec: FilmSpec, s: dict[str, Any]) -> Path | None:
     ff_local = Path(s["first_frame"]) if s.get("first_frame") else None
     if ff_local is not None and ff_local.is_file():
         return ff_local
+    if s.get("beats"):
+        # 整场戏默认不锁首帧：静态首帧会把生成的脸偏差带进整段，且让开场从静止姿势起势
+        return None
     if spec.auto_first_frame or bool(s.get("auto_first_frame")):
         auto_ff = spec.film_dir / "keyframes" / f"shot_{int(s['idx']):02d}_ff.jpg"
         if auto_ff.is_file() and auto_ff.stat().st_size > 10_000:
@@ -582,6 +719,139 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 anchors_local[ext_k] = ap
                 log(f"[VOICE ANCHOR] 已提取 {ext_k} 声纹锚点 ({ap.stat().st_size // 1024}KB)")
 
+    def _extract_scene_anchors(s: dict[str, Any], clip: Path) -> None:
+        from filmkit import cinematography as cine
+
+        total = float(vid.probe_duration(clip, ff, fp) or 10.0)
+        for b, (st, en) in zip(s.get("beats") or [], cine.scene_beat_windows(s, total)):
+            spk = str(b.get("speaker") or "").strip()
+            if not spk or not str(b.get("line") or "").strip() or spk in anchors_remote:
+                continue
+            if not (b.get("extract_anchor") or s.get("extract_anchors", True)):
+                continue
+            seg = spec.anchor_dir / f"_seg_{spk}.mp4"
+            vid.run([ff, "-y", "-v", "error", "-ss", f"{st:.3f}", "-to", f"{en:.3f}", "-i", str(clip), "-c:v", "libx264", "-crf", "20", "-c:a", "aac", str(seg)])
+            ap = spec.anchor_dir / f"{spk}_voice_anchor.wav"
+            if vid.extract_voice_anchor(ff, seg, ap, duration=min(4.0, max(1.5, en - st - 0.3)), ffprobe=fp) and ap.stat().st_size > 16_000:
+                anchors_remote[spk] = _upload(spec, client, ap, f"{spec.slug}_anchor_{spk}.wav")
+                anchors_local[spk] = ap
+                log(f"[VOICE ANCHOR] 从整场戏镜头提取 {spk} 声纹锚点 ({ap.stat().st_size // 1024}KB)")
+            seg.unlink(missing_ok=True)
+
+    def _render_scene(s: dict[str, Any], idx: int, out_raw: Path, meta_file: Path) -> dict[str, Any]:
+        """整场戏：一次生成 10~15 秒，内含原生多镜头切换、多人同框对戏与多说话人声纹；按镜头分段查脸。"""
+        from filmkit import cinematography as cine
+        refs = [k for k in (s.get("refs") or []) if k in uploaded]
+        ref_names = [uploaded[k] for k in refs]
+        ref_locals: list[Path] = [spec.ref_files[k] for k in refs]
+        scene_idx = 0
+        sk = str(s.get("scene_id") or "").strip()
+        sinfo = (spec.scene_bible or {}).get(sk) or {}
+        plate = Path(sinfo["path"]) if sinfo.get("path") else None
+        if s.get("scene_ref", False) and plate and plate.is_file() and len(ref_names) < 9:
+            ukey = f"scene:{sk}"
+            if ukey not in uploaded:
+                uploaded[ukey] = _upload(spec, client, plate, f"{spec.slug}_scene_{sk}{plate.suffix}")
+            ref_names.append(uploaded[ukey])
+            ref_locals.append(plate)
+            scene_idx = len(ref_names)
+        spk_list: list[str] = []
+        for b in s.get("beats") or []:
+            spk = str(b.get("speaker") or "").strip()
+            if spk and str(b.get("line") or "").strip() and spk in anchors_remote and spk not in spk_list:
+                spk_list.append(spk)
+        spk_list = spk_list[:3]
+        aud_names = [anchors_remote[k] for k in spk_list]
+        s_prompt = {**s, "_audio_speakers": spk_list, "_scene_ref_index": scene_idx}
+        prompt = spec.h3_prompt(s_prompt, has_voice_anchor=bool(spk_list))
+        ff_local = _resolve_shot_first_frame(spec, s)
+        ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}") if ff_local else None
+        sources = [*ref_locals, *[anchors_local[k] for k in spk_list], ff_local]
+        key = digest((cfg, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
+        cache.force = only is not None
+        if cache.check(out_raw, key) and meta_file.is_file():
+            m = read_record(meta_file)
+            if m:
+                log(f"[s{idx:02d}] CACHED scene qc_failed={bool(m.get('qc_failed'))}")
+                _extract_scene_anchors(s, out_raw)
+                return m
+        if meta_file.is_file():
+            cache.archive.mkdir(parents=True, exist_ok=True)
+            meta_file.replace(cache.archive / meta_file.name)
+        line_text = str(s.get("line") or "").strip()
+        must_events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
+        tries: list[dict[str, Any]] = []
+        last_fix_hint = ""
+        for attempt in range(max(1, spec.max_tries)):
+            seed = int(s["seed"]) + attempt * 7919
+            cand = spec.cand_dir / f"shot_{idx:02d}_t{attempt}.mp4"
+            eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint) if (attempt > 0 and last_fix_hint) else prompt
+            if not cache.check(cand, digest((key, seed, eff_prompt))):
+                g = graphs.h3_reference_graph(
+                    cfg, models, eff_prompt, seed, int(s["length"]), ref_names, f"{spec.slug}_s{idx:02d}_t{attempt}",
+                    ref_audio_names=(aud_names or None), first_frame=ff_remote, last_frame=None,
+                )
+                t0 = time.time()
+                pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
+                log(f"[s{idx:02d}] SUBMIT scene try{attempt} beats={len(s.get('beats') or [])} refs={refs}{'+scene' if scene_idx else ''} "
+                    f"voices={spk_list} len={s['length']}f seed={seed} pid={pid}")
+                entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
+                outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
+                assert outs, "ComfyUI 没有产出"
+                client.download(outs[-1], cand)
+                assert vid.mp4_valid(cand, ff, fp), "下载的 mp4 无效"
+                cache.commit(cand)
+                log(f"[s{idx:02d}] DONE scene try{attempt} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
+            ident = score_scene_identity(spec, s, cand, ff, fp)
+            cand_dur = float(vid.probe_duration(cand, ff, fp) or (int(s["length"]) / 24.0))
+            wins = cine.scene_beat_windows(s, cand_dur)
+            # 每个镜头取中段 1 帧；镜头不足 3 个时再补开头与结尾，保证质检看到每一段
+            qc_times = [round((a + b) / 2.0, 3) for a, b in wins]
+            if len(qc_times) < 3:
+                qc_times = sorted({round(min(0.4, cand_dur * 0.1), 3), *qc_times, round(max(0.3, cand_dur - 0.4), 3)})
+            vlm_res = vlm_qc.evaluate_shot_clip(
+                cand, first_frame_path=None, prompt_context=scene_qc_context(s),
+                preset=str(getattr(spec, "preset", "") or "live_action_drama"),
+                must_show_events=(must_events or None), settings=qc, ffmpeg=ff, ffprobe=fp, sample_frames=5,
+                sample_times=qc_times,
+            )
+            if line_text:
+                asr_res = audio_sync.evaluate_shot_audio(cand, line_text, settings=qc, ffmpeg=ff, voice_anchor_path=None)
+            else:
+                asr_res = {"passed": True, "skipped": True, "match_ratio": 1.0, "accent_issues": "无"}
+            asr_ok = bool(asr_res.get("passed", True))
+            vlm_ok = bool(vlm_res.get("passed", True))
+            last_fix_hint = str(vlm_res.get("fix_hint") or "").strip()
+            judge = judge_scene_candidate(
+                s, ident, vlm_ok=vlm_ok, asr_ok=asr_ok,
+                events_ok=bool(vlm_res.get("events_ok", True)), missing_events=list(vlm_res.get("missing_events") or []),
+            )
+            tries.append({
+                "shot": idx, "speaker": s.get("speaker", ""), "attempt": attempt, "seed": seed, "clip": str(cand),
+                "face_keys": refs, "identity": ident, "vlm": vlm_res, "asr": asr_res,
+                "asr_ok": asr_ok, "vlm_ok": vlm_ok, "judge": judge, "scene": True,
+            })
+            per = " ".join(
+                f"镜{pb['beat']}:{pb['key']}={float(pb.get('mean') or 0):.3f}/露脸{float(pb.get('presence') or 0) * 100:.0f}%"
+                for pb in ident["per_beat"] if not pb.get("skipped")
+            )
+            log(f"[s{idx:02d}] QC scene try{attempt}: {per} | VLM={vlm_res.get('overall_score')} issues={vlm_res.get('issues')} | "
+                f"ASR={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')} | {'PASS' if judge['passed'] else '未过: ' + '；'.join(judge['reasons'])}")
+            if judge["passed"]:
+                break
+        best = dict(pick_best(tries))
+        shutil.copy2(best["clip"], out_raw)
+        best["qc_failed"] = not best["judge"]["passed"]
+        best["candidates"] = [
+            {"attempt": t["attempt"], "passed": t["judge"]["passed"], "primary": t["judge"]["primary_mean"], "reasons": t["judge"]["reasons"]}
+            for t in tries
+        ]
+        cache.commit(out_raw)
+        write_record(meta_file, best)
+        log(f"[s{idx:02d}] PICKED scene try{best['attempt']} {'⚠ 仍未通过质检' if best['qc_failed'] else '合格'} {best['candidates']}")
+        _extract_scene_anchors(s, out_raw)
+        return best
+
     results: list[dict[str, Any]] = []
     cache = RenderCache(cfg, None, spec.film_dir, lambda p: p.is_file() and vid.mp4_valid(p, ff, fp), False)
     for s in spec.shots:
@@ -596,6 +866,10 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             continue
 
         from filmkit import cinematography as cine
+
+        if cine.is_scene_shot(s):
+            results.append(_render_scene(s, idx, out_raw, meta_file))
+            continue
 
         anc_key = s.get("use_anchor")
         line_text = str(s.get("line") or s.get("dialogue") or "").strip()
@@ -788,7 +1062,7 @@ def _assemble(
         dur = float(vid.probe_duration(seg, ff, fp) or 5.88)
         line_text = str(s.get("line") or s.get("dialogue") or "").strip()
         want_trim = (
-            (spec.trim_dead_air and not bool(s.get("no_trim")))
+            (spec.trim_dead_air and not bool(s.get("no_trim")) and not s.get("beats"))
             or s.get("trim_head") is not None
             or s.get("trim_tail") is not None
         )
@@ -1492,6 +1766,7 @@ def preflight(spec: FilmSpec) -> None:
         cur_cast = {str(k).strip() for k in (s.get("keyframe_refs") or s.get("refs") or []) if str(k).strip()}
         want_ff = bool(s.get("first_frame")) or (
             (spec.auto_first_frame or bool(s.get("auto_first_frame")))
+            and not cine.is_scene_shot(s)
             and (sc in ("wide", "medium_wide", "ots", "extreme_closeup") or bool(s.get("weapon_action")) or bool(s.get("prop_refs")) or bool(s.get("first_frame_prompt")))
         )
         ff_p = Path(s["first_frame"]) if s.get("first_frame") else (

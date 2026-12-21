@@ -471,6 +471,130 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
     return out
 
 
+def is_scene_shot(shot: dict[str, Any]) -> bool:
+    """整场戏模式：一个条目内含多个 beats（同一段生成里原生多镜头切换、多人同框对戏）。"""
+    beats = shot.get("beats")
+    return isinstance(beats, list) and len(beats) >= 1 and all(isinstance(b, dict) for b in beats)
+
+
+def scene_beat_windows(shot: dict[str, Any], total_sec: float | None = None) -> list[tuple[float, float]]:
+    """按 beats[i].at 计算每个镜头在整段里的起止秒（最后一镜到片尾）。"""
+    beats = list(shot.get("beats") or [])
+    tot = float(total_sec if total_sec is not None else (int(shot.get("length") or 243) / 24.0))
+    starts = [max(0.0, float(b.get("at") or 0.0)) for b in beats]
+    if starts:
+        starts[0] = 0.0
+    out: list[tuple[float, float]] = []
+    for i, st in enumerate(starts):
+        en = starts[i + 1] if i + 1 < len(starts) else tot
+        out.append((round(st, 3), round(max(st + 0.2, en), 3)))
+    return out
+
+
+def scene_line_text(shot: dict[str, Any]) -> str:
+    """整场戏全部台词按出场顺序拼接（供 ASR 校验与字幕对齐）。"""
+    return "".join(str(b.get("line") or "").strip() for b in (shot.get("beats") or []) if str(b.get("line") or "").strip())
+
+
+def _fmt_ts(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    return f"{int(sec // 60):02d}:{sec % 60:06.3f}"
+
+
+def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") -> str:
+    """整场戏 MiniMax-H3 原生多镜头提示词（官方 [Shot N] + 时间点硬切 + (S1)/(S2) 说话人 + <Picture>/<Audio> 引用）。
+
+    与单镜模式的根本区别：不再写死「锁机位 / ZERO zoom / ONLY ONE human」，而是让同一段生成里
+    多个角色同框对戏、按镜头设计做跟拍 / 过肩推近 / 环绕等有动机的运镜，并用具体肢体动作描述表演。
+    """
+    refs = [str(k).strip() for k in (shot.get("refs") or []) if str(k).strip()]
+    cast_desc = dict(shot.get("cast_desc") or {})
+    names = dict(shot.get("cast_names") or {})
+    voices = dict(shot.get("voices") or {})
+    audio_spk = [str(k) for k in (shot.get("_audio_speakers") or [])]
+    pic_of = {k: i + 1 for i, k in enumerate(refs)}
+    scene_pic = int(shot.get("_scene_ref_index") or 0)
+    beats = list(shot.get("beats") or [])
+    spk_order: list[str] = []
+    for b in beats:
+        sk = str(b.get("speaker") or "").strip()
+        if sk and sk not in spk_order:
+            spk_order.append(sk)
+    sid = {k: i + 1 for i, k in enumerate(spk_order)}
+
+    def who(k: str) -> str:
+        nm = names.get(k) or k
+        tag = f"<Picture {pic_of[k]}>" if k in pic_of else ""
+        s_tag = f"S{sid[k]}" if k in sid else ""
+        inner = ", ".join(x for x in (tag, s_tag) if x)
+        return f"{nm} ({inner})" if inner else nm
+
+    head: list[str] = []
+    for k in refs:
+        head.append(f"<Picture {pic_of[k]}> is {names.get(k) or k}" + (f" ({cast_desc[k]})" if cast_desc.get(k) else "") + ".")
+    location = str(shot.get("location_desc") or shot.get("location") or "").strip()
+    lighting = str(shot.get("lighting") or "").strip()
+    if scene_pic:
+        head.append(
+            f"<Picture {scene_pic}> is the exact location of this scene" + (f" ({location})" if location else "") + "; "
+            f"ALL shots take place in this same place of <Picture {scene_pic}>" + (f" under the same {lighting}" if lighting else "") + "."
+        )
+    elif location:
+        # 实测：场景母图当参考图会稀释人脸权重（特写 0.80 -> 0.46），默认改用文字锁定同一地点与光线
+        head.append(
+            f"ALL shots take place in the same location ({location})" + (f" under the same {lighting}" if lighting else "")
+            + " — never cut to a different room, indoors elsewhere, or a different time of day."
+        )
+    if refs:
+        head.append("Every character's face must match their reference picture exactly in every shot.")
+    for j, k in enumerate(audio_spk):
+        if k in sid:
+            head.append(f"The exact standard Mainland Mandarin voice timbre of <Audio {j + 1}> is strictly matched for (S{sid[k]}) {names.get(k) or k}.")
+
+    same_place = ""
+    if location or scene_pic:
+        same_place = " in the same location" + (f" of <Picture {scene_pic}>" if scene_pic else "") + (f" ({lighting})" if lighting else "")
+    parts: list[str] = []
+    style = (style_base or "").strip()
+    intro = (
+        f"{style + '. ' if style else ''}"
+        + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
+        + "Lived-in natural human acting with real weight shifts, breathing, blinking and eye movement that react to the other characters; "
+        "dry matte skin with real pores, no plastic smoothing. Motivated, fluid camera work that follows the drama. "
+        "Strictly no on-screen text, subtitles, captions, logos or watermark. "
+    )
+    windows = scene_beat_windows(shot)
+    for i, b in enumerate(beats):
+        cam = str(b.get("camera") or "").strip()
+        act = str(b.get("action") or "").strip()
+        for k in refs + spk_order:
+            act = act.replace("{" + k + "}", who(k))
+            cam = cam.replace("{" + k + "}", who(k))
+        seg = f"[Shot {i + 1}] "
+        if i > 0:
+            seg += f"At {_fmt_ts(windows[i][0])}, hard cut to "
+        seg += (cam[0].lower() + cam[1:] if (i > 0 and cam) else cam)
+        seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
+        if act:
+            seg += act.rstrip(".") + ". "
+        line = str(b.get("line") or "").strip()
+        spk = str(b.get("speaker") or "").strip()
+        if line and spk:
+            tone = str(b.get("tone") or "natural").strip()
+            vspec = str(voices.get(spk) or "natural voice speaking crisp standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
+            seg += f"(S{sid[spk]}) says in a {vspec}, {tone}: <d>[Chinese] {line} </d> "
+        parts.append(seg.strip())
+    sound = str(shot.get("sound") or "Authentic realistic on-location ambience and natural foley.").strip()
+    music = str(shot.get("music") or "None.").strip()
+    head_txt = " ".join(head)
+    return (
+        (f"{head_txt}\n\n" if head_txt else "")
+        + f"integrated_multimodal_description: {intro}{' '.join(parts)}\n"
+        + f"overall_soundscape: {sound}\n"
+        + f"non_diegetic_music: {music}"
+    )
+
+
 def build_cinema_h3_prompt(
     shot: dict[str, Any],
     *,
@@ -485,6 +609,8 @@ def build_cinema_h3_prompt(
     - 正确区分「有对白镜」与「无台词空镜/反应镜/道具大特写」（无台词时彻底省略 <d>...</d> 并禁说胡话）；
     - action_physics=True 或镜头标注 weapon_action=True 时自动追加武器几何刚体锁与实战物理约束（杜绝软枪管/错乱扳机）。
     """
+    if is_scene_shot(shot):
+        return build_multishot_scene_prompt(shot, style_base=style_base)
     cinema = compile_shot_cinematography(shot)
     no_face = is_no_face_shot(shot)
     refs = (ref_desc or str(shot.get("ref_desc") or "")).strip()
