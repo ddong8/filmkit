@@ -1124,6 +1124,10 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         ) -> dict[str, Any]:
             cand_lat = cand.with_suffix(".latent")
             if not cache.check(cand, digest((key, run_cfg, seed, eff_prompt))):
+                # --highvram 下 LoRA 补丁版 UNET 与原生无 LoRA UNET 切换会同时驻留两份 38GB 权重导致 OOM；切换时先自动 /free 卸载旧克隆
+                if hasattr(client, "ensure_model_clean"):
+                    lora_sig = json.dumps(run_cfg.get("loras") or run_cfg.get("lora") or "", sort_keys=True, ensure_ascii=False)
+                    client.ensure_model_clean(f"h3:{models['diffusion']}:loras={lora_sig}")
                 g = graphs.h3_reference_graph(
                     run_cfg, models, eff_prompt, seed, int(s["length"]), ref_names, f"{spec.slug}_s{idx:02d}_{tag}",
                     ref_audio_names=(aud_names or None), first_frame=ff_remote, last_frame=None,
@@ -1214,6 +1218,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 d_cand = spec.cand_dir / f"shot_{idx:02d}_d{di}.mp4"
                 d_prompt = build_scene_reroll_prompt(prompt, d_hint) if (di > 0 and d_hint) else prompt
                 d_rec = _run_and_score_scene_take(turbo_cfg, d_prompt, d_seed, d_cand, f"draft{di}", di, save_latent=bool(s.get("turbo_direct", spec.turbo_direct)))
+                d_rec["_used_prompt"] = d_prompt
                 drafts.append(d_rec)
                 d_hint = str((d_rec.get("vlm") or {}).get("fix_hint") or "").strip()
             drafts_sorted = sorted(drafts, key=_candidate_rank_key, reverse=True)
@@ -1222,14 +1227,16 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if bool(s.get("turbo_direct", spec.turbo_direct)) and top_draft["judge"]["passed"]:
                 tries = drafts
             else:
-                # 阶段 2：只拿草稿胜出的 Top-K 种子进 20~24 步完整精拍（保留构图与动作节拍，补全细节清晰度并落盘原生 Latent）
+                # 阶段 2：用胜出草稿的原版提示词与同种子进 20 步完整精拍（锁住胜出构图，不追加改词打乱画面）；
+                # 最终把草稿与精拍放进同一候选池比选，杜绝精拍万一画崩反而盖过干净草稿！
                 n_refine = max(1, int(s.get("refine_takes") or spec.refine_takes or 1))
+                refines: list[dict[str, Any]] = []
                 for ri, win_d in enumerate(drafts_sorted[:n_refine]):
-                    r_hint = str((win_d.get("vlm") or {}).get("fix_hint") or "").strip()
-                    r_prompt = build_scene_reroll_prompt(prompt, r_hint) if (r_hint and not win_d["judge"]["passed"]) else prompt
+                    r_prompt = str(win_d.get("_used_prompt") or prompt)
                     r_cand = spec.cand_dir / f"shot_{idx:02d}_t{ri}.mp4"
                     r_rec = _run_and_score_scene_take(shot_cfg, r_prompt, int(win_d["seed"]), r_cand, f"refine{ri}", ri, save_latent=True)
-                    tries.append(r_rec)
+                    refines.append(r_rec)
+                tries = refines + drafts
         else:
             last_fix_hint = ""
             for attempt in range(max(1, int(s.get("max_takes") or spec.max_tries), int(s.get("min_takes") or spec.min_takes or 1))):
