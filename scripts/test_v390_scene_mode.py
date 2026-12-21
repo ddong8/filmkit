@@ -277,7 +277,12 @@ def test_v410_tail_guide_latent_upscale_controlnet_context_windows_and_lora_trai
         toml_p = hlt.write_musubi_dataset_toml(td_p / "dataset.toml", video_dir=td_p / "vids")
         assert toml_p.is_file() and "target_frames = [22, 39, 56, 73, 90, 124]" in toml_p.read_text()
         plan = hlt.build_musubi_train_plan(toml_p, td_p / "out", "xqz_shen_r16")
-        assert "minimax_h3_train_network.py" in " ".join(plan["train_cmd"])
+        train_s = " ".join(plan["train_cmd"])
+        cache_l_s = " ".join(plan["cache_latents_cmd"])
+        cache_t_s = " ".join(plan["cache_text_cmd"])
+        assert "minimax_h3_train_network.py" in train_s and "--task ref2va" in train_s
+        assert "--h3_guidance_loss_scale 4.0" in train_s and "--timestep_sampling uniform" in train_s and "--discrete_flow_shift 1.0" in train_s
+        assert "--allow_experimental_duration" not in train_s and "--video_vae" in cache_l_s and "--uncond_output" in cache_t_s
     print("[PASS] 5) v4.1 5帧续拍 + 原生Latent3D超分 + FunControlNet + 滑窗 + 多LoRA + H3 LoRA训练管线全通")
 
 

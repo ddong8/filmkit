@@ -47,8 +47,9 @@ def normalize_training_video(
     )
     vid.run([
         ff, "-y", "-v", "error", "-ss", f"{max(0.0, float(start)):.3f}", "-i", str(src),
-        "-vf", vf, "-frames:v", str(frames),
-        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", str(dst),
+        "-vf", vf, "-fps_mode", "cfr", "-frames:v", str(frames),
+        "-af", "aresample=async=1:min_hard_comp=0.001",
+        "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "32000", "-ac", "2", str(dst),
     ])
     return dst, frames
 
@@ -58,12 +59,15 @@ def write_musubi_dataset_toml(
     *,
     image_dir: Path | None = None,
     video_dir: Path | None = None,
+    video_jsonl: Path | None = None,
     resolution: tuple[int, int] = (576, 1024),
     batch_size: int = 1,
     num_repeats: int = 2,
+    target_frames: tuple[int, ...] = (22, 39, 56, 73, 90, 124),
 ) -> Path:
-    """生成 kohya-ss/musubi-tuner 标准的 dataset.toml（支持纯静帧、纯视频、或静帧+视频混合训练）。"""
+    """生成 kohya-ss/musubi-tuner 标准的 dataset.toml（支持 Ref2VA JSONL、T2VA/FL2VA 视频目录与静帧目录）。"""
     w, h = int(resolution[0]), int(resolution[1])
+    tf_str = ", ".join(str(int(x)) for x in target_frames)
     lines = [
         "[general]",
         f"resolution = [{w}, {h}]",
@@ -73,24 +77,35 @@ def write_musubi_dataset_toml(
         "bucket_no_upscale = false",
         "",
     ]
-    if image_dir and image_dir.is_dir() and any(image_dir.glob("*.jpg")) or (image_dir and any(image_dir.glob("*.png"))):
+    if video_jsonl and video_jsonl.is_file():
         lines += [
             "[[datasets]]",
-            f'image_directory = "{image_dir.as_posix()}"',
-            f'cache_directory = "{(image_dir / "_cache").as_posix()}"',
-            f"num_repeats = {max(1, int(num_repeats) * 2)}",
-            "",
-        ]
-    if video_dir and video_dir.is_dir() and any(video_dir.glob("*.mp4")):
-        lines += [
-            "[[datasets]]",
-            f'video_directory = "{video_dir.as_posix()}"',
-            f'cache_directory = "{(video_dir / "_cache").as_posix()}"',
-            "target_frames = [22, 39, 56, 73, 90, 124]",
+            f'video_jsonl_file = "{video_jsonl.as_posix()}"',
+            f'cache_directory = "{(video_jsonl.parent / "_cache_ref2va").as_posix()}"',
+            f"target_frames = [{tf_str}]",
             'frame_extraction = "head"',
             f"num_repeats = {max(1, int(num_repeats))}",
             "",
         ]
+    else:
+        if image_dir and image_dir.is_dir() and (any(image_dir.glob("*.jpg")) or any(image_dir.glob("*.png"))):
+            lines += [
+                "[[datasets]]",
+                f'image_directory = "{image_dir.as_posix()}"',
+                f'cache_directory = "{(image_dir / "_cache").as_posix()}"',
+                f"num_repeats = {max(1, int(num_repeats) * 2)}",
+                "",
+            ]
+        if video_dir and video_dir.is_dir() and any(video_dir.glob("*.mp4")):
+            lines += [
+                "[[datasets]]",
+                f'video_directory = "{video_dir.as_posix()}"',
+                f'cache_directory = "{(video_dir / "_cache").as_posix()}"',
+                f"target_frames = [{tf_str}]",
+                'frame_extraction = "head"',
+                f"num_repeats = {max(1, int(num_repeats))}",
+                "",
+            ]
     out_toml.parent.mkdir(parents=True, exist_ok=True)
     out_toml.write_text("\n".join(lines), encoding="utf-8")
     return out_toml
@@ -222,40 +237,65 @@ def build_musubi_train_plan(
     output_dir: Path,
     output_name: str,
     *,
+    task: str = "ref2va",
     unet_path: str = "/content/ComfyUI/models/diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors",
     vae_path: str = "/content/ComfyUI/models/vae/minimax_h3_video_vae_fp16.safetensors",
     audio_vae_path: str = "/content/ComfyUI/models/vae/minimax_h3_audio_vae_fp32.safetensors",
     clip_path: str = "/content/ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    uncond_cache_path: str | None = None,
+    guidance_loss_scale: float = 4.0,
+    guidance_loss_sigma_min: float = 0.15,
+    optimizer_type: str = "AdamW",
+    blocks_to_swap: int = 0,
+    allow_experimental_duration: bool = True,
+    audio_loss_weight: float = 0.5,
     rank: int = 16,
     alpha: int = 16,
     lr: float = 1e-4,
-    epochs: int = 12,
+    epochs: int = 16,
     save_every: int = 4,
 ) -> dict[str, Any]:
-    """构造 kohya-ss/musubi-tuner 在 G4 96G 上运行 MiniMax-H3 LoRA 的缓存与训练命令（纯函数，便于单测与远端执行）。"""
-    ds = str(Path(dataset_toml))
+    """构造严格对齐官方 kohya-ss/musubi-tuner MiniMax-H3 规范（CFG 蒸馏 Guidance Loss）的缓存与训练命令。"""
+    ds_p = Path(dataset_toml)
+    ds = str(ds_p)
     out_d = str(Path(output_dir))
+    uncond_p = str(uncond_cache_path or (ds_p.parent / "uncond.safetensors"))
     cache_latents_cmd = [
         "python3", "src/musubi_tuner/minimax_h3_cache_latents.py",
         "--dataset_config", ds,
-        "--vae", vae_path,
+        "--task", task,
+        "--video_vae", vae_path,
         "--audio_vae", audio_vae_path,
+        "--cache_seed", "42",
+        "--skip_existing",
     ]
+    if allow_experimental_duration:
+        cache_latents_cmd.append("--allow_experimental_duration")
+
     cache_text_cmd = [
         "python3", "src/musubi_tuner/minimax_h3_cache_text_encoder_outputs.py",
         "--dataset_config", ds,
+        "--task", task,
         "--text_encoder", clip_path,
-        "--batch_size", "4",
+        "--text_cache_dtype", "bf16",
+        "--uncond_output", uncond_p,
+        "--skip_existing",
     ]
     train_cmd = [
-        "accelerate", "launch", "--num_cpu_threads_per_process", "4", "--mixed_precision", "bf16",
+        "accelerate", "launch", "--num_cpu_threads_per_process", "2", "--mixed_precision", "bf16",
         "src/musubi_tuner/minimax_h3_train_network.py",
+        "--task", task,
         "--dit", unet_path,
         "--dataset_config", ds,
         "--mixed_precision", "bf16",
-        "--timestep_sampling", "shift",
-        "--discrete_flow_shift", "12.0",
-        "--optimizer_type", "adamw8bit",
+        "--timestep_sampling", "uniform",
+        "--weighting_scheme", "none",
+        "--discrete_flow_shift", "1.0",
+        "--h3_guidance_loss_scale", str(guidance_loss_scale),
+        "--h3_guidance_loss_sigma_min", str(guidance_loss_sigma_min),
+        "--h3_guidance_loss_uncond_cache", uncond_p,
+        "--audio_loss_weight", str(audio_loss_weight),
+        "--optimizer_type", optimizer_type,
         "--learning_rate", str(lr),
         "--gradient_checkpointing",
         "--network_module", "networks.lora_minimax_h3",
@@ -268,9 +308,12 @@ def build_musubi_train_plan(
         "--output_dir", out_d,
         "--output_name", output_name,
     ]
+    if blocks_to_swap > 0:
+        train_cmd += ["--blocks_to_swap", str(int(blocks_to_swap)), "--block_swap_h2d_only"]
     return {
         "cache_latents_cmd": cache_latents_cmd,
         "cache_text_cmd": cache_text_cmd,
         "train_cmd": train_cmd,
+        "uncond_cache": uncond_p,
         "output_lora": str(Path(output_dir) / f"{output_name}.safetensors"),
     }
