@@ -174,6 +174,14 @@ def test_multi_round_writers_room_and_stage_model_routing() -> None:
     ranked_c = sorted(["claude-3-5-sonnet", "claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"], key=lambda m: wr_mod._compat_model_rank_key(m, "claude"), reverse=True)
     assert ranked_c[0] == "claude-opus-4-6" and ranked_c[1] == "claude-sonnet-4-6", ranked_c
 
+    # 1b) invoke_stage_json 偶发截断/损坏 JSON 自动降温重试恢复
+    parse_calls = {"n": 0}
+    def _flaky_json(_stage: str, _prompt: str, _st: dict) -> str:
+        parse_calls["n"] += 1
+        return '{"scenes": [{"scene_idx": 1' if parse_calls["n"] == 1 else '{"ok": true, "scenes": [{"scene_idx": 1}]}'
+    _, rec_obj = wr_mod.invoke_stage_json("dialogue", "test", {}, llm_caller=_flaky_json)
+    assert parse_calls["n"] == 2 and rec_obj and rec_obj["ok"] is True
+
     # 2) 3 路提案头脑风暴择优 + 真多轮结构/对白分级回炉闭环
     calls: list[tuple[str, str]] = []
     arch_n = {"n": 0}

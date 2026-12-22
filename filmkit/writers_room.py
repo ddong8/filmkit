@@ -451,19 +451,24 @@ def _extract_json_obj(raw_text: str) -> dict[str, Any] | None:
     if txt.startswith("```"):
         txt = re.sub(r"^```(?:json)?\s*", "", txt)
         txt = re.sub(r"\s*```$", "", txt)
-    try:
-        obj = json.loads(txt)
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        pass
+    for cand in (txt, re.sub(r",\s*([}\]])", r"\1", txt)):
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
     m = re.search(r"\{.*\}", txt, re.S)
-    if not m:
-        return None
-    try:
-        obj = json.loads(m.group(0))
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
+    if m:
+        body = m.group(0)
+        for cand in (body, re.sub(r",\s*([}\]])", r"\1", body)):
+            try:
+                obj = json.loads(cand)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+    return None
 
 
 def _compat_model_rank_key(model_id: str, family: str = "claude") -> tuple[int, tuple[int, ...], int, str]:
@@ -627,6 +632,7 @@ def _call_gemini_stage_text(
         gen_cfg: dict[str, Any] = {
             "responseMimeType": "application/json",
             "temperature": float(temperature),
+            "maxOutputTokens": 16384,
         }
         use_think = bool(
             enable_thinking
@@ -645,8 +651,10 @@ def _call_gemini_stage_text(
         except RuntimeError as exc:
             last_err = exc
             code = getattr(exc, "status_code", None)
-            if code == 400 and "thinking" in str(exc).lower() and "thinkingConfig" in gen_cfg:
+            if code == 400 and ("thinking" in str(exc).lower() or "maxoutputtokens" in str(exc).lower()):
                 gen_cfg.pop("thinkingConfig", None)
+                if "maxoutputtokens" in str(exc).lower():
+                    gen_cfg["maxOutputTokens"] = 8192
                 try:
                     resp = gs._request_json(url, key, payload=payload, timeout=timeout)
                     text = gm.extract_gemini_text(resp)
@@ -671,31 +679,46 @@ def invoke_stage_json(
     temperature: float = 0.65,
     llm_caller: StageLLMCaller | None = None,
     timeout: int = 180,
+    max_parse_retries: int = 1,
 ) -> tuple[str, dict[str, Any] | None]:
-    """按阶段路由调用 LLM 并安全解析 JSON 对象，返回 (model_used, parsed_dict)。"""
+    """按阶段路由调用 LLM 并安全解析 JSON 对象（解析失败/偶发截断自动降温重试 1 次），返回 (model_used, parsed_dict)。"""
     st = settings or {}
-    if llm_caller is not None:
-        raw = llm_caller(stage, prompt, st)
-        return f"custom:{stage}", _extract_json_obj(raw)
-    route = resolve_stage_route(stage, st)
-    if route["provider"] == "openai_compat":
-        raw = _call_openai_compat_text(
-            route["base_url"], route["api_key"], route["model"], prompt,
-            temperature=temperature, timeout=timeout,
+    cur_prompt = prompt
+    cur_temp = float(temperature)
+    last_mod = ""
+    for attempt in range(max(0, int(max_parse_retries)) + 1):
+        if llm_caller is not None:
+            raw = llm_caller(stage, cur_prompt, st)
+            last_mod = f"custom:{stage}"
+        else:
+            route = resolve_stage_route(stage, st)
+            if route["provider"] == "openai_compat":
+                raw = _call_openai_compat_text(
+                    route["base_url"], route["api_key"], route["model"], cur_prompt,
+                    temperature=cur_temp, timeout=timeout,
+                )
+                last_mod = f"openai:{route['model']}"
+            else:
+                want_think = bool(st.get("writers_room_thinking", True)) and stage in ("architect", "dialogue", "critic") and attempt == 0
+                budget = 4096 if stage in ("architect", "critic") else 2048
+                last_mod, raw = _call_gemini_stage_text(
+                    cur_prompt,
+                    role=route.get("role") or "script",
+                    explicit_model=route.get("model") or "",
+                    temperature=cur_temp,
+                    enable_thinking=want_think,
+                    thinking_budget=budget,
+                    timeout=timeout,
+                )
+        parsed = _extract_json_obj(raw)
+        if parsed is not None:
+            return last_mod, parsed
+        cur_temp = max(0.2, cur_temp - 0.25)
+        cur_prompt = (
+            prompt
+            + "\n\n【格式修正重试】上次输出 JSON 语法损坏或被截断！请大幅精简非核心说明字数（字符串内引号一律改用中文书名号或「」严禁使用未转义英文双引号），确保完整闭合返回合法紧凑 JSON 对象！"
         )
-        return f"openai:{route['model']}", _extract_json_obj(raw)
-    want_think = bool(st.get("writers_room_thinking", True)) and stage in ("architect", "dialogue", "critic")
-    budget = 4096 if stage in ("architect", "critic") else 2048
-    mod, raw = _call_gemini_stage_text(
-        prompt,
-        role=route.get("role") or "script",
-        explicit_model=route.get("model") or "",
-        temperature=temperature,
-        enable_thinking=want_think,
-        thinking_budget=budget,
-        timeout=timeout,
-    )
-    return mod, _extract_json_obj(raw)
+    return last_mod, None
 
 
 def _dump_full_json(obj: Any, *, max_chars: int = 32000) -> str:
@@ -1210,7 +1233,8 @@ def _build_dialogue_prompt(
         "2) 强制双层潜台词：每一拍必须写 `objective`（想逼对方干什么）、`subtext`（藏在心底没明说的真实意图）、`physical_tell`（暴露真实情绪的细微物理动作），最后才写出口的 `line`；\n"
         "3) 嘴上永远不直接念出潜台词，也不允许角色替编剧做全知科普（严格遵守信息差矩阵 `blind_to`）；\n"
         "4) 严格拉开角色声线差距：对照机械语态卡与标杆原句，让每个角色句长、口癖、压迫感迥异；\n"
-        "5) 单句口播严格控制在 6~18 字，每场对白总字数控制在 35~58 字（留出 1~2 个无台词动作/眼神拍制造呼吸感），且必须完整写满全部场次（从第 1 场到末场结尾定格一个不能少！）。\n\n"
+        "5) 单句口播严格控制在 6~18 字，每场对白总字数控制在 35~58 字（留出 1~2 个无台词动作/眼神拍制造呼吸感），且必须完整写满全部场次（从第 1 场到末场结尾定格一个不能少！）；\n"
+        "6) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
         f"{fs_block}\n{ex_block}\n"
         f"角色机械语态卡：\n{vc_block}\n\n"
         f"{ld_block}\n"
