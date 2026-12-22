@@ -2006,13 +2006,22 @@ def _assemble(
             nf_dir.mkdir(parents=True, exist_ok=True)
             for si, (s_i, seg_i, dur_i) in enumerate(zip(spec.shots, segments, audio_durations)):
                 out_f = nf_dir / f"shot_{int(s_i['idx']):02d}_{_fb}.m4a"
+                seg_path = _resolve_work_audio(seg_i)
                 if not (out_f.is_file() and out_f.stat().st_size > 2048):
+                    if not seg_path or not seg_path.is_file():
+                        log(f"[NEURAL FOLEY] 跳过：找不到分段视频 {seg_i}（解析路径={seg_path}）")
+                        nf_parts = []
+                        break
                     fp_txt = str(s_i.get("sound") or s_i.get("location") or "realistic cinema environmental foley, subtle footsteps and cloth rustle").strip()
-                    res_f = audio_post.generate_neural_foley_clip(
-                        _fc, ff, Path(seg_i), fp_txt, out_f,
-                        duration=float(dur_i), seed=int(s_i.get("seed") or 42) + 17,
-                        prefix=f"{spec.slug}_s{int(s_i['idx']):02d}_foley",
-                    )
+                    try:
+                        res_f = audio_post.generate_neural_foley_clip(
+                            _fc, ff, seg_path, fp_txt, out_f,
+                            duration=float(dur_i), seed=int(s_i.get("seed") or 42) + 17,
+                            prefix=f"{spec.slug}_s{int(s_i['idx']):02d}_foley",
+                        )
+                    except Exception as exc:
+                        log(f"[NEURAL FOLEY] 场 {int(s_i['idx']):02d} {_fb} 失败并跳过: {exc}")
+                        res_f = None
                     if not res_f:
                         nf_parts = []
                         break

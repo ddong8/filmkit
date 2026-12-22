@@ -705,17 +705,19 @@ def h3_reference_graph(
         model_out = ["65", 0]
 
     if cfg.get("h3_sol_attn"):
-        # NVIDIA Sol-Attn Triton 稀疏注意力加速（与 SafeSageAttention 互斥防冲突，Blackwell/Ada 实测提速 1.14x~1.44x）
+        # NVIDIA Sol-Attn Triton 稀疏注意力加速（与 SafeSageAttention 互斥防冲突，Blackwell/Ada 实测提速，支持 BF16 与 INT8 QK）
         sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
         graph["16sol"] = {
             "class_type": "SolAttentionPatch",
             "inputs": {
                 "model": model_out,
                 "enabled": True,
-                "tau": float(sol_cfg.get("tau", 1.25)),
+                "tau": float(sol_cfg.get("tau", 1.3)),
                 "min_tokens": int(sol_cfg.get("min_tokens", 4096)),
                 "strict": bool(sol_cfg.get("strict", False)),
                 "thresh_type": str(sol_cfg.get("thresh_type", "diag")),
+                "int8_qk": bool(sol_cfg.get("int8_qk", False)),
+                "int8_pv": bool(sol_cfg.get("int8_pv", False)),
             },
         }
         model_out = ["16sol", 0]
@@ -909,7 +911,23 @@ def h3_latent_upscale_graph(
         graph["15l"] = {"class_type": "LoraLoaderModelOnly",
                         "inputs": {"model": model_out, "lora_name": cfg["lora"], "strength_model": float(cfg.get("lora_strength", 1.0))}}
         model_out = ["15l", 0]
-    if cfg.get("h3_safe_sage_attention"):
+    if cfg.get("h3_sol_attn"):
+        sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
+        graph["16sol"] = {
+            "class_type": "SolAttentionPatch",
+            "inputs": {
+                "model": model_out,
+                "enabled": True,
+                "tau": float(sol_cfg.get("tau", 1.3)),
+                "min_tokens": int(sol_cfg.get("min_tokens", 4096)),
+                "strict": bool(sol_cfg.get("strict", False)),
+                "thresh_type": str(sol_cfg.get("thresh_type", "diag")),
+                "int8_qk": bool(sol_cfg.get("int8_qk", False)),
+                "int8_pv": bool(sol_cfg.get("int8_pv", False)),
+            },
+        }
+        model_out = ["16sol", 0]
+    elif cfg.get("h3_safe_sage_attention"):
         graph["16b"] = {"class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch", "inputs": {"model": model_out}}
         model_out = ["16b", 0]
     graph["16"] = {"class_type": "MiniMaxH3SigmaShift",

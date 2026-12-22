@@ -423,10 +423,14 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                         sh_i = raw_shots[si] if (si < len(raw_shots) and isinstance(raw_shots[si], dict)) else {}
                         fp_txt = str(sh_i.get("sound") or sh_i.get("prompt") or "realistic cinema environmental foley").strip()[:220]
                         raw_f = workdir / f"_nf_raw_{si:02d}_{_fb}.m4a"
-                        res_f = audio_post.generate_neural_foley_clip(
-                            _fc, ffmpeg, workdir / seg_i, fp_txt, raw_f,
-                            duration=float(dur_i), seed=100 + si * 17, prefix=f"studio_s{si + 1:02d}_foley",
-                        )
+                        try:
+                            res_f = audio_post.generate_neural_foley_clip(
+                                _fc, ffmpeg, workdir / seg_i, fp_txt, raw_f,
+                                duration=float(dur_i), seed=100 + si * 17, prefix=f"studio_s{si + 1:02d}_foley",
+                            )
+                        except Exception as exc:
+                            log(f"  帧级神经拟音 ({_fb}) 镜头 {si + 1} 失败并跳过: {exc}")
+                            res_f = None
                         if not res_f:
                             nf_smooth = []
                             break
@@ -443,9 +447,9 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                         nf_cat = workdir / "_neural_foley_full.m4a"
                         vid.run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(nf_list), "-c:a", "aac", "-b:a", "192k", str(nf_cat)])
                         nf_mixed = workdir / "_cat_audio_nf.m4a"
-                        mx = audio_post.mix_neural_foley(ffmpeg, workdir / native, nf_cat, nf_mixed, foley_gain=0.38)
+                        audio_post.mix_foley_under_dialogue(ffmpeg, workdir / native, nf_cat, nf_mixed, foley_volume=0.30)
                         cleanup_extra += [nf_list.name, nf_cat.name]
-                        if mx.get("applied") and nf_mixed.is_file():
+                        if nf_mixed.is_file() and nf_mixed.stat().st_size > 4096:
                             native = nf_mixed.name
                             cleanup_extra.append(nf_mixed.name)
                             log(f"  帧级神经拟音 ({_fb}): 已逐场生成并完成人声频段侧链混音")

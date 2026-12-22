@@ -271,6 +271,57 @@ def build_foley_graph(
     raise ValueError(f"不支持的拟音后端: {backend}")
 
 
+_ZH_FOLEY_MAP: tuple[tuple[str, str], ...] = (
+    ("马蹄", "horse hooves trotting on dirt road"),
+    ("骏马", "horse snorting and hooves on sand"),
+    ("风沙", "desert wind blowing sand and dry dust"),
+    ("大风", "gusty outdoor wind ambience"),
+    ("沙砾", "gravel crunching underfoot"),
+    ("火把", "crackling torch flame"),
+    ("炭火", "soft crackling brazier fire"),
+    ("篝火", "crackling campfire"),
+    ("灯芯", "subtle oil lamp flame"),
+    ("雨", "steady rain falling outdoors"),
+    ("雷", "distant low thunder"),
+    ("木门", "heavy wooden door creaking"),
+    ("脚步", "realistic footsteps on packed earth and wood"),
+    ("奔跑", "urgent footsteps running on dirt"),
+    ("甲胄", "subtle metallic leather armor clinking"),
+    ("兵器", "subtle metallic sword blade handling"),
+    ("佩剑", "metallic scabbard and blade clink"),
+    ("刀", "subtle steel blade scraping"),
+    ("竹简", "bamboo slips rattling and parchment rustle"),
+    ("木牍", "wooden writing slips tapping softly"),
+    ("纸", "paper rustling"),
+    ("茶", "ceramics cup pouring liquid softly"),
+    ("酒", "liquid pouring into ceramic cup"),
+    ("衣料", "subtle fabric and robe rustling"),
+    ("马车", "wooden wagon wheels rolling on gravel"),
+    ("铁", "subtle iron clink"),
+    ("铜", "subtle bronze clink"),
+    ("门栓", "heavy wooden bolt sliding"),
+    ("铃", "subtle metallic bell chime"),
+    ("院", "quiet courtyard outdoor ambience"),
+    ("大厅", "quiet wooden hall interior ambience"),
+    ("房间", "quiet indoor room ambience"),
+)
+
+
+def normalize_foley_prompt(raw_prompt: str) -> str:
+    """将中英文混合声音描述规范化为英文物理拟音词，适配 MMAudio / HunyuanVideo-Foley 的英文 CLIP 编码器。"""
+    text = str(raw_prompt or "").strip()
+    ascii_words = [w for w in text.replace(",", " ").split() if any("a" <= c.lower() <= "z" for c in w)]
+    cues: list[str] = []
+    for zh_key, en_val in _ZH_FOLEY_MAP:
+        if zh_key in text and en_val not in cues:
+            cues.append(en_val)
+    if len(ascii_words) >= 4:
+        return (text[:200] + (", " + ", ".join(cues[:3]) if cues else "")).strip(", ")
+    if cues:
+        return "realistic cinematic foley sound effects, " + ", ".join(cues[:5]) + ", natural subtle cloth rustle and physical movement"
+    return "realistic cinematic environmental foley, subtle footsteps, natural cloth rustle and room ambience"
+
+
 def generate_neural_foley_clip(
     client: Any,
     ffmpeg: str,
@@ -292,18 +343,22 @@ def generate_neural_foley_clip(
         return None
     mm_models: dict[str, str] | None = None
     if backend == "mmaudio" and hasattr(client, "combo_options"):
-        opts = list(client.combo_options("MMAudioModelLoader", "mmaudio_model") or [])
-        if opts:
+        m_opts = list(client.combo_options("MMAudioModelLoader", "mmaudio_model") or [])
+        v_opts = list(client.combo_options("MMAudioFeatureUtilsLoader", "vae_model") or []) or m_opts
+        s_opts = list(client.combo_options("MMAudioFeatureUtilsLoader", "synchformer_model") or []) or m_opts
+        c_opts = list(client.combo_options("MMAudioFeatureUtilsLoader", "clip_model") or []) or m_opts
+        if m_opts:
             mm_models = {
-                "model": _pick_opt(opts, "mmaudio_large_44k_v2_fp16.safetensors", "large_44k"),
-                "vae": _pick_opt(opts, "mmaudio_vae_44k_fp16.safetensors", "vae_44k"),
-                "synchformer": _pick_opt(opts, "mmaudio_synchformer_fp16.safetensors", "synchformer"),
-                "clip": _pick_opt(opts, "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors", "clip"),
+                "model": _pick_opt(m_opts, "mmaudio_large_44k_v2_fp16.safetensors", "large_44k"),
+                "vae": _pick_opt(v_opts, "mmaudio_vae_44k_fp16.safetensors", "vae_44k"),
+                "synchformer": _pick_opt(s_opts, "mmaudio_synchformer_fp16.safetensors", "synchformer"),
+                "clip": _pick_opt(c_opts, "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors", "clip"),
             }
     up = client.upload(vp)
     v_name = up["name"] if isinstance(up, dict) else str(up)
+    foley_prompt = normalize_foley_prompt(prompt)
     g = build_foley_graph(
-        backend, v_name, prompt,
+        backend, v_name, foley_prompt,
         duration=max(1.0, float(duration)), seed=int(seed), steps=int(steps),
         cfg_scale=float(cfg_scale), filename_prefix=prefix, mmaudio_models=mm_models,
     )

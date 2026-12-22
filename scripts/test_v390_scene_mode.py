@@ -454,13 +454,27 @@ def test_v440_motion_qc_luma_grain_shutter_solattn_tara_acestep15_and_novasr() -
         "video_vae": "minimax_h3_sol_vae_fp16.safetensors",
         "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
     }
-    # 8a) SolAttentionPatch 与 SafeSageAttention 互斥 + TARA-H3 时序对齐参考视频 + ACE-Step 1.5 分幕配乐图
+    # 8a) SolAttentionPatch（含 ComfyUI 必填 int8_qk/int8_pv）与 SafeSageAttention 互斥 + TARA-H3 时序对齐参考视频 + ACE-Step 1.5 分幕配乐图
     g_sol = graphs.h3_reference_graph(
         {**prod.DEFAULT_H3_CFG, "h3_sol_attn": True, "h3_safe_sage_attention": True, "h3_tara": True},
         dummy, "p", 7, 243, ["a.jpg"], "s_sol", ref_video_names=["mot.mp4"],
     )
     assert g_sol["16sol"]["class_type"] == "SolAttentionPatch" and "16b" not in g_sol
+    assert g_sol["16sol"]["inputs"]["int8_qk"] is False and g_sol["16sol"]["inputs"]["int8_pv"] is False
+    g_sol_i8 = graphs.h3_reference_graph(
+        {**prod.DEFAULT_H3_CFG, "h3_sol_attn": {"int8_qk": True, "int8_pv": False, "tau": 1.3}},
+        dummy, "p", 7, 243, ["a.jpg"], "s_sol_i8",
+    )
+    assert g_sol_i8["16sol"]["inputs"]["int8_qk"] is True and g_sol_i8["16sol"]["inputs"]["int8_pv"] is False
     assert g_sol["16t"]["class_type"] == "TARAH3TemporalAlignment" and g_sol["16t"]["inputs"]["motion_video_index"] == 1
+    # 8a-2) MMAudio 神经拟音双端防呆：中文声音词转英文 CLIP 提示词、production.py 用 _resolve_work_audio(seg_i)、assemble.py 调用真实 mix_foley_under_dialogue
+    en_fp = audio_post.normalize_foley_prompt("呼啸风沙、马蹄急停、火把噼啪、木门吱呀")
+    assert "horse hooves" in en_fp and "desert wind" in en_fp and "wooden door" in en_fp, en_fp
+    asm_src = (ROOT / "filmkit" / "pipeline" / "assemble.py").read_text(encoding="utf-8")
+    assert "mix_neural_foley" not in asm_src and "mix_foley_under_dialogue(" in asm_src
+    prod_src_foley = (ROOT / "filmkit" / "production.py").read_text(encoding="utf-8")
+    assert "audio_post.generate_neural_foley_clip(\n                        _fc, ff, Path(seg_i)" not in prod_src_foley
+    assert "seg_path = _resolve_work_audio(seg_i)" in prod_src_foley
 
     act_bgm = audio_post.build_act_structured_score_prompt(
         [{"duration": 10.0, "emotion": "setup"}, {"duration": 12.0, "emotion": "confrontation"}, {"duration": 14.0, "emotion": "climax"}],
