@@ -664,6 +664,8 @@ def h3_reference_graph(
             lora_entries.append((item.strip(), 1.0))
         elif isinstance(item, dict) and str(item.get("name") or "").strip():
             lora_entries.append((str(item["name"]).strip(), float(item.get("strength", 1.0))))
+        elif isinstance(item, (tuple, list)) and len(item) >= 1 and str(item[0] or "").strip():
+            lora_entries.append((str(item[0]).strip(), float(item[1]) if len(item) >= 2 and item[1] is not None else 1.0))
     if cfg.get("lora"):
         single_name = str(cfg["lora"]).strip()
         if single_name and all(n != single_name for n, _ in lora_entries):

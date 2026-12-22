@@ -394,6 +394,61 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             if jcut_sec > 0.05 or lcut_sec > 0.05 or any(shot_audio_bridges):
                 glue_notes.append(f"J/L-Cut声画桥接({jcut_sec:.2f}s/{lcut_sec:.2f}s)")
             log("  原生音效已提取" + (f"（{' + '.join(glue_notes)}）" if glue_notes else ""))
+            # 电影级对白母带精修（与 CLI 对齐：远端 GPU ClearerVoice+NovaSR 48K > 本机 ClearerVoice > Demucs > 零依赖 FFmpeg ADR）
+            import os
+            from . import audio_post
+            if bool(cfg.get("cinema_audio_polish", True)) and os.environ.get("FILMKIT_CINEMA_AUDIO_POLISH", "1") not in ("0", "false", "off"):
+                ctrl_u = str(cfg.get("control_url") or os.environ.get("FILMKIT_CONTROL_URL") or "").strip()
+                ctrl_t = str(cfg.get("control_token") or os.environ.get("FILMKIT_CONTROL_TOKEN") or "").strip()
+                adr_out = workdir / "_cat_audio_adr.m4a"
+                ap_res = audio_post.polish_cinema_dialogue_audio(
+                    ffmpeg, workdir / native, adr_out, control_url=ctrl_u, control_token=ctrl_t,
+                )
+                if ap_res.get("applied") and adr_out.is_file():
+                    native = adr_out.name
+                    cleanup_extra.append(adr_out.name)
+                    log(f"  电影对白母带精修 (ADR): 已完成 ({ap_res.get('method')})")
+            # 帧级画面驱动神经拟音（仅在显式接入活跃 ComfyUI 地址且装有 MMAudio/Foley 节点时启用，离线测试零耗时跳过）
+            comfy_u = str(cfg.get("comfy_url") or "").strip()
+            if comfy_u and bool(cfg.get("neural_foley", True)) and os.environ.get("FILMKIT_NEURAL_FOLEY", "1") not in ("0", "false", "off"):
+                try:
+                    from ..comfy import ComfyClient
+                    _fc = ComfyClient(comfy_u, timeout=90)
+                    _fb = audio_post.resolve_foley_backend(_fc)
+                except Exception:
+                    _fc, _fb = None, None
+                if _fc and _fb:
+                    nf_smooth: list[Path] = []
+                    for si, (seg_i, dur_i) in enumerate(zip(segments, audio_durations)):
+                        sh_i = raw_shots[si] if (si < len(raw_shots) and isinstance(raw_shots[si], dict)) else {}
+                        fp_txt = str(sh_i.get("sound") or sh_i.get("prompt") or "realistic cinema environmental foley").strip()[:220]
+                        raw_f = workdir / f"_nf_raw_{si:02d}_{_fb}.m4a"
+                        res_f = audio_post.generate_neural_foley_clip(
+                            _fc, ffmpeg, workdir / seg_i, fp_txt, raw_f,
+                            duration=float(dur_i), seed=100 + si * 17, prefix=f"studio_s{si + 1:02d}_foley",
+                        )
+                        if not res_f:
+                            nf_smooth = []
+                            break
+                        dur_f = max(0.2, float(dur_i))
+                        fo_st = max(0.0, dur_f - 0.030)
+                        sm_f = workdir / f"_nf_sm_{si:02d}.wav"
+                        af_sm = f"apad=whole_dur={dur_f:.3f},atrim=0:{dur_f:.3f},afade=t=in:st=0:d=0.030,afade=t=out:st={fo_st:.3f}:d=0.030"
+                        vid.run([ffmpeg, "-y", "-v", "error", "-i", str(raw_f), "-af", af_sm, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(sm_f)])
+                        nf_smooth.append(sm_f)
+                        cleanup_extra += [raw_f.name, sm_f.name]
+                    if len(nf_smooth) == len(segments):
+                        nf_list = workdir / "_nf_concat.txt"
+                        nf_list.write_text("\n".join(f"file '{p.resolve()}'" for p in nf_smooth), encoding="utf-8")
+                        nf_cat = workdir / "_neural_foley_full.m4a"
+                        vid.run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(nf_list), "-c:a", "aac", "-b:a", "192k", str(nf_cat)])
+                        nf_mixed = workdir / "_cat_audio_nf.m4a"
+                        mx = audio_post.mix_neural_foley(ffmpeg, workdir / native, nf_cat, nf_mixed, foley_gain=0.38)
+                        cleanup_extra += [nf_list.name, nf_cat.name]
+                        if mx.get("applied") and nf_mixed.is_file():
+                            native = nf_mixed.name
+                            cleanup_extra.append(nf_mixed.name)
+                            log(f"  帧级神经拟音 ({_fb}): 已逐场生成并完成人声频段侧链混音")
     bgm = cfg.get("bgm") if mode in ("mix", "bgm") else None
     if bgm and not Path(bgm).is_file():
         log(f"  ! 找不到 BGM {bgm},跳过")

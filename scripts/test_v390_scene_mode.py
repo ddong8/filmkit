@@ -597,6 +597,66 @@ def test_v460_latent_refine_lip_weight_early_stop_cast_lora_and_lufs() -> None:
     print("[PASS] 9) v4.6 二阶段草稿 Latent 精修 + 真口型选片加权 + 高分早停 + 多角色 LoRA 自动装配 + EBU R128 跨场响度对齐全通")
 
 
+def test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora() -> None:
+    import tempfile
+    from filmkit import video as vid
+    from filmkit.serve.studio_store import DEFAULT_SETTINGS
+
+    # 10a) 演播台 DEFAULT_SETTINGS 全量对齐 CLI（Sol-VAE / SaveLatent / 自动角色 LoRA / ADR 对白精修 / 神经拟音）
+    for k in ("h3_sol_vae_enabled", "h3_save_video_latent", "h3_auto_character_loras", "cinema_audio_polish", "neural_foley"):
+        assert DEFAULT_SETTINGS[k] is True, f"DEFAULT_SETTINGS[{k}] 应默认为 True"
+
+    # 10b) 多角色 LoRA 零手写自动挂载（仅挂载本地与远端均存在的 LoRA，自动识别项目缩写前缀 xqz 并防重复叠加）
+    class _FakeClient:
+        def object_info(self, node: str):
+            return {"LoraLoaderModelOnly": {"input": {"required": {"lora_name": [["xqz_shen_h3_r16.safetensors", "xqz_feng_h3_r16.safetensors"]]}}}}
+
+    with tempfile.TemporaryDirectory(prefix="filmkit_v47_test_") as td:
+        td_p = Path(td)
+        ld = td_p / "loras"
+        ld.mkdir()
+        (ld / "xqz_shen_h3_r16.safetensors").write_bytes(b"0" * 64)
+        (ld / "xqz_feng_h3_r16.safetensors").write_bytes(b"0" * 64)
+        (ld / "xqz_zhao_h3_r16.safetensors").write_bytes(b"0" * 64)  # 远端 ComfyUI 尚未同步，不应误挂
+        spec = prod.FilmSpec(
+            slug="xuanquan_zhi_ep08", title="test", project_slug="xuanquan_zhi",
+            shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "", lora_dir=ld,
+        )
+        assert spec.scene_color_match is True and abs(spec.scene_color_match_strength - 0.38) < 1e-6
+        cfg_out, pr_out = prod._apply_auto_character_loras(spec, _FakeClient(), ["shen", "feng", "zhao"], {}, "Han courtyard")
+        names = [x["name"] for x in (cfg_out.get("loras") or [])]
+        assert names == ["xqz_shen_h3_r16.safetensors", "xqz_feng_h3_r16.safetensors"], names
+        assert "xqz_shen" in pr_out and "xqz_feng" in pr_out and "xqz_zhao" not in pr_out, pr_out
+
+        # 10c) 整场戏逐角色声纹相似度门禁（同声源高分通过，换频异声源识别偏差）
+        ff = vid.find_ffmpeg(None)
+        anc_a = td_p / "anc_a.wav"
+        anc_b = td_p / "anc_b.wav"
+        clip_m = td_p / "scene.mp4"
+        # 生成两段频谱迥异的合成人声模拟（低沉男声 140Hz 谐波 vs 高亮声 520Hz 谐波）
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*140*t)+0.25*sin(2*PI*280*t)+0.15*sin(2*PI*420*t):d=2.2:s=16000", "-c:a", "pcm_s16le", str(anc_a)])
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*520*t)+0.25*sin(2*PI*1040*t)+0.15*sin(2*PI*1560*t):d=2.2:s=16000", "-c:a", "pcm_s16le", str(anc_b)])
+        vid.run([
+            ff, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:size=128x128:rate=24:duration=4.4",
+            "-i", str(anc_a), "-i", str(anc_b),
+            "-filter_complex", "[1:a][2:a]concat=n=2:v=0:a=1[aout]",
+            "-map", "0:v", "-map", "[aout]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip_m),
+        ])
+        shot_vt = {
+            "length": 107,
+            "beats": [
+                {"at": 0.0, "speaker": "shen", "line": "马蹄红泥从何而来？"},
+                {"at": 2.2, "speaker": "feng", "line": "老子一刀劈开！"},
+            ],
+        }
+        vt_ok = prod.score_scene_voice_timbre(ff, clip_m, shot_vt, 4.4, {"shen": anc_a, "feng": anc_b}, min_sim=0.55)
+        assert not vt_ok["skipped"] and vt_ok["passed"] is True and vt_ok["min_sim"] >= 0.70, vt_ok
+        vt_swap = prod.score_scene_voice_timbre(ff, clip_m, shot_vt, 4.4, {"shen": anc_b, "feng": anc_a}, min_sim=0.75)
+        assert not vt_swap["skipped"] and vt_swap["min_sim"] < vt_ok["min_sim"] - 0.15, (vt_swap, vt_ok)
+    print("[PASS] 10) v4.7 演播台全栈拉齐 + 多角色 LoRA 自动探测防未同步误挂 + 整场逐角色声纹门禁 + 同场景自动温和匀色全通")
+
+
 if __name__ == "__main__":
     test_multishot_prompt_and_normalize()
     test_scene_judge_and_reroll()
@@ -607,4 +667,5 @@ if __name__ == "__main__":
     test_v430_spectrum_zero_loss_latent_clearvoice_and_mmaudio_foley()
     test_v440_motion_qc_luma_grain_shutter_solattn_tara_acestep15_and_novasr()
     test_v460_latent_refine_lip_weight_early_stop_cast_lora_and_lufs()
-    print("=== ALL v4.6 ABSOLUTE OPTIMAL CINEMA PIPELINE TESTS PASSED ===")
+    test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora()
+    print("=== ALL v4.7 FULL-STACK PARITY CINEMA PIPELINE TESTS PASSED ===")

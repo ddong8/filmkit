@@ -439,6 +439,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "h3_multi_angle_refs": True,                   # 存在 3/4 侧脸参考照时自动挂载防转头/OTS 变脸
     "h3_turbo_draft_takes": 4,                     # Turbo 8 步快抽草稿次数（0=关闭直出，4=4草稿挑优再精拍）
     "h3_upscale_engine": "h3_latent",              # 确认剧情后 1080P 超分后端：h3_latent（H3原生3D潜空间超分）| seedvr2
+    "h3_sol_vae_enabled": True,                    # 自动优先启用高速蒸馏 Sol-H3-VAE 解码
+    "h3_sol_attn_enabled": False,                  # 可选启用 NVIDIA SolAttentionPatch Triton 稀疏注意力加速
+    "h3_save_video_latent": True,                  # 生成时随片落盘 24 通道原始视频 Latent 供零损直超 1080P
+    "h3_auto_character_loras": True,               # 自动按出场角色装配 films/_loras 下已练好的 H3 角色 LoRA 与触发词
+    "cinema_audio_polish": True,                   # 演播台母带封装默认启用电影 ADR 对白精修（ClearerVoice+NovaSR/FFmpeg ADR）
+    "neural_foley": True,                          # 演播台母带封装支持 ComfyUI MMAudio v2 / HunyuanVideo-Foley 帧级神经拟音
 }
 
 
@@ -2814,6 +2820,9 @@ class StudioStore:
             "true_lcut_enabled": bool(st.get("true_lcut_enabled", True)),
             "mandarin_strict_clone": bool(st.get("mandarin_strict_clone", True)),
             "shot_loudness_match": bool(st.get("shot_loudness_match", True)),
+            "cinema_audio_polish": bool(st.get("cinema_audio_polish", True)),
+            "neural_foley": bool(st.get("neural_foley", True)),
+            "comfy_url": str(st.get("comfy_host") or "").strip(),
             "film_mastering": raw_mastering,
             "room_tone": str(st.get("room_tone") or "auto").strip(),
             "room_tone_volume": float(st.get("room_tone_volume", 0.06) or 0.06),

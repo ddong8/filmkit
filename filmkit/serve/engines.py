@@ -1331,6 +1331,10 @@ def _animate_via_comfy_h3(
         resolve_cfg["use_ref2va"] = True
         resolve_cfg["diffusion"] = ref2va_unet
     models, _ = graphs.resolve_all(client, resolve_cfg, with_upscale=do_upscale)
+    if bool(settings.get("h3_sol_vae_enabled", True)) and os.environ.get("FILMKIT_H3_SOL_VAE", "1") not in ("0", "false", "off"):
+        sol_vae = graphs.resolve_sol_vae(client)
+        if sol_vae:
+            models["video_vae"] = sol_vae
 
     up_res = client.upload(image_path)
     uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
@@ -1435,6 +1439,10 @@ def _animate_via_comfy_h3(
             h3_prompt = " ".join(ref_clauses) + "\n\n" + h3_prompt
     from filmkit.serve.studio_store import resolve_h3_speed_tier
     h3_steps, use_tc, tc_thresh = resolve_h3_speed_tier(settings)
+    use_sol_attn = bool(
+        (settings.get("h3_sol_attn_enabled") or os.environ.get("FILMKIT_H3_SOL_ATTN", "0") in ("1", "true", "on"))
+        and graphs.resolve_sol_attn(client)
+    )
     cfg = {
         "width": dims[0],
         "height": dims[1],
@@ -1443,10 +1451,12 @@ def _animate_via_comfy_h3(
         "sampler": "res_multistep",
         "scheduler": "simple",
         "ref_image_size": str(settings.get("h3_ref_image_size") or "max").strip() or "max",
-        "h3_safe_sage_attention": bool(
+        "h3_sol_attn": use_sol_attn,
+        "h3_safe_sage_attention": (False if use_sol_attn else bool(
             settings.get("compute_h3_safe_sage_attention", True)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
-        ),
+        )),
+        "h3_tara": bool(uploaded_ref_videos and graphs.resolve_h3_tara(client)),
         "h3_spectrum": bool(
             settings.get("h3_spectrum_enabled", True)
             and h3_steps >= 13
@@ -1457,6 +1467,48 @@ def _animate_via_comfy_h3(
     }
     if extra_loras:
         cfg["loras"] = list(extra_loras)
+    # 若本地 films/_loras 与远端 ComfyUI 均存在对应角色 LoRA，自动装配并注入触发词（免手工配置）
+    if use_ref2va and bool(settings.get("h3_auto_character_loras", True)) and char_ref_items:
+        from filmkit.pipeline import h3_lora_trainer as _hlt
+        lora_dir = Path(str(settings.get("lora_dir") or (Path(__file__).resolve().parents[2] / "films" / "_loras")))
+        proj_pref = str(settings.get("character_lora_prefix") or settings.get("project_slug") or "").strip()
+        char_keys = [Path(cp).stem.replace("char_", "") for cp, _ in char_ref_items if cp]
+        auto_loras, auto_trigs = _hlt.resolve_auto_character_loras(
+            char_keys, lora_dir, proj_pref,
+            strength=float(settings.get("character_lora_strength", 0.72) or 0.72),
+        )
+        if auto_loras:
+            remote_loras: set[str] = set()
+            try:
+                oi = client.object_info("LoraLoaderModelOnly") if hasattr(client, "object_info") else {}
+                node_oi = (oi.get("LoraLoaderModelOnly") if (isinstance(oi, dict) and "LoraLoaderModelOnly" in oi) else oi) or {}
+                req_in = node_oi.get("input", {}).get("required", {}) if isinstance(node_oi, dict) else {}
+                ln_spec = req_in.get("lora_name")
+                if isinstance(ln_spec, list) and ln_spec and isinstance(ln_spec[0], list):
+                    remote_loras = {str(x) for x in ln_spec[0]}
+            except Exception:
+                remote_loras = set()
+            cur_loras = list(cfg.get("loras") or [])
+            seen_ln = {str(x.get("name") if isinstance(x, dict) else (x[0] if isinstance(x, (list, tuple)) else x)) for x in cur_loras}
+            added_trigs: list[str] = []
+            for (ln, st_v), tg in zip(auto_loras, auto_trigs):
+                if remote_loras and ln not in remote_loras:
+                    continue
+                if ln not in seen_ln:
+                    cur_loras.append({"name": ln, "strength": st_v})
+                    seen_ln.add(ln)
+                if tg and tg not in h3_prompt:
+                    added_trigs.append(tg)
+            if cur_loras:
+                cfg["loras"] = cur_loras
+            if added_trigs:
+                h3_prompt = ", ".join(added_trigs) + ", " + h3_prompt
+    can_save_latent = bool(
+        use_ref2va
+        and settings.get("h3_save_video_latent", True)
+        and client.has_node("LTXVSeparateAVLatent")
+        and client.has_node("SaveLatent")
+    )
     if beats and use_ref2va:
         from filmkit import cinematography as cine
 
@@ -1487,6 +1539,7 @@ def _animate_via_comfy_h3(
                     guide_video_name=uploaded_guide_video,
                     control_video_name=uploaded_control_video,
                     control_model_patch=(fun_ctrl_patch if uploaded_control_video else None),
+                    save_video_latent=can_save_latent,
                 )
             return graphs.h3_graph(
                 c_cfg, models, cur_prompt, cur_seed, snapped_len, prefix,
@@ -1522,6 +1575,13 @@ def _animate_via_comfy_h3(
             raise RuntimeError("ComfyUI H3 图生视频已完成但未产出视频文件。")
         dst_file.parent.mkdir(parents=True, exist_ok=True)
         client.download(outs[0], dst_file)
+        if can_save_latent:
+            lat_outs = client.outputs(entry, kinds=("latents",))
+            if lat_outs:
+                try:
+                    client.download(lat_outs[-1], dst_file.with_suffix(".latent"))
+                except Exception:
+                    pass
 
     do_vlm_qc = bool(settings.get("vlm_qc_enabled", True)) if vlm_qc is None else bool(vlm_qc)
     _, _spoken_chk = _split_dialogue_speaker(dialogue)
@@ -1544,34 +1604,42 @@ def _animate_via_comfy_h3(
                 best_tmp = cand_file
                 break
             _req_events = settings.get("must_show_events") or None
-            qc = (
-                vlm_qc_mod.evaluate_shot_clip(
-                    cand_file,
-                    first_frame_path=image_path,
-                    ref_face_paths=[Path(it[0]) for it in (char_ref_items or []) if it and it[0]],
-                    prompt_context=prompt,
-                    preset=preset,
-                    must_show_events=_req_events,
-                    settings=settings,
-                )
-                if do_vlm_qc
-                else {"passed": True, "skipped": True, "overall_score": 10.0}
-            )
-            asr = (
-                audio_sync_mod.evaluate_shot_audio(
-                    cand_file, _spoken_chk, settings=settings,
-                    voice_anchor_path=Path(voice_ref_path) if voice_ref_path else None,
-                )
-                if do_asr_qc
-                else {"passed": True, "skipped": True, "match_ratio": 1.0}
-            )
+            from concurrent.futures import ThreadPoolExecutor
             from filmkit.pipeline import motion_qc as motion_qc_mod
 
-            dyn = (
-                motion_qc_mod.evaluate_clip_dynamics(cand_file, has_speech=bool(_spoken_chk))
-                if do_vlm_qc
-                else {"ok": True, "skipped": True, "dynamics_score": 0.75}
-            )
+            # 3 路只读质检（VLM / ASR+声纹 / Farneback+GNM-729）并发执行，缩短演播台热卡轮间空等
+            with ThreadPoolExecutor(max_workers=3) as _sq_pool:
+                f_qc = (
+                    _sq_pool.submit(
+                        vlm_qc_mod.evaluate_shot_clip,
+                        cand_file,
+                        first_frame_path=image_path,
+                        ref_face_paths=[Path(it[0]) for it in (char_ref_items or []) if it and it[0]],
+                        prompt_context=prompt,
+                        preset=preset,
+                        must_show_events=_req_events,
+                        settings=settings,
+                    )
+                    if do_vlm_qc
+                    else None
+                )
+                f_asr = (
+                    _sq_pool.submit(
+                        audio_sync_mod.evaluate_shot_audio,
+                        cand_file, _spoken_chk, settings=settings,
+                        voice_anchor_path=Path(voice_ref_path) if voice_ref_path else None,
+                    )
+                    if do_asr_qc
+                    else None
+                )
+                f_dyn = (
+                    _sq_pool.submit(motion_qc_mod.evaluate_clip_dynamics, cand_file, has_speech=bool(_spoken_chk))
+                    if do_vlm_qc
+                    else None
+                )
+                qc = f_qc.result() if f_qc is not None else {"passed": True, "skipped": True, "overall_score": 10.0}
+                asr = f_asr.result() if f_asr is not None else {"passed": True, "skipped": True, "match_ratio": 1.0}
+                dyn = f_dyn.result() if f_dyn is not None else {"ok": True, "skipped": True, "dynamics_score": 0.75}
             gnm_info = (dyn.get("gnm_face") or {}) if not dyn.get("skipped") else {}
             gnm_active = bool(gnm_info and not gnm_info.get("skipped"))
             gnm_hard_fail = bool(
@@ -1624,6 +1692,9 @@ def _animate_via_comfy_h3(
             cur_prompt = next_prompt
         if best_tmp and best_tmp != raw_best and best_tmp.is_file():
             shutil.move(str(best_tmp), str(raw_best))
+            best_lat = best_tmp.with_suffix(".latent")
+            if best_lat.is_file():
+                shutil.move(str(best_lat), str(raw_best.with_suffix(".latent")))
         if qc_suffix.endswith("!") and str(settings.get("qc_fail_policy") or "warn").strip().lower() == "block":
             raw_best.unlink(missing_ok=True)
             raise RuntimeError(

@@ -187,6 +187,13 @@ class FilmSpec:
     draft_latent_refine: bool = True
     draft_refine_denoise: float = 0.52
     draft_early_stop: bool = True
+    scene_color_match: bool = True
+    scene_color_match_strength: float = 0.38
+    auto_character_loras: bool = True
+    lora_dir: Path = field(default_factory=lambda: ROOT / "films" / "_loras")
+    character_lora_prefix: str = ""
+    character_lora_strength: float = 0.72
+    scene_voice_timbre_min_sim: float = 0.50
 
     @property
     def raw_dir(self) -> Path:
@@ -288,6 +295,13 @@ class FilmSpec:
             draft_latent_refine=bool(g("DRAFT_LATENT_REFINE", os.environ.get("FILMKIT_DRAFT_LATENT_REFINE", "1") not in ("0", "false", "off"))),
             draft_refine_denoise=max(0.20, min(1.0, float(g("DRAFT_REFINE_DENOISE", float(os.environ.get("FILMKIT_DRAFT_REFINE_DENOISE") or 0.52))))),
             draft_early_stop=bool(g("DRAFT_EARLY_STOP", os.environ.get("FILMKIT_DRAFT_EARLY_STOP", "1") not in ("0", "false", "off"))),
+            scene_color_match=bool(g("SCENE_COLOR_MATCH", os.environ.get("FILMKIT_SCENE_COLOR_MATCH", "1") not in ("0", "false", "off"))),
+            scene_color_match_strength=max(0.0, min(0.85, float(g("SCENE_COLOR_MATCH_STRENGTH", 0.38)))),
+            auto_character_loras=bool(g("AUTO_CHARACTER_LORAS", os.environ.get("FILMKIT_AUTO_CHAR_LORAS", "1") not in ("0", "false", "off"))),
+            lora_dir=Path(g("LORA_DIR") or os.environ.get("FILMKIT_LORA_DIR") or (ROOT / "films" / "_loras")),
+            character_lora_prefix=str(g("CHARACTER_LORA_PREFIX") or "").strip(),
+            character_lora_strength=max(0.1, min(1.2, float(g("CHARACTER_LORA_STRENGTH", 0.72)))),
+            scene_voice_timbre_min_sim=max(0.35, min(0.85, float(g("SCENE_VOICE_TIMBRE_MIN_SIM", 0.50)))),
         )
 
     def person(self, ref_key: str) -> str:
@@ -531,6 +545,139 @@ def score_scene_identity(spec: "FilmSpec", shot: dict[str, Any], clip: Path, ff:
                 "skipped": bool(pr.get("skipped")) and not pr.get("mean"),
             })
     return {"per_beat": per_beat}
+
+
+def score_scene_voice_timbre(
+    ff: str,
+    clip: Path,
+    shot: dict[str, Any],
+    cand_dur: float,
+    anchors_local: dict[str, Path],
+    *,
+    min_sim: float = 0.50,
+) -> dict[str, Any]:
+    """整场戏逐角色声纹一致性门禁：按 beats 精确时间窗切片，分别比对各说话人与声纹锚点的相似度，防串声/变声。"""
+    from filmkit import cinematography as cine
+    from filmkit.pipeline import audio_sync
+
+    if not anchors_local or not Path(clip).is_file():
+        return {"passed": True, "skipped": True, "per_beat": [], "min_sim": 1.0, "mean_sim": 1.0}
+    wins = cine.scene_beat_windows(shot, cand_dur)
+    per_beat: list[dict[str, Any]] = []
+    sims: list[float] = []
+    failed_spks: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="filmkit_scene_vt_") as td:
+        for bi, (b, (st, en)) in enumerate(zip(shot.get("beats") or [], wins), start=1):
+            spk = str(b.get("speaker") or "").strip()
+            line = str(b.get("line") or "").strip()
+            anc = anchors_local.get(spk) if spk else None
+            if not spk or not line or not anc or not Path(anc).is_file() or (en - st) < 0.8:
+                continue
+            seg_wav = Path(td) / f"beat_{bi:02d}_{spk}.wav"
+            try:
+                vid.run([
+                    ff, "-y", "-v", "error", "-ss", f"{max(0.0, st):.3f}", "-to", f"{max(st + 0.4, en):.3f}",
+                    "-i", str(clip), "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(seg_wav),
+                ])
+                if not seg_wav.is_file() or seg_wav.stat().st_size < 4096:
+                    continue
+                res = audio_sync.compute_voice_timbre_similarity(ff, anc, seg_wav, min_sim=float(min_sim))
+            except Exception:
+                continue
+            if res.get("skipped"):
+                continue
+            sim_v = float(res.get("similarity") or 0.0)
+            ok_v = bool(res.get("passed", sim_v >= float(min_sim)))
+            sims.append(sim_v)
+            per_beat.append({"beat": bi, "speaker": spk, "similarity": round(sim_v, 4), "passed": ok_v})
+            if not ok_v:
+                failed_spks.append(f"镜{bi}[{spk}]音色={sim_v:.2f}<{min_sim:.2f}")
+    if not sims:
+        return {"passed": True, "skipped": True, "per_beat": [], "min_sim": 1.0, "mean_sim": 1.0}
+    return {
+        "passed": len(failed_spks) == 0,
+        "skipped": False,
+        "per_beat": per_beat,
+        "min_sim": round(min(sims), 4),
+        "mean_sim": round(sum(sims) / len(sims), 4),
+        "issues": failed_spks,
+    }
+
+
+def _apply_auto_character_loras(
+    spec: "FilmSpec",
+    client: Any,
+    refs: list[str],
+    shot_cfg: dict[str, Any],
+    prompt: str,
+) -> tuple[dict[str, Any], str]:
+    """自动按出场角色挂载 films/_loras 下已练好且远端 ComfyUI 已同步的角色 H3 LoRA 并注入触发词（零手写配置）。"""
+    if not spec.auto_character_loras or os.environ.get("FILMKIT_AUTO_CHAR_LORAS", "1") in ("0", "false", "off"):
+        return shot_cfg, prompt
+    if not refs or not spec.lora_dir or not spec.lora_dir.is_dir():
+        return shot_cfg, prompt
+    from filmkit.pipeline import h3_lora_trainer as hlt
+
+    prefixes: list[str] = []
+    if spec.character_lora_prefix:
+        prefixes.append(spec.character_lora_prefix)
+    if spec.project_slug:
+        prefixes.append(spec.project_slug)
+        # 兼容常见拼音缩写前缀（如 xuanquan_zhi -> xqz）
+        parts = [p for p in spec.project_slug.replace("-", "_").split("_") if p]
+        if len(parts) >= 2:
+            # 对双音节词（如 xuanquan -> xq, zhi -> z -> xqz）亦做自动匹配
+            initials = "".join(p[0] for p in parts)
+            if initials not in prefixes:
+                prefixes.append(initials)
+            for p in spec.lora_dir.glob("*_h3_*.safetensors"):
+                stem_pref = p.name.split("_")[0]
+                if stem_pref and stem_pref not in prefixes and any(p.name.startswith(f"{stem_pref}_{r}_") for r in refs):
+                    prefixes.append(stem_pref)
+    prefixes.append("")
+
+    found_loras: list[tuple[str, float]] = []
+    found_trigs: list[str] = []
+    seen_char_lora: set[str] = set()
+    for pref in prefixes:
+        ls, ts = hlt.resolve_auto_character_loras(refs, spec.lora_dir, pref, strength=float(spec.character_lora_strength))
+        for (ln, st_v), tg in zip(ls, ts):
+            if ln not in seen_char_lora:
+                seen_char_lora.add(ln)
+                found_loras.append((ln, st_v))
+                found_trigs.append(tg)
+    if not found_loras:
+        return shot_cfg, prompt
+
+    remote_loras: set[str] = set()
+    try:
+        if client is not None and hasattr(client, "object_info"):
+            oi = client.object_info("LoraLoaderModelOnly")
+            node_oi = (oi.get("LoraLoaderModelOnly") if (isinstance(oi, dict) and "LoraLoaderModelOnly" in oi) else oi) or {}
+            req_in = node_oi.get("input", {}).get("required", {}) if isinstance(node_oi, dict) else {}
+            ln_spec = req_in.get("lora_name")
+            if isinstance(ln_spec, list) and ln_spec and isinstance(ln_spec[0], list):
+                remote_loras = {str(x) for x in ln_spec[0]}
+    except Exception:
+        remote_loras = set()
+
+    cur_loras = list(shot_cfg.get("loras") or [])
+    existing_names = {str(x.get("name") if isinstance(x, dict) else (x[0] if isinstance(x, (list, tuple)) else x)) for x in cur_loras}
+    add_loras: list[tuple[str, float]] = []
+    add_trigs: list[str] = []
+    for (ln, st_v), tg in zip(found_loras, found_trigs):
+        if remote_loras and ln not in remote_loras:
+            continue
+        if ln not in existing_names:
+            add_loras.append((ln, st_v))
+            existing_names.add(ln)
+        if tg and tg not in prompt:
+            add_trigs.append(tg)
+    out_cfg = dict(shot_cfg)
+    if add_loras:
+        out_cfg["loras"] = _merge_lora_stack(cur_loras + add_loras)
+    out_prompt = (", ".join(add_trigs) + ", " + prompt) if add_trigs else prompt
+    return out_cfg, out_prompt
 
 
 def scene_qc_context(shot: dict[str, Any]) -> str:
@@ -842,6 +989,9 @@ def _merge_lora_stack(base_loras: list[Any], extra_lora: tuple[str, float] | Non
             n, st = item.strip(), 1.0
         elif isinstance(item, dict) and str(item.get("name") or "").strip():
             n, st = str(item["name"]).strip(), float(item.get("strength", 1.0))
+        elif isinstance(item, (tuple, list)) and len(item) >= 1 and str(item[0] or "").strip():
+            n = str(item[0]).strip()
+            st = float(item[1]) if len(item) >= 2 and item[1] is not None else 1.0
         else:
             continue
         if n not in seen:
@@ -1163,6 +1313,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         shot_cfg = dict(cfg)
         if s.get("loras"):
             shot_cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(s.get("loras") or []))
+        shot_cfg, prompt = _apply_auto_character_loras(spec, client, refs, shot_cfg, prompt)
         if s.get("context_windows"):
             shot_cfg["context_windows"] = s["context_windows"]
         sources = [*ref_locals, *[anchors_local[k] for k in spk_list], *motion_locals, guide_vid_local, ctrl_local, inp_src_local, inp_mask_local, ff_local]
@@ -1262,8 +1413,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 qc_times = sorted({round(min(0.4, cand_dur * 0.1), 3), *qc_times, round(max(0.3, cand_dur - 0.4), 3)})
             from filmkit.pipeline import motion_qc
 
-            # 4 路只读质检（ArcFace / VLM / ASR / Farneback+GNM-729）并发执行，显著缩短 GPU 轮间空等
-            with ThreadPoolExecutor(max_workers=4) as _qc_pool:
+            # 5 路只读质检（ArcFace / VLM / ASR / 逐角色声纹 / Farneback+GNM-729）并发执行，显著缩短 GPU 轮间空等
+            with ThreadPoolExecutor(max_workers=5) as _qc_pool:
                 f_ident = _qc_pool.submit(score_scene_identity, spec, s, cand, ff, fp)
                 f_vlm = _qc_pool.submit(
                     vlm_qc.evaluate_shot_clip,
@@ -1277,21 +1428,34 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     if line_text
                     else None
                 )
+                f_vt = (
+                    _qc_pool.submit(
+                        score_scene_voice_timbre, ff, cand, s, cand_dur, anchors_local,
+                        min_sim=float(spec.scene_voice_timbre_min_sim),
+                    )
+                    if (line_text and anchors_local)
+                    else None
+                )
                 f_dyn = _qc_pool.submit(motion_qc.evaluate_clip_dynamics, cand, ffmpeg=ff, has_speech=bool(line_text))
                 ident = f_ident.result()
                 vlm_res = f_vlm.result()
                 asr_res = f_asr.result() if f_asr is not None else {"passed": True, "skipped": True, "match_ratio": 1.0, "accent_issues": "无"}
+                vt_res = f_vt.result() if f_vt is not None else {"passed": True, "skipped": True, "per_beat": [], "min_sim": 1.0, "mean_sim": 1.0}
                 dyn_res = f_dyn.result()
-            asr_ok = bool(asr_res.get("passed", True))
+            if not vt_res.get("skipped"):
+                asr_res = {**asr_res, "scene_voice_timbre": vt_res}
+            asr_ok = bool(asr_res.get("passed", True)) and bool(vt_res.get("passed", True))
             vlm_ok = bool(vlm_res.get("passed", True))
             judge = judge_scene_candidate(
                 s, ident, vlm_ok=vlm_ok, asr_ok=asr_ok,
                 events_ok=bool(vlm_res.get("events_ok", True)), missing_events=list(vlm_res.get("missing_events") or []),
             )
+            if not vt_res.get("skipped") and not vt_res.get("passed"):
+                judge = {**judge, "reasons": list(judge.get("reasons") or []) + list(vt_res.get("issues") or [])}
             rec = {
                 "shot": idx, "speaker": s.get("speaker", ""), "attempt": attempt_no, "tag": tag, "seed": seed,
                 "clip": str(cand), "face_keys": refs, "identity": ident, "vlm": vlm_res, "asr": asr_res,
-                "dynamics": dyn_res, "asr_ok": asr_ok, "vlm_ok": vlm_ok, "judge": judge, "scene": True,
+                "voice_timbre": vt_res, "dynamics": dyn_res, "asr_ok": asr_ok, "vlm_ok": vlm_ok, "judge": judge, "scene": True,
                 "turbo": bool(run_cfg.get("lora")),
             }
             per = " ".join(
@@ -1299,8 +1463,9 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 for pb in ident["per_beat"] if not pb.get("skipped")
             )
             dyn_txt = _format_dynamics_log(dyn_res)
+            vt_txt = f" 音色={vt_res.get('mean_sim', 1.0):.2f}(最低{vt_res.get('min_sim', 1.0):.2f})" if not vt_res.get("skipped") else ""
             log(f"[s{idx:02d}] QC scene {tag}: {per} | VLM={vlm_res.get('overall_score')} issues={vlm_res.get('issues')}{dyn_txt} | "
-                f"ASR={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')} | {'PASS' if judge['passed'] else '未过: ' + '；'.join(judge['reasons'])}")
+                f"ASR={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')}{vt_txt} | {'PASS' if judge['passed'] else '未过: ' + '；'.join(judge['reasons'])}")
             return rec
 
         tries: list[dict[str, Any]] = []
@@ -1675,10 +1840,11 @@ def _assemble(
         segments.append(seg.name)
         durations.append(dur)
 
-    # 按场景分组校色：若剧集跨多个场景（如日光外景 + 雨夜车库），仅在同场景内统一曝光与色温，绝不抹平昼夜反差
+    # 按场景分组校色：多场景保留昼夜反差；同地点单场景（如全集都在疏勒官仓日景）同样默认开启温和 LAB 匀色，消除冷暖/曝光跳变
     scene_keys = [str(s.get("scene_id") or s.get("location") or "").strip().lower() for s in spec.shots]
     distinct_scenes = {k for k in scene_keys if k}
-    if len(distinct_scenes) >= 2:
+    cm_strength = float(spec.scene_color_match_strength or 0.38)
+    if spec.scene_color_match and len(distinct_scenes) >= 2:
         groups: dict[str, list[int]] = {}
         for si, sk in enumerate(scene_keys):
             if sk:
@@ -1692,35 +1858,35 @@ def _assemble(
                 ref_i = int(spec.color_anchor_shot) - 1
             ref_clip = work / segments[ref_i]
             for si in idxs:
-                if si == ref_i:
+                if si == ref_i or spec.shots[si].get("no_color_match") or spec.shots[si].get("break_continuity"):
                     continue
                 dst = work / f"cm_{segments[si]}"
                 try:
-                    _, applied = vid.match_scene_color_anchor(ff, ref_clip, work / segments[si], dst, ffprobe=fp, strength=0.45, crf=crf, preset="medium", threads=6)
+                    _, applied = vid.match_scene_color_anchor(ff, ref_clip, work / segments[si], dst, ffprobe=fp, strength=cm_strength, crf=crf, preset="medium", threads=6)
                 except Exception as exc:
                     log(f"[WARN] 镜{si + 1} 场景({sk})光色对齐跳过: {exc}")
                     continue
                 if applied and dst.is_file():
                     segments[si] = dst.name
                     matched += 1
-        log(f"[COLOR ANCHOR] 多场景分组校色完成（{len(groups)} 个独立场景，保留昼夜反差，同场对齐 {matched} 镜）")
-    elif spec.color_anchor_shot and 1 <= int(spec.color_anchor_shot) <= len(segments):
-        ref_i = int(spec.color_anchor_shot) - 1
+        log(f"[COLOR ANCHOR] 多场景分组校色完成（{len(groups)} 个独立场景，保留昼夜反差，同场对齐 {matched} 镜，strength={cm_strength:.2f}）")
+    elif len(segments) >= 2 and (spec.color_anchor_shot or spec.scene_color_match):
+        ref_i = (int(spec.color_anchor_shot) - 1) if (spec.color_anchor_shot and 1 <= int(spec.color_anchor_shot) <= len(segments)) else 0
         ref_clip = work / segments[ref_i]
         matched = 0
         for si in range(len(segments)):
-            if si == ref_i:
+            if si == ref_i or spec.shots[si].get("no_color_match") or spec.shots[si].get("break_continuity"):
                 continue
             dst = work / f"cm_{segments[si]}"
             try:
-                _, applied = vid.match_scene_color_anchor(ff, ref_clip, work / segments[si], dst, ffprobe=fp, strength=0.45, crf=crf, preset="medium", threads=6)
+                _, applied = vid.match_scene_color_anchor(ff, ref_clip, work / segments[si], dst, ffprobe=fp, strength=cm_strength, crf=crf, preset="medium", threads=6)
             except Exception as exc:
                 log(f"[WARN] 镜{si + 1} 光色对齐跳过: {exc}")
                 continue
             if applied and dst.is_file():
                 segments[si] = dst.name
                 matched += 1
-        log(f"[COLOR ANCHOR] 以镜 {spec.color_anchor_shot} 为基准完成 {matched} 镜曝光与色温对齐")
+        log(f"[COLOR ANCHOR] 同场景温和匀色完成（以镜 {ref_i + 1} 为基准对齐 {matched} 镜，strength={cm_strength:.2f}）")
 
     # 拼接视频：支持跨场景边界平滑 xfade 转场（同场景内保持硬切快节奏）
     cut_overlaps: list[float] = [0.0] * len(segments)
