@@ -2007,16 +2007,28 @@ def _assemble(
     if spec.neural_foley and native_audio_path and native_audio_path.is_file() and os.environ.get("FILMKIT_NEURAL_FOLEY", "1") not in ("0", "false", "off"):
         from filmkit.pipeline import audio_post
 
-        try:
-            _fc = ComfyClient(comfy_url_for(spec), timeout=90)
-            _fb = audio_post.resolve_foley_backend(_fc)
-        except Exception:
+        eligible_flags = [audio_post.should_run_neural_foley_for_shot(s_i) for s_i in spec.shots]
+        if not any(eligible_flags):
+            log(
+                f"[NEURAL FOLEY] 自动跳过：本集 {len(spec.shots)} 场均为原生有声对白镜，"
+                "已屏蔽 MMAudio 防止人脸口型诱发外语乱语（保留 H3 原生同步物理拟音）"
+            )
             _fc, _fb = None, None
+        else:
+            try:
+                _fc = ComfyClient(comfy_url_for(spec), timeout=90)
+                _fb = audio_post.resolve_foley_backend(_fc)
+            except Exception:
+                _fc, _fb = None, None
         if _fc and _fb:
-            nf_parts: list[Path] = []
+            nf_parts: list[Path | None] = []
             nf_dir = spec.film_dir / "_neural_foley"
             nf_dir.mkdir(parents=True, exist_ok=True)
-            for si, (s_i, seg_i, dur_i) in enumerate(zip(spec.shots, segments, audio_durations)):
+            generated_cnt = 0
+            for si, (s_i, seg_i, dur_i, want_nf) in enumerate(zip(spec.shots, segments, audio_durations, eligible_flags)):
+                if not want_nf:
+                    nf_parts.append(None)
+                    continue
                 out_f = nf_dir / f"shot_{int(s_i['idx']):02d}_{_fb}.m4a"
                 seg_path = _resolve_work_audio(seg_i)
                 if not (out_f.is_file() and out_f.stat().st_size > 2048):
@@ -2037,16 +2049,20 @@ def _assemble(
                     if not res_f:
                         nf_parts = []
                         break
+                generated_cnt += 1
                 nf_parts.append(out_f)
-            if len(nf_parts) == len(segments):
-                # 逐场对神经拟音做精确时长对齐与 30ms 边界柔和淡入淡出，消除切场爆音/底噪台阶同时 0ms 锁定画音
+            if generated_cnt > 0 and len(nf_parts) == len(segments):
+                # 逐场对神经拟音做精确时长对齐与 30ms 边界柔和淡入淡出（有对白场填纯静音），消除切场爆音且绝不污染台词
                 nf_smooth: list[Path] = []
                 for nfi, (nfp, dur_i) in enumerate(zip(nf_parts, audio_durations)):
                     dur_f = max(0.2, float(dur_i))
-                    fo_st = max(0.0, dur_f - 0.030)
                     out_sm = work / f"_nf_sm_{nfi:02d}.wav"
-                    af_sm = f"apad=whole_dur={dur_f:.3f},atrim=0:{dur_f:.3f},afade=t=in:st=0:d=0.030,afade=t=out:st={fo_st:.3f}:d=0.030"
-                    vid.run([ff, "-y", "-v", "error", "-i", str(nfp), "-af", af_sm, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out_sm)])
+                    if nfp is None:
+                        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{dur_f:.3f}", "-c:a", "pcm_s16le", str(out_sm)])
+                    else:
+                        fo_st = max(0.0, dur_f - 0.030)
+                        af_sm = f"apad=whole_dur={dur_f:.3f},atrim=0:{dur_f:.3f},afade=t=in:st=0:d=0.030,afade=t=out:st={fo_st:.3f}:d=0.030"
+                        vid.run([ff, "-y", "-v", "error", "-i", str(nfp), "-af", af_sm, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out_sm)])
                     nf_smooth.append(out_sm)
                 nf_list = work / "_nf_concat.txt"
                 nf_list.write_text("\n".join(f"file '{p.resolve()}'" for p in nf_smooth), encoding="utf-8")
@@ -2057,7 +2073,7 @@ def _assemble(
                 if mixed_nf.is_file() and mixed_nf.stat().st_size > 4096:
                     native_audio = mixed_nf.name
                     native_audio_path = mixed_nf
-                    log(f"[NEURAL FOLEY] 已叠加 {len(nf_parts)} 场 {_fb} 帧级神经拟音（含人声频段侧链避让）")
+                    log(f"[NEURAL FOLEY] 已为 {generated_cnt}/{len(nf_parts)} 场无对白动作镜叠加 {_fb} 帧级神经拟音（对白场纯静音隔离）")
     foley_track: Path | None = None
     if foley_timeline:
         foley_track = sfx_mod.build_foley_track(
@@ -2871,6 +2887,24 @@ def preflight(spec: FilmSpec) -> None:
     ff = vid.find_ffmpeg(None)
     assert vid.has_subtitles_filter(ff), "ffmpeg 不带 libass 字幕滤镜"
     assert face_lock.resolve_facefusion_env() is not None, "本机没有 FaceFusion 环境，无法做多角色查脸"
+
+    # 2.5) 同剧不同角色 ArcFace 区分度硬门禁（防两位主角/正反派撞脸同模，导致多角色同框 H3 融脸）
+    from filmkit.pipeline import vlm_qc as _vlm_qc
+
+    cast_audit = _vlm_qc.audit_cast_distinctiveness(spec.ref_files, person_of=spec.person_of)
+    if cast_audit.get("checked"):
+        pair_summary = ", ".join(f"{p['a']}/{p['b']}={p['similarity']:.3f}" for p in cast_audit.get("pairs") or [])
+        log(f"  [CAST DISTINCT] 同剧角色人脸区分度 max_sim={cast_audit['max_sim']:.4f} | {pair_summary}")
+        for w in cast_audit.get("warnings") or []:
+            log(f"  [CAST WARN] {w}")
+        for c in cast_audit.get("collisions") or []:
+            log(f"  [CAST COLLISION] {c}")
+        if not cast_audit.get("passed") and os.environ.get("FILMKIT_ALLOW_TWIN_CAST", "0") not in ("1", "true", "on"):
+            raise SystemExit(
+                "同剧不同角色严重撞脸（ArcFace >= 0.55），已阻断开拍以防多角色融脸：\n  "
+                + "\n  ".join(cast_audit.get("collisions") or [])
+                + "\n  请先拉大角色年龄/五官/胡须/帽饰与服装色系重绘定妆照（若确定要豁免可设 FILMKIT_ALLOW_TWIN_CAST=1）"
+            )
 
     # 3) 电影分镜多样性、动作因果拆分与跨集防复刻审计（防 85mm 平视站桩套路）
     div = cine.audit_storyboard_diversity(spec.shots)

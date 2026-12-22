@@ -408,19 +408,35 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                     native = adr_out.name
                     cleanup_extra.append(adr_out.name)
                     log(f"  电影对白母带精修 (ADR): 已完成 ({ap_res.get('method')})")
-            # 帧级画面驱动神经拟音（仅在显式接入活跃 ComfyUI 地址且装有 MMAudio/Foley 节点时启用，离线测试零耗时跳过）
+            # 帧级画面驱动神经拟音（仅在显式接入活跃 ComfyUI 地址、装有 MMAudio/Foley 节点且存在无对白动作镜时启用）
             comfy_u = str(cfg.get("comfy_url") or "").strip()
             if comfy_u and bool(cfg.get("neural_foley", True)) and os.environ.get("FILMKIT_NEURAL_FOLEY", "1") not in ("0", "false", "off"):
-                try:
-                    from ..comfy import ComfyClient
-                    _fc = ComfyClient(comfy_u, timeout=90)
-                    _fb = audio_post.resolve_foley_backend(_fc)
-                except Exception:
+                shot_dicts = [
+                    (raw_shots[si] if (si < len(raw_shots) and isinstance(raw_shots[si], dict)) else {})
+                    for si in range(len(segments))
+                ]
+                eligible_flags = [audio_post.should_run_neural_foley_for_shot(sh) for sh in shot_dicts]
+                if not any(eligible_flags):
+                    log("  帧级神经拟音: 自动跳过（全部镜头含原生对白，已屏蔽 MMAudio 防外语乱语）")
                     _fc, _fb = None, None
+                else:
+                    try:
+                        from ..comfy import ComfyClient
+                        _fc = ComfyClient(comfy_u, timeout=90)
+                        _fb = audio_post.resolve_foley_backend(_fc)
+                    except Exception:
+                        _fc, _fb = None, None
                 if _fc and _fb:
                     nf_smooth: list[Path] = []
-                    for si, (seg_i, dur_i) in enumerate(zip(segments, audio_durations)):
-                        sh_i = raw_shots[si] if (si < len(raw_shots) and isinstance(raw_shots[si], dict)) else {}
+                    generated_cnt = 0
+                    for si, (seg_i, dur_i, sh_i, want_nf) in enumerate(zip(segments, audio_durations, shot_dicts, eligible_flags)):
+                        dur_f = max(0.2, float(dur_i))
+                        sm_f = workdir / f"_nf_sm_{si:02d}.wav"
+                        if not want_nf:
+                            vid.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{dur_f:.3f}", "-c:a", "pcm_s16le", str(sm_f)])
+                            nf_smooth.append(sm_f)
+                            cleanup_extra.append(sm_f.name)
+                            continue
                         fp_txt = str(sh_i.get("sound") or sh_i.get("prompt") or "realistic cinema environmental foley").strip()[:220]
                         raw_f = workdir / f"_nf_raw_{si:02d}_{_fb}.m4a"
                         try:
@@ -434,14 +450,13 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                         if not res_f:
                             nf_smooth = []
                             break
-                        dur_f = max(0.2, float(dur_i))
                         fo_st = max(0.0, dur_f - 0.030)
-                        sm_f = workdir / f"_nf_sm_{si:02d}.wav"
                         af_sm = f"apad=whole_dur={dur_f:.3f},atrim=0:{dur_f:.3f},afade=t=in:st=0:d=0.030,afade=t=out:st={fo_st:.3f}:d=0.030"
                         vid.run([ffmpeg, "-y", "-v", "error", "-i", str(raw_f), "-af", af_sm, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(sm_f)])
                         nf_smooth.append(sm_f)
+                        generated_cnt += 1
                         cleanup_extra += [raw_f.name, sm_f.name]
-                    if len(nf_smooth) == len(segments):
+                    if generated_cnt > 0 and len(nf_smooth) == len(segments):
                         nf_list = workdir / "_nf_concat.txt"
                         nf_list.write_text("\n".join(f"file '{p.resolve()}'" for p in nf_smooth), encoding="utf-8")
                         nf_cat = workdir / "_neural_foley_full.m4a"
@@ -452,7 +467,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                         if nf_mixed.is_file() and nf_mixed.stat().st_size > 4096:
                             native = nf_mixed.name
                             cleanup_extra.append(nf_mixed.name)
-                            log(f"  帧级神经拟音 ({_fb}): 已逐场生成并完成人声频段侧链混音")
+                            log(f"  帧级神经拟音 ({_fb}): 已为 {generated_cnt}/{len(segments)} 场无对白镜完成侧链混音")
     bgm = cfg.get("bgm") if mode in ("mix", "bgm") else None
     if bgm and not Path(bgm).is_file():
         log(f"  ! 找不到 BGM {bgm},跳过")

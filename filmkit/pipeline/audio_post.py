@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,6 +22,81 @@ from pathlib import Path
 from typing import Any
 
 from filmkit import video as vid
+
+# 强力禁止神经拟音模型（MMAudio / HunyuanVideo-Foley）从说话人脸口型幻觉出日/韩/英/俄语乱语
+FOLEY_ANTI_SPEECH_NEG = (
+    "speech, talking, speaking, human voice, dialogue, vocals, singing, shouting, screaming, "
+    "whispering, murmuring, chatter, crowd voices, gibberish, babble, narration, "
+    "Japanese, Korean, English, Chinese speech, music, distortion"
+)
+
+_VOCAL_FOLEY_EN_RE = re.compile(
+    r"\b(?:murmurs?|murmuring|whispers?|whispering|hushed|yelps?|yelping|screams?|screaming|"
+    r"shouts?|shouting|sighs?|sighing|gasps?|gasping|breath(?:ing|less)?|panting|laughs?|laughing|"
+    r"cries|crying|voices?|vocal(?:s|izations?)?|chatters?|chattering|crowds?|speech|dialogue|"
+    r"talking|speaking|groans?|grunts?|yells?|yelling|squeaks?|roars?|mumbles?|babble|singing)\b",
+    re.IGNORECASE,
+)
+_VOCAL_FOLEY_ZH_WORDS: tuple[str, ...] = (
+    "人群嘈杂", "市井人声", "人声", "低语", "耳语", "惊呼", "叫喊", "呐喊",
+    "喘息", "笑声", "哭声", "喧哗", "杂声", "说话", "对白", "叹气", "尖叫",
+)
+
+
+def strip_vocal_foley_terms(raw_prompt: str) -> str:
+    """剔除拟音提示词中的所有人声/叫喊/低语/呼吸词，防止触发 MMAudio 生成外语乱语。"""
+    text = str(raw_prompt or "").strip()
+    if not text:
+        return ""
+    for w in _VOCAL_FOLEY_ZH_WORDS:
+        text = text.replace(w, " ")
+    text = _VOCAL_FOLEY_EN_RE.sub(" ", text)
+    # 清理残余连词与多余逗号/空格（如 "and frantic , "）
+    text = re.sub(r"\b(?:frantic|excited|rapid|distant|soft|loud|sharp|tactical|morning|market)\s*(?=[,;]|$)", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?:^|[,;])\s*(?:and|with|of)\s*(?=[,;]|$)", ",", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*[,;]+\s*", ", ", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    return text.strip(" ,;.")
+
+
+def shot_has_spoken_dialogue(shot: dict[str, Any] | None) -> bool:
+    """判断单场/单镜是否包含角色口播台词（含整场多拍 beats 里的 line / dialogue）。"""
+    if not isinstance(shot, dict):
+        return False
+    for k in ("line", "dialogue", "text"):
+        v = str(shot.get(k) or "").strip()
+        if v:
+            return True
+    beats = shot.get("beats")
+    if isinstance(beats, list):
+        for b in beats:
+            if not isinstance(b, dict):
+                continue
+            for k in ("line", "dialogue", "text"):
+                if str(b.get(k) or "").strip():
+                    return True
+    return False
+
+
+def should_run_neural_foley_for_shot(
+    shot: dict[str, Any] | None,
+    *,
+    force_on_dialogue: bool | None = None,
+) -> bool:
+    """判定该镜是否允许叠加画面驱动神经拟音（MMAudio / HunyuanVideo-Foley）。
+
+    核心防污染规则：
+    - MMAudio v2 为画面驱动视频转音频模型，看到人脸张嘴说话时会由 Synchformer/CLIP 强行幻觉出
+      日语/韩语/英语/俄语乱语，即使写了 negative_prompt 也难以彻底压制；
+    - 而 MiniMax-H3 / Gemini Omni / Seedance 等原生音画引擎在有声对白镜中已自带与动作严丝合缝的物理拟音；
+    - 因此默认仅对“无对白纯动作/空镜/默片镜”启用神经拟音，有声对白镜一律自动跳过（除非显式设
+      FILMKIT_NEURAL_FOLEY_ON_DIALOGUE=1）。
+    """
+    if force_on_dialogue is None:
+        force_on_dialogue = os.environ.get("FILMKIT_NEURAL_FOLEY_ON_DIALOGUE", "0").strip().lower() in ("1", "true", "on")
+    if force_on_dialogue:
+        return True
+    return not shot_has_spoken_dialogue(shot)
 
 
 def _audio_codec_args(out_p: Path) -> list[str]:
@@ -229,11 +306,16 @@ def build_foley_graph(
     duration: float = 10.0,
     seed: int = 42,
     steps: int = 25,
-    cfg_scale: float = 4.5,
+    cfg_scale: float = 6.0,
     filename_prefix: str = "filmkit_foley",
     mmaudio_models: dict[str, str] | None = None,
+    mask_away_clip: bool = True,
 ) -> dict[str, Any]:
-    """构造 ComfyUI 画面驱动神经拟音图（支持 HunyuanVideo-Foley 与 Kijai MMAudio v2 44k）。"""
+    """构造 ComfyUI 画面驱动神经拟音图（支持 HunyuanVideo-Foley 与 Kijai MMAudio v2 44k）。
+
+    默认开启 mask_away_clip=True 并提高 cfg_scale=6.0 + 全语种禁人声 negative_prompt，
+    防止 MMAudio 视觉分支被画面中的人脸诱发外语乱语。
+    """
     b = str(backend or "").strip().lower()
     if b == "mmaudio":
         mm = dict(mmaudio_models or {})
@@ -253,8 +335,8 @@ def build_foley_graph(
             "5": {"class_type": "MMAudioSampler", "inputs": {
                 "mmaudio_model": ["3", 0], "feature_utils": ["4", 0], "images": ["2", 0],
                 "duration": float(duration), "steps": int(steps), "cfg": float(cfg_scale), "seed": int(seed),
-                "prompt": prompt, "negative_prompt": "music, speech, human voice, singing, distortion",
-                "mask_away_clip": False, "force_offload": True,
+                "prompt": prompt, "negative_prompt": FOLEY_ANTI_SPEECH_NEG,
+                "mask_away_clip": bool(mask_away_clip), "force_offload": True,
             }},
             "6": {"class_type": "SaveAudio", "inputs": {"audio": ["5", 0], "filename_prefix": filename_prefix}},
         }
@@ -263,7 +345,7 @@ def build_foley_graph(
             "1": {"class_type": "LoadVideo", "inputs": {"file": video_name}},
             "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
             "3": {"class_type": "HunyuanVideoFoleySampler", "inputs": {
-                "images": ["2", 0], "prompt": prompt, "negative_prompt": "speech, talking, music, noise",
+                "images": ["2", 0], "prompt": prompt, "negative_prompt": FOLEY_ANTI_SPEECH_NEG,
                 "steps": int(steps), "cfg": float(cfg_scale), "seed": int(seed),
             }},
             "4": {"class_type": "SaveAudio", "inputs": {"audio": ["3", 0], "filename_prefix": filename_prefix}},
@@ -308,18 +390,19 @@ _ZH_FOLEY_MAP: tuple[tuple[str, str], ...] = (
 
 
 def normalize_foley_prompt(raw_prompt: str) -> str:
-    """将中英文混合声音描述规范化为英文物理拟音词，适配 MMAudio / HunyuanVideo-Foley 的英文 CLIP 编码器。"""
-    text = str(raw_prompt or "").strip()
+    """将中英文混合声音描述清洗去人声词并规范化为纯物理英文拟音词，适配 MMAudio / HunyuanVideo-Foley 的英文 CLIP 编码器。"""
+    text = strip_vocal_foley_terms(raw_prompt)
     ascii_words = [w for w in text.replace(",", " ").split() if any("a" <= c.lower() <= "z" for c in w)]
     cues: list[str] = []
     for zh_key, en_val in _ZH_FOLEY_MAP:
         if zh_key in text and en_val not in cues:
             cues.append(en_val)
     if len(ascii_words) >= 4:
-        return (text[:200] + (", " + ", ".join(cues[:3]) if cues else "")).strip(", ")
+        base = (text[:200] + (", " + ", ".join(cues[:3]) if cues else "")).strip(", ")
+        return f"{base}, strictly non-vocal physical environmental foley only"
     if cues:
-        return "realistic cinematic foley sound effects, " + ", ".join(cues[:5]) + ", natural subtle cloth rustle and physical movement"
-    return "realistic cinematic environmental foley, subtle footsteps, natural cloth rustle and room ambience"
+        return "realistic cinematic foley sound effects, " + ", ".join(cues[:5]) + ", natural subtle cloth rustle and physical movement, strictly non-vocal environmental foley only"
+    return "realistic cinematic environmental foley, subtle footsteps, natural cloth rustle and room ambience, strictly non-vocal"
 
 
 def generate_neural_foley_clip(
@@ -332,7 +415,7 @@ def generate_neural_foley_clip(
     duration: float = 10.0,
     seed: int = 42,
     steps: int = 25,
-    cfg_scale: float = 4.5,
+    cfg_scale: float = 6.0,
     prefix: str = "filmkit_foley",
 ) -> Path | None:
     """在 ComfyUI 上对单段视频执行画面驱动神经拟音并输出 48kHz 立体声 M4A（无拟音后端时返回 None）。"""

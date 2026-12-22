@@ -275,6 +275,137 @@ def compute_face_identity_similarity(
             }
     return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "fallback_skip"}
 
+
+def _extract_batch_arcface_embeddings_local(
+    image_map: dict[str, Path],
+    facefusion_dir: str = "",
+) -> dict[str, list[float]]:
+    """单次加载 FaceFusion ONNX ArcFace 模型，批量提取多张定妆照 512 维单位归一化特征向量。"""
+    try:
+        from filmkit.pipeline.face_lock import resolve_facefusion_env
+
+        env_pair = resolve_facefusion_env(facefusion_dir)
+        if not (isinstance(env_pair, (tuple, list)) and len(env_pair) == 2):
+            return {}
+        ff_dir, py_bin = Path(env_pair[0]), Path(env_pair[1])
+        if not py_bin.is_file():
+            return {}
+        valid_items = {k: str(Path(p).resolve()) for k, p in image_map.items() if Path(p).is_file()}
+        if len(valid_items) < 2:
+            return {}
+        probe = (
+            "import json, os, sys, numpy as np\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "os.chdir(sys.argv[1])\n"
+            "items = json.loads(sys.argv[2])\n"
+            "from facefusion import state_manager\n"
+            "from facefusion.vision import read_static_image\n"
+            "for k, v in (\n"
+            "    ('execution_providers', ['cpu']),\n"
+            "    ('execution_device_ids', ['0']),\n"
+            "    ('execution_thread_count', 4),\n"
+            "    ('download_providers', ['github', 'huggingface']),\n"
+            "    ('download_scope', 'lite'),\n"
+            "    ('face_detector_model', 'yolo_face'),\n"
+            "    ('face_detector_size', '640x640'),\n"
+            "    ('face_detector_score', 0.35),\n"
+            "    ('face_detector_angles', [0]),\n"
+            "    ('face_detector_margin', [0, 0, 0, 0]),\n"
+            "    ('face_landmarker_model', '2dfan4'),\n"
+            "    ('face_landmarker_score', 0.35),\n"
+            "):\n"
+            "    state_manager.init_item(k, v)\n"
+            "try:\n"
+            "    from facefusion.face_creator import get_many_faces, get_one_face\n"
+            "    def _one(img): return get_one_face(get_many_faces([img]))\n"
+            "except ImportError:\n"
+            "    from facefusion.face_analyser import get_one_face\n"
+            "    def _one(img): return get_one_face(img)\n"
+            "out = {}\n"
+            "for k, p in items.items():\n"
+            "    f = _one(read_static_image(p))\n"
+            "    if f is None:\n"
+            "        continue\n"
+            "    v = getattr(f, 'embedding_norm', None)\n"
+            "    if v is None: v = getattr(f, 'normed_embedding', None)\n"
+            "    if v is not None:\n"
+            "        arr = np.asarray(v, dtype=np.float32)\n"
+            "        n = float(np.linalg.norm(arr))\n"
+            "        if n > 1e-8:\n"
+            "            out[k] = (arr / n).tolist()\n"
+            "print(json.dumps({'ok': True, 'embeddings': out}))\n"
+        )
+        r = subprocess.run(
+            [str(py_bin), "-c", probe, str(ff_dir), json.dumps(valid_items)],
+            cwd=str(ff_dir), capture_output=True, text=True, timeout=60,
+        )
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
+        if r.returncode == 0 and lines:
+            data = json.loads(lines[-1])
+            if data.get("ok") and isinstance(data.get("embeddings"), dict):
+                return data["embeddings"]
+    except Exception:
+        return {}
+    return {}
+
+
+def audit_cast_distinctiveness(
+    ref_files: dict[str, Path],
+    *,
+    person_of: dict[str, str] | None = None,
+    max_cross_sim: float = 0.45,
+    twin_block_sim: float = 0.55,
+    facefusion_dir: str = "",
+    _embeddings: dict[str, list[float]] | None = None,
+) -> dict[str, Any]:
+    """同剧不同角色定妆照 ArcFace 区分度体检，防止两名主角撞脸同模导致多角色同框时 H3 融脸。
+
+    - 同 person_of 归属的不同年龄/造型变体自动跳过不比对；
+    - 不同角色两两相似度 >= max_cross_sim (0.45) 报警告；
+    - 不同角色两两相似度 >= twin_block_sim (0.55，已达生物特征“同一人”门槛) 判 collision（passed=False）。
+    """
+    pmap = dict(person_of or {})
+    keys = [k for k in (ref_files or {}).keys() if k]
+    if len(keys) < 2:
+        return {"checked": False, "passed": True, "pairs": [], "warnings": [], "collisions": [], "max_sim": 0.0}
+    embs = dict(_embeddings) if _embeddings is not None else _extract_batch_arcface_embeddings_local(
+        {k: Path(v) for k, v in ref_files.items()}, facefusion_dir=facefusion_dir,
+    )
+    if len(embs) < 2:
+        return {"checked": False, "passed": True, "pairs": [], "warnings": [], "collisions": [], "max_sim": 0.0}
+
+    pairs: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    collisions: list[str] = []
+    max_sim = 0.0
+    ordered = [k for k in keys if k in embs]
+    for i in range(len(ordered)):
+        for j in range(i + 1, len(ordered)):
+            k1, k2 = ordered[i], ordered[j]
+            p1 = pmap.get(k1, k1)
+            p2 = pmap.get(k2, k2)
+            if p1 == p2:
+                continue
+            sim = round(_cosine_sim(embs[k1], embs[k2]), 4)
+            max_sim = max(max_sim, sim)
+            status = "ok"
+            if sim >= float(twin_block_sim):
+                status = "collision"
+                collisions.append(f"{k1} vs {k2}: ArcFace={sim:.4f} >= {twin_block_sim:.2f}（严重撞脸同模，必须拉大年龄/五官/胡须/服装廓形区分度）")
+            elif sim >= float(max_cross_sim):
+                status = "warn"
+                warnings.append(f"{k1} vs {k2}: ArcFace={sim:.4f} >= {max_cross_sim:.2f}（人脸偏像，建议拉开妆造与服装色系区分）")
+            pairs.append({"a": k1, "b": k2, "similarity": sim, "status": status})
+    return {
+        "checked": True,
+        "passed": len(collisions) == 0,
+        "pairs": pairs,
+        "warnings": warnings,
+        "collisions": collisions,
+        "max_sim": round(max_sim, 4),
+    }
+
+
 _ARCFACE_BATCH_PROBE = (
     "import json, os, sys, numpy as np\n"
     "sys.path.insert(0, sys.argv[1])\n"
