@@ -578,7 +578,7 @@ def register_series_workflow_routes(
         changed = 0
         for orig, nxt in zip(shots, upgraded):
             patch: dict[str, Any] = {}
-            for k in ("shot_scale", "camera_angle", "duration"):
+            for k in ("shot_scale", "camera_angle", "eyeline", "duration"):
                 if nxt.get(k) != orig.get(k) and nxt.get(k) not in (None, ""):
                     patch[k] = nxt[k]
             if nxt.get("camera_move") and nxt["camera_move"] != orig.get("motion"):

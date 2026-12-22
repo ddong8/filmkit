@@ -603,8 +603,108 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               onChange={(e) => setForm({ ...form, compute_h3_safe_sage_attention: e.target.checked })}
               className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            <span className="min-w-0">提速档 B：默认启用 H3 SafeSageAttention FP8 CUDA 加速补丁（单路 &gt;=60GB 大显存自动附带 --highvram，未装节点时自动回退）</span>
+            <span className="min-w-0">提速档 B：默认启用 H3 SafeSageAttention FP8 CUDA 加速补丁（80~96GB 卡自动走 SmartVRAM 防 OOM，未装节点时自动回退）</span>
           </label>
+          <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">成片原生帧率 (FPS)</label>
+              <select
+                value={form.output_fps ?? 24}
+                onChange={(e) => setForm({ ...form, output_fps: Number(e.target.value) || 24 })}
+                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                <option value={24}>24fps 电影原生（推荐，零抽帧抖动）</option>
+                <option value={30}>30fps 轻综艺/现代快节奏</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Turbo 8 步草稿快抽轮数</label>
+              <input
+                type="number"
+                min={0}
+                max={6}
+                value={form.h3_turbo_draft_takes ?? 4}
+                onChange={(e) =>
+                  setForm({ ...form, h3_turbo_draft_takes: Math.max(0, Math.min(6, Number(e.target.value) || 0)) })
+                }
+                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">确认剧情后 1080P 超分后端</label>
+              <select
+                value={form.h3_upscale_engine || "h3_latent"}
+                onChange={(e) => setForm({ ...form, h3_upscale_engine: e.target.value })}
+                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                <option value="h3_latent">MiniMax-H3 原生 3D 潜空间超分（零编码损，推荐）</option>
+                <option value="seedvr2">SeedVR2 7B 视频超分</option>
+              </select>
+            </div>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-3">
+              <input
+                type="checkbox"
+                checked={form.h3_scene_mode ?? true}
+                onChange={(e) => setForm({ ...form, h3_scene_mode: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">默认启用 H3 整场戏原生多镜头模式（10~15s 连续对戏 + 近轴正脸清晰眼神光，杜绝拼凑呆板感）</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.h3_sol_vae_enabled ?? true}
+                onChange={(e) => setForm({ ...form, h3_sol_vae_enabled: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">高速蒸馏 Sol-H3-VAE 解码</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.h3_save_video_latent ?? true}
+                onChange={(e) => setForm({ ...form, h3_save_video_latent: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">随片落盘 24ch 原始 Latent</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.h3_auto_character_loras ?? true}
+                onChange={(e) => setForm({ ...form, h3_auto_character_loras: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">自动装配已练角色 H3 LoRA</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.h3_face_closeup_refs ?? true}
+                onChange={(e) => setForm({ ...form, h3_face_closeup_refs: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">自动附带 1024px 大脸特写锁脸</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.h3_multi_angle_refs ?? true}
+                onChange={(e) => setForm({ ...form, h3_multi_angle_refs: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">自动挂载 3/4 侧脸多角度参考照</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={Boolean(form.h3_sol_attn_enabled)}
+                onChange={(e) => setForm({ ...form, h3_sol_attn_enabled: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">启用 SolAttentionPatch 稀疏加速</span>
+            </label>
+          </div>
           <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
             <label className="flex items-center gap-2 text-xs text-slate-300">
               <input
@@ -1365,6 +1465,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                   className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                 >
                   <option value="auto">按题材自动选母带（广告纯净 / 纪录片自然 / 大片35mm）</option>
+                  <option value="natural_2383">Kodak 2383 胶片 + Halation + 有机银盐颗粒（v4.7 旗舰推荐）</option>
                   <option value="luminous_portrait">高通透商业人像（亮泽白皙+保眼神光+零暗角）</option>
                   <option value="cinema_35mm">35mm 电影胶片（柔高光+微颗粒+轻暗角）</option>
                   <option value="natural_doc">自然纪实去油（无暗角）</option>
@@ -1390,6 +1491,24 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 </select>
               </div>
             </div>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.cinema_audio_polish ?? true}
+                onChange={(e) => setForm({ ...form, cinema_audio_polish: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">电影对白母带 ADR 精修（远端 GPU ClearerVoice + NovaSR 48K 频带重建，离线自动回落 FFmpeg ADR）</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.neural_foley ?? true}
+                onChange={(e) => setForm({ ...form, neural_foley: e.target.checked })}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
+              />
+              <span className="min-w-0">帧级画面驱动神经拟音（ComfyUI MMAudio v2 / HunyuanVideo-Foley 30ms 平滑拼接 + 人声频段侧链闪避）</span>
+            </label>
             <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
               <input
                 type="checkbox"

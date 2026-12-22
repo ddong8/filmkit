@@ -279,6 +279,42 @@ export function EpisodeQcPanel({ episodeId, onUnauthorized }: Props) {
                         <span>声纹一致 {Number(sh.voice_timbre.similarity || 0).toFixed(2)}</span>
                       </div>
                     )}
+                    {sh.gnm_face && !sh.gnm_face.skipped && (
+                      <div className="mt-1 flex flex-wrap gap-1 text-[10px] tabular-nums">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 ${
+                            sh.gnm_face.lip_frozen_flag
+                              ? "border-red-800 bg-red-950/60 text-red-300"
+                              : "border-emerald-800/80 bg-emerald-950/40 text-emerald-300"
+                          }`}
+                        >
+                          GNM 口型 {Number(sh.gnm_face.lip_sync_score || 0).toFixed(2)}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 ${
+                            sh.gnm_face.flat_expression_flag
+                              ? "border-amber-800 bg-amber-950/60 text-amber-300"
+                              : "border-slate-700 bg-slate-900 text-slate-300"
+                          }`}
+                        >
+                          神态 {Number(sh.gnm_face.expression_liveliness || 0).toFixed(2)}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 ${
+                            sh.gnm_face.dead_stare_flag
+                              ? "border-red-800 bg-red-950/60 text-red-300"
+                              : "border-slate-700 bg-slate-900 text-slate-300"
+                          }`}
+                        >
+                          盯镜 {Math.round(Number(sh.gnm_face.gaze_stare_ratio || 0) * 100)}%
+                        </span>
+                        {sh.gnm_face.face_distortion_flag && (
+                          <span className="rounded border border-red-800 bg-red-950/60 px-1.5 py-0.5 text-red-300">
+                            面部畸变预警
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {sh.motion_strip_url && (
                       <div className="mt-1.5">
                         <button

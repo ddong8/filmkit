@@ -25,6 +25,16 @@ export const CAMERA_ANGLE_OPTIONS = [
   ["dutch", "倾斜 (Dutch)"],
 ] as const;
 
+export const EYELINE_OPTIONS = [
+  ["", "自动视线"],
+  ["near_axis", "近轴正脸 (5-15°)"],
+  ["to_camera", "直视镜头 (反转/压迫)"],
+  ["off_left", "180° 看向画左"],
+  ["off_right", "180° 看向画右"],
+  ["each_other", "双人对视"],
+  ["at_prop", "注视道具/动作"],
+] as const;
+
 export const TRANSITION_OPTIONS = [
   ["", "跟随本集默认"],
   ["cut", "硬切 (Cut)"],

@@ -149,6 +149,7 @@ class ShotPatchReq(BaseModel):
     overlay_text: str | None = None
     shot_scale: str | None = None
     camera_angle: str | None = None
+    eyeline: str | None = None
     lip_sync: bool | None = None
     link_prev: bool | None = None
     scene_id: str | None = None

@@ -619,12 +619,17 @@ _ANGLE_PROMPT_MAP = {
 }
 
 
-def compose_shot_prompt(style: str, prompt: str, shot_scale: str = "", camera_angle: str = "") -> str:
-    """把项目全局画风、景别、机位角度与单镜描述拼成高一致性影视级 Prompt。"""
+def compose_shot_prompt(style: str, prompt: str, shot_scale: str = "", camera_angle: str = "", eyeline: str = "") -> str:
+    """把项目全局画风、景别、机位角度、视线方向与单镜描述拼成高一致性影视级 Prompt。"""
+    eye_hint = ""
+    if (eyeline or "").strip():
+        from filmkit import cinematography as _cine
+        eye_hint = _cine.EYELINE_DIRECTIVES.get((eyeline or "").strip().lower(), "")
     parts = [
         (style or "").strip(),
         _SCALE_PROMPT_MAP.get((shot_scale or "").strip(), ""),
         _ANGLE_PROMPT_MAP.get((camera_angle or "").strip(), ""),
+        eye_hint,
         (prompt or "").strip(),
     ]
     return ", ".join(p for p in parts if p)
@@ -1057,6 +1062,7 @@ def build_h3_multimodal_prompt(
     style: str = "",
     shot_scale: str = "",
     camera_angle: str = "",
+    eyeline: str = "",
     motion: str = "",
     dialogue: str = "",
     acting: str = "",
@@ -1090,7 +1096,7 @@ def build_h3_multimodal_prompt(
 
     from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
 
-    composed_visual = compose_shot_prompt(style, raw_visual, shot_scale, camera_angle)
+    composed_visual = compose_shot_prompt(style, raw_visual, shot_scale, camera_angle, eyeline=eyeline)
     cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with organic handheld cinema breathing.")
     speaker, raw_line = _split_dialogue_speaker(dialogue)
     line = sanitize_mandarin_dialogue_text(raw_line, strict_mandarin=True) if raw_line else ""

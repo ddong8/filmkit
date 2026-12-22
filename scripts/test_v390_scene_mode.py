@@ -654,7 +654,27 @@ def test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora() 
         assert not vt_ok["skipped"] and vt_ok["passed"] is True and vt_ok["min_sim"] >= 0.70, vt_ok
         vt_swap = prod.score_scene_voice_timbre(ff, clip_m, shot_vt, 4.4, {"shen": anc_b, "feng": anc_a}, min_sim=0.75)
         assert not vt_swap["skipped"] and vt_swap["min_sim"] < vt_ok["min_sim"] - 0.15, (vt_swap, vt_ok)
-    print("[PASS] 10) v4.7 演播台全栈拉齐 + 多角色 LoRA 自动探测防未同步误挂 + 整场逐角色声纹门禁 + 同场景自动温和匀色全通")
+
+        # 10d) 演播台单镜 eyeline SQLite 持久化 + Prompt 注入 + 前端 v4.7 开关与 GNM 展示核对
+        from filmkit.serve.studio_store import StudioStore
+        from filmkit.serve import engines as srv_eng
+        st = StudioStore(td_p / "studio.db")
+        p_row = st.create_project("测试剧", style="Western Han cinema")
+        e_row = st.create_episode(p_row["id"], "第1集")
+        shs = st.replace_episode_shots(e_row["id"], [{"prompt": "Shen Gui", "shot_scale": "closeup", "camera_angle": "eye_level", "eyeline": "near_axis", "duration": 4.0}])
+        assert shs[0]["eyeline"] == "near_axis"
+        patched = st.update_shot(shs[0]["id"], eyeline="to_camera")
+        assert patched and patched["eyeline"] == "to_camera"
+        p_h3 = srv_eng.build_h3_multimodal_prompt("Shen Gui", shot_scale="closeup", eyeline="to_camera")
+        assert "direct deliberate front-facing gaze straight into the camera lens" in p_h3.lower()
+        sv_src = (ROOT / "web" / "src" / "components" / "SettingsView.tsx").read_text(encoding="utf-8")
+        for ui_k in ("h3_scene_mode", "h3_sol_vae_enabled", "h3_save_video_latent", "h3_auto_character_loras", "cinema_audio_polish", "neural_foley", "output_fps"):
+            assert ui_k in sv_src, f"SettingsView 缺少 {ui_k}"
+        sb_src = (ROOT / "web" / "src" / "components" / "StoryboardStudio.tsx").read_text(encoding="utf-8")
+        assert "EYELINE_OPTIONS" in sb_src and "shot.eyeline" in sb_src
+        qc_src = (ROOT / "web" / "src" / "components" / "studio" / "EpisodeQcPanel.tsx").read_text(encoding="utf-8")
+        assert "sh.gnm_face" in qc_src and "lip_sync_score" in qc_src
+    print("[PASS] 10) v4.7 演播台全栈拉齐 + 多角色 LoRA 自动探测防未同步误挂 + 整场逐角色声纹门禁 + 同场景自动温和匀色 + 前端UI全通")
 
 
 if __name__ == "__main__":

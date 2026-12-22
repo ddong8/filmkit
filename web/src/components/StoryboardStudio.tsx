@@ -48,6 +48,7 @@ import {
   AUDIO_BRIDGE_OPTIONS,
   CAMERA_ANGLE_OPTIONS,
   EMOTION_OPTIONS,
+  EYELINE_OPTIONS,
   MOTION_OPTIONS,
   SHOT_SCALE_OPTIONS,
   SPEAKER_SIDE_OPTIONS,
@@ -1735,6 +1736,7 @@ export function StoryboardStudio({
               shot.last_frame_path ||
               shot.shot_scale ||
               shot.camera_angle ||
+              shot.eyeline ||
               shot.acting ||
               shot.sfx ||
               shot.overlay_text ||
@@ -2378,6 +2380,20 @@ export function StoryboardStudio({
                           className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
                         >
                           {CAMERA_ANGLE_OPTIONS.map(([val, label]) => (
+                            <option key={val} value={val}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">视线方向</label>
+                        <select
+                          value={shot.eyeline || ""}
+                          onChange={(e) => handlePatchShot(shot.id, { eyeline: e.target.value })}
+                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
+                        >
+                          {EYELINE_OPTIONS.map(([val, label]) => (
                             <option key={val} value={val}>
                               {label}
                             </option>

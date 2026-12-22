@@ -598,6 +598,7 @@ class StudioStore:
             ("shots", "overlay_text", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "shot_scale", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "camera_angle", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "eyeline", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "lip_sync", "INTEGER NOT NULL DEFAULT 0"),
             ("shots", "link_prev", "INTEGER NOT NULL DEFAULT 0"),
             ("shots", "scene_id", "TEXT NOT NULL DEFAULT ''"),
@@ -1393,6 +1394,7 @@ class StudioStore:
         d["lip_sync"] = bool(d.get("lip_sync", 0))
         d["link_prev"] = bool(d.get("link_prev", 0))
         d["scene_id"] = d.get("scene_id") or ""
+        d["eyeline"] = d.get("eyeline") or ""
         d["last_frame_path"] = d.get("last_frame_path") or ""
         d["emotion"] = d.get("emotion") or ""
         d["audio_bridge"] = d.get("audio_bridge") or ""
@@ -1445,8 +1447,8 @@ class StudioStore:
                 self._conn.execute(
                     "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
                     "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,"
-                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,speaker_side,engine_override,product_overlay_path,product_overlay_pos,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,eyeline,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,speaker_side,engine_override,product_overlay_path,product_overlay_pos,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         sid, episode_id, idx,
                         s.get("shot_type", "image"),
@@ -1465,6 +1467,7 @@ class StudioStore:
                         s.get("overlay_text") or "",
                         s.get("shot_scale") or "",
                         s.get("camera_angle") or "",
+                        s.get("eyeline") or "",
                         1 if s.get("lip_sync") else 0,
                         1 if s.get("link_prev") else 0,
                         s.get("scene_id") or "",
@@ -1493,7 +1496,7 @@ class StudioStore:
 
     _SCRIPT_MUTATION_FIELDS = frozenset({
         "duration", "cast_json", "dialogue", "subtitle", "prompt", "acting",
-        "shot_scale", "camera_angle", "emotion", "sort_order", "scene_id",
+        "shot_scale", "camera_angle", "eyeline", "emotion", "sort_order", "scene_id",
     })
 
     def _invalidate_story_confirmed_locked(self, episode_id: str, now: float | None = None) -> None:
@@ -1544,7 +1547,7 @@ class StudioStore:
 
     _STORY_MUTATION_FIELDS = frozenset({
         "duration", "motion", "transition", "sfx", "fx",
-        "acting", "voice_space", "overlay_text", "shot_scale", "camera_angle",
+        "acting", "voice_space", "overlay_text", "shot_scale", "camera_angle", "eyeline",
         "scene_id", "last_frame_path", "emotion", "audio_bridge", "speaker_side",
         "dialogue", "subtitle", "prompt",
         "sort_order", "lip_sync", "link_prev", "cast_json", "trim_start", "trim_end",
@@ -1555,7 +1558,7 @@ class StudioStore:
         updates: dict[str, Any] = {}
         for k in ("shot_type", "duration", "motion", "transition", "sfx", "fx",
                   "acting", "voice_space", "overlay_text",
-                  "shot_scale", "camera_angle", "scene_id", "last_frame_path",
+                  "shot_scale", "camera_angle", "eyeline", "scene_id", "last_frame_path",
                   "emotion", "audio_bridge", "speaker_side", "trim_start", "trim_end",
                   "engine_override", "product_overlay_path", "product_overlay_pos",
                   "driving_video_path", "audio_gain", "inpaint_mask_json",
@@ -1979,6 +1982,7 @@ class StudioStore:
                     "overlay_text": str(s.get("overlay_text") or s.get("overlay") or ""),
                     "shot_scale": str(s.get("shot_scale") or ""),
                     "camera_angle": str(s.get("camera_angle") or ""),
+                    "eyeline": str(s.get("eyeline") or ""),
                     "emotion": str(s.get("emotion") or ""),
                     "lip_sync": bool(s.get("lip_sync", bool(s.get("dialogue") or s.get("line")))),
                 })
@@ -2660,6 +2664,8 @@ class StudioStore:
                 item["shot_scale"] = s["shot_scale"]
             if s.get("camera_angle"):
                 item["camera_angle"] = s["camera_angle"]
+            if s.get("eyeline"):
+                item["eyeline"] = s["eyeline"]
             if s.get("lip_sync"):
                 item["lip_sync"] = True
             if s.get("link_prev"):
@@ -2701,6 +2707,7 @@ class StudioStore:
                         style=proj.get("style") or "",
                         shot_scale=s.get("shot_scale") or "",
                         camera_angle=s.get("camera_angle") or "",
+                        eyeline=s.get("eyeline") or "",
                         motion=s.get("motion") or "",
                         dialogue=dial_str,
                         acting=s.get("acting") or "",

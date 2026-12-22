@@ -145,6 +145,7 @@ export interface Shot {
   overlay_text?: string;
   shot_scale?: string;
   camera_angle?: string;
+  eyeline?: string;
   lip_sync?: boolean;
   link_prev?: boolean;
   scene_id?: string;
@@ -290,6 +291,18 @@ export interface StudioSettings {
   h3_resolution?: "768p" | "576p" | string;
   h3_steps?: number;
   h3_ref_image_size?: "max" | "match" | string;
+  output_fps?: number;
+  h3_scene_mode?: boolean;
+  h3_face_closeup_refs?: boolean;
+  h3_multi_angle_refs?: boolean;
+  h3_turbo_draft_takes?: number;
+  h3_upscale_engine?: "h3_latent" | "seedvr2" | string;
+  h3_sol_vae_enabled?: boolean;
+  h3_sol_attn_enabled?: boolean;
+  h3_save_video_latent?: boolean;
+  h3_auto_character_loras?: boolean;
+  cinema_audio_polish?: boolean;
+  neural_foley?: boolean;
   face_lock_enabled?: boolean;
   face_lock_backend?: "auto" | "remote_gpu" | "local" | string;
   face_lock_model?: string;
@@ -686,6 +699,28 @@ export interface EpisodeQcShotItem {
     spec_similarity?: number;
     anchor_f0_hz?: number;
     clip_f0_hz?: number;
+  } | null;
+  dynamics?: {
+    skipped?: boolean;
+    dynamics_score?: number;
+    dynamic_degree?: number;
+    motion_smoothness?: number;
+    av_sync_score?: number;
+    stiff_flag?: boolean;
+  } | null;
+  gnm_face?: {
+    skipped?: boolean;
+    lip_sync_score?: number;
+    lip_lag_ms?: number;
+    expression_liveliness?: number;
+    blink_events?: number;
+    gaze_stare_ratio?: number;
+    face_integrity?: number;
+    gnm_face_score?: number;
+    dead_stare_flag?: boolean;
+    lip_frozen_flag?: boolean;
+    flat_expression_flag?: boolean;
+    face_distortion_flag?: boolean;
   } | null;
   motion_strip_url?: string;
 }

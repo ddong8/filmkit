@@ -338,6 +338,18 @@ def inspect_episode_qc(
                     bio_entry["voice_timbre"] = vt
                     bio_dirty = True
 
+        # 0-GPU 致密光流 + Google GNM v4 729 点口型/表情/盯镜质检（按需随深度体检触发并落盘缓存）
+        if (run_face or run_voice) and is_vid and abs_p and not bio_entry.get("dynamics"):
+            try:
+                from filmkit.pipeline import motion_qc as _mqc
+
+                dyn_res = _mqc.evaluate_clip_dynamics(abs_p, ffmpeg=ffmpeg, has_speech=bool(dial))
+                if not dyn_res.get("skipped"):
+                    bio_entry["dynamics"] = dyn_res
+                    bio_dirty = True
+            except Exception:
+                pass
+
         if bio_entry:
             bio_cache[cache_key] = bio_entry
         vt_info = bio_entry.get("voice_timbre")
@@ -345,6 +357,10 @@ def inspect_episode_qc(
             voice_checked += 1
             if vt_info.get("passed"):
                 voice_passed += 1
+        dyn_info = bio_entry.get("dynamics") if isinstance(bio_entry.get("dynamics"), dict) else None
+        gnm_info = (dyn_info.get("gnm_face") if isinstance(dyn_info, dict) else None)
+        if not isinstance(gnm_info, dict):
+            gnm_info = None
 
         shot_items.append({
             "shot_id": s["id"],
@@ -365,6 +381,8 @@ def inspect_episode_qc(
             "asr": asr_info if isinstance(asr_info, dict) else None,
             "faces": bio_entry.get("faces") or [],
             "voice_timbre": vt_info if isinstance(vt_info, dict) else None,
+            "dynamics": dyn_info,
+            "gnm_face": gnm_info,
             "motion_strip_url": f"/api/studio/shots/{s['id']}/motion-strip" if is_vid else "",
         })
 
