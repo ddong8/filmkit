@@ -178,7 +178,7 @@ def test_gnm_aggregate_distinguishes_vivid_vs_frozen_stare_vs_ots():
         )
     r_front = gnm_face_qc.aggregate_gnm_face_sequence(front_expressive_frames, eff_fps=fps, vocal_env=env, has_speech=True)
     assert r_front["dead_stare_flag"] is False, f"有表情与眨眼的正脸特写不得误判死盯: {r_front}"
-    assert r_front["gnm_face_score"] >= 0.85, f"高鲜活度正脸特写不应被盯镜惩罚压低总分: {r_front}"
+    assert r_front["gnm_face_score"] >= 0.90, f"高鲜活度正脸直视特写应零盯镜扣分: {r_front}"
 
 
 def test_production_pick_best_penalizes_gnm_defects():

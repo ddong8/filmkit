@@ -63,13 +63,13 @@ CAMERA_MOVE_DIRECTIVES: dict[str, str] = {
 }
 
 EYELINE_DIRECTIVES: dict[str, str] = {
-    "near_axis": "near-axis front-facing framing: character's face is angled clearly toward the camera so both eyes, catchlights, and facial micro-expressions read vividly, with natural gaze just 5-15 degrees off-lens toward their scene partner (strictly NOT a stiff blank mannequin stare)",
-    "off_left": "character looks naturally toward screen-left at their scene partner along the 180-degree axis with clean near-axis 10-20 degree facial readability on close-ups (strictly NOT a stiff blank unblinking stare and NOT hiding the face in extreme side profile)",
-    "off_right": "character looks naturally toward screen-right at their scene partner along the 180-degree axis with clean near-axis 10-20 degree facial readability on close-ups (strictly NOT a stiff blank unblinking stare and NOT hiding the face in extreme side profile)",
-    "profile_left": "3/4 side-angle facing screen-left engaging their opponent in space (NOT mugshot front-facing)",
-    "profile_right": "3/4 side-angle facing screen-right engaging their opponent in space (NOT mugshot front-facing)",
+    "near_axis": "near-axis front-facing framing: character's face is angled squarely toward the camera so both eyes, bright catchlights, and living micro-expressions read clearly with confident natural blinking and expressive gaze",
+    "off_left": "character looks naturally toward screen-left at their scene partner along the 180-degree axis with clear 3/4-front facial readability, vivid eye catchlights and natural blinking",
+    "off_right": "character looks naturally toward screen-right at their scene partner along the 180-degree axis with clear 3/4-front facial readability, vivid eye catchlights and natural blinking",
+    "profile_left": "3/4 side-angle facing screen-left engaging their opponent in space with clear jawline and eye readability",
+    "profile_right": "3/4 side-angle facing screen-right engaging their opponent in space with clear jawline and eye readability",
     "at_prop": "eyes focused naturally downward on the physical prop/action before glancing up with a sharp reaction",
-    "to_camera": "direct deliberate front-facing gaze straight into the camera lens with vivid living micro-expressions and natural blinking (high-tension POV, confrontation, or dramatic reveal — strictly NOT a stiff blank mannequin stare)",
+    "to_camera": "direct confident front-facing eye contact looking squarely straight into the camera lens with both eyes locked on the viewer, bright eye catchlights, vivid living micro-expressions and natural blinking",
     "each_other": "characters angle toward each other in genuine dramatic confrontation with clean facial readability instead of standing stiffly side-by-side",
 }
 
@@ -621,12 +621,9 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
     style = (style_base or "").strip()
     has_to_camera_beat = any(str(b.get("eyeline") or "").strip().lower() == "to_camera" for b in beats)
     eyeline_intro = (
-        "natural expressive eye-lines with vivid near-axis front-facing close-ups (face clearly angled toward the camera so both eyes and catchlights read cleanly) "
-        "and deliberate direct-to-lens gaze on marked dramatic beats, strictly NO stiff blank mannequin staring; "
+        "confident direct eye contact straight into the camera lens on marked dramatic beats alongside expressive near-axis front-facing close-ups (face clearly facing toward the camera so both eyes, bright catchlights, and living micro-expressions read clearly), natural blinking and organic emotional shifts; "
         if has_to_camera_beat
-        else "natural expressive eye-lines along the 180-degree axis — favor near-axis front-facing close-ups "
-        "(face clearly facing toward camera with natural gaze 5-15 degrees off-lens toward the scene partner so both eyes, catchlights, and micro-expressions read clearly) "
-        "alongside OTS and two-shots, strictly NO stiff blank mannequin staring and avoid hiding faces in extreme side profiles; "
+        else "expressive near-axis front-facing close-ups (face clearly facing toward the camera so both eyes, bright catchlights, and living micro-expressions read clearly) alongside OTS and two-shots, confident eye engagement and natural blinking; "
     )
     intro = (
         f"{style + '. ' if style else ''}"
@@ -653,9 +650,9 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         b_eye = str(b.get("eyeline") or "").strip().lower()
         b_scale = str(b.get("scale") or b.get("shot_scale") or "").strip().lower()
         if b_eye == "to_camera":
-            seg += "Direct front-facing gaze straight into the camera lens with vivid living micro-expressions and natural blinking. "
+            seg += "Direct front-facing gaze straight into the camera lens: both eyes locked confidently onto the camera lens with bright catchlights, vivid living micro-expressions and natural blinking. "
         elif b_eye == "near_axis":
-            seg += "Near-axis front-facing framing: face angled clearly toward camera with natural eye-line 5-15 degrees off-lens so both eyes and catchlights read cleanly. "
+            seg += "Near-axis front-facing framing: face angled squarely toward the camera with confident lively eyes, bright catchlights and vivid facial micro-expressions. "
         elif b_eye in EYELINE_DIRECTIVES and b_eye not in ("each_other", "at_prop"):
             seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
         elif b_scale == "closeup" and not b.get("no_face") and "profile" not in cam.lower() and "over-the-shoulder" not in cam.lower():

@@ -574,6 +574,9 @@ def score_scene_voice_timbre(
             if not spk or not line or not anc or not Path(anc).is_file() or (en - st) < 0.8:
                 continue
             seg_wav = Path(td) / f"beat_{bi:02d}_{spk}.wav"
+            tone_low = str(b.get("tone") or "").lower()
+            is_hushed = any(k in tone_low for k in ("whisper", "hushed", "耳语", "气声"))
+            beat_min = min(float(min_sim), 0.25) if is_hushed else float(min_sim)
             try:
                 vid.run([
                     ff, "-y", "-v", "error", "-ss", f"{max(0.0, st):.3f}", "-to", f"{max(st + 0.4, en):.3f}",
@@ -581,17 +584,17 @@ def score_scene_voice_timbre(
                 ])
                 if not seg_wav.is_file() or seg_wav.stat().st_size < 4096:
                     continue
-                res = audio_sync.compute_voice_timbre_similarity(ff, anc, seg_wav, min_sim=float(min_sim))
+                res = audio_sync.compute_voice_timbre_similarity(ff, anc, seg_wav, min_sim=beat_min)
             except Exception:
                 continue
             if res.get("skipped"):
                 continue
             sim_v = float(res.get("similarity") or 0.0)
-            ok_v = bool(res.get("passed", sim_v >= float(min_sim)))
+            ok_v = bool(res.get("passed", sim_v >= beat_min))
             sims.append(sim_v)
             per_beat.append({"beat": bi, "speaker": spk, "similarity": round(sim_v, 4), "passed": ok_v})
             if not ok_v:
-                failed_spks.append(f"镜{bi}[{spk}]音色={sim_v:.2f}<{min_sim:.2f}")
+                failed_spks.append(f"镜{bi}[{spk}]音色={sim_v:.2f}<{beat_min:.2f}")
     if not sims:
         return {"passed": True, "skipped": True, "per_beat": [], "min_sim": 1.0, "mean_sim": 1.0}
     return {

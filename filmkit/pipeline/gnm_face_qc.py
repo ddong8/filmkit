@@ -541,8 +541,8 @@ def aggregate_gnm_face_sequence(
     if face_distortion_flag:
         issues.append(f"gnm_face_distortion(sigma={med_sig:.2f}px)")
 
-    # 仅重罚呆板僵直死盯（低表情鲜活度 <0.45 或全程零眨眼）；高鲜活度的近轴正脸特写/有戏的直视高光镜不误扣分
-    stare_weight = 1.0 if (expression_liveliness < 0.45 or blink_events == 0) else 0.20
+    # 仅惩罚呆板僵直死盯（低表情鲜活度 <0.45 或全程零眨眼）；高鲜活度且有自然眨眼的直视镜头/近轴正脸零扣分
+    stare_weight = 1.0 if (expression_liveliness < 0.45 or blink_events == 0) else 0.0
     stare_penalty = max(0.0, gaze_stare_ratio - 0.35) * 1.35 * stare_weight
     gnm_face_score = round(
         0.34 * lip_sync_score

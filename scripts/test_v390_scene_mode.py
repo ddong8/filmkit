@@ -67,8 +67,8 @@ def test_multishot_prompt_and_normalize() -> None:
     assert prod._resolve_shot_first_frame(prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: ""), s) is None
     _spec_default = prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
     assert _spec_default.face_closeup_refs is True and _spec_default.min_takes >= 3, "整场戏默认须开启大脸特写锁脸并每场至少抽 3 次"
-    assert "near-axis front-facing" in p and "strictly NO stiff blank mannequin staring" in p
-    assert "never into the camera lens" not in p
+    assert "near-axis front-facing" in p and "bright catchlights" in p
+    assert "never into the camera lens" not in p and "NO stiff blank" not in p and "off-lens" not in p
     # 显式 eyeline="to_camera"（反转/压迫/主观高光镜）必须保留并注入直视镜头提示词，且 enforce 不得清洗 <=25% 预算内的显式直视镜
     s_cam = _scene()
     s_cam["beats"][-1]["eyeline"] = "to_camera"
@@ -681,7 +681,8 @@ def test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora() 
         patched = st.update_shot(shs[0]["id"], eyeline="to_camera")
         assert patched and patched["eyeline"] == "to_camera"
         p_h3 = srv_eng.build_h3_multimodal_prompt("Shen Gui", shot_scale="closeup", eyeline="to_camera")
-        assert "direct deliberate front-facing gaze straight into the camera lens" in p_h3.lower()
+        assert "direct confident front-facing eye contact looking squarely straight into the camera lens" in p_h3.lower()
+        assert "not a stiff blank" not in p_h3.lower() and "no stiff blank" not in p_h3.lower()
         sv_src = (ROOT / "web" / "src" / "components" / "SettingsView.tsx").read_text(encoding="utf-8")
         for ui_k in ("h3_scene_mode", "h3_sol_vae_enabled", "h3_save_video_latent", "h3_auto_character_loras", "cinema_audio_polish", "neural_foley", "output_fps"):
             assert ui_k in sv_src, f"SettingsView 缺少 {ui_k}"
