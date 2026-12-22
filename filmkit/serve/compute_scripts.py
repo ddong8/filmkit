@@ -775,7 +775,9 @@ subprocess.run("pkill -f '/content/index-tts/api_server.py' || true", shell=True
 subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
 time.sleep(1)
 
-# 1.5. 探测显存总量：单路 >=60GB 大显存卡（G4 96GB / A100 80GB / H100 80GB）自动开启 --highvram
+# 1.5. 探测显存总量：仅单路 >=120GB 超大显存卡（如 H200 141GB / B200 180GB）自动开启 --highvram；
+# 80~96GB 卡（G4 96GB / A100/H100 80GB）在跑 H3 33B (38GB) + Qwen3-VL 32B (26GB) + 多 LoRA + 14s/9图参考时
+# 若强开 --highvram 会把文本编码器与 DiT 同时钉死在显存中引发次轮 OOM，默认由 ComfyUI 智能换出至大内存（>40GB 余量）
 _pre_vram_gb = 0.0
 if shutil.which("nvidia-smi"):
     _nv = subprocess.run(
@@ -787,7 +789,7 @@ if shutil.which("nvidia-smi"):
             _pre_vram_gb = round(float(_nv.stdout.strip().splitlines()[0].strip()) / 1024.0, 1)
         except Exception:
             _pre_vram_gb = 0.0
-_use_highvram = bool(HIGHVRAM_OPT) if HIGHVRAM_OPT is not None else ((not ENABLE_DUAL_WORKER) and _pre_vram_gb >= 60.0)
+_use_highvram = bool(HIGHVRAM_OPT) if HIGHVRAM_OPT is not None else ((not ENABLE_DUAL_WORKER) and _pre_vram_gb >= 120.0)
 
 # 2. 启动主 ComfyUI (8188)
 comfy_cmd = ["python3", "/content/ComfyUI/main.py", "--listen", "127.0.0.1", "--port", "8188"]

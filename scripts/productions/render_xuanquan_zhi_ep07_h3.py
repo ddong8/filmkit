@@ -177,6 +177,8 @@ def _scene(**kw: Any) -> dict[str, Any]:
         "cast_names": CAST_NAMES, "cast_desc": {k: CAST_DESC[k] for k in kw["refs"] if k in CAST_DESC},
         "voices": {k: VOICE_SPECS[k] for k in kw["refs"] if k in VOICE_SPECS}, "min_id": 0.65,
     }
+    if "shen" in (kw.get("refs") or []):
+        base["loras"] = [("xqz_shen_h3_r16.safetensors", 0.75)]
     base.update(kw)
     return base
 
@@ -276,13 +278,16 @@ SHOTS: list[dict[str, Any]] = [
 
 def h3_prompt(s: dict[str, Any], *, has_voice_anchor: bool) -> str:
     spk = str(s.get("speaker") or "")
-    return cine.build_cinema_h3_prompt(
+    prompt = cine.build_cinema_h3_prompt(
         s,
         style_base=STYLE_SHULE_DAY,
         voice_spec=VOICE_SPECS.get(spk, ""),
         has_voice_anchor=has_voice_anchor,
         action_physics=False,
     )
+    if "shen" in (s.get("refs") or []):
+        prompt = "xqz_shen, " + prompt
+    return prompt
 
 
 PERSON_OF: dict[str, str] = {}

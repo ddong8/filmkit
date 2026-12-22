@@ -456,10 +456,19 @@ def test_v440_motion_qc_luma_grain_shutter_solattn_tara_acestep15_and_novasr() -
     )
     assert g_ace["4"]["class_type"] == "TextEncodeAceStepAudio1.5" and g_ace["5"]["class_type"] == "EmptyAceStep1.5LatentAudio"
 
-    # 8b) compute_scripts 含 NovaSR 两段式 48kHz 超分并通过编译
+    # 8b) compute_scripts 含 NovaSR 两段式 48kHz 超分、仅 >=120GB 卡自动 --highvram（80~96GB 卡走 SmartVRAM 防多 LoRA+Qwen3-VL OOM）并通过编译
     src_script = compute_scripts._build_launch_code(control_token="tok44")
     assert "NovaSR" in src_script and "MossFormer2_SE_48K" in src_script
+    assert "_pre_vram_gb >= 120.0" in src_script and "_pre_vram_gb >= 60.0" not in src_script
     compile(src_script, "<colab_launch_v44>", "exec")
+    # 8b-2) production.py CUDA OOM 自愈必须调用真实存在的 ComfyClient.free(unload_models=True, free_memory=True)
+    import inspect
+    from filmkit.comfy import ComfyClient
+    prod_src = (ROOT / "filmkit" / "production.py").read_text(encoding="utf-8")
+    assert "client.free_memory(" not in prod_src
+    assert "client.free(unload_models=True, free_memory=True)" in prod_src
+    sig = inspect.signature(ComfyClient.free)
+    assert "unload_models" in sig.parameters and "free_memory" in sig.parameters
 
     # 8c) 真实 Farneback 致密光流：精准区分呆板静止片 vs 动态流畅片，且 pick_best 淘汰僵死抽卡；真实 FFmpeg 亮度响应有机颗粒 + 180° 快门模糊
     ff = vid.find_ffmpeg(None)

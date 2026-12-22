@@ -1167,10 +1167,24 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     save_video_latent=bool(save_latent and can_save_latent),
                 )
                 t0 = time.time()
-                pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''} "
-                    f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
-                entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
+                for _oom_try in range(2):
+                    try:
+                        pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
+                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''} "
+                            f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
+                        entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
+                        break
+                    except Exception as _exc:
+                        _msg = str(_exc).lower()
+                        if _oom_try == 0 and ("out of memory" in _msg or "allocation on device" in _msg):
+                            log(f"[s{idx:02d}] 捕获云端 CUDA OOM，自动 /free 清空显存缓存并重试 1 次...")
+                            try:
+                                client.free(unload_models=True, free_memory=True)
+                            except Exception:
+                                pass
+                            time.sleep(3)
+                            continue
+                        raise
                 outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
                 assert outs, "ComfyUI 没有产出"
                 client.download(outs[-1], cand)
