@@ -212,7 +212,7 @@ def test_unverified_release_is_reported():
 
 
 def test_boot_failure_releases_machine():
-    with tempfile.TemporaryDirectory() as tdir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tdir:
         td = Path(tdir)
         studio, state = _setup(td, {"setup_fail": True})
         cm = ColabComputeManager(td, studio)
@@ -224,11 +224,15 @@ def test_boot_failure_releases_machine():
             assert any(c[0] == "stop" for c in json.loads(state.read_text())["calls"])
         finally:
             cm.shutdown_local()
+            for attr in ("_boot_thread", "_watchdog_thread"):
+                th = getattr(cm, attr, None)
+                if th is not None and th.is_alive():
+                    th.join(timeout=2.0)
     print("[PASS] colab cli: boot failure releases the allocated machine")
 
 
 def test_restart_mid_boot_releases_orphan():
-    with tempfile.TemporaryDirectory() as tdir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tdir:
         td = Path(tdir)
         studio, state = _setup(td, {})
         st = json.loads(state.read_text())
@@ -241,6 +245,10 @@ def test_restart_mid_boot_releases_orphan():
             assert cm.get_status()["status"] == "offline"
         finally:
             cm.shutdown_local()
+            for attr in ("_boot_thread", "_watchdog_thread"):
+                th = getattr(cm, attr, None)
+                if th is not None and th.is_alive():
+                    th.join(timeout=2.0)
     print("[PASS] colab cli: orphan session from an interrupted boot is released on restart")
 
 
