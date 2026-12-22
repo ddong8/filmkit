@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -39,6 +40,7 @@ from typing import Any, Callable
 
 from filmkit import cinematography as cine
 from filmkit import google_models as gm
+from filmkit import lorebook as lb
 from filmkit import storyboard as gs
 
 # 典型 AI 编剧“体检报告式”高频模板词与书面说教腔（确定性硬检）
@@ -96,7 +98,7 @@ GENRE_FEW_SHOT_CONTRASTS: dict[str, str] = {
     ),
 }
 
-WRITERS_ROOM_STAGES = ("architect", "dialogue", "critic", "director")
+WRITERS_ROOM_STAGES = ("architect", "dialogue", "critic", "director", "blind_attribution")
 
 StageLLMCaller = Callable[[str, str, dict[str, Any]], str]
 
@@ -548,8 +550,9 @@ def resolve_stage_route(stage: str, settings: dict[str, Any] | None = None) -> d
     """按编剧阶段解析路由：支持对白精修单独走 Claude/DeepSeek 等 OpenAI 兼容网关（支持 auto:claude 动态选型）。"""
     st = settings or {}
     stg = stage if stage in WRITERS_ROOM_STAGES else "architect"
+    cfg_stg = "critic" if stg == "blind_attribution" else stg
     main_provider = str(st.get("llm_provider") or "gemini").strip().lower()
-    stage_model = str(st.get(f"writers_room_{stg}_model") or "").strip()
+    stage_model = str(st.get(f"writers_room_{cfg_stg}_model") or "").strip()
 
     if stg == "dialogue":
         d_base = str(st.get("writers_room_dialogue_base_url") or os.environ.get("FILMKIT_DIALOGUE_LLM_BASE_URL") or "").strip()
@@ -739,6 +742,7 @@ def _dump_full_json(obj: Any, *, max_chars: int = 32000) -> str:
                 "emotion": sc.get("emotion") or "",
                 "conflict": str(sc.get("conflict") or "")[:140],
                 "twist": str(sc.get("twist") or "")[:140],
+                "spatial_state": sc.get("spatial_state") if isinstance(sc.get("spatial_state"), dict) else {},
                 "sound_cue": str(sc.get("sound_cue") or "")[:120],
                 "beats": [
                     {
@@ -824,6 +828,403 @@ def audit_actor_table_read(
                 "rewrite_directive": "拉开角色句法差距：行动派压至 5-10 字短急句，谋略派用冷静反问，油滑派加打断与急促求饶句",
             })
     return issues
+
+
+_TRAVEL_VERBS: tuple[str, ...] = (
+    "赶", "冲", "跑", "绕", "潜", "撤", "奔", "推门", "跨", "折返",
+    "尾随", "押", "带", "移", "步", "进入", "走出", "回到", "抵达",
+    "翻墙", "穿过", "退入", "转入", "追至", "奔至", "赶至", "绕行",
+)
+_LOC_STOP_WORDS: tuple[str, ...] = ("夜", "晨", "昏暗", "火光", "微光", "内", "外", "中", "里", "旁", "处", "侧")
+
+
+def _loc_core_tokens(loc: str) -> set[str]:
+    s = re.sub(r"[\s,，。、；;：:()（）\[\]【】\-—]+", "", str(loc or "").strip().lower())
+    for sw in _LOC_STOP_WORDS:
+        s = s.replace(sw, "")
+    if not s:
+        return set()
+    toks: set[str] = set()
+    for en in re.findall(r"[a-z0-9]{2,}", s):
+        toks.add(en)
+    for zh in re.findall(r"[\u4e00-\u9fff]+", s):
+        if len(zh) <= 2:
+            toks.add(zh)
+        else:
+            for i in range(len(zh) - 1):
+                toks.add(zh[i : i + 2])
+    return toks
+
+
+def _locations_match(loc_a: str, loc_b: str) -> bool:
+    a, b = str(loc_a or "").strip().lower(), str(loc_b or "").strip().lower()
+    if not a or not b:
+        return True
+    if a == b or a in b or b in a:
+        return True
+    ta, tb = _loc_core_tokens(a), _loc_core_tokens(b)
+    if not ta or not tb:
+        return True
+    return len(ta & tb) > 0
+
+
+def audit_spatial_blocking(draft: dict[str, Any]) -> dict[str, Any]:
+    """跨场空间动线与物理移动一致性硬追踪：杜绝角色在相邻两场间无过渡瞬移穿帮。"""
+    scenes = list(draft.get("scenes") or [])
+    last_pos: dict[str, tuple[int, str]] = {}
+    trails: dict[str, list[dict[str, Any]]] = {}
+    teleports: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    covered_scenes = 0
+
+    for si, sc in enumerate(scenes, 1):
+        if not isinstance(sc, dict):
+            continue
+        s_idx = int(sc.get("scene_idx") or si)
+        sp_raw = sc.get("spatial_state")
+        if not isinstance(sp_raw, dict) or not sp_raw:
+            continue
+        covered_scenes += 1
+        phys_logic = str(sc.get("physical_logic") or "").strip()
+        beats_list = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
+        first_beat_blob = " ".join(
+            str(beats_list[0].get(k) or "") for k in ("physical_tell", "action", "line")
+        ) if beats_list else ""
+        scene_context_blob = f"{phys_logic} {first_beat_blob}"
+
+        for raw_ch, raw_st in sp_raw.items():
+            ch = str(raw_ch or "").strip()
+            if not ch:
+                continue
+            if isinstance(raw_st, dict):
+                st_loc = str(raw_st.get("start") or raw_st.get("from") or sc.get("location") or "").strip()
+                ed_loc = str(raw_st.get("end") or raw_st.get("to") or st_loc).strip()
+                reason = str(raw_st.get("transition_reason") or raw_st.get("travel") or "").strip()
+            else:
+                st_loc = str(raw_st or "").strip()
+                ed_loc = st_loc
+                reason = ""
+            if not st_loc and not ed_loc:
+                continue
+
+            trails.setdefault(ch, []).append({
+                "scene_idx": s_idx,
+                "start": st_loc,
+                "end": ed_loc or st_loc,
+                "transition_reason": reason,
+            })
+
+            if ch in last_pos:
+                prev_sidx, prev_end = last_pos[ch]
+                if not _locations_match(prev_end, st_loc):
+                    explained_in_reason = len(re.sub(r"[\s，。、；;：:\-]+", "", reason)) >= 4
+                    explained_in_context = (
+                        ch in scene_context_blob and any(v in scene_context_blob for v in _TRAVEL_VERBS)
+                    )
+                    if not explained_in_reason and not explained_in_context:
+                        tp = {
+                            "character": ch,
+                            "from_scene": prev_sidx,
+                            "from_location": prev_end,
+                            "to_scene": s_idx,
+                            "to_location": st_loc,
+                        }
+                        teleports.append(tp)
+                        findings.append({
+                            "severity": "error",
+                            "category": "causality",
+                            "code": "spatial_teleport",
+                            "scene_idx": s_idx,
+                            "issue": (
+                                f"第 {s_idx} 场角色「{ch}」发生跨场空间瞬移穿帮："
+                                f"第 {prev_sidx} 场结束位于「{prev_end}」，本场起手直接出现在「{st_loc}」且缺少物理移动动因"
+                            ),
+                            "rewrite_directive": (
+                                f"补齐「{ch}」从「{prev_end}」移动到「{st_loc}」的物理路线、时间差或引开守卫动因，"
+                                f"并写入第 {s_idx} 场的 spatial_state.{ch}.transition_reason 与首拍动作"
+                            ),
+                        })
+
+            last_pos[ch] = (s_idx, ed_loc or st_loc)
+
+    return {
+        "passed": len(teleports) == 0,
+        "tracked_characters": len(trails),
+        "scene_coverage": covered_scenes,
+        "total_scenes": len(scenes),
+        "teleports": teleports,
+        "trails": trails,
+        "findings": findings,
+    }
+
+
+def _deterministic_blind_guess(
+    items: list[dict[str, Any]],
+    speaker_pool: list[str],
+    characters: list[dict[str, Any]] | None,
+) -> dict[str, tuple[str, str]]:
+    """离线确定性声线特征匹配（按语态卡句长/标点/标杆词干/禁词盲猜说话人）。"""
+    vc_map: dict[str, dict[str, Any]] = {}
+    for ch in characters or []:
+        if not isinstance(ch, dict):
+            continue
+        cn = str(ch.get("name") or "").strip()
+        if cn:
+            vc_map[cn] = normalize_voice_card(ch.get("voice_card") or ch.get("voice_card_json"))
+
+    # 为每位角色预抽特征（标杆句词干、句法偏好、禁词）
+    profiles: dict[str, dict[str, Any]] = {}
+    for spk in speaker_pool:
+        vc = vc_map.get(spk) or _empty_voice_card()
+        anchor_toks = set(lb._tokenize_mixed(" ".join(vc["anchor_lines"])))
+        motive_toks = set(lb._tokenize_mixed(f"{vc['secret_motive']} {vc['deflection_tactic']}"))
+        syn = vc["speech_syntax"]
+        profiles[spk] = {
+            "anchor_toks": anchor_toks,
+            "motive_toks": motive_toks,
+            "forbids": list(vc["forbidden_words"]),
+            "wants_question": any(k in syn for k in ("反问", "质问", "问句", "?")),
+            "wants_short": any(k in syn for k in ("短", "急", "断喝", "硬", "干脆", "少废话")),
+            "wants_exclaim": any(k in syn for k in ("命令", "暴躁", "狠", "喝", "吼", "压迫")),
+            "wants_plead": any(k in syn for k in ("求饶", "油滑", "狡辩", "慌", "讨好", "结巴")),
+            "has_card": has_voice_card_content(vc),
+        }
+
+    guesses: dict[str, tuple[str, str]] = {}
+    for it in items:
+        line = it["line"]
+        l_toks = set(lb._tokenize_mixed(line))
+        n_u = _count_cn_units(line)
+        best_spk = speaker_pool[0]
+        best_sc = -1e9
+        best_why = "语态特征匹配"
+        for spk in speaker_pool:
+            pf = profiles[spk]
+            sc = 0.0
+            why_parts: list[str] = []
+            for fw in pf["forbids"]:
+                if fw and fw in line:
+                    sc -= 5.0
+            ov_a = len(l_toks & pf["anchor_toks"])
+            if ov_a:
+                sc += ov_a * 2.8
+                why_parts.append(f"命中标杆语感({ov_a})")
+            ov_m = len(l_toks & pf["motive_toks"])
+            if ov_m:
+                sc += ov_m * 1.4
+            if pf["wants_question"] and ("？" in line or "?" in line or any(w in line for w in ("怎", "哪来", "何", "岂", "吗"))):
+                sc += 2.2
+                why_parts.append("反问句法")
+            if pf["wants_short"] and n_u <= 10:
+                sc += 1.6
+                why_parts.append("极短硬句")
+            if pf["wants_exclaim"] and ("！" in line or "!" in line or any(w in line for w in ("滚", "住手", "军法", "拿", "闭嘴", "死"))):
+                sc += 2.0
+                why_parts.append("强压迫命令口吻")
+            if pf["wants_plead"] and any(w in line for w in ("大人", "小的", "饶", "真不是", "冤枉", "求")):
+                sc += 2.4
+                why_parts.append("油滑求饶口吻")
+            # 稳定微小次序打散避免完全并列偏置
+            if sc > best_sc:
+                best_sc = sc
+                best_spk = spk
+                best_why = "、".join(why_parts) or "句法节奏匹配"
+        guesses[it["id"]] = (best_spk, best_why)
+    return guesses
+
+
+def run_blind_line_attribution(
+    draft: dict[str, Any],
+    *,
+    characters: list[dict[str, Any]] | None = None,
+    settings: dict[str, Any] | None = None,
+    llm_caller: StageLLMCaller | None = None,
+    min_accuracy: float = 0.80,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    """独立盲测去角色名台词归因（Blind Line Attribution Test · Anti-Voice-Collapse）。
+
+    剥离所有说话人名字与场次提示，随机打乱全部台词并编号 L01..LN，让独立评测者仅凭口吻、句法节奏与
+    机械人物语态卡反推每句是谁说的。若归因准确率 < min_accuracy（默认 80%），说明存在声音坍塌，
+    自动输出混淆角色对与精准台词重写指令打回对白医生。
+    """
+    raw_lines: list[dict[str, Any]] = []
+    for si, sc in enumerate(draft.get("scenes") or [], 1):
+        if not isinstance(sc, dict):
+            continue
+        s_idx = int(sc.get("scene_idx") or si)
+        for b in sc.get("beats") or []:
+            if not isinstance(b, dict):
+                continue
+            spk = str(b.get("speaker") or "").strip()
+            line = str(b.get("line") or b.get("dialogue") or "").strip()
+            if spk and _count_cn_units(line) >= 3:
+                raw_lines.append({"scene_idx": s_idx, "speaker": spk, "line": line})
+
+    actual_speakers = list(dict.fromkeys(x["speaker"] for x in raw_lines))
+    if len(raw_lines) < 4 or len(actual_speakers) < 2:
+        return {
+            "skipped": True,
+            "reason": "对白句数不足 4 句或说话角色少于 2 位，跳过盲测归因",
+            "method": "skipped",
+            "accuracy": 1.0,
+            "min_accuracy": float(min_accuracy),
+            "passed": True,
+            "total_lines": len(raw_lines),
+            "correct_lines": len(raw_lines),
+            "per_character": {},
+            "confused": [],
+            "findings": [],
+        }
+
+    # 确定性洗牌并匿名编号 L01..LN（保证测试与复现完全一致）
+    seed_hex = hashlib.sha256(
+        json.dumps([x["line"] for x in raw_lines], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:12]
+    rng = random.Random(int(seed_hex, 16))
+    shuffled = list(raw_lines)
+    rng.shuffle(shuffled)
+    items: list[dict[str, Any]] = []
+    for idx, x in enumerate(shuffled, 1):
+        items.append({"id": f"L{idx:02d}", **x})
+
+    char_names = [str(c.get("name") or "").strip() for c in (characters or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]
+    speaker_pool = list(dict.fromkeys(actual_speakers + char_names))
+    guessed_map: dict[str, tuple[str, str]] = {}
+    method = "deterministic"
+    model_used = ""
+
+    if use_llm:
+        vc_block = format_voice_cards_prompt(characters)
+        anon_lines = "\n".join(f"- {it['id']}: 「{it['line']}」" for it in items)
+        prompt = (
+            "你是独立剧本盲测声音鉴定师（Blind Line Attribution Evaluator）。\n"
+            "下方是一组已剥离角色名、打乱顺序的中文台词。请严格且仅凭「人物机械语态卡、句法长短、口癖压迫感与潜台词立场」，"
+            "逐句盲猜每一句台词属于哪一位候选角色！不要臆造候选列表外的名字。\n\n"
+            f"候选角色列表：{', '.join(speaker_pool)}\n"
+            f"角色机械语态卡：\n{vc_block}\n\n"
+            f"匿名打乱台词列表（共 {len(items)} 句）：\n{anon_lines}\n\n"
+            "严格返回紧凑 JSON（不要 markdown 围栏）：\n"
+            "{\n"
+            '  "guesses": [\n'
+            '    {"id": "L01", "speaker": "候选角色名之一", "reason": "8字内依据"}\n'
+            "  ]\n"
+            "}\n"
+        )
+        try:
+            m_ba, parsed = invoke_stage_json(
+                "blind_attribution",
+                prompt,
+                settings,
+                temperature=0.1,
+                llm_caller=llm_caller,
+                timeout=90,
+                max_parse_retries=0,
+            )
+            model_used = m_ba
+            if isinstance(parsed, dict) and parsed.get("guesses") is not None:
+                raw_g = parsed["guesses"]
+                if isinstance(raw_g, dict):
+                    for lid, val in raw_g.items():
+                        guessed_map[str(lid).strip().upper()] = (str(val or "").strip(), "")
+                elif isinstance(raw_g, list):
+                    for g in raw_g:
+                        if isinstance(g, dict) and g.get("id"):
+                            guessed_map[str(g["id"]).strip().upper()] = (
+                                str(g.get("speaker") or "").strip(),
+                                str(g.get("reason") or "").strip()[:40],
+                            )
+                if len(guessed_map) >= max(2, len(items) // 2):
+                    method = "llm"
+                else:
+                    guessed_map = {}
+            elif llm_caller is not None:
+                # 兼容旧版自定义 mock llm_caller（未实现 blind_attribution 阶段时优雅跳过）
+                return {
+                    "skipped": True,
+                    "reason": "自定义模型桩未返回盲测归因 guesses 字段，已优雅跳过",
+                    "method": "skipped",
+                    "accuracy": 1.0,
+                    "min_accuracy": float(min_accuracy),
+                    "passed": True,
+                    "total_lines": len(items),
+                    "correct_lines": len(items),
+                    "per_character": {},
+                    "confused": [],
+                    "findings": [],
+                }
+        except Exception:
+            guessed_map = {}
+
+    if not guessed_map:
+        guessed_map = _deterministic_blind_guess(items, speaker_pool, characters)
+        method = "deterministic"
+
+    correct = 0
+    per_char: dict[str, dict[str, Any]] = {}
+    confused: list[dict[str, Any]] = []
+    pair_counts: dict[str, int] = {}
+
+    for it in items:
+        actual = it["speaker"]
+        pred, why = guessed_map.get(it["id"], ("", ""))
+        st_c = per_char.setdefault(actual, {"total": 0, "correct": 0, "accuracy": 0.0})
+        st_c["total"] += 1
+        if pred == actual:
+            correct += 1
+            st_c["correct"] += 1
+        else:
+            confused.append({
+                "id": it["id"],
+                "scene_idx": it["scene_idx"],
+                "line": it["line"],
+                "actual": actual,
+                "predicted": pred or "未知",
+                "reason": why,
+            })
+            pk = f"{actual} -> 误判为 {pred or '未知'}"
+            pair_counts[pk] = pair_counts.get(pk, 0) + 1
+
+    for st_c in per_char.values():
+        st_c["accuracy"] = round(st_c["correct"] / max(1, st_c["total"]), 3)
+
+    acc = round(correct / max(1, len(items)), 3)
+    passed = acc >= float(min_accuracy)
+    findings: list[dict[str, Any]] = []
+    if not passed:
+        top_pairs = sorted(pair_counts.items(), key=lambda x: -x[1])[:3]
+        pairs_txt = "；".join(f"{k}({v}句)" for k, v in top_pairs)
+        sample_lines = " | ".join(
+            f"第{c['scene_idx']}场「{c['line'][:18]}」(实为{c['actual']}却像{c['predicted']})"
+            for c in confused[:3]
+        )
+        findings.append({
+            "severity": "error" if acc < 0.65 else "warn",
+            "category": "character_voice",
+            "code": "blind_attribution_low",
+            "scene_idx": confused[0]["scene_idx"] if confused else 0,
+            "issue": (
+                f"盲测去角色名台词归因准确率仅 {acc * 100:.0f}%（{correct}/{len(items)}，目标 >= {float(min_accuracy) * 100:.0f}%），"
+                f"存在明显角色声音混淆：{pairs_txt}"
+            ),
+            "rewrite_directive": (
+                f"按各自机械语态卡重写易混淆台词（{sample_lines}），彻底拉开句长、口癖、反问/命令句法与标杆示范语感"
+            ),
+        })
+
+    return {
+        "skipped": False,
+        "method": method,
+        "model": model_used,
+        "accuracy": acc,
+        "min_accuracy": float(min_accuracy),
+        "passed": passed,
+        "total_lines": len(items),
+        "correct_lines": correct,
+        "per_character": per_char,
+        "confused": confused,
+        "findings": findings,
+    }
 
 
 def audit_writers_room_draft(
@@ -1011,6 +1412,12 @@ def audit_writers_room_draft(
         if cat in scores:
             scores[cat] -= 6
 
+    # 合并跨场空间动线与物理防瞬移硬追踪
+    spatial_rep = audit_spatial_blocking(draft)
+    for sf in spatial_rep["findings"]:
+        findings.append(sf)
+        scores["causality"] -= 18
+
     for k in scores:
         scores[k] = max(20, min(100, int(scores[k])))
 
@@ -1031,6 +1438,7 @@ def audit_writers_room_draft(
         "overall_score": overall,
         "scores": scores,
         "findings": findings,
+        "spatial_blocking": spatial_rep,
         "metrics": {
             "scene_count": len(scenes),
             "beat_count": len(all_beats),
@@ -1039,6 +1447,7 @@ def audit_writers_room_draft(
             "subtext_missing": subtext_missing,
             "subtext_leaks": subtext_leaks,
             "long_lines": long_lines,
+            "spatial_teleports": len(spatial_rep["teleports"]),
         },
     }
 
@@ -1077,10 +1486,12 @@ def _build_pitch_brainstorm_prompt(
     prev_fingerprint: dict[str, Any] | None,
     season_plan: dict[str, Any] | None,
     episode_num: int,
+    lorebook_hits: list[dict[str, Any]] | None = None,
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
     ld_block = format_story_ledger_prompt(story_ledger)
     af_block = _format_anti_formula_block(prev_fingerprint, season_plan)
+    lb_block = lb.format_lorebook_prompt(lorebook_hits)
     return (
         "你是华语顶流影视剧编剧室的创意主脑（Brainstorm & Showrunner Agent）。\n"
         f"请围绕第 {episode_num} 集《{title or '未命名'}》，一口气拿出 {pitch_count} 个反转路线、叙事节奏、高潮形态截然不同的创意提案，"
@@ -1092,7 +1503,7 @@ def _build_pitch_brainstorm_prompt(
         f"题材风格：{genre or '古装历史悬疑精品短剧'}\n"
         f"本集核心指令/梗概：\n{topic.strip()}\n\n"
         f"角色档案与私心暗线：\n{vc_block}\n\n"
-        f"{ld_block}\n{af_block}\n\n"
+        f"{ld_block}\n{lb_block}\n{af_block}\n\n"
         "严格返回紧凑 JSON（简体中文，不要 markdown 围栏）：\n"
         "{\n"
         '  "pitches": [\n'
@@ -1127,12 +1538,14 @@ def _build_architect_prompt(
     winning_pitch: dict[str, Any] | None = None,
     prev_fingerprint: dict[str, Any] | None = None,
     season_plan: dict[str, Any] | None = None,
+    lorebook_hits: list[dict[str, Any]] | None = None,
     structural_feedback: list[dict[str, Any]] | None = None,
     previous_plan: dict[str, Any] | None = None,
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
     ld_block = format_story_ledger_prompt(story_ledger)
     af_block = _format_anti_formula_block(prev_fingerprint, season_plan)
+    lb_block = lb.format_lorebook_prompt(lorebook_hits)
     cont_block = f"【画面连戏约束】\n{continuity_summary.strip()}\n" if (continuity_summary or "").strip() else ""
     pitch_block = (
         f"【已胜出的编剧室最佳提案（必须以此为核心骨架深化，不得退回平庸套路）】\n{json.dumps(winning_pitch, ensure_ascii=False)}\n"
@@ -1162,7 +1575,7 @@ def _build_architect_prompt(
         f"本集核心指令/梗概：\n{topic.strip()}\n\n"
         f"{pitch_block}\n"
         f"角色档案与机械语态卡：\n{vc_block}\n\n"
-        f"{ld_block}\n{af_block}\n{cont_block}{rev_block}\n"
+        f"{ld_block}\n{lb_block}\n{af_block}\n{cont_block}{rev_block}\n"
         "严格返回紧凑 JSON（简体中文，不要 markdown 围栏）：\n"
         "{\n"
         '  "episode_title": "精炼有悬念感的8-12字分集标题",\n'
@@ -1179,6 +1592,7 @@ def _build_architect_prompt(
         '      "conflict": "本场阻碍与对抗焦点",\n'
         '      "info_gap": "本场信息差（谁知道什么，谁蒙在鼓里）",\n'
         '      "physical_logic": "本场空间调度、物证来源与人物去向的严密物理逻辑",\n'
+        '      "spatial_state": {"出场角色名1": {"start": "本场入场时精确位置", "end": "本场结束时精确位置", "transition_reason": "若与上一场结束位置不同必须写明物理移动路线与时间差；否则留空"}},\n'
         '      "twist": "本场结尾的局势转折或新发现",\n'
         '      "beats_outline": ["拍1: 具体动作与冲突起手", "拍2: 反击/试探与道具细节", "拍3: 变故或眼神压迫收口"]\n'
         "    }\n"
@@ -1202,11 +1616,13 @@ def _build_dialogue_prompt(
     story_ledger: dict[str, Any],
     genre: str = "",
     style_exemplars: list[str] | None = None,
+    lorebook_hits: list[dict[str, Any]] | None = None,
     rewrite_feedback: list[dict[str, Any]] | None = None,
     previous_draft: dict[str, Any] | None = None,
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
     ld_block = format_story_ledger_prompt(story_ledger)
+    lb_block = lb.format_lorebook_prompt(lorebook_hits)
     fs_block = pick_genre_few_shot(genre)
     ex_block = (
         "\n【本剧历史已定稿锋利原句风格锚点（延续同等质感与密度）】\n"
@@ -1237,8 +1653,8 @@ def _build_dialogue_prompt(
         "6) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
         f"{fs_block}\n{ex_block}\n"
         f"角色机械语态卡：\n{vc_block}\n\n"
-        f"{ld_block}\n"
-        f"故事架构蓝图（全部场次必须完整落地）：\n{_dump_full_json(architect_plan, max_chars=22000)}\n"
+        f"{ld_block}\n{lb_block}\n"
+        f"故事架构蓝图（全部场次与 spatial_state 必须完整落地）：\n{_dump_full_json(architect_plan, max_chars=22000)}\n"
         f"{fb_block}\n"
         "严格返回紧凑 JSON（简体中文，不要 markdown 围栏）：\n"
         "{\n"
@@ -1254,6 +1670,7 @@ def _build_dialogue_prompt(
         '      "emotion": "setup|tension|confrontation|reveal|climax|twist",\n'
         '      "conflict": "本场对抗焦点",\n'
         '      "twist": "本场局势转折",\n'
+        '      "spatial_state": {"角色名1": {"start": "入场精确位置", "end": "离场精确位置", "transition_reason": "跨场移动物理动因，同地点留空"}},\n'
         '      "sound_cue": "本场真实物理环境拟音（英文或中文，如焦木噼啪、马蹄砂砾、铁器出鞘）",\n'
         '      "beats": [\n'
         "        {\n"
@@ -1283,24 +1700,39 @@ def _build_critic_prompt(
     det_audit: dict[str, Any],
     target_score: int,
     prev_fingerprint: dict[str, Any] | None = None,
+    lorebook_hits: list[dict[str, Any]] | None = None,
+    blind_attribution: dict[str, Any] | None = None,
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
     ld_block = format_story_ledger_prompt(story_ledger)
     af_block = _format_anti_formula_block(prev_fingerprint, None)
+    lb_block = lb.format_lorebook_prompt(lorebook_hits)
+    ba_line = ""
+    if isinstance(blind_attribution, dict) and not blind_attribution.get("skipped"):
+        ba_line = (
+            f"独立盲测去角色名台词归因结果：准确率 {blind_attribution.get('accuracy', 1.0) * 100:.0f}%"
+            f"（{blind_attribution.get('correct_lines', 0)}/{blind_attribution.get('total_lines', 0)}，方法={blind_attribution.get('method')}）\n"
+        )
+    sp_rep = det_audit.get("spatial_blocking") if isinstance(det_audit.get("spatial_blocking"), dict) else {}
+    sp_line = (
+        f"跨场空间动线追踪结果：{'通过' if sp_rep.get('passed', True) else '检出瞬移穿帮'}（追踪 {sp_rep.get('tracked_characters', 0)} 人，穿帮 {len(sp_rep.get('teleports') or [])} 处）\n"
+        if sp_rep else ""
+    )
     return (
         "你是出了名毒舌、按院线与头部爆款微短剧标准把关的资深剧本总监裁判（Critic Agent，对标 DramaBench 6 维评审）。\n"
         "请仔细通读下方【完整未截断】的全部场次双层剧本，按 6 个维度独立打分（0-100）。既绝不客套放水，也公平认可真正写得老辣、逻辑严密、潜台词锋利的剧本！\n\n"
         "评审 6 维标准：\n"
         "1) hook：前 3 秒是否一秒入戏 + 末场结尾悬念是否真正落在具体动作/台词里让人非看下一集不可；\n"
         "2) pacing_density：65~95 秒内冲突升级和局势反转密度，单场对白有无过载注水，是否避免复刻上一集老套路；\n"
-        "3) character_voice：对照机械语态卡，每个角色说话是否截然不同、零 OOC、零播音腔；\n"
+        "3) character_voice：对照机械语态卡与盲测归因结果，每个角色说话是否截然不同、零 OOC、零播音腔；\n"
         "4) subtext：台词是否藏锋有话外之音、嘴上聊事心里藏刀、动作与语言有张力错位；\n"
-        "5) causality：空间调度、人物脱身/汇合、物理物证与动作爆发是否完全经得起推敲且可拍摄；\n"
-        "6) continuity_payoff：是否严守角色信息差（不让不知情者全知剧透）、推进旧伏笔并自然埋下新钩子。\n\n"
+        "5) causality：空间调度（spatial_state 跨场动线严密零瞬移）、人物脱身/汇合、物理物证与动作爆发是否完全经得起推敲且可拍摄；\n"
+        "6) continuity_payoff：是否严守角色信息差（不让不知情者全知剧透）、承接超长剧历史记忆库、推进旧伏笔并自然埋下新钩子。\n\n"
         f"及格目标线：{target_score}/100\n"
+        f"{ba_line}{sp_line}"
         f"规则与围读体检已检出问题：{json.dumps(det_audit.get('findings') or [], ensure_ascii=False)}\n"
         f"角色语态卡：\n{vc_block}\n\n"
-        f"{ld_block}\n{af_block}\n"
+        f"{ld_block}\n{lb_block}\n{af_block}\n"
         f"完整待审文学剧本（共 {len(draft.get('scenes') or [])} 场）：\n{_dump_full_json(draft, max_chars=32000)}\n\n"
         "严格返回紧凑 JSON（简体中文，不要 markdown 围栏）：\n"
         "{\n"
@@ -1593,11 +2025,14 @@ def run_writers_room(
     num_shots: int = 12,
     characters: list[dict[str, Any]] | None = None,
     story_ledger: dict[str, Any] | None = None,
+    lorebook_entries: list[dict[str, Any]] | None = None,
     continuity_summary: str = "",
     prev_fingerprint: dict[str, Any] | None = None,
     season_plan: dict[str, Any] | None = None,
     style_exemplars: list[str] | None = None,
     pitch_count: int | None = None,
+    enable_blind_attribution: bool = True,
+    blind_min_accuracy: float = 0.80,
     engine: str = "h3",
     aspect: str = "vertical",
     output_format: str = "studio_shots",
@@ -1608,7 +2043,7 @@ def run_writers_room(
     initial_draft: dict[str, Any] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """执行完整多智能体编剧室：3路提案择优 -> 结构师 -> 语态卡/Few-Shot对白医生 -> 独立围读+6维裁判(结构/对白分级回炉) -> 视听导演。"""
+    """执行完整多智能体编剧室（v4.9）：Lorebook Hybrid RAG -> 3路提案择优 -> 含空间动线结构师 -> 语态卡/Few-Shot对白医生 -> 盲测归因+空间防瞬移+6维裁判(结构/对白分级回炉) -> 视听导演。"""
     t_start = time.time()
     log = log_fn or (lambda _m: None)
     st = dict(settings or {})
@@ -1624,6 +2059,21 @@ def run_writers_room(
     pitch_selection: dict[str, Any] | None = None
     winning_pitch: dict[str, Any] | None = None
 
+    # ---------- Stage 0: 超长剧 Lorebook Hybrid RAG 精准召回 ----------
+    char_names_q = [str(c.get("name") or "").strip() for c in chars if isinstance(c, dict) and c.get("name")]
+    lore_hits = (
+        lb.query_lorebook_hybrid(
+            lorebook_entries,
+            f"{title} {topic}",
+            entities=char_names_q,
+            current_ep=episode_num,
+            top_k=12,
+        )
+        if lorebook_entries else []
+    )
+    if lore_hits:
+        log(f"[WRITERS ROOM] Lorebook Hybrid RAG 命中 {len(lore_hits)}/{len(lorebook_entries or [])} 条历史记忆与暗桩")
+
     # ---------- Stage 1a + 1b: 3 路提案头脑风暴择优 + 故事结构师 ----------
     if initial_draft is not None:
         architect_plan = dict(initial_draft)
@@ -1635,7 +2085,8 @@ def run_writers_room(
             bs_prompt = _build_pitch_brainstorm_prompt(
                 topic=topic, title=title, genre=genre, pitch_count=p_cnt,
                 characters=chars, story_ledger=base_ledger,
-                prev_fingerprint=prev_fingerprint, season_plan=season_plan, episode_num=episode_num,
+                prev_fingerprint=prev_fingerprint, season_plan=season_plan,
+                episode_num=episode_num, lorebook_hits=lore_hits,
             )
             try:
                 m_bs, bs_res = invoke_stage_json("architect", bs_prompt, st, temperature=0.82, llm_caller=llm_caller)
@@ -1661,12 +2112,13 @@ def run_writers_room(
             except Exception as exc:
                 log(f"[WRITERS ROOM] Stage 1a 提案择优跳过并直入架构: {exc}")
 
-        log(f"[WRITERS ROOM] Stage 1b 故事结构师起草 {n_scenes} 场严密因果与信息差骨架...")
+        log(f"[WRITERS ROOM] Stage 1b 故事结构师起草 {n_scenes} 场严密因果、空间动线与信息差骨架...")
         arch_prompt = _build_architect_prompt(
             topic=topic, title=title, genre=genre, num_scenes=n_scenes,
             characters=chars, story_ledger=base_ledger,
             continuity_summary=continuity_summary, episode_num=episode_num,
-            winning_pitch=winning_pitch, prev_fingerprint=prev_fingerprint, season_plan=season_plan,
+            winning_pitch=winning_pitch, prev_fingerprint=prev_fingerprint,
+            season_plan=season_plan, lorebook_hits=lore_hits,
         )
         m_arch, architect_plan = invoke_stage_json("architect", arch_prompt, st, temperature=0.72, llm_caller=llm_caller)
         models_used["architect"] = m_arch
@@ -1678,7 +2130,7 @@ def run_writers_room(
         log("[WRITERS ROOM] Stage 2/4 对白医生按机械语态卡与潜台词规范撰写双层剧本...")
         dlg_prompt = _build_dialogue_prompt(
             architect_plan=architect_plan, characters=chars, story_ledger=base_ledger,
-            genre=genre, style_exemplars=style_exemplars,
+            genre=genre, style_exemplars=style_exemplars, lorebook_hits=lore_hits,
         )
         m_dlg, cur_draft = invoke_stage_json("dialogue", dlg_prompt, st, temperature=0.70, llm_caller=llm_caller)
         models_used["dialogue"] = m_dlg
@@ -1688,16 +2140,44 @@ def run_writers_room(
             cur_draft["ledger_updates"] = architect_plan["ledger_updates"]
         log(f"[WRITERS ROOM] Stage 2 初稿完成 ({m_dlg})")
 
-    # ---------- Stage 3: 独立围读 + 6 维严苛裁判 + 结构级/对白级智能回炉闭环 ----------
+    # ---------- Stage 3: 空间防瞬移 + 盲测归因 + 独立围读 + 6 维严苛裁判 + 结构/对白分级回炉 ----------
     rounds_history: list[dict[str, Any]] = []
     best_draft = cur_draft
     best_eval: dict[str, Any] = {"overall_score": -1, "scores": {}, "findings": [], "summary": ""}
+    best_blind_attr: dict[str, Any] | None = None
+    best_spatial: dict[str, Any] | None = None
 
     for rd in range(1, max_rd + 1):
         det = audit_writers_room_draft(cur_draft, characters=chars, story_ledger=base_ledger)
+        spatial_rep = det.get("spatial_blocking") or audit_spatial_blocking(cur_draft)
+        blind_attr: dict[str, Any] | None = None
+        if enable_blind_attribution:
+            blind_attr = run_blind_line_attribution(
+                cur_draft,
+                characters=chars,
+                settings=st,
+                llm_caller=llm_caller,
+                min_accuracy=blind_min_accuracy,
+                use_llm=True,
+            )
+            if blind_attr.get("model"):
+                models_used["blind_attribution"] = blind_attr["model"]
+            if not blind_attr.get("skipped"):
+                log(
+                    f"[WRITERS ROOM] Stage 2.8 盲测去角色名台词归因 ({blind_attr.get('method')}): "
+                    f"准确率 {blind_attr['accuracy'] * 100:.0f}% ({blind_attr['correct_lines']}/{blind_attr['total_lines']})"
+                )
+                if not blind_attr.get("passed"):
+                    det["findings"].extend(blind_attr["findings"])
+                    det["scores"]["character_voice"] = min(
+                        int(det["scores"]["character_voice"]),
+                        max(35, int(round(blind_attr["accuracy"] * 95))),
+                    )
+
         crit_prompt = _build_critic_prompt(
             draft=cur_draft, characters=chars, story_ledger=base_ledger,
             det_audit=det, target_score=tgt, prev_fingerprint=prev_fingerprint,
+            lorebook_hits=lore_hits, blind_attribution=blind_attr,
         )
         m_crit, llm_crit = invoke_stage_json("critic", crit_prompt, st, temperature=0.32, llm_caller=llm_caller)
         models_used["critic"] = m_crit
@@ -1710,6 +2190,8 @@ def run_writers_room(
             "error_count": ev["error_count"],
             "findings_count": len(ev["findings"]),
             "revision_route": rev_route,
+            "blind_accuracy": None if (not blind_attr or blind_attr.get("skipped")) else blind_attr["accuracy"],
+            "spatial_teleports": len(spatial_rep.get("teleports") or []),
             "summary": ev["summary"],
             "findings": ev["findings"],
         })
@@ -1720,17 +2202,20 @@ def run_writers_room(
         if ev["overall_score"] > best_eval["overall_score"]:
             best_draft = cur_draft
             best_eval = ev
+            best_blind_attr = blind_attr
+            best_spatial = spatial_rep
         if ev["overall_score"] >= tgt and ev["error_count"] == 0:
             log(f"[WRITERS ROOM] 第 {rd} 轮已达标 ({ev['overall_score']} >= {tgt})，锁定文学定稿！")
             break
         if rd < max_rd:
             if rev_route == "structural+dialogue":
-                log(f"[WRITERS ROOM] 检出结构/因果短板，先由结构师修补骨架（第 {rd + 1} 轮），再由对白医生精修台词...")
+                log(f"[WRITERS ROOM] 检出结构/空间因果短板，先由结构师修补骨架（第 {rd + 1} 轮），再由对白医生精修台词...")
                 s_prompt = _build_architect_prompt(
                     topic=topic, title=title, genre=genre, num_scenes=n_scenes,
                     characters=chars, story_ledger=base_ledger,
                     continuity_summary=continuity_summary, episode_num=episode_num,
-                    winning_pitch=winning_pitch, prev_fingerprint=prev_fingerprint, season_plan=season_plan,
+                    winning_pitch=winning_pitch, prev_fingerprint=prev_fingerprint,
+                    season_plan=season_plan, lorebook_hits=lore_hits,
                     structural_feedback=ev["findings"], previous_plan=architect_plan,
                 )
                 try:
@@ -1749,6 +2234,7 @@ def run_writers_room(
                 story_ledger=base_ledger,
                 genre=genre,
                 style_exemplars=style_exemplars,
+                lorebook_hits=lore_hits,
                 rewrite_feedback=ev["findings"],
                 previous_draft=cur_draft,
             )
@@ -1792,12 +2278,16 @@ def run_writers_room(
             director_spec["shots"] = cine.enforce_storyboard_diversity(director_spec["shots"])
             director_spec["storyboard_audit"] = cine.audit_storyboard_diversity(director_spec["shots"])
 
-    # ---------- 更新跨集因果伏笔账本 ----------
+    # ---------- 更新跨集因果伏笔账本 + 沉淀超长剧 Lorebook 条目 ----------
     ep_tag = f"ep{int(episode_num):02d}"
     ledger_delta = best_draft.get("ledger_updates") or architect_plan.get("ledger_updates") or {}
     if not ledger_delta.get("episode_log") and best_draft.get("logline"):
         ledger_delta = {**ledger_delta, "episode_log": [f"{best_draft.get('episode_title') or title}：{best_draft['logline']}"]}
     updated_ledger = merge_story_ledger(base_ledger, ledger_delta, episode_tag=ep_tag)
+    new_lore_entries = lb.extract_lore_entries_from_writers_room(
+        {"literary_script": best_draft, "updated_story_ledger": updated_ledger},
+        episode_num=episode_num,
+    )
 
     elapsed = round(time.time() - t_start, 2)
     log(f"[WRITERS ROOM DONE] 终审评分 {best_eval['overall_score']}/100 | 共 {len(rounds_history)} 轮 | 耗时 {elapsed}s")
@@ -1813,6 +2303,10 @@ def run_writers_room(
         "findings": best_eval["findings"],
         "rounds": rounds_history,
         "pitch_selection": pitch_selection,
+        "blind_attribution": best_blind_attr,
+        "spatial_blocking": best_spatial,
+        "lorebook_hits": lore_hits,
+        "new_lore_entries": new_lore_entries,
         "models_used": models_used,
         "elapsed_sec": elapsed,
         "literary_script": best_draft,
@@ -1846,10 +2340,35 @@ def render_writers_room_markdown(result: dict[str, Any]) -> str:
                 )
     lines.append("\n## 迭代打分轨迹")
     for rd in result.get("rounds") or []:
+        ba_tag = f" | 盲测归因={rd['blind_accuracy'] * 100:.0f}%" if rd.get("blind_accuracy") is not None else ""
         lines.append(
-            f"- 第 {rd.get('round')} 轮：**{rd.get('overall_score')}/100** ({rd.get('revision_route', '')}) | 分项={json.dumps(rd.get('scores') or {}, ensure_ascii=False)} | 缺陷 {rd.get('findings_count', 0)} 项 — {rd.get('summary', '')}"
+            f"- 第 {rd.get('round')} 轮：**{rd.get('overall_score')}/100** ({rd.get('revision_route', '')}{ba_tag}) | 分项={json.dumps(rd.get('scores') or {}, ensure_ascii=False)} | 缺陷 {rd.get('findings_count', 0)} 项 — {rd.get('summary', '')}"
         )
-    lines.append("\n## 终审锁定双层文学剧本（含隐藏目标 / 潜台词 / 泄密动作）")
+    ba = result.get("blind_attribution")
+    if isinstance(ba, dict) and not ba.get("skipped"):
+        lines.append(
+            f"\n## 盲测去角色名台词归因（{ba.get('method', '')}）\n"
+            f"- 归因准确率：{ba.get('accuracy', 0) * 100:.1f}%（{ba.get('correct_lines', 0)}/{ba.get('total_lines', 0)}，及格线 {ba.get('min_accuracy', 0.8) * 100:.0f}%，{'通过' if ba.get('passed') else '待强化声线'}）"
+        )
+        for cf in (ba.get("confused") or [])[:5]:
+            lines.append(f"- 混淆句 [{cf.get('id')}/第{cf.get('scene_idx')}场]：「{cf.get('line', '')}」（实为 {cf.get('actual')}，误判为 {cf.get('predicted')}）")
+    sb = result.get("spatial_blocking")
+    if isinstance(sb, dict) and sb.get("tracked_characters"):
+        lines.append(
+            f"\n## 跨场空间动线与防瞬移校验（{'通过' if sb.get('passed') else '检出穿帮'}，追踪 {sb.get('tracked_characters')} 人）"
+        )
+        for ch, segs in (sb.get("trails") or {}).items():
+            path_txt = " -> ".join(
+                f"S{seg['scene_idx']}[{seg['start']}->{seg['end']}" + (f"({seg['transition_reason'][:20]})" if seg.get("transition_reason") else "") + "]"
+                for seg in segs
+            )
+            lines.append(f"- {ch}：{path_txt}")
+    lh = result.get("lorebook_hits") or []
+    if lh:
+        lines.append(f"\n## 超长剧 Lorebook Hybrid RAG 精准召回（{len(lh)} 条）")
+        for h in lh[:8]:
+            lines.append(f"- [EP{int(h.get('episode_num') or 0):02d}/{h.get('category', 'event')}] {h.get('title', '')}：{h.get('content', '')}")
+    lines.append("\n## 终审锁定双层文学剧本（含隐藏目标 / 潜台词 / 泄密动作 / 空间动线）")
     lit = result.get("literary_script") or {}
     for sc in lit.get("scenes") or []:
         lines.append(f"\n### 第 {sc.get('scene_idx')} 场 · {sc.get('location', '')}（{sc.get('emotion', '')}）")
@@ -1857,6 +2376,13 @@ def render_writers_room_markdown(result: dict[str, Any]) -> str:
             lines.append(f"- 对抗焦点：{sc['conflict']}")
         if sc.get("twist"):
             lines.append(f"- 局势转折：{sc['twist']}")
+        if isinstance(sc.get("spatial_state"), dict) and sc["spatial_state"]:
+            sp_items = [
+                f"{ch}({st.get('start', '')}->{st.get('end', '')}" + (f" · {st['transition_reason']}" if st.get("transition_reason") else "") + ")"
+                for ch, st in sc["spatial_state"].items() if isinstance(st, dict)
+            ]
+            if sp_items:
+                lines.append(f"- 空间动线：{'；'.join(sp_items)}")
         for b in sc.get("beats") or []:
             spk = b.get("speaker") or "【动作/反应拍】"
             line_txt = f"「{b['line']}」" if b.get("line") else "（无对白）"
@@ -1892,7 +2418,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--target-score", type=int, default=86, help="达标分数线")
     ap.add_argument("--characters-json", default="", help="角色语态卡 JSON 文件路径")
     ap.add_argument("--ledger-json", default="", help="跨集因果伏笔账本 JSON 文件路径")
+    ap.add_argument("--lorebook-json", default="", help="超长剧 Lorebook 记忆库 JSON 文件路径（自动 Hybrid RAG 检索并回写新条目）")
     ap.add_argument("--prev-script", default="", help="可选：上一集制片脚本路径，自动提取结构指纹防雷同与原声风格锚点")
+    ap.add_argument("--export-script", default="", help="可选：一键导出可执行 MiniMax-H3 制片脚本 (.py) 路径")
+    ap.add_argument("--project-slug", default="series", help="导出制片脚本时的项目 slug（如 xuanquan_zhi）")
+    ap.add_argument("--project-name", default="", help="导出制片脚本时的项目中文名（如 悬泉置）")
+    ap.add_argument("--template-script", default="", help="导出制片脚本时复用定妆照/声纹的上一集模板脚本路径（默认同 --prev-script）")
     ap.add_argument("--out-dir", required=True, help="输出目录")
     args = ap.parse_args(argv)
 
@@ -1901,6 +2432,11 @@ def main(argv: list[str] | None = None) -> None:
 
     chars = json.loads(Path(args.characters_json).read_text(encoding="utf-8")) if args.characters_json and Path(args.characters_json).is_file() else []
     ledger = json.loads(Path(args.ledger_json).read_text(encoding="utf-8")) if args.ledger_json and Path(args.ledger_json).is_file() else {}
+    lore_entries: list[dict[str, Any]] = []
+    lore_path = Path(args.lorebook_json) if args.lorebook_json else None
+    if lore_path and lore_path.is_file():
+        raw_lb = json.loads(lore_path.read_text(encoding="utf-8"))
+        lore_entries = raw_lb if isinstance(raw_lb, list) else list(raw_lb.get("entries") or [])
     prev_fp = None
     exemplars: list[str] = []
     if args.prev_script and Path(args.prev_script).is_file():
@@ -1917,6 +2453,7 @@ def main(argv: list[str] | None = None) -> None:
         pitch_count=args.pitches,
         characters=chars,
         story_ledger=ledger,
+        lorebook_entries=lore_entries,
         prev_fingerprint=prev_fp,
         style_exemplars=exemplars,
         output_format=args.fmt,
@@ -1931,7 +2468,25 @@ def main(argv: list[str] | None = None) -> None:
     (out_dir / "story_ledger_updated.json").write_text(
         json.dumps(res["updated_story_ledger"], ensure_ascii=False, indent=2), encoding="utf-8",
     )
-    print(f"SAVED -> {out_dir / 'writers_room_report.md'} | {out_dir / 'writers_room_result.json'}", flush=True)
+    merged_lore = lb.merge_lore_entries(lore_entries, res.get("new_lore_entries") or [])
+    (out_dir / "lorebook_updated.json").write_text(json.dumps(merged_lore, ensure_ascii=False, indent=2), encoding="utf-8")
+    if lore_path is not None:
+        lore_path.parent.mkdir(parents=True, exist_ok=True)
+        lore_path.write_text(json.dumps(merged_lore, ensure_ascii=False, indent=2), encoding="utf-8")
+    exported_info = ""
+    if args.export_script:
+        tpl_p = Path(args.template_script) if args.template_script else (Path(args.prev_script) if args.prev_script else None)
+        _, sp = lb.export_h3_production_script(
+            res,
+            project_slug=args.project_slug or "series",
+            project_name=args.project_name or args.project_slug or "精品短剧",
+            episode_num=args.ep,
+            characters=chars,
+            out_path=Path(args.export_script),
+            template_script_path=tpl_p,
+        )
+        exported_info = f" | EXPORTED_SCRIPT -> {sp}"
+    print(f"SAVED -> {out_dir / 'writers_room_report.md'} | {out_dir / 'writers_room_result.json'}{exported_info}", flush=True)
 
 
 if __name__ == "__main__":

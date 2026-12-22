@@ -101,11 +101,63 @@ export interface WritersRoomLiteraryScene {
   emotion?: string;
   conflict?: string;
   twist?: string;
+  spatial_state?: Record<string, { start?: string; end?: string; transition_reason?: string }>;
   beats?: WritersRoomLiteraryBeat[];
 }
 
 export interface WritersRoomLiteraryScript {
   scenes?: WritersRoomLiteraryScene[];
+}
+
+export interface BlindAttributionConfused {
+  id: string;
+  scene_idx: number;
+  line: string;
+  actual: string;
+  predicted: string;
+  reason?: string;
+}
+
+export interface BlindAttributionReport {
+  skipped?: boolean;
+  reason?: string;
+  method?: string;
+  model?: string;
+  accuracy: number;
+  min_accuracy: number;
+  passed: boolean;
+  total_lines: number;
+  correct_lines: number;
+  per_character?: Record<string, { total: number; correct: number; accuracy: number }>;
+  confused?: BlindAttributionConfused[];
+}
+
+export interface SpatialBlockingReport {
+  passed: boolean;
+  tracked_characters: number;
+  scene_coverage?: number;
+  total_scenes?: number;
+  teleports: Array<{
+    character: string;
+    from_scene: number;
+    from_location: string;
+    to_scene: number;
+    to_location: string;
+  }>;
+  trails: Record<string, Array<{ scene_idx: number; start: string; end: string; transition_reason?: string }>>;
+}
+
+export interface LorebookEntry {
+  id: string;
+  episode_num: number;
+  category: string;
+  title: string;
+  content: string;
+  entities: string[];
+  importance: number;
+  status: "open" | "resolved" | "active" | string;
+  created_at?: number;
+  _score?: number;
 }
 
 export interface WritersRoomRound {
@@ -115,6 +167,8 @@ export interface WritersRoomRound {
   error_count?: number;
   findings_count?: number;
   revision_route?: string;
+  blind_accuracy?: number | null;
+  spatial_teleports?: number;
   summary: string;
 }
 
@@ -128,6 +182,9 @@ export interface WritersRoomReport {
   summary: string;
   rounds: WritersRoomRound[];
   pitch_selection?: WritersRoomPitchSelection | null;
+  blind_attribution?: BlindAttributionReport | null;
+  spatial_blocking?: SpatialBlockingReport | null;
+  lorebook_hits?: LorebookEntry[];
   models_used: Record<string, string>;
   elapsed_sec: number;
   literary_script?: WritersRoomLiteraryScript;
@@ -1306,6 +1363,39 @@ export const studioApi = {
     req<{ project_id: string; story_ledger: StoryLedger; prompt_summary: string }>(
       `/api/studio/projects/${pid}/story-ledger`,
       jsonInit("PUT", payload)
+    ),
+
+  getLorebook: (pid: string, opts?: { q?: string; entities?: string; current_ep?: number; top_k?: number }) => {
+    const sp = new URLSearchParams();
+    if (opts?.q) sp.set("q", opts.q);
+    if (opts?.entities) sp.set("entities", opts.entities);
+    if (opts?.current_ep) sp.set("current_ep", String(opts.current_ep));
+    if (opts?.top_k) sp.set("top_k", String(opts.top_k));
+    const qs = sp.toString();
+    return req<{ project_id: string; total: number; query: string; entries: LorebookEntry[] }>(
+      `/api/studio/projects/${pid}/lorebook${qs ? `?${qs}` : ""}`
+    );
+  },
+
+  addLorebookEntry: (
+    pid: string,
+    payload: { episode_num?: number; category?: string; title: string; content: string; entities?: string[]; importance?: number; status?: string }
+  ) =>
+    req<{ project_id: string; total: number; entries: LorebookEntry[] }>(
+      `/api/studio/projects/${pid}/lorebook`,
+      jsonInit("POST", payload)
+    ),
+
+  rebuildLorebook: (pid: string) =>
+    req<{ project_id: string; total: number; entries: LorebookEntry[] }>(
+      `/api/studio/projects/${pid}/lorebook/rebuild`,
+      { method: "POST" }
+    ),
+
+  exportWritersRoomScript: (eid: string, payload?: { episode_num?: number; aspect?: string; save_to_disk?: boolean }) =>
+    req<{ filename: string; episode_num: number; scene_count: number; saved_path: string; script_code: string }>(
+      `/api/studio/episodes/${eid}/writers-room/export-script`,
+      jsonInit("POST", payload || {})
     ),
 
   addShot: (eid: string, payload?: Partial<Shot>) =>

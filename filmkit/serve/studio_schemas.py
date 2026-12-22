@@ -149,6 +149,22 @@ class StoryLedgerPatchReq(BaseModel):
     merge: bool = False
 
 
+class LorebookEntryReq(BaseModel):
+    episode_num: int = 1
+    category: str = "event"
+    title: str = ""
+    content: str = ""
+    entities: list[str] | str = Field(default_factory=list)
+    importance: int = 4
+    status: str = "active"
+
+
+class ExportScriptReq(BaseModel):
+    episode_num: int | None = None
+    aspect: str = ""
+    save_to_disk: bool = False
+
+
 class ShotCreateReq(BaseModel):
     shot_type: str = "image"
     duration: float = 3.5

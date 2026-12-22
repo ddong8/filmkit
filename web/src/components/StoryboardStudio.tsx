@@ -1682,6 +1682,7 @@ export function StoryboardStudio({
       <Suspense fallback={null}>
         <WritersRoomPanel
           projectId={project.id}
+          episodeId={episode?.id || ""}
           report={episode?.writers_room_report}
           onUnauthorized={onUnauthorized}
         />

@@ -1,8 +1,22 @@
 import { useEffect, useState } from "react";
-import { BookOpen, ChevronDown, ChevronUp, GitBranch, Plus, Save, Sparkles, Trash2 } from "lucide-react";
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  Database,
+  Download,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import { UnauthorizedError } from "../../api/client";
 import {
   studioApi,
+  type LorebookEntry,
   type StoryLedger,
   type StoryLedgerHook,
   type WritersRoomReport,
@@ -10,6 +24,7 @@ import {
 
 interface Props {
   projectId: string;
+  episodeId?: string;
   report?: WritersRoomReport | null;
   onUnauthorized: () => void;
 }
@@ -23,14 +38,35 @@ const SCORE_LABELS: Record<string, string> = {
   continuity_payoff: "伏笔连贯",
 };
 
-export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
+const LORE_CAT_LABELS: Record<string, string> = {
+  hook: "伏笔",
+  event: "剧情事件",
+  injury: "伤势/生死",
+  prop: "道具证物",
+  relationship: "关系恩怨",
+  secret: "秘密情报",
+  dialogue: "关键金句",
+  location: "关键地点",
+};
+
+export function WritersRoomPanel({ projectId, episodeId = "", report, onUnauthorized }: Props) {
   const [open, setOpen] = useState(false);
-  const [tab, setTab] = useState<"script" | "ledger">("script");
+  const [tab, setTab] = useState<"script" | "ledger" | "lorebook">("script");
   const [ledger, setLedger] = useState<StoryLedger | null>(null);
   const [loadingLedger, setLoadingLedger] = useState(false);
   const [savingLedger, setSavingLedger] = useState(false);
   const [newHookText, setNewHookText] = useState("");
   const [newHookUrgency, setNewHookUrgency] = useState<"high" | "normal" | "low">("high");
+  const [loreEntries, setLoreEntries] = useState<LorebookEntry[]>([]);
+  const [loreTotal, setLoreTotal] = useState(0);
+  const [loreQuery, setLoreQuery] = useState("");
+  const [loadingLore, setLoadingLore] = useState(false);
+  const [rebuildingLore, setRebuildingLore] = useState(false);
+  const [newLoreEp, setNewLoreEp] = useState(1);
+  const [newLoreCat, setNewLoreCat] = useState("hook");
+  const [newLoreTitle, setNewLoreTitle] = useState("");
+  const [newLoreContent, setNewLoreContent] = useState("");
+  const [exportingScript, setExportingScript] = useState(false);
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
 
   async function loadLedger() {
@@ -45,11 +81,30 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
     }
   }
 
+  async function loadLorebook(q = loreQuery) {
+    setLoadingLore(true);
+    try {
+      const res = await studioApi.getLorebook(projectId, { q: q.trim(), top_k: 40 });
+      setLoreEntries(res.entries || []);
+      setLoreTotal(res.total || 0);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+    } finally {
+      setLoadingLore(false);
+    }
+  }
+
   useEffect(() => {
     if (open && !ledger && !loadingLedger) {
       void loadLedger();
     }
   }, [open, projectId]);
+
+  useEffect(() => {
+    if (open && tab === "lorebook") {
+      void loadLorebook();
+    }
+  }, [open, tab, projectId]);
 
   async function handleSaveLedger(next: StoryLedger, msg = "跨集伏笔账本已保存") {
     setSavingLedger(true);
@@ -63,6 +118,69 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
       setNotice({ text: err instanceof Error ? err.message : "保存失败", ok: false });
     } finally {
       setSavingLedger(false);
+    }
+  }
+
+  async function handleRebuildLorebook() {
+    setRebuildingLore(true);
+    setNotice(null);
+    try {
+      const res = await studioApi.rebuildLorebook(projectId);
+      setLoreEntries(res.entries || []);
+      setLoreTotal(res.total || 0);
+      setNotice({ text: `已从全剧重建长剧记忆库，共索引 ${res.total} 条历史记忆`, ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "重建失败", ok: false });
+    } finally {
+      setRebuildingLore(false);
+    }
+  }
+
+  async function handleAddLoreEntry() {
+    if (!newLoreTitle.trim() && !newLoreContent.trim()) return;
+    setNotice(null);
+    try {
+      const res = await studioApi.addLorebookEntry(projectId, {
+        episode_num: Math.max(1, Number(newLoreEp) || 1),
+        category: newLoreCat,
+        title: newLoreTitle.trim(),
+        content: newLoreContent.trim() || newLoreTitle.trim(),
+        importance: 4,
+        status: newLoreCat === "hook" ? "open" : "active",
+      });
+      setLoreEntries(res.entries || []);
+      setLoreTotal(res.total || 0);
+      setNewLoreTitle("");
+      setNewLoreContent("");
+      setNotice({ text: "已录入长剧记忆库条目", ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "录入失败", ok: false });
+    }
+  }
+
+  async function handleExportH3Script() {
+    if (!episodeId) return;
+    setExportingScript(true);
+    setNotice(null);
+    try {
+      const res = await studioApi.exportWritersRoomScript(episodeId);
+      const blob = new Blob([res.script_code], { type: "text/x-python;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename || "render_episode_h3.py";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setNotice({ text: `已导出可执行 MiniMax-H3 制片脚本 ${res.filename}（${res.scene_count} 场）`, ok: true });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "脚本导出失败", ok: false });
+    } finally {
+      setExportingScript(false);
     }
   }
 
@@ -99,6 +217,8 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
 
   const scenes = report?.literary_script?.scenes || [];
   const pitches = report?.pitch_selection?.pitches || [];
+  const blindAttr = report?.blind_attribution && !report.blind_attribution.skipped ? report.blind_attribution : null;
+  const spatialRep = report?.spatial_blocking && report.spatial_blocking.tracked_characters > 0 ? report.spatial_blocking : null;
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900">
@@ -109,7 +229,7 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
       >
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <BookOpen className="h-4 w-4 shrink-0 text-blue-400" />
-          <span className="text-xs font-semibold text-slate-100">多智能体编剧室档案与跨集伏笔账本</span>
+          <span className="text-xs font-semibold text-slate-100">多智能体编剧室档案、伏笔账本与长剧记忆库</span>
           {report && (
             <span
               className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
@@ -121,6 +241,28 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
               }`}
             >
               终审 {report.overall_score}/100 · {report.rounds?.length || 1} 轮
+            </span>
+          )}
+          {blindAttr && (
+            <span
+              className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                blindAttr.passed
+                  ? "border-emerald-700/70 bg-emerald-950/60 text-emerald-300"
+                  : "border-amber-700/70 bg-amber-950/60 text-amber-200"
+              }`}
+            >
+              盲测归因 {Math.round(blindAttr.accuracy * 100)}%
+            </span>
+          )}
+          {spatialRep && (
+            <span
+              className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                spatialRep.passed
+                  ? "border-emerald-700/70 bg-emerald-950/60 text-emerald-300"
+                  : "border-rose-700/70 bg-rose-950/60 text-rose-200"
+              }`}
+            >
+              {spatialRep.passed ? "空间动线严密" : `瞬移穿帮 ${spatialRep.teleports.length} 处`}
             </span>
           )}
           {ledger && (
@@ -138,34 +280,59 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
 
       {open && (
         <div className="space-y-3 border-t border-slate-800 p-3.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setTab("script")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                tab === "script"
-                  ? "bg-blue-600 text-white"
-                  : "border border-slate-700 bg-slate-950 text-slate-300 hover:border-blue-500"
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              双层潜台词剧本与提案择优
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTab("ledger");
-                if (!ledger) void loadLedger();
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                tab === "ledger"
-                  ? "bg-blue-600 text-white"
-                  : "border border-slate-700 bg-slate-950 text-slate-300 hover:border-blue-500"
-              }`}
-            >
-              <GitBranch className="h-3.5 w-3.5" />
-              跨集因果伏笔账本（Story Ledger）
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setTab("script")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  tab === "script"
+                    ? "bg-blue-600 text-white"
+                    : "border border-slate-700 bg-slate-950 text-slate-300 hover:border-blue-500"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                双层潜台词剧本与盲测动线
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab("ledger");
+                  if (!ledger) void loadLedger();
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  tab === "ledger"
+                    ? "bg-blue-600 text-white"
+                    : "border border-slate-700 bg-slate-950 text-slate-300 hover:border-blue-500"
+                }`}
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                跨集伏笔账本
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab("lorebook")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  tab === "lorebook"
+                    ? "bg-blue-600 text-white"
+                    : "border border-slate-700 bg-slate-950 text-slate-300 hover:border-blue-500"
+                }`}
+              >
+                <Database className="h-3.5 w-3.5" />
+                长剧记忆库 Lorebook
+              </button>
+            </div>
+            {episodeId && (
+              <button
+                type="button"
+                disabled={exportingScript}
+                onClick={handleExportH3Script}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-700/80 bg-blue-950/50 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-900/50 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {exportingScript ? "导出中…" : "导出 H3 制片脚本 (.py)"}
+              </button>
+            )}
           </div>
 
           {notice && (
@@ -183,7 +350,7 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
           {tab === "script" ? (
             !report ? (
               <p className="py-4 text-center text-xs text-slate-400">
-                本集尚未运行「AI 编剧室精写」；点击上方蓝按钮后，此处将展示 3 路提案择优、6 维裁判迭代轨迹与逐场双层潜台词剧本。
+                本集尚未运行「AI 编剧室精写」；点击上方蓝按钮后，此处将展示 3 路提案择优、盲测台词归因、跨场空间动线、6 维裁判迭代轨迹与逐场双层潜台词剧本。
               </p>
             ) : (
               <div className="space-y-3">
@@ -215,6 +382,73 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
                     <p className="text-[11px] text-slate-400">总监终评：{report.summary}</p>
                   )}
                 </div>
+
+                {/* 盲测台词归因 & 跨场空间动线追踪双卡片 */}
+                {(blindAttr || spatialRep) && (
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {blindAttr && (
+                      <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-200">去角色名盲测台词归因</span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono ${
+                              blindAttr.passed
+                                ? "border-emerald-800 bg-emerald-950/40 text-emerald-300"
+                                : "border-amber-800 bg-amber-950/40 text-amber-200"
+                            }`}
+                          >
+                            {Math.round(blindAttr.accuracy * 100)}% ({blindAttr.correct_lines}/{blindAttr.total_lines})
+                          </span>
+                        </div>
+                        {blindAttr.per_character && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {Object.entries(blindAttr.per_character).map(([ch, stat]) => (
+                              <span
+                                key={ch}
+                                className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300"
+                              >
+                                {ch} {stat.correct}/{stat.total}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {(blindAttr.confused || []).length > 0 && (
+                          <div className="space-y-1 pt-1">
+                            {blindAttr.confused!.slice(0, 3).map((cf) => (
+                              <p key={cf.id} className="text-amber-300">
+                                第{cf.scene_idx}场「{cf.line}」（实为 {cf.actual}，易误判为 {cf.predicted}）
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {spatialRep && (
+                      <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-200">跨场空间动线与防瞬移追踪</span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 ${
+                              spatialRep.passed
+                                ? "border-emerald-800 bg-emerald-950/40 text-emerald-300"
+                                : "border-rose-800 bg-rose-950/40 text-rose-300"
+                            }`}
+                          >
+                            {spatialRep.passed ? "零瞬移穿帮" : `穿帮 ${spatialRep.teleports.length} 处`}
+                          </span>
+                        </div>
+                        <div className="space-y-1">
+                          {Object.entries(spatialRep.trails || {}).map(([ch, segs]) => (
+                            <p key={ch} className="break-words text-slate-300">
+                              <span className="font-semibold text-slate-100">{ch}：</span>
+                              {segs.map((s) => `S${s.scene_idx}[${s.start}→${s.end}]`).join(" → ")}
+                            </p>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* 3 路提案头脑风暴择优 */}
                 {pitches.length > 0 && (
@@ -268,6 +502,9 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
                             [{rd.revision_route === "structural+dialogue" ? "结构+对白回炉" : "对白精修"}]
                           </span>
                         )}
+                        {rd.blind_accuracy != null && (
+                          <span className="text-blue-300">盲测 {Math.round(rd.blind_accuracy * 100)}%</span>
+                        )}
                         <span className="min-w-0 flex-1 text-slate-400">{rd.summary}</span>
                       </div>
                     ))}
@@ -288,6 +525,19 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
                         </summary>
                         <div className="mt-2 space-y-2">
                           {sc.twist && <p className="text-[11px] text-blue-300">局势转折：{sc.twist}</p>}
+                          {sc.spatial_state && Object.keys(sc.spatial_state).length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 text-[11px]">
+                              {Object.entries(sc.spatial_state).map(([ch, sp]) => (
+                                <span
+                                  key={ch}
+                                  className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-300"
+                                >
+                                  {ch}: {sp.start || "-"} → {sp.end || "-"}
+                                  {sp.transition_reason ? `（${sp.transition_reason}）` : ""}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           {(sc.beats || []).map((b, bIdx) => (
                             <div
                               key={bIdx}
@@ -318,13 +568,12 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
                 )}
               </div>
             )
-          ) : (
+          ) : tab === "ledger" ? (
             <div className="space-y-3 text-xs">
               {loadingLedger && !ledger ? (
                 <p className="py-4 text-center text-slate-400">正在加载项目因果伏笔账本…</p>
               ) : ledger ? (
                 <>
-                  {/* 未回收伏笔管理 */}
                   <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <p className="font-semibold text-slate-200">
                       未回收伏笔（{ledger.open_hooks.length} 条 · 续写下一集自动强制承接）
@@ -396,7 +645,6 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
                     </div>
                   </div>
 
-                  {/* 信息差矩阵 + 关系与道具 */}
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-[11px]">
                       <p className="font-semibold text-slate-200">角色信息差矩阵（防全知穿帮）</p>
@@ -434,6 +682,133 @@ export function WritersRoomPanel({ projectId, report, onUnauthorized }: Props) {
                   </div>
                 </>
               ) : null}
+            </div>
+          ) : (
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <input
+                  value={loreQuery}
+                  onChange={(e) => setLoreQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void loadLorebook(loreQuery);
+                  }}
+                  placeholder="按角色/道具/关键词做 Hybrid RAG 召回（支持跨 30~60 集检索）…"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-blue-500"
+                />
+                <button
+                  type="button"
+                  disabled={loadingLore}
+                  onClick={() => void loadLorebook(loreQuery)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  检索
+                </button>
+                <button
+                  type="button"
+                  disabled={rebuildingLore}
+                  onClick={handleRebuildLorebook}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-blue-500 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${rebuildingLore ? "animate-spin" : ""}`} />
+                  从全剧重建索引（共 {loreTotal} 条）
+                </button>
+              </div>
+
+              {/* 手工录入记忆条目 */}
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={newLoreEp}
+                  onChange={(e) => setNewLoreEp(Number(e.target.value) || 1)}
+                  className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-100"
+                  aria-label="集数"
+                />
+                <select
+                  value={newLoreCat}
+                  onChange={(e) => setNewLoreCat(e.target.value)}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
+                >
+                  {Object.entries(LORE_CAT_LABELS).map(([k, label]) => (
+                    <option key={k} value={k}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={newLoreTitle}
+                  onChange={(e) => setNewLoreTitle(e.target.value)}
+                  placeholder="标题（如：沈归左肩箭伤）"
+                  className="w-40 min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+                <input
+                  value={newLoreContent}
+                  onChange={(e) => setNewLoreContent(e.target.value)}
+                  placeholder="详细前情/暗桩内容…"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+                <button
+                  type="button"
+                  disabled={!newLoreTitle.trim() && !newLoreContent.trim()}
+                  onClick={handleAddLoreEntry}
+                  className="inline-flex items-center gap-1 rounded-lg border border-blue-700 bg-blue-950/50 px-2.5 py-1.5 text-xs text-blue-200 hover:bg-blue-900/50 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  录入
+                </button>
+              </div>
+
+              {loadingLore ? (
+                <p className="py-4 text-center text-slate-400">正在检索长剧记忆库…</p>
+              ) : loreEntries.length === 0 ? (
+                <p className="py-4 text-center text-slate-500">
+                  暂无历史记忆条目；点击「从全剧重建索引」或运行「AI 编剧室精写」自动沉淀。
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {loreEntries.map((item) => (
+                    <div
+                      key={item.id}
+                      className="space-y-1 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded border border-blue-800/80 bg-blue-950/50 px-1.5 py-0.5 font-mono text-blue-300">
+                            EP{String(item.episode_num || 0).padStart(2, "0")}
+                          </span>
+                          <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
+                            {LORE_CAT_LABELS[item.category] || item.category}
+                          </span>
+                          {item.status === "open" && (
+                            <span className="rounded border border-amber-700/80 bg-amber-950/50 px-1.5 py-0.5 text-amber-300">
+                              未回收
+                            </span>
+                          )}
+                          <span className="font-semibold text-slate-100">{item.title}</span>
+                        </div>
+                        {typeof item._score === "number" && (
+                          <span className="font-mono text-[10px] text-slate-400">相关度 {item._score.toFixed(2)}</span>
+                        )}
+                      </div>
+                      <p className="text-slate-300">{item.content}</p>
+                      {(item.entities || []).length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {item.entities.map((ent) => (
+                            <span
+                              key={ent}
+                              className="rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-400"
+                            >
+                              {ent}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>

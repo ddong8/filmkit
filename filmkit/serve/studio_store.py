@@ -578,6 +578,7 @@ class StudioStore:
         migrations = [
             ("projects", "preset", "TEXT NOT NULL DEFAULT 'suspense_anime'"),
             ("projects", "continuity_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("projects", "lorebook_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("projects", "owner_id", "TEXT NOT NULL DEFAULT ''"),
             ("projects", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
             ("projects", "visibility", "TEXT NOT NULL DEFAULT 'team'"),
@@ -868,6 +869,67 @@ class StudioStore:
             new_ld = _wr.normalize_story_ledger(data)
         self.update_project_continuity(pid, {"story_ledger": new_ld}, merge=False)
         return new_ld
+
+    def get_lorebook(self, pid: str) -> list[dict[str, Any]]:
+        proj = self.get_project(pid)
+        if not proj:
+            return []
+        try:
+            raw = json.loads(proj.get("lorebook_json") or "[]")
+        except Exception:
+            raw = []
+        from filmkit import lorebook as _lb
+        return _lb.merge_lore_entries([], raw if isinstance(raw, list) else [])
+
+    def update_lorebook(self, pid: str, entries: list[dict[str, Any]], *, merge: bool = True) -> list[dict[str, Any]] | None:
+        if not self.get_project(pid):
+            return None
+        from filmkit import lorebook as _lb
+        cur = self.get_lorebook(pid) if merge else []
+        merged = _lb.merge_lore_entries(cur, entries)
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE projects SET lorebook_json=?, updated_at=? WHERE id=?",
+                (json.dumps(merged, ensure_ascii=False), now, pid),
+            )
+            self._conn.commit()
+        return merged
+
+    def query_lorebook(
+        self,
+        pid: str,
+        query_text: str = "",
+        *,
+        entities: list[str] | None = None,
+        current_ep: int = 99,
+        top_k: int = 20,
+    ) -> list[dict[str, Any]]:
+        entries = self.get_lorebook(pid)
+        if not entries:
+            return []
+        if not (query_text or "").strip() and not entities:
+            return entries[: max(1, int(top_k))]
+        from filmkit import lorebook as _lb
+        return _lb.query_lorebook_hybrid(
+            entries, query_text, entities=entities, current_ep=current_ep, top_k=top_k,
+        )
+
+    def rebuild_lorebook(self, pid: str) -> list[dict[str, Any]] | None:
+        if not self.get_project(pid):
+            return None
+        from filmkit import lorebook as _lb
+        eps = sorted(self.list_episodes(pid), key=lambda e: float(e.get("created_at") or 0.0))
+        extracted: list[dict[str, Any]] = []
+        for idx, ep in enumerate(eps, 1):
+            shots = self.list_shots(ep["id"])
+            extracted.extend(_lb.extract_lore_entries_from_episode(ep, shots, episode_num=idx))
+        # 同时把项目当前 Story Ledger 中手填/历史伏笔合入 Lorebook，避免手工条目丢失
+        ld = self.get_story_ledger(pid)
+        extracted.extend(
+            _lb.extract_lore_entries_from_writers_room({"updated_story_ledger": ld}, episode_num=max(1, len(eps)))
+        )
+        return self.update_lorebook(pid, extracted, merge=True)
 
     def delete_project(self, pid: str) -> bool:
         with self._lock, self._conn:

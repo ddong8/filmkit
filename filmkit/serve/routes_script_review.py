@@ -12,11 +12,12 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from filmkit import lorebook as lb_mod
 from filmkit import script_review as sr_mod
 from filmkit import video as vid
 from filmkit import writers_room as wr_mod
 from filmkit.serve import engines
-from filmkit.serve.studio_schemas import StoryLedgerPatchReq, WritersRoomReq
+from filmkit.serve.studio_schemas import ExportScriptReq, LorebookEntryReq, StoryLedgerPatchReq, WritersRoomReq
 
 
 class ScriptAuditReq(BaseModel):
@@ -495,6 +496,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         chars = studio.list_characters(proj["id"])
         st_cfg = studio.get_settings()
         ledger = studio.get_story_ledger(proj["id"])
+        lore_entries = studio.get_lorebook(proj["id"]) if hasattr(studio, "get_lorebook") else []
         cont_summary = studio.format_continuity_prompt(proj["id"])
         eps_all = studio.list_episodes(proj["id"])
         ep_num = max(1, len(eps_all))
@@ -525,6 +527,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                 pitch_count=req_b.pitch_count,
                 characters=chars,
                 story_ledger=ledger,
+                lorebook_entries=lore_entries,
                 continuity_summary=cont_summary,
                 prev_fingerprint=prev_fp,
                 season_plan=season_plan,
@@ -563,6 +566,9 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             "findings": res["findings"],
             "rounds": res["rounds"],
             "pitch_selection": res.get("pitch_selection"),
+            "blind_attribution": res.get("blind_attribution"),
+            "spatial_blocking": res.get("spatial_blocking"),
+            "lorebook_hits": res.get("lorebook_hits") or [],
             "models_used": res["models_used"],
             "elapsed_sec": res["elapsed_sec"],
             "literary_script": res["literary_script"],
@@ -571,6 +577,9 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         updated_ledger = ledger
         if req_b.update_ledger:
             updated_ledger = studio.update_story_ledger(proj["id"], res["updated_story_ledger"], merge=False) or ledger
+            new_lore = res.get("new_lore_entries") or []
+            if new_lore and hasattr(studio, "update_lorebook"):
+                studio.update_lorebook(proj["id"], new_lore, merge=True)
 
         new_shots = studio.list_shots(eid)
         if req_b.apply_to_episode:
@@ -671,4 +680,133 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             "project_id": pid,
             "story_ledger": updated,
             "prompt_summary": wr_mod.format_story_ledger_prompt(updated),
+        }
+
+    @router.get("/projects/{pid}/lorebook")
+    def get_project_lorebook(pid: str, q: str = "", entities: str = "", current_ep: int = 99, top_k: int = 30):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        all_entries = studio.get_lorebook(pid)
+        ent_list = [x.strip() for x in str(entities or "").replace("，", ",").split(",") if x.strip()]
+        hits = studio.query_lorebook(
+            pid, q, entities=ent_list or None, current_ep=max(1, int(current_ep or 99)), top_k=max(1, min(100, int(top_k or 30))),
+        )
+        return {
+            "project_id": pid,
+            "total": len(all_entries),
+            "query": q,
+            "entries": hits,
+        }
+
+    @router.post("/projects/{pid}/lorebook", status_code=201)
+    def add_project_lorebook_entry(pid: str, body: LorebookEntryReq):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if not (body.title.strip() or body.content.strip()):
+            raise HTTPException(status_code=400, detail="标题与内容不能同时为空")
+        merged = studio.update_lorebook(pid, [body.model_dump()], merge=True) or []
+        return {"project_id": pid, "total": len(merged), "entries": merged}
+
+    @router.post("/projects/{pid}/lorebook/rebuild")
+    def rebuild_project_lorebook(pid: str):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        merged = studio.rebuild_lorebook(pid) or []
+        return {"project_id": pid, "total": len(merged), "entries": merged}
+
+    @router.post("/episodes/{eid}/writers-room/export-script")
+    def export_episode_h3_script(eid: str, body: ExportScriptReq | None = None):
+        """一键将本集编剧室定稿（或既有分镜）编译为可执行 MiniMax-H3 Python 制片脚本。"""
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        req_b = body or ExportScriptReq()
+        eps_sorted = sorted(studio.list_episodes(proj["id"]), key=lambda e: float(e.get("created_at") or 0.0))
+        inferred_num = next((i for i, e in enumerate(eps_sorted, 1) if e["id"] == eid), len(eps_sorted) or 1)
+        ep_num = max(1, int(req_b.episode_num or inferred_num))
+        chars = studio.list_characters(proj["id"])
+        wr_doc = ep.get("writers_room_report") if isinstance(ep.get("writers_room_report"), dict) else {}
+
+        # 若本集尚未运行编剧室，按当前演播台分镜自动归组构造标准文学场次，保证任意剧集均可一键导出
+        if not (wr_doc.get("literary_script") or {}).get("scenes"):
+            shots = studio.list_shots(eid)
+            if not shots:
+                raise HTTPException(status_code=400, detail="本集既无编剧室定稿也无分镜，无法导出制片脚本")
+            synth_scenes = []
+            chunk_size = 3
+            for gi in range(0, len(shots), chunk_size):
+                grp = shots[gi : gi + chunk_size]
+                s_idx = gi // chunk_size + 1
+                beats = []
+                t_cur = 0.0
+                cast_set: list[str] = []
+                for s in grp:
+                    for c in s.get("cast") or []:
+                        if c and c not in cast_set:
+                            cast_set.append(c)
+                    raw_d = str(s.get("dialogue") or "").strip()
+                    spk, spoken = engines._split_dialogue_speaker(raw_d) if raw_d else ("", "")
+                    if not spk and s.get("cast"):
+                        spk = str(s["cast"][0])
+                    beats.append({
+                        "at": round(t_cur, 2),
+                        "speaker": spk if spoken else "",
+                        "objective": "",
+                        "subtext": str(s.get("acting") or ""),
+                        "physical_tell": str(s.get("prompt") or ""),
+                        "line": spoken,
+                        "tone": "restrained, sharp",
+                        "eyeline_hint": str(s.get("eyeline") or "near_axis"),
+                    })
+                    t_cur += float(s.get("duration") or 3.5)
+                synth_scenes.append({
+                    "scene_idx": s_idx,
+                    "location": str(ep.get("title") or f"Scene {s_idx}"),
+                    "cast": cast_set,
+                    "emotion": str(grp[0].get("emotion") or "tension"),
+                    "sound_cue": str(grp[0].get("sfx") or "realistic cinematic environmental foley"),
+                    "beats": beats,
+                })
+            wr_doc = {
+                "episode_title": ep.get("title") or f"第{ep_num}集",
+                "logline": (ep.get("story_text") or "")[:120],
+                "hook_3s": "",
+                "cliffhanger": "",
+                "overall_score": 0,
+                "literary_script": {"scenes": synth_scenes},
+            }
+
+        # 自动查找同项目最新一集模板脚本复用角色定妆照与声纹
+        prod_dir = srv.root / "scripts" / "productions"
+        tpl_path: Path | None = None
+        if prod_dir.is_dir():
+            cands = sorted(prod_dir.glob(f"render_{proj['slug']}_ep*_h3.py"))
+            if cands:
+                tpl_path = cands[-1]
+
+        out_path = (prod_dir / f"render_{proj['slug']}_ep{ep_num:02d}_h3.py") if req_b.save_to_disk else None
+        try:
+            code, saved = lb_mod.export_h3_production_script(
+                wr_doc,
+                project_slug=proj["slug"],
+                project_name=proj["name"],
+                episode_num=ep_num,
+                characters=chars,
+                out_path=out_path,
+                template_script_path=tpl_path,
+                aspect=(req_b.aspect or ep.get("aspect") or proj.get("aspect") or "vertical"),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"导出 H3 制片脚本失败: {exc}") from exc
+
+        scene_cnt = len((wr_doc.get("literary_script") or {}).get("scenes") or [])
+        return {
+            "filename": f"render_{proj['slug']}_ep{ep_num:02d}_h3.py",
+            "episode_num": ep_num,
+            "scene_count": scene_cnt,
+            "saved_path": str(saved) if saved else "",
+            "script_code": code,
         }
