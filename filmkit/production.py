@@ -3033,93 +3033,98 @@ def review_script(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
 
 
 def polish_script(spec: FilmSpec, *, max_rounds: int = 2, target_score: int = 85) -> dict[str, Any]:
-    """开拍前 0-GPU 多轮剧本打磨：循环跑五维编剧审定 + 深度润色建议，聚焦前 3 秒钩子、潜台词锋芒、12~15 秒长场戏戏剧弧光与连戏闭环。"""
-    from filmkit import google_models as _gm
-    from filmkit.serve import gemini_storyboard as gs
+    """开拍前 0-GPU 多智能体编剧室真多轮打磨：审稿 -> 机械语态卡+潜台词定向重写 -> 重审打分闭环（保留历史最高分版本并产出可拍脚本）。"""
+    from filmkit import writers_room as wr_mod
 
-    api_base, proxy_secret, api_key = load_gemini_credentials()
-    rounds: list[dict[str, Any]] = []
-    report = review_script(spec, use_llm=bool(api_key))
+    load_gemini_credentials()
+    report = review_script(spec, use_llm=bool(os.environ.get("GEMINI_API_KEY")))
     total_sec = round(sum(float(s.get("duration") or (int(s.get("length") or 243) / 24.0)) for s in spec.shots), 1)
-    rounds.append({
-        "round": 1,
-        "overall_score": report["overall_score"],
-        "verdict": report["verdict"],
-        "total_duration_sec": total_sec,
-        "findings": report.get("findings") or [],
-    })
-    suggestions_md: list[str] = [
-        f"# 剧本多轮打磨报告：{spec.title} ({spec.slug})",
-        f"- 场数：{len(spec.shots)} 场 | 总时长：{total_sec} 秒 | 初审评分：{report['overall_score']}/100 ({report['verdict']})",
-    ]
-    if api_key and (report["overall_score"] < target_score or total_sec < 60.0):
-        model = _gm.pick_best_model("storyboard", api_key, api_base=api_base, proxy_secret=proxy_secret)
-        scenes_brief = [
-            {
-                "idx": s["idx"],
-                "duration": s.get("duration"),
-                "refs": s.get("refs"),
-                "emotion": s.get("emotion"),
-                "beats": [
-                    {"at": b.get("at"), "speaker": b.get("speaker"), "scale": b.get("scale"),
-                     "camera": b.get("camera"), "action": b.get("action"), "line": b.get("line")}
-                    for b in (s.get("beats") or [])
-                ],
-            }
-            for s in spec.shots
-        ]
-        for rd in range(1, max(1, int(max_rounds)) + 1):
-            prompt = (
-                "你是一位打造过《持械入宋》《长安十二时辰》级别爆款短剧的金牌编剧与分镜导演。\n"
-                f"请对以下《{spec.project_name}》第{spec.episode_num}集《{spec.title}》（当前 {total_sec} 秒，初审 {report['overall_score']}/100）"
-                f"做第 {rd} 轮深度打磨，给出可直接落地的场次级修改方案（输出严格 JSON）：\n"
-                "要求：\n"
-                "1) 总时长目标 75~115 秒（每场充分利用 MiniMax-H3 原生 10~15 秒多镜头长场能力，单场 3~5 个镜头）；\n"
-                "2) 前 3 秒必须有强视觉冲突动作钩子（杜绝站桩开场）；\n"
-                "3) 每场必须有物理动作推进（拿道具/拔刀/勘验/抢物/对峙走位）与潜台词交锋，禁止站着念解释台词；\n"
-                "4) 每条中文台词控制在 10~18 字、有节奏停顿，对戏镜头多用贴轴正脸特写（人脸正对镜头、视线微偏 5~15 度看对手以保证双眼眼神光清晰）与 180 度过肩正反打，反转/压迫/主观高光镜允许显式直视镜头（eyeline=to_camera，全集 <=25%），严禁呆板假人式站桩盯镜；\n"
-                "5) 结尾留强追更悬念或爽感反转钩子。\n"
-                f"当前审定问题：{json.dumps(report.get('findings') or [], ensure_ascii=False)}\n"
-                f"当前分场脚本：{json.dumps(scenes_brief, ensure_ascii=False)}\n"
-                '只返回 JSON：{"target_duration_sec": 90, "hook_upgrade": "...", "cliffhanger_upgrade": "...", '
-                '"scene_rewrites": [{"scene_idx": 1, "recommended_duration": 12.0, "issue": "...", "rewrite_beats": [{"at": 0.0, "scale": "...", "camera": "...", "action": "...", "speaker": "...", "line": "..."}]}]}'
+
+    # 把现有分场脚本规整为编剧室 initial_draft，直入 Stage 3 真多轮审稿-改稿闭环
+    init_scenes = []
+    for s in spec.shots:
+        init_scenes.append({
+            "scene_idx": int(s.get("idx") or len(init_scenes) + 1),
+            "location": str(s.get("location") or ""),
+            "cast": [str((s.get("cast_names") or {}).get(k) or k) for k in (s.get("refs") or [])],
+            "emotion": str(s.get("emotion") or "tension"),
+            "conflict": str(s.get("conflict") or ""),
+            "twist": str(s.get("twist") or ""),
+            "sound_cue": str(s.get("sound") or ""),
+            "beats": [
+                {
+                    "at": float(b.get("at") or 0.0),
+                    "speaker": str((s.get("cast_names") or {}).get(b.get("speaker") or "") or b.get("speaker") or ""),
+                    "objective": str(b.get("objective") or ""),
+                    "subtext": str(b.get("subtext") or ""),
+                    "physical_tell": str(b.get("micro_acting") or b.get("action") or ""),
+                    "line": str(b.get("line") or ""),
+                    "tone": str(b.get("tone") or ""),
+                    "eyeline_hint": str(b.get("eyeline") or "near_axis"),
+                }
+                for b in (s.get("beats") or [])
+            ],
+        })
+    initial_draft = {
+        "episode_title": spec.title,
+        "logline": f"{spec.project_name} 第{spec.episode_num}集《{spec.title}》",
+        "hook_3s": str((init_scenes[0]["beats"][0].get("physical_tell") or init_scenes[0]["beats"][0].get("line")) if init_scenes and init_scenes[0].get("beats") else ""),
+        "cliffhanger": str((init_scenes[-1]["beats"][-1].get("line") or init_scenes[-1]["beats"][-1].get("physical_tell")) if init_scenes and init_scenes[-1].get("beats") else ""),
+        "scenes": init_scenes,
+    }
+
+    ledger_path = spec.film_dir.parent / f"_{spec.project_slug}_story_ledger.json"
+    cur_ledger = {}
+    if ledger_path.is_file():
+        try:
+            cur_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        except Exception:
+            cur_ledger = {}
+
+    wr_result: dict[str, Any] | None = None
+    if os.environ.get("GEMINI_API_KEY"):
+        try:
+            wr_result = wr_mod.run_writers_room(
+                initial_draft["logline"],
+                title=spec.title,
+                episode_num=int(spec.episode_num or 1),
+                genre=str(getattr(spec, "preset", "") or "古装历史悬疑精品短剧"),
+                num_scenes=max(2, len(init_scenes)),
+                characters=list(spec.characters_meta or []),
+                story_ledger=cur_ledger,
+                output_format="h3_scenes",
+                max_rounds=max(1, int(max_rounds)),
+                target_score=int(target_score),
+                initial_draft=initial_draft,
+                log_fn=log,
             )
-            try:
-                url = f"{gs.api_root()}/models/{model}:generateContent"
-                resp = gs._request_json(
-                    url, api_key,
-                    payload={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.5}},
-                    timeout=90,
-                )
-                txt = "".join(
-                    p.get("text", "")
-                    for c in resp.get("candidates", [])
-                    for p in c.get("content", {}).get("parts", [])
-                ).strip()
-                plan = json.loads(txt) if txt.startswith("{") else {"raw": txt}
-                rounds.append({"round": rd + 1, "model": model, "polish_plan": plan})
-                suggestions_md.append(f"\n## 第 {rd} 轮深度打磨方案（{model}）")
-                if isinstance(plan, dict):
-                    if plan.get("hook_upgrade"):
-                        suggestions_md.append(f"- 开场前 3 秒钩子升级：{plan['hook_upgrade']}")
-                    if plan.get("cliffhanger_upgrade"):
-                        suggestions_md.append(f"- 结尾悬念升级：{plan['cliffhanger_upgrade']}")
-                    for rw in plan.get("scene_rewrites") or []:
-                        suggestions_md.append(
-                            f"- 第 {rw.get('scene_idx')} 场（建议 {rw.get('recommended_duration')}s）：{rw.get('issue')} -> "
-                            f"{len(rw.get('rewrite_beats') or [])} 个镜头重写方案已写入 JSON"
-                        )
-                break
-            except Exception as exc:
-                log(f"[POLISH] 第 {rd} 轮 LLM 润色跳过: {exc}")
-                break
+            ledger_path.write_text(json.dumps(wr_result["updated_story_ledger"], ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            log(f"[POLISH] 多智能体编剧室改稿跳过: {exc}")
+
     out_json = spec.film_dir / "script_polish_report.json"
     out_md = spec.film_dir / "script_polish_report.md"
-    result = {"slug": spec.slug, "title": spec.title, "total_duration_sec": total_sec, "rounds": rounds}
+    result: dict[str, Any] = {
+        "slug": spec.slug,
+        "title": spec.title,
+        "total_duration_sec": total_sec,
+        "initial_review": report,
+        "rounds": (wr_result.get("rounds") if wr_result else [{"round": 1, "overall_score": report["overall_score"], "verdict": report["verdict"], "findings": report.get("findings") or []}]),
+        "writers_room": wr_result,
+    }
     spec.film_dir.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    out_md.write_text("\n".join(suggestions_md) + "\n", encoding="utf-8")
-    log(f"[POLISH DONE] 剧本打磨报告 -> {out_md} | {out_json}")
+    if wr_result:
+        out_md.write_text(wr_mod.render_writers_room_markdown(wr_result), encoding="utf-8")
+        h3_out = spec.film_dir / "polished_h3_scenes.json"
+        h3_out.write_text(json.dumps(wr_result.get("director_spec") or {}, ensure_ascii=False, indent=2), encoding="utf-8")
+        log(f"[POLISH DONE] 多智能体编剧室终审 {wr_result['overall_score']}/100 ({len(wr_result['rounds'])} 轮) -> {out_md} | {h3_out}")
+    else:
+        out_md.write_text(
+            f"# 剧本打磨报告：{spec.title} ({spec.slug})\n- 初审评分：{report['overall_score']}/100 ({report['verdict']})\n- 说明：未配置在线 LLM 凭据，仅输出规则审定报告。\n",
+            encoding="utf-8",
+        )
+        log(f"[POLISH DONE] 剧本打磨报告 -> {out_md} | {out_json}")
     return result
 
 

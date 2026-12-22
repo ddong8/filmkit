@@ -473,6 +473,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         safe = dict(st)
         for sk in (
             "llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key",
+            "writers_room_dialogue_api_key",
             "publish_agent_token", "cdn_s3_access_key", "cdn_s3_secret_key",
         ):
             safe[f"{sk}_set"] = bool(safe.get(sk))
@@ -489,6 +490,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         # 留空表示不覆盖已有密钥
         for secret_key in (
             "llm_api_key", "openai_image_api_key", "tts_api_key", "video_api_key",
+            "writers_room_dialogue_api_key",
             "publish_agent_token", "cdn_s3_access_key", "cdn_s3_secret_key",
         ):
             if patch.get(secret_key) == "":
@@ -508,7 +510,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     patch[bin_key] = validate_colab_binary_setting(str(patch[bin_key]))
                 except ValueError as e:
                     raise HTTPException(status_code=400, detail=str(e))
-        for url_key in ("llm_base_url", "openai_image_base_url", "tts_base_url", "video_api_base_url", "comfy_host", "publish_agent_url", "cdn_s3_endpoint"):
+        for url_key in ("llm_base_url", "writers_room_dialogue_base_url", "openai_image_base_url", "tts_base_url", "video_api_base_url", "comfy_host", "publish_agent_url", "cdn_s3_endpoint"):
             if url_key in patch and str(patch[url_key] or "").strip():
                 try:
                     validate_outbound_url(str(patch[url_key]))
@@ -649,6 +651,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         c = studio.create_character(
             pid, body.name, body.role, body.look, body.voice,
             rate=body.rate, pitch=body.pitch, voice_ref_text=body.voice_ref_text,
+            voice_card=body.voice_card,
         )
         return {"character": c}
 
@@ -940,12 +943,52 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         num_shots = max(2, min(24, int(body.shots)))
         cont_summary = studio.format_continuity_prompt(proj["id"])
         t0 = time.time()
+        wr_report: dict[str, Any] | None = None
         try:
-            used_model, spec = engines.run_ai_breakdown(
-                body.story_text, num_shots, chars, ep["engine"], ep["aspect"], st,
-                preset=proj.get("preset", ""),
-                continuity_summary=cont_summary,
-            )
+            if body.use_writers_room is True:
+                from filmkit import writers_room as _wr
+                eps_all = studio.list_episodes(proj["id"])
+                ep_num = max(1, len(eps_all))
+                wr_res = _wr.run_writers_room(
+                    body.story_text,
+                    title=str(ep.get("title") or ""),
+                    episode_num=ep_num,
+                    genre=str(proj.get("preset") or proj.get("style") or ""),
+                    num_scenes=max(3, min(6, (num_shots + 1) // 2)),
+                    num_shots=num_shots,
+                    characters=chars,
+                    story_ledger=studio.get_story_ledger(proj["id"]),
+                    continuity_summary=cont_summary,
+                    engine=ep["engine"],
+                    aspect=ep["aspect"],
+                    output_format="studio_shots",
+                    max_rounds=int(body.max_rounds or st.get("writers_room_max_rounds") or 2),
+                    target_score=int(body.target_score or st.get("writers_room_target_score") or 85),
+                    settings=st,
+                )
+                spec = wr_res["director_spec"]
+                used_model = f"writers_room({wr_res['models_used'].get('dialogue') or wr_res['models_used'].get('architect') or 'auto'})"
+                wr_report = {
+                    "episode_title": wr_res["episode_title"],
+                    "logline": wr_res["logline"],
+                    "hook_3s": wr_res["hook_3s"],
+                    "cliffhanger": wr_res["cliffhanger"],
+                    "overall_score": wr_res["overall_score"],
+                    "scores": wr_res["scores"],
+                    "summary": wr_res["summary"],
+                    "rounds": wr_res["rounds"],
+                    "pitch_selection": wr_res.get("pitch_selection"),
+                    "models_used": wr_res["models_used"],
+                    "elapsed_sec": wr_res["elapsed_sec"],
+                    "literary_script": wr_res["literary_script"],
+                }
+                studio.update_story_ledger(proj["id"], wr_res["updated_story_ledger"], merge=False)
+            else:
+                used_model, spec = engines.run_ai_breakdown(
+                    body.story_text, num_shots, chars, ep["engine"], ep["aspect"], st,
+                    preset=proj.get("preset", ""),
+                    continuity_summary=cont_summary,
+                )
         except Exception as e:
             studio.record_usage(
                 action="ai_breakdown", engine="gemini", model=st.get("gemini_model") or "auto",
@@ -993,6 +1036,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "motion": raw.get("motion") if raw.get("motion") in motions else motions[(idx - 1) % 4],
                 "shot_scale": scale,
                 "camera_angle": angle,
+                "eyeline": str(raw.get("eyeline") or "").strip().lower(),
                 "lip_sync": lip_sync,
                 "link_prev": bool(raw.get("link_prev", False)),
                 "acting": str(raw.get("acting") or "").strip(),
@@ -1009,14 +1053,21 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "prompt": str(raw.get("prompt") or "").strip(),
             })
 
-        studio.update_episode(eid, story_text=body.story_text)
+        ep_upd: dict[str, Any] = {"story_text": body.story_text}
+        if wr_report is not None:
+            ep_upd["writers_room_report"] = wr_report
+        studio.update_episode(eid, **ep_upd)
         shots = studio.replace_episode_shots(eid, shots_payload)
-        return {
+        out_payload = {
             "model": used_model,
             "project": studio.get_project(proj["id"]),
             "characters": studio.list_characters(proj["id"]),
             "shots": shots,
         }
+        if wr_report is not None:
+            out_payload["writers_room"] = wr_report
+            out_payload["story_ledger"] = studio.get_story_ledger(proj["id"])
+        return out_payload
 
     @router.get("/episodes/{eid}/qc-summary")
     def episode_qc_summary(eid: str, rebuild: bool = False):

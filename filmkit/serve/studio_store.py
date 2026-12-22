@@ -445,6 +445,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "h3_auto_character_loras": True,               # 自动按出场角色装配 films/_loras 下已练好的 H3 角色 LoRA 与触发词
     "cinema_audio_polish": True,                   # 演播台母带封装默认启用电影 ADR 对白精修（ClearerVoice+NovaSR/FFmpeg ADR）
     "neural_foley": True,                          # 演播台母带封装支持 ComfyUI MMAudio v2 / HunyuanVideo-Foley 帧级神经拟音
+    "writers_room_enabled": True,                  # 多智能体编剧室（3路提案择优 -> 结构师 -> 语态卡潜台词对白 -> 多轮分级回炉 -> 视听导演）
+    "writers_room_pitch_count": 3,                 # Stage 1a 差异化提案头脑风暴路数（1~3，3=智斗/险逃/背刺择优）
+    "writers_room_max_rounds": 2,                  # 编剧室审稿-改稿自动迭代最大轮次（1~4）
+    "writers_room_target_score": 85,               # 编剧室达标分数线（未达标自动打回定向重写）
+    "writers_room_thinking": True,                 # Gemini 编剧/审稿阶段开启深度思考模式
+    "writers_room_architect_model": "",            # 可选：故事结构师专用模型（留空自动选 Gemini 4 Carbon 或主网关）
+    "writers_room_dialogue_model": "",             # 可选：对白医生去 AI 味专用模型（如 claude-sonnet-4-6）
+    "writers_room_dialogue_base_url": "",          # 可选：对白医生独立 OpenAI 兼容网关地址（实现跨模型接力）
+    "writers_room_dialogue_api_key": "",           # 可选：对白医生独立 API Key（接口自动脱敏）
+    "writers_room_critic_model": "",               # 可选：严苛裁判专用模型
+    "writers_room_director_model": "",             # 可选：视听导演分镜转译模型（留空走 Gemini 4 Neon）
 }
 
 
@@ -478,6 +489,8 @@ def _normalize_continuity(data: Any) -> dict[str, Any]:
 
     threads_raw = raw.get("plot_threads")
     threads = [str(x).strip() for x in (threads_raw or []) if str(x or "").strip()] if isinstance(threads_raw, list) else []
+    from filmkit import writers_room as _wr
+    ledger = _wr.normalize_story_ledger(raw.get("story_ledger"))
     return {
         "wardrobe": _clean_map(raw.get("wardrobe")),
         "props": _clean_map(raw.get("props")),
@@ -486,6 +499,7 @@ def _normalize_continuity(data: Any) -> dict[str, Any]:
         "weather": str(raw.get("weather") or "").strip(),
         "plot_threads": threads[:20],
         "notes": str(raw.get("notes") or "").strip(),
+        "story_ledger": ledger,
     }
 
 
@@ -577,6 +591,7 @@ class StudioStore:
             ("characters", "lora_base_model", "TEXT NOT NULL DEFAULT 'wan22'"),
             ("characters", "lora_status", "TEXT NOT NULL DEFAULT ''"),
             ("characters", "lora_dataset_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("characters", "voice_card_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("episodes", "subtitle_preset", "TEXT NOT NULL DEFAULT 'manga_gold'"),
             ("episodes", "title_banner", "TEXT NOT NULL DEFAULT ''"),
             ("episodes", "end_card", "TEXT NOT NULL DEFAULT ''"),
@@ -590,6 +605,7 @@ class StudioStore:
             ("episodes", "script_review_hash", "TEXT NOT NULL DEFAULT ''"),
             ("episodes", "export_profile", "TEXT NOT NULL DEFAULT 'standard'"),
             ("episodes", "bpm", "REAL NOT NULL DEFAULT 0.0"),
+            ("episodes", "writers_room_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("shots", "transition", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "sfx", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "fx", "TEXT NOT NULL DEFAULT ''"),
@@ -794,10 +810,13 @@ class StudioStore:
                     if s and s not in seen:
                         seen.append(s)
                 cur["plot_threads"] = seen[:20]
+            if isinstance(incoming.get("story_ledger"), dict):
+                from filmkit import writers_room as _wr
+                cur["story_ledger"] = _wr.merge_story_ledger(cur.get("story_ledger"), incoming["story_ledger"])
             norm = _normalize_continuity(cur)
         else:
             merged = dict(self.get_project_continuity(pid))
-            for key in ("wardrobe", "props", "injuries", "time_of_day", "weather", "plot_threads", "notes"):
+            for key in ("wardrobe", "props", "injuries", "time_of_day", "weather", "plot_threads", "notes", "story_ledger"):
                 if key in incoming and incoming[key] is not None:
                     merged[key] = incoming[key]
             norm = _normalize_continuity(merged)
@@ -829,7 +848,26 @@ class StudioStore:
             lines.append(f"- Active Plot Threads: {' | '.join(c['plot_threads'])}")
         if c["notes"]:
             lines.append(f"- Continuity Notes: {c['notes']}")
+        from filmkit import writers_room as _wr
+        ld_txt = _wr.format_story_ledger_prompt(c.get("story_ledger"))
+        if ld_txt:
+            lines.append(ld_txt)
         return "\n".join(lines)
+
+    def get_story_ledger(self, pid: str) -> dict[str, Any]:
+        from filmkit import writers_room as _wr
+        return _wr.normalize_story_ledger(self.get_project_continuity(pid).get("story_ledger"))
+
+    def update_story_ledger(self, pid: str, data: dict[str, Any], *, merge: bool = True, episode_tag: str = "") -> dict[str, Any] | None:
+        if not self.get_project(pid):
+            return None
+        from filmkit import writers_room as _wr
+        if merge:
+            new_ld = _wr.merge_story_ledger(self.get_story_ledger(pid), data, episode_tag=episode_tag)
+        else:
+            new_ld = _wr.normalize_story_ledger(data)
+        self.update_project_continuity(pid, {"story_ledger": new_ld}, merge=False)
+        return new_ld
 
     def delete_project(self, pid: str) -> bool:
         with self._lock, self._conn:
@@ -855,6 +893,9 @@ class StudioStore:
         d["lora_strength"] = float(d.get("lora_strength") if d.get("lora_strength") is not None else 0.85)
         d["lora_base_model"] = str(d.get("lora_base_model") or "wan22").strip()
         d["lora_status"] = str(d.get("lora_status") or "").strip()
+        from filmkit import writers_room as _wr
+        raw_vc = d.pop("voice_card_json", "{}")
+        d["voice_card"] = _wr.normalize_voice_card(raw_vc)
         return d
 
     def list_characters(self, project_id: str) -> list[dict[str, Any]]:
@@ -872,17 +913,19 @@ class StudioStore:
     def create_character(self, project_id: str, name: str, role: str = "", look: str = "",
                          voice: str = "zh-CN-YunxiNeural", reference_path: str = "",
                          rate: str = "+0%", pitch: str = "+0Hz", voice_ref_path: str = "",
-                         voice_ref_text: str = "") -> dict[str, Any]:
+                         voice_ref_text: str = "", voice_card: dict[str, Any] | None = None) -> dict[str, Any]:
         now = time.time()
         cid = uuid.uuid4().hex[:10]
+        from filmkit import writers_room as _wr
+        vc_json = json.dumps(_wr.normalize_voice_card(voice_card), ensure_ascii=False)
         with self._lock:
             self._conn.execute(
-                "INSERT INTO characters(id,project_id,name,role,look,voice,rate,pitch,reference_path,voice_ref_path,voice_ref_text,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO characters(id,project_id,name,role,look,voice,rate,pitch,reference_path,voice_ref_path,voice_ref_text,voice_card_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (cid, project_id, name.strip(), role.strip(), look.strip(),
                  voice.strip() or "zh-CN-YunxiNeural",
                  (rate or "+0%").strip(), (pitch or "+0Hz").strip(),
-                 reference_path.strip(), voice_ref_path.strip(), (voice_ref_text or "").strip(), now, now),
+                 reference_path.strip(), voice_ref_path.strip(), (voice_ref_text or "").strip(), vc_json, now, now),
             )
             self._conn.commit()
         return self.get_character(cid)
@@ -906,6 +949,9 @@ class StudioStore:
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if "lora_dataset" in fields and isinstance(fields["lora_dataset"], list):
             updates["lora_dataset_json"] = json.dumps(fields["lora_dataset"], ensure_ascii=False)
+        if "voice_card" in fields and fields["voice_card"] is not None:
+            from filmkit import writers_room as _wr
+            updates["voice_card_json"] = json.dumps(_wr.normalize_voice_card(fields["voice_card"]), ensure_ascii=False)
         if not updates:
             return self.get_character(cid)
         updates["updated_at"] = time.time()
@@ -1239,6 +1285,11 @@ class StudioStore:
         d["script_review_hash"] = str(d.get("script_review_hash") or "")
         d["export_profile"] = (d.get("export_profile") or "standard").strip() or "standard"
         d["bpm"] = max(0.0, float(d.get("bpm") or 0.0))
+        try:
+            wr_raw = json.loads(d.pop("writers_room_json", "{}") or "{}")
+            d["writers_room_report"] = wr_raw if isinstance(wr_raw, dict) and wr_raw else None
+        except Exception:
+            d["writers_room_report"] = None
         return d
 
     def list_episodes(self, project_id: str, *, with_stats=False) -> list[dict[str, Any]]:
@@ -1319,8 +1370,10 @@ class StudioStore:
                    "bgm_path", "story_text", "last_task_id",
                    "story_confirmed", "story_confirmed_at",
                    "script_review_status", "script_approved_at", "script_approved_by", "script_review_hash",
-                   "export_profile", "bpm"}
+                   "export_profile", "bpm", "writers_room_json"}
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if "writers_room_report" in fields and isinstance(fields["writers_room_report"], dict):
+            updates["writers_room_json"] = json.dumps(fields["writers_room_report"], ensure_ascii=False)
         if not updates:
             return self.get_episode(eid)
         if "story_text" in updates and "script_review_status" not in updates:

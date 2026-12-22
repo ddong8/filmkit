@@ -624,6 +624,64 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
               placeholder="克隆参考音频的纯普通话原文（供 OmniVoice 精准锁音色去口音，失焦自动保存）…"
               className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500"
             />
+            <details className="rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-2 text-xs">
+              <summary className="cursor-pointer select-none font-medium text-slate-300">
+                编剧机械语态卡（防全员播音腔 · 暗线/句法/示范原句）
+              </summary>
+              <div className="mt-2 space-y-2">
+                <input
+                  defaultValue={c.voice_card?.secret_motive || ""}
+                  onBlur={(e) =>
+                    handleUpdate(c.id, { voice_card: { ...(c.voice_card || {}), secret_motive: e.target.value } })
+                  }
+                  placeholder="暗线与私心（如：表面顺从，暗中手握军印押票）…"
+                  className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
+                />
+                <input
+                  defaultValue={c.voice_card?.speech_syntax || ""}
+                  onBlur={(e) =>
+                    handleUpdate(c.id, { voice_card: { ...(c.voice_card || {}), speech_syntax: e.target.value } })
+                  }
+                  placeholder="句法节奏规则（如：6-14字短反问句，零书面连接词，说话直戳物证）…"
+                  className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
+                />
+                <input
+                  defaultValue={c.voice_card?.deflection_tactic || ""}
+                  onBlur={(e) =>
+                    handleUpdate(c.id, { voice_card: { ...(c.voice_card || {}), deflection_tactic: e.target.value } })
+                  }
+                  placeholder="被逼急时的回避策略（如：立刻拿规矩、封签或上峰公文挡回去）…"
+                  className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
+                />
+                <input
+                  defaultValue={(c.voice_card?.forbidden_words || []).join("，")}
+                  onBlur={(e) =>
+                    handleUpdate(c.id, {
+                      voice_card: {
+                        ...(c.voice_card || {}),
+                        forbidden_words: e.target.value.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean),
+                      },
+                    })
+                  }
+                  placeholder="角色禁用词（逗号分隔，如：从长计议，令人震惊，怎么会这样）…"
+                  className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
+                />
+                <textarea
+                  rows={2}
+                  defaultValue={(c.voice_card?.anchor_lines || []).join("\n")}
+                  onBlur={(e) =>
+                    handleUpdate(c.id, {
+                      voice_card: {
+                        ...(c.voice_card || {}),
+                        anchor_lines: e.target.value.split(/\n+/).map((s) => s.trim()).filter(Boolean),
+                      },
+                    })
+                  }
+                  placeholder="2~3 句标杆示范原句（每行一句，AI 模仿此角色真实口吻最有效）…"
+                  className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
+                />
+              </div>
+            </details>
             <CharacterLoraPanel character={c} onUnauthorized={onUnauthorized} onChanged={onChanged} />
           </div>
         ))}

@@ -193,6 +193,119 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             </div>
           </div>
         )}
+
+        <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold text-slate-200">多智能体编剧室（Writers&apos; Room v1 · 4 阶段真闭环）</p>
+              <p className="text-[11px] text-slate-400">
+                故事结构师 -&gt; 机械语态卡与潜台词对白医生 -&gt; 6 维严苛裁判多轮改稿 -&gt; 视听导演转译 + 跨集伏笔账本
+              </p>
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+              <input
+                type="checkbox"
+                checked={form.writers_room_enabled !== false}
+                onChange={(e) => setForm({ ...form, writers_room_enabled: e.target.checked })}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 accent-blue-600"
+              />
+              启用编剧室
+            </label>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 [&>*]:min-w-0 sm:grid-cols-4">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">差异化提案择优（1~3路）</label>
+              <input
+                type="number"
+                min={1}
+                max={3}
+                value={form.writers_room_pitch_count ?? 3}
+                onChange={(e) =>
+                  setForm({ ...form, writers_room_pitch_count: Math.max(1, Math.min(3, Number(e.target.value) || 3)) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">审稿改稿最大轮次（1~4）</label>
+              <input
+                type="number"
+                min={1}
+                max={4}
+                value={form.writers_room_max_rounds ?? 2}
+                onChange={(e) =>
+                  setForm({ ...form, writers_room_max_rounds: Math.max(1, Math.min(4, Number(e.target.value) || 2)) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">终审达标分（低于自动重写）</label>
+              <input
+                type="number"
+                min={65}
+                max={95}
+                value={form.writers_room_target_score ?? 85}
+                onChange={(e) =>
+                  setForm({ ...form, writers_room_target_score: Math.max(65, Math.min(95, Number(e.target.value) || 85)) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div className="flex items-end pb-1">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={form.writers_room_thinking !== false}
+                  onChange={(e) => setForm({ ...form, writers_room_thinking: e.target.checked })}
+                  className="h-4 w-4 rounded border-slate-700 bg-slate-900 accent-blue-600"
+                />
+                Gemini 深度思考
+              </label>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 [&>*]:min-w-0 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">对白精修独立模型（填 auto:claude 自动探测最新 Claude）</label>
+              <input
+                value={form.writers_room_dialogue_model || ""}
+                onChange={(e) => setForm({ ...form, writers_room_dialogue_model: e.target.value })}
+                placeholder="如 auto:claude（配下方网关自动选最新代）"
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">结构师 / 裁判模型覆盖（可选）</label>
+              <input
+                value={form.writers_room_architect_model || ""}
+                onChange={(e) => setForm({ ...form, writers_room_architect_model: e.target.value })}
+                placeholder="留空自动选 Gemini 4 Carbon"
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">对白独立网关 Base URL（可选，跨模型接力用）</label>
+              <input
+                value={form.writers_room_dialogue_base_url || ""}
+                onChange={(e) => setForm({ ...form, writers_room_dialogue_base_url: e.target.value })}
+                placeholder="如 https://oneapi.aiphacas.com/v1"
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">
+                对白独立网关 Key {form.writers_room_dialogue_api_key_set ? "（已保存，留空不变）" : ""}
+              </label>
+              <input
+                type="password"
+                value={form.writers_room_dialogue_api_key || ""}
+                onChange={(e) => setForm({ ...form, writers_room_dialogue_api_key: e.target.value })}
+                placeholder={form.writers_room_dialogue_api_key_set ? "••••••••" : "sk-..."}
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* 2. 在线生图引擎 */}

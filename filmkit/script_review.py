@@ -185,6 +185,37 @@ def audit_script_deterministic(
                     "改为短句口语和带情绪潜台词的直接对话。",
                     shot_idx=idx,
                 )
+            from filmkit import writers_room as _wr
+            hit_ai = [w for w in _wr.AI_CLICHE_PATTERNS if w in line or w in prompt]
+            if hit_ai and not hit_bookish:
+                scores["dialogue"] -= 8
+                _add(
+                    "warn", "dialogue",
+                    f"镜 #{idx} 出现 AI 模板/直白情绪词「{hit_ai[0]}」",
+                    "台词或动作描写带有典型 AI 体检报告腔，缺少真实电影潜台词与物理表现。",
+                    "删去情绪总结词，改用具体物理微动作和借题发挥的口语短句。",
+                    shot_idx=idx,
+                )
+            # 按角色机械语态卡检查禁词（OOC）
+            cast_for_shot = [str(x).strip() for x in (s.get("cast") or []) if str(x).strip()]
+            spk_guess = str(s.get("speaker") or "").strip() or (cast_for_shot[0] if len(cast_for_shot) == 1 else "")
+            if not spk_guess and ("：" in line or ":" in line):
+                spk_guess = re.split(r"[：:]", line, maxsplit=1)[0].strip()
+            if spk_guess:
+                for ch in chars:
+                    if str(ch.get("name") or "").strip() == spk_guess:
+                        vc = _wr.normalize_voice_card(ch.get("voice_card") or ch.get("voice_card_json"))
+                        for fw in vc["forbidden_words"]:
+                            if fw and fw in line:
+                                scores["dialogue"] -= 10
+                                _add(
+                                    "warn", "dialogue",
+                                    f"镜 #{idx} 角色「{spk_guess}」台词命中语态卡禁词「{fw}」",
+                                    f"角色「{spk_guess}」说出了设定禁止的口吻词，存在人物 OOC 风险。",
+                                    f"按「{spk_guess}」的机械语态卡与标杆原句改写。",
+                                    shot_idx=idx,
+                                )
+                                break
 
     # 前 3 秒钩子与结尾悬念检查
     if shots:

@@ -39,6 +39,100 @@ export interface SceneAsset {
   updated_at?: number;
 }
 
+export interface CharacterVoiceCard {
+  secret_motive?: string;
+  speech_syntax?: string;
+  deflection_tactic?: string;
+  forbidden_words?: string[];
+  anchor_lines?: string[];
+}
+
+export interface StoryLedgerHook {
+  id: string;
+  setup: string;
+  planted_ep?: string;
+  urgency?: "high" | "normal" | "low" | string;
+  payoff?: string;
+  resolved_ep?: string;
+}
+
+export interface StoryLedger {
+  open_hooks: StoryLedgerHook[];
+  paid_off_hooks: StoryLedgerHook[];
+  knowledge_gaps: Record<string, { knows: string[]; blind_to: string[] }>;
+  relationships: Record<string, string>;
+  prop_states: Record<string, string>;
+  episode_log: string[];
+}
+
+export interface WritersRoomPitch {
+  id: string;
+  angle?: string;
+  episode_title?: string;
+  logline?: string;
+  hook_3s?: string;
+  midpoint_twist?: string;
+  cliffhanger?: string;
+  anti_formula_edge?: string;
+  score?: number;
+}
+
+export interface WritersRoomPitchSelection {
+  pitches: WritersRoomPitch[];
+  winner_id: string;
+  selection_reason?: string;
+}
+
+export interface WritersRoomLiteraryBeat {
+  at?: number;
+  speaker?: string;
+  objective?: string;
+  subtext?: string;
+  physical_tell?: string;
+  line?: string;
+  tone?: string;
+  eyeline_hint?: string;
+}
+
+export interface WritersRoomLiteraryScene {
+  scene_idx?: number;
+  location?: string;
+  cast?: string[];
+  emotion?: string;
+  conflict?: string;
+  twist?: string;
+  beats?: WritersRoomLiteraryBeat[];
+}
+
+export interface WritersRoomLiteraryScript {
+  scenes?: WritersRoomLiteraryScene[];
+}
+
+export interface WritersRoomRound {
+  round: number;
+  overall_score: number;
+  scores: Record<string, number>;
+  error_count?: number;
+  findings_count?: number;
+  revision_route?: string;
+  summary: string;
+}
+
+export interface WritersRoomReport {
+  episode_title: string;
+  logline: string;
+  hook_3s: string;
+  cliffhanger: string;
+  overall_score: number;
+  scores: Record<string, number>;
+  summary: string;
+  rounds: WritersRoomRound[];
+  pitch_selection?: WritersRoomPitchSelection | null;
+  models_used: Record<string, string>;
+  elapsed_sec: number;
+  literary_script?: WritersRoomLiteraryScript;
+}
+
 export interface Character {
   id: string;
   project_id: string;
@@ -51,6 +145,7 @@ export interface Character {
   reference_path: string;
   voice_ref_path: string;
   voice_ref_text?: string;
+  voice_card?: CharacterVoiceCard;
   lora_path?: string;
   lora_trigger?: string;
   lora_strength?: number;
@@ -113,6 +208,7 @@ export interface Episode {
   shot_count?: number;
   ready_count?: number;
   total_duration?: number;
+  writers_room_report?: WritersRoomReport | null;
 }
 
 export interface ShotCandidate {
@@ -303,6 +399,18 @@ export interface StudioSettings {
   h3_auto_character_loras?: boolean;
   cinema_audio_polish?: boolean;
   neural_foley?: boolean;
+  writers_room_enabled?: boolean;
+  writers_room_pitch_count?: number;
+  writers_room_max_rounds?: number;
+  writers_room_target_score?: number;
+  writers_room_thinking?: boolean;
+  writers_room_architect_model?: string;
+  writers_room_dialogue_model?: string;
+  writers_room_dialogue_base_url?: string;
+  writers_room_dialogue_api_key?: string;
+  writers_room_dialogue_api_key_set?: boolean;
+  writers_room_critic_model?: string;
+  writers_room_director_model?: string;
   face_lock_enabled?: boolean;
   face_lock_backend?: "auto" | "remote_gpu" | "local" | string;
   face_lock_model?: string;
@@ -1163,10 +1271,41 @@ export const studioApi = {
   checkEpisodeStreamVideo: (eid: string) =>
     req<{ ready: boolean; variant: string }>(`/api/studio/episodes/${eid}/stream-video?check=true`),
 
-  aiBreakdown: (eid: string, story_text: string, shots: number) =>
-    req<{ model: string; project: Project; characters: Character[]; shots: Shot[] }>(
+  aiBreakdown: (eid: string, story_text: string, shots: number, opts?: { use_writers_room?: boolean; max_rounds?: number; target_score?: number }) =>
+    req<{ model: string; project: Project; characters: Character[]; shots: Shot[]; writers_room?: WritersRoomReport; story_ledger?: StoryLedger }>(
       `/api/studio/episodes/${eid}/ai-breakdown`,
-      jsonInit("POST", { story_text, shots })
+      jsonInit("POST", { story_text, shots, ...(opts || {}) })
+    ),
+
+  runWritersRoom: (
+    eid: string,
+    payload?: {
+      story_text?: string;
+      title?: string;
+      num_scenes?: number;
+      shots?: number;
+      pitch_count?: number;
+      max_rounds?: number;
+      target_score?: number;
+      output_format?: "studio_shots" | "h3_scenes";
+      apply_to_episode?: boolean;
+      update_ledger?: boolean;
+    }
+  ) =>
+    req<{ writers_room: WritersRoomReport; story_ledger: StoryLedger; shots: Shot[] }>(
+      `/api/studio/episodes/${eid}/writers-room`,
+      jsonInit("POST", payload || {})
+    ),
+
+  getStoryLedger: (pid: string) =>
+    req<{ project_id: string; story_ledger: StoryLedger; prompt_summary: string }>(
+      `/api/studio/projects/${pid}/story-ledger`
+    ),
+
+  putStoryLedger: (pid: string, payload: Partial<StoryLedger> & { merge?: boolean }) =>
+    req<{ project_id: string; story_ledger: StoryLedger; prompt_summary: string }>(
+      `/api/studio/projects/${pid}/story-ledger`,
+      jsonInit("PUT", payload)
     ),
 
   addShot: (eid: string, payload?: Partial<Shot>) =>

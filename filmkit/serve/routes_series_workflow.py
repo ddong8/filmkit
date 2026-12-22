@@ -301,6 +301,11 @@ def register_series_workflow_routes(
             story_parts.append(f"【承接上集】{prev['title']}")
         if cast_lines:
             story_parts.append("【继承角色与声纹库】\n" + "\n".join(cast_lines))
+        from filmkit import writers_room as _wr
+        ledger = studio.get_story_ledger(pid)
+        ledger_txt = _wr.format_story_ledger_prompt(ledger)
+        if ledger_txt:
+            story_parts.append(ledger_txt)
         if (req.story_hint or "").strip():
             story_parts.append("【本集剧情大纲】\n" + req.story_hint.strip())
         story_text = "\n\n".join(story_parts)
@@ -335,6 +340,7 @@ def register_series_workflow_routes(
             "inherited_cast": inherited_cast,
             "cast_count": len(inherited_cast),
             "voice_anchor_count": sum(1 for c in inherited_cast if c["voice_anchor"]),
+            "story_ledger": ledger,
         }
 
     @router.get("/projects/{pid}/compilations")

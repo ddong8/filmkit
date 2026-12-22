@@ -14,7 +14,9 @@ from pydantic import BaseModel, Field
 
 from filmkit import script_review as sr_mod
 from filmkit import video as vid
+from filmkit import writers_room as wr_mod
 from filmkit.serve import engines
+from filmkit.serve.studio_schemas import StoryLedgerPatchReq, WritersRoomReq
 
 
 class ScriptAuditReq(BaseModel):
@@ -292,6 +294,8 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             "open_annotations": sum(1 for a in ann if a.get("status") == "open"),
             "revisions": revs,
             "animatic": anim_info,
+            "writers_room_report": ep.get("writers_room_report"),
+            "story_ledger": studio.get_story_ledger(ep["project_id"]),
         }
 
     @router.get("/episodes/{eid}/script-review")
@@ -474,3 +478,197 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         if not p.is_file() or p.stat().st_size < 4096:
             raise HTTPException(status_code=404, detail="尚未生成 0-GPU 有声分镜预演")
         return FileResponse(path=str(p), media_type="video/mp4", filename=p.name)
+
+    @router.post("/episodes/{eid}/writers-room")
+    def run_episode_writers_room(eid: str, body: WritersRoomReq | None = None):
+        """运行 4 阶段多智能体编剧室（故事结构师 -> 语态卡潜台词对白 -> 真多轮裁判改稿 -> 视听导演转译）。"""
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        req_b = body or WritersRoomReq()
+        story_in = (req_b.story_text or ep.get("story_text") or "").strip()
+        if not story_in:
+            raise HTTPException(status_code=400, detail="请先填写本集故事梗概或续写方向")
+        chars = studio.list_characters(proj["id"])
+        st_cfg = studio.get_settings()
+        ledger = studio.get_story_ledger(proj["id"])
+        cont_summary = studio.format_continuity_prompt(proj["id"])
+        eps_all = studio.list_episodes(proj["id"])
+        ep_num = max(1, len(eps_all))
+        out_fmt = "h3_scenes" if req_b.output_format == "h3_scenes" else "studio_shots"
+
+        # 自动提取上一集结构指纹（防连续两集三板斧复刻）、历史高分原声锚点与全季弧光大纲
+        other_eps = [e for e in eps_all if e.get("id") != eid]
+        prev_fp = None
+        prev_shot_groups: list[list[dict[str, Any]]] = []
+        for oe in other_eps[:3]:
+            o_shots = studio.list_shots(oe["id"])
+            if o_shots:
+                prev_shot_groups.append(o_shots)
+                if prev_fp is None:
+                    prev_fp = wr_mod.extract_episode_structure_fingerprint(oe, o_shots)
+        style_exemplars = wr_mod.extract_style_exemplars(prev_shot_groups, limit=6)
+        _, _, _, _, season_plan = _collect_project_context(studio, proj["id"])
+
+        t0 = time.time()
+        try:
+            res = wr_mod.run_writers_room(
+                story_in,
+                title=(req_b.title or ep.get("title") or "").strip(),
+                episode_num=ep_num,
+                genre=str(proj.get("preset") or proj.get("style") or ""),
+                num_scenes=max(2, min(8, int(req_b.num_scenes or 5))),
+                num_shots=max(4, min(24, int(req_b.shots or 12))),
+                pitch_count=req_b.pitch_count,
+                characters=chars,
+                story_ledger=ledger,
+                continuity_summary=cont_summary,
+                prev_fingerprint=prev_fp,
+                season_plan=season_plan,
+                style_exemplars=style_exemplars,
+                engine=ep.get("engine") or "h3",
+                aspect=ep.get("aspect") or "vertical",
+                output_format=out_fmt,
+                max_rounds=int(req_b.max_rounds or st_cfg.get("writers_room_max_rounds") or 2),
+                target_score=int(req_b.target_score or st_cfg.get("writers_room_target_score") or 85),
+                settings=st_cfg,
+            )
+        except Exception as exc:
+            studio.record_usage(
+                action="writers_room", engine="llm", model=str(st_cfg.get("gemini_model") or "auto"),
+                target_id=eid, project_id=proj["id"], episode_id=eid,
+                duration_ms=int((time.time() - t0) * 1000), status="error", detail=str(exc)[:240],
+            )
+            raise HTTPException(status_code=400, detail=f"多智能体编剧室运行失败: {exc}") from exc
+
+        studio.record_usage(
+            action="writers_room", engine="llm",
+            model=str(res["models_used"].get("dialogue") or res["models_used"].get("architect") or "auto"),
+            target_id=eid, project_id=proj["id"], episode_id=eid,
+            duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.012,
+            detail=f"score={res['overall_score']} rounds={len(res['rounds'])}",
+        )
+
+        wr_summary_doc = {
+            "episode_title": res["episode_title"],
+            "logline": res["logline"],
+            "hook_3s": res["hook_3s"],
+            "cliffhanger": res["cliffhanger"],
+            "overall_score": res["overall_score"],
+            "scores": res["scores"],
+            "summary": res["summary"],
+            "findings": res["findings"],
+            "rounds": res["rounds"],
+            "pitch_selection": res.get("pitch_selection"),
+            "models_used": res["models_used"],
+            "elapsed_sec": res["elapsed_sec"],
+            "literary_script": res["literary_script"],
+        }
+
+        updated_ledger = ledger
+        if req_b.update_ledger:
+            updated_ledger = studio.update_story_ledger(proj["id"], res["updated_story_ledger"], merge=False) or ledger
+
+        new_shots = studio.list_shots(eid)
+        if req_b.apply_to_episode:
+            old_shots = list(new_shots)
+            dir_spec = res.get("director_spec") or {}
+            raw_shots = list(dir_spec.get("shots") or [])
+            if not raw_shots and dir_spec.get("h3_scenes"):
+                raw_shots = wr_mod._draft_to_fallback_shots(res["literary_script"], output_format="studio_shots").get("shots") or []
+            if old_shots and raw_shots:
+                studio.save_script_revision(
+                    eid,
+                    method="writers_room",
+                    summary=f"多智能体编剧室精写（{res['overall_score']}/100，{len(res['rounds'])}轮）",
+                    story_text=ep.get("story_text") or "",
+                    shots=old_shots,
+                    diff=sr_mod.compute_script_diff(ep.get("story_text") or "", old_shots, story_in, raw_shots),
+                )
+            if dir_spec.get("style") and not (proj.get("style") or "").strip():
+                studio.update_project(proj["id"], style=str(dir_spec["style"]).strip())
+            voices_spec = dir_spec.get("voices") or {}
+            for cname, voice in voices_spec.items():
+                studio.upsert_character_by_name(proj["id"], cname, voice=str(voice or ""))
+            shots_payload = []
+            scales = ("wide", "medium_wide", "medium", "closeup", "extreme_closeup", "ots")
+            angles = ("eye_level", "low_angle", "high_angle", "dutch", "over_shoulder")
+            for idx, raw in enumerate(raw_shots, 1):
+                cast = list(raw.get("cast") or [])
+                for cname in cast:
+                    studio.upsert_character_by_name(proj["id"], cname, voice=str(voices_spec.get(cname, "")))
+                dial = str(raw.get("dialogue") or "").strip()
+                sc_v = raw.get("shot_scale") if raw.get("shot_scale") in scales else "medium"
+                an_v = raw.get("camera_angle") if raw.get("camera_angle") in angles else "eye_level"
+                raw_dur = float(raw.get("duration") or 4.0)
+                if dial:
+                    est_f = engines.estimate_h3_frame_length(raw_dur, dialogue=dial, fps=24)
+                    cal_dur = round(est_f / 24.0, 2)
+                else:
+                    cal_dur = round(max(2.0, min(7.0, raw_dur)), 2)
+                shots_payload.append({
+                    "shot_type": "clip" if bool(raw.get("hero")) else "image",
+                    "duration": cal_dur,
+                    "motion": str(raw.get("motion") or "zoom_in"),
+                    "shot_scale": sc_v,
+                    "camera_angle": an_v,
+                    "eyeline": str(raw.get("eyeline") or "").strip().lower(),
+                    "lip_sync": bool(raw.get("lip_sync", bool(dial))),
+                    "link_prev": bool(raw.get("link_prev", False)),
+                    "acting": str(raw.get("acting") or "").strip(),
+                    "voice_space": str(raw.get("voice_space") or "indoor_room").strip(),
+                    "transition": str(raw.get("transition") or ("cut" if idx > 1 else "")).strip(),
+                    "emotion": str(raw.get("emotion") or "").strip(),
+                    "audio_bridge": str(raw.get("audio_bridge") or "").strip(),
+                    "sfx": str(raw.get("sfx") or "").strip(),
+                    "cast": cast,
+                    "dialogue": dial,
+                    "subtitle": str(raw.get("subtitle") or dial).strip(),
+                    "prompt": str(raw.get("prompt") or "").strip(),
+                })
+            ep_patch: dict[str, Any] = {
+                "story_text": story_in,
+                "writers_room_report": wr_summary_doc,
+            }
+            if res.get("episode_title") and (not ep.get("title") or ep.get("title", "").startswith("第")):
+                ep_patch["title"] = res["episode_title"]
+            studio.update_episode(eid, **ep_patch)
+            if shots_payload:
+                new_shots = studio.replace_episode_shots(eid, shots_payload)
+            studio.set_script_review_decision(eid, "reviewing")
+        else:
+            studio.update_episode(eid, writers_room_report=wr_summary_doc)
+
+        return {
+            "writers_room": wr_summary_doc,
+            "director_spec": res["director_spec"],
+            "story_ledger": updated_ledger,
+            "shots": new_shots,
+            "state": _build_state_payload(eid),
+        }
+
+    @router.get("/projects/{pid}/story-ledger")
+    def get_project_story_ledger(pid: str):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        ld = studio.get_story_ledger(pid)
+        return {
+            "project_id": pid,
+            "story_ledger": ld,
+            "prompt_summary": wr_mod.format_story_ledger_prompt(ld),
+        }
+
+    @router.put("/projects/{pid}/story-ledger")
+    def put_project_story_ledger(pid: str, body: StoryLedgerPatchReq):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        data = {k: v for k, v in body.model_dump().items() if k != "merge" and v is not None}
+        updated = studio.update_story_ledger(pid, data, merge=bool(body.merge))
+        return {
+            "project_id": pid,
+            "story_ledger": updated,
+            "prompt_summary": wr_mod.format_story_ledger_prompt(updated),
+        }

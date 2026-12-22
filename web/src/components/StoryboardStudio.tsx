@@ -65,6 +65,7 @@ const ScriptReviewPanel = lazy(() => import("./studio/ScriptReviewPanel").then(m
 const MultiTrackTimeline = lazy(() => import("./studio/MultiTrackTimeline").then(m => ({ default: m.MultiTrackTimeline })));
 const SeriesCompileModal = lazy(() => import("./studio/SeriesCompileModal").then(m => ({ default: m.SeriesCompileModal })));
 const PropBibleModal = lazy(() => import("./studio/PropBibleModal").then(m => ({ default: m.PropBibleModal })));
+const WritersRoomPanel = lazy(() => import("./studio/WritersRoomPanel").then(m => ({ default: m.WritersRoomPanel })));
 
 interface Props {
   project: Project;
@@ -520,11 +521,11 @@ export function StoryboardStudio({
       return;
     }
     setAiBusy(true);
-    setNotice({ text: "正在调用 Gemini 拆解分镜、角色与台词…", ok: true });
+    setNotice({ text: "正在快速拆解分镜、角色与台词…", ok: true });
     try {
       const res = await studioApi.aiBreakdown(episode.id, text, shotCount);
       setNotice({
-        text: `拆镜完成 (${res.model})：已生成 ${res.shots.length} 镜并同步 ${res.characters.length} 位角色`,
+        text: `快速拆镜完成 (${res.model})：已生成 ${res.shots.length} 镜并同步 ${res.characters.length} 位角色`,
         ok: true,
       });
       setShowAiBox(false);
@@ -532,6 +533,38 @@ export function StoryboardStudio({
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
       setNotice({ text: err instanceof Error ? err.message : "AI 拆镜失败", ok: false });
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function handleWritersRoom() {
+    if (!episode) return;
+    const text = (storyText || episode.story_text || "").trim();
+    if (!text) {
+      setNotice({ text: "请输入故事梗概或本集剧情方向", ok: false });
+      return;
+    }
+    setAiBusy(true);
+    setNotice({ text: "多智能体编剧室运行中（结构师 -> 语态卡潜台词对白 -> 裁判多轮改稿 -> 导演转译）…", ok: true });
+    try {
+      const res = await studioApi.runWritersRoom(episode.id, {
+        story_text: text,
+        shots: shotCount,
+        num_scenes: Math.max(3, Math.min(6, Math.round(shotCount / 2))),
+        apply_to_episode: true,
+        update_ledger: true,
+      });
+      const wr = res.writers_room;
+      setNotice({
+        text: `编剧室精写完成（终审 ${wr.overall_score}/100，${wr.rounds.length} 轮，耗时 ${wr.elapsed_sec}s）：已生成 ${res.shots.length} 镜并更新跨集伏笔账本`,
+        ok: true,
+      });
+      setShowAiBox(false);
+      await onRefreshAll();
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "多智能体编剧室运行失败", ok: false });
     } finally {
       setAiBusy(false);
     }
@@ -1608,16 +1641,51 @@ export function StoryboardStudio({
               <button
                 type="button"
                 disabled={aiBusy || !episode}
-                onClick={handleBreakdown}
+                onClick={handleWritersRoom}
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                {aiBusy ? "Gemini 拆解中…" : "AI 拆解为分镜卡片"}
+                {aiBusy ? "编剧室精写中…" : "AI 编剧室精写（4 阶段闭环）"}
+              </button>
+              <button
+                type="button"
+                disabled={aiBusy || !episode}
+                onClick={handleBreakdown}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-50"
+              >
+                {aiBusy ? "处理中…" : "快速单轮拆镜"}
               </button>
             </div>
+            {episode?.writers_room_report && (
+              <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-300">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-100">
+                    编剧室终审 {episode.writers_room_report.overall_score}/100 · 共 {episode.writers_room_report.rounds?.length || 1} 轮
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    黄金3秒：{episode.writers_room_report.hook_3s || "已设定"}
+                  </span>
+                </div>
+                {episode.writers_room_report.cliffhanger && (
+                  <p className="text-[11px] text-slate-400">结尾悬念：{episode.writers_room_report.cliffhanger}</p>
+                )}
+                {episode.writers_room_report.summary && (
+                  <p className="text-[11px] text-slate-300">{episode.writers_room_report.summary}</p>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
+
+      {/* 多智能体编剧室双层潜台词剧本与跨集因果伏笔账本 */}
+      <Suspense fallback={null}>
+        <WritersRoomPanel
+          projectId={project.id}
+          report={episode?.writers_room_report}
+          onUnauthorized={onUnauthorized}
+        />
+      </Suspense>
 
       {/* 剧集可视化质检接触表与 ASR 语音体检 */}
       {episode && shots.length > 0 && (

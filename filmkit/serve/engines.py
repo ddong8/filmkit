@@ -648,6 +648,14 @@ def run_ai_breakdown(
     """调用 Gemini 或 OpenAI 兼容网关（oneapi / Claude / DeepSeek / Qwen）把故事拆成结构化短剧/漫剧分镜 JSON。"""
     char_dict = {c["name"]: {"look": c.get("look", ""), "voice": c.get("voice", "")} for c in characters}
     prompt = gs._build_prompt(story_text, num_shots, char_dict, engine, aspect)
+    from filmkit import writers_room as _wr
+    has_vc = any(_wr.has_voice_card_content(c.get("voice_card") or c.get("voice_card_json")) for c in (characters or []))
+    voice_card_addon = (
+        "\n[Character Mechanical Voice Cards (STRICTLY FOLLOW SYNTAX, DEFLECTION & ANCHOR LINES — NO VOICE COLLAPSE)]\n"
+        + _wr.format_voice_cards_prompt(characters)
+        + "\n- Write objective-driven subtext dialogue: characters clash over concrete props/rules/stakes while hiding their real motive; NEVER explain feelings literally.\n"
+        if has_vc else ""
+    )
     preset_key = (preset or "chinese_viral_skit").strip() or "chinese_viral_skit"
     skit_addon = (
         "[1-2 Minute Viral Punchline Skit Pacing (Weixin Channels High-Completion Rule)]\n"
@@ -689,6 +697,7 @@ def run_ai_breakdown(
         "- Every character `look` and shot `prompt` MUST specify genuine everyday native Han Chinese facial features (ordinary relatable non-influencer appearance, soft natural brow ridge and moderate nose bridge, natural monolid or inner-double eyelids, warm natural Chinese skin tone, age-appropriate everyday Chinese hairstyles & clothing) — strictly forbid mixed-race/Eurasian deep-set eyes, Korean plastic-surgery V-chin idol looks, or Western fashion-model styling.\n"
         "- Ground EVERY location in authentic mainland Chinese daily life (Chinese apartment living room with tiled floors/tea table, neighborhood grocery/vegetable market, local diner/tea house, Chinese company pantry/cubicle, community park/square, everyday Chinese props like stainless insulated flasks, ceramic tea cups, Chinese smartphone screens, Chinese street signs) — NEVER generic Western marble mansions or European moldings.\n"
         + skit_addon
+        + voice_card_addon
         + cont_addon
         + "[Story-Driven Lighting & Visual Atmosphere]\n"
         "- Choose time of day, lighting key, and color atmosphere strictly according to the specific plot, genre, and scene mood (e.g., bright sunlit daylight for warm/modern daytime conflicts; atmospheric low-key, warm practical lamps, rain, neon, or candlelight for suspense, mystery, or emotional night scenes) — never force a single global bright or dark look.\n"

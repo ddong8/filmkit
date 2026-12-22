@@ -44,6 +44,7 @@ class CharacterCreateReq(BaseModel):
     rate: str = "+0%"
     pitch: str = "+0Hz"
     voice_ref_text: str = ""
+    voice_card: dict[str, Any] | None = None
 
 
 class CharacterPatchReq(BaseModel):
@@ -54,6 +55,7 @@ class CharacterPatchReq(BaseModel):
     rate: str | None = None
     pitch: str | None = None
     voice_ref_text: str | None = None
+    voice_card: dict[str, Any] | None = None
     lora_path: str | None = None
     lora_trigger: str | None = None
     lora_strength: float | None = None
@@ -119,6 +121,32 @@ class ProjectBatchAnimateReq(BaseModel):
 class BreakdownReq(BaseModel):
     story_text: str
     shots: int = 6
+    use_writers_room: bool | None = None
+    max_rounds: int | None = None
+    target_score: int | None = None
+
+
+class WritersRoomReq(BaseModel):
+    story_text: str = ""
+    title: str = ""
+    num_scenes: int = 5
+    shots: int = 12
+    pitch_count: int | None = None
+    max_rounds: int | None = None
+    target_score: int | None = None
+    output_format: str = "studio_shots"
+    apply_to_episode: bool = True
+    update_ledger: bool = True
+
+
+class StoryLedgerPatchReq(BaseModel):
+    open_hooks: list[Any] | None = None
+    paid_off_hooks: list[Any] | None = None
+    knowledge_gaps: dict[str, Any] | None = None
+    relationships: dict[str, str] | None = None
+    prop_states: dict[str, str] | None = None
+    episode_log: list[str] | None = None
+    merge: bool = False
 
 
 class ShotCreateReq(BaseModel):
@@ -344,6 +372,23 @@ class SettingsPatchReq(BaseModel):
     h3_multi_angle_refs: bool | None = None
     h3_turbo_draft_takes: int | None = None
     h3_upscale_engine: str | None = None
+    h3_sol_vae_enabled: bool | None = None
+    h3_sol_attn_enabled: bool | None = None
+    h3_save_video_latent: bool | None = None
+    h3_auto_character_loras: bool | None = None
+    cinema_audio_polish: bool | None = None
+    neural_foley: bool | None = None
+    writers_room_enabled: bool | None = None
+    writers_room_pitch_count: int | None = None
+    writers_room_max_rounds: int | None = None
+    writers_room_target_score: int | None = None
+    writers_room_thinking: bool | None = None
+    writers_room_architect_model: str | None = None
+    writers_room_dialogue_model: str | None = None
+    writers_room_dialogue_base_url: str | None = None
+    writers_room_dialogue_api_key: str | None = None
+    writers_room_critic_model: str | None = None
+    writers_room_director_model: str | None = None
 
 
 class PublishPrepareReq(BaseModel):
