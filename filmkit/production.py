@@ -1100,7 +1100,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         if sol_vae:
             models["video_vae"] = sol_vae
             log(f"[COMFY READY] 已启用高速蒸馏 Sol-H3-VAE ({sol_vae})")
-    want_turbo = bool(spec.draft_takes > 0 or spec.turbo_lora or any(int(s.get("draft_takes") or 0) > 0 for s in spec.shots))
+    fast_turbo_env = os.environ.get("FILMKIT_FAST_TURBO", "0").strip().lower() in ("1", "true", "on")
+    want_turbo = bool(fast_turbo_env or spec.draft_takes > 0 or spec.turbo_lora or any(int(s.get("draft_takes") or 0) > 0 for s in spec.shots))
     turbo_lora_name = graphs.resolve_lora_model(client, wanted=(spec.turbo_lora or "turbo_fusion")) if want_turbo else None
     want_ctrl = any(bool(s.get("control_video") or s.get("inpaint_mask")) for s in spec.shots)
     fun_control_patch = graphs.resolve_h3_fun_controlnet(client) if want_ctrl else None
