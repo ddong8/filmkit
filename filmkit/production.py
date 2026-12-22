@@ -1220,7 +1220,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 ref_locals.append(fr)
                 face_idx[k] = len(ref_names)
         angle_idx: dict[str, int] = {}
-        if bool(s.get("multi_angle_refs", spec.multi_angle_refs)):
+        _scene_needs_side_ref = any(
+            str(b.get("scale") or b.get("shot_scale") or "").strip().lower() == "ots"
+            or str(b.get("eyeline") or "").strip().lower() in ("profile_left", "profile_right")
+            or "over-the-shoulder" in str(b.get("camera") or "").lower()
+            for b in (s.get("beats") or [])
+        ) or os.environ.get("FILMKIT_FORCE_ANGLE34", "0").strip().lower() in ("1", "true", "on")
+        if bool(s.get("multi_angle_refs", spec.multi_angle_refs)) and _scene_needs_side_ref:
             for k in refs:
                 if len(ref_names) >= 8:
                     break

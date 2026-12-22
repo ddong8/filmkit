@@ -67,15 +67,15 @@ def test_multishot_prompt_and_normalize() -> None:
     assert prod._resolve_shot_first_frame(prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: ""), s) is None
     _spec_default = prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
     assert _spec_default.face_closeup_refs is True and _spec_default.min_takes >= 3, "整场戏默认须开启大脸特写锁脸并每场至少抽 3 次"
-    assert "near-axis front-facing" in p and "bright catchlights" in p
-    assert "never into the camera lens" not in p and "NO stiff blank" not in p and "off-lens" not in p
-    # 显式 eyeline="to_camera"（反转/压迫/主观高光镜）必须保留并注入直视镜头提示词，且 enforce 不得清洗 <=25% 预算内的显式直视镜
+    assert "Direct full-frontal camera-aligned cinematography" in p and "bright eye catchlights" in p
+    assert "never into the camera lens" not in p and "NO stiff blank" not in p and "off-lens" not in p and "near-axis" not in p.lower()
+    # 显式 eyeline="to_camera" 与所有说话特写/中景均注入正脸 0 度直视镜头提示词，且 enforce 不得清洗 <=25% 预算内的显式直视镜
     s_cam = _scene()
     s_cam["beats"][-1]["eyeline"] = "to_camera"
     s_cam["beats"][1]["eyeline"] = "near_axis"
     p_cam = cine.build_cinema_h3_prompt({**prod.normalize_scene_shot(s_cam), "_audio_speakers": ["feng", "shen"], "_scene_ref_index": 0})
-    assert "Direct front-facing gaze straight into the camera lens" in p_cam
-    assert "Near-axis front-facing framing" in p_cam
+    assert "Direct full-frontal straight-on framing facing squarely into the camera lens" in p_cam
+    assert "Facing squarely front-on with both eyes aligned directly into the camera lens" in p_cam
     deliberate_sb = [
         {"idx": 1, "speaker": "a", "shot_scale": "medium", "camera_angle": "eye_level", "eyeline": "off_right", "duration": 4.0},
         {"idx": 2, "speaker": "b", "shot_scale": "medium", "camera_angle": "eye_level", "eyeline": "off_left", "duration": 4.0},

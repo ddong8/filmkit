@@ -382,7 +382,7 @@ def export_h3_production_script(
         except Exception:
             tpl_mod = {}
 
-    # 建立中文角色名 -> ref_key 映射
+    # 建立中文角色名 -> ref_key 映射（优先尊重调用方显式指定的 ref_key）
     name_to_key: dict[str, str] = {}
     used_keys: set[str] = set()
     char_list = list(characters or [])
@@ -390,7 +390,8 @@ def export_h3_production_script(
         cn = str(ch.get("name") or "").strip()
         if not cn:
             continue
-        k = _make_ref_key(cn, used_keys)
+        explicit_k = str(ch.get("ref_key") or "").strip().lower()
+        k = explicit_k if (explicit_k and explicit_k not in used_keys) else _make_ref_key(cn, used_keys)
         name_to_key[cn] = k
         used_keys.add(k)
     for sc in h3_scenes:
@@ -459,10 +460,13 @@ def export_h3_production_script(
                 cam = cam.replace(cn, "{" + rk + "}")
                 act = act.replace(cn, "{" + rk + "}")
                 micro = micro.replace(cn, "{" + rk + "}")
+            raw_eye = str(b.get("eyeline") or "").strip()
+            has_line = bool(str(b.get("line") or "").strip())
+            default_eye = "to_camera" if has_line else "near_axis"
             beat_item: dict[str, Any] = {
                 "at": round(float(b.get("at") or 0.0), 2),
                 "scale": str(b.get("scale") or "medium").strip(),
-                "eyeline": str(b.get("eyeline") or "near_axis").strip(),
+                "eyeline": raw_eye or default_eye,
                 "camera": cam,
                 "action": act,
             }
@@ -538,6 +542,7 @@ CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = "natural_2383"
 OUTPUT_FPS = 24
 TRIM_DEAD_AIR = True
+MULTI_ANGLE_REFS = False
 
 CAST_NAMES = {json.dumps(cast_names, ensure_ascii=False, indent=4)}
 CAST_DESC = {json.dumps(cast_desc, ensure_ascii=False, indent=4)}

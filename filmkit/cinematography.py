@@ -63,14 +63,14 @@ CAMERA_MOVE_DIRECTIVES: dict[str, str] = {
 }
 
 EYELINE_DIRECTIVES: dict[str, str] = {
-    "near_axis": "near-axis front-facing framing: character's face is angled squarely toward the camera so both eyes, bright catchlights, and living micro-expressions read clearly with confident natural blinking and expressive gaze",
+    "near_axis": "direct front-facing camera alignment: character's full front face, nose bridge, shoulders and both eyes face squarely straight toward the camera lens (0-degree frontal facing while speaking), with bright eye catchlights, living micro-expressions and natural blinking",
     "off_left": "character looks naturally toward screen-left at their scene partner along the 180-degree axis with clear 3/4-front facial readability, vivid eye catchlights and natural blinking",
     "off_right": "character looks naturally toward screen-right at their scene partner along the 180-degree axis with clear 3/4-front facial readability, vivid eye catchlights and natural blinking",
     "profile_left": "3/4 side-angle facing screen-left engaging their opponent in space with clear jawline and eye readability",
     "profile_right": "3/4 side-angle facing screen-right engaging their opponent in space with clear jawline and eye readability",
-    "at_prop": "eyes focused naturally downward on the physical prop/action before glancing up with a sharp reaction",
-    "to_camera": "direct confident front-facing eye contact looking squarely straight into the camera lens with both eyes locked on the viewer, bright eye catchlights, vivid living micro-expressions and natural blinking",
-    "each_other": "characters angle toward each other in genuine dramatic confrontation with clean facial readability instead of standing stiffly side-by-side",
+    "at_prop": "eyes focused naturally downward on the physical prop/action before glancing squarely up toward the camera with a sharp reaction",
+    "to_camera": "direct confident front-facing eye contact looking squarely straight into the camera lens (0-degree straight-on full front face and both eyes aligned directly onto the camera lens), bright eye catchlights, vivid living micro-expressions and natural blinking",
+    "each_other": "characters engage in genuine dramatic confrontation while keeping clear frontal facial readability toward the camera lens",
 }
 
 # 建议景别对应的 H3 推荐帧数（24fps）：打破全员死板 141 帧（5.8s）
@@ -619,19 +619,22 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         same_place = " in the same location" + (f" of <Picture {scene_pic}>" if scene_pic else "") + (f" ({lighting})" if lighting else "")
     parts: list[str] = []
     style = (style_base or "").strip()
-    has_to_camera_beat = any(str(b.get("eyeline") or "").strip().lower() == "to_camera" for b in beats)
     eyeline_intro = (
-        "confident direct eye contact straight into the camera lens on marked dramatic beats alongside expressive near-axis front-facing close-ups (face clearly facing toward the camera so both eyes, bright catchlights, and living micro-expressions read clearly), natural blinking and organic emotional shifts; "
-        if has_to_camera_beat
-        else "expressive near-axis front-facing close-ups (face clearly facing toward the camera so both eyes, bright catchlights, and living micro-expressions read clearly) alongside OTS and two-shots, confident eye engagement and natural blinking; "
+        "Direct full-frontal camera-aligned cinematography on every speaking close-up and medium shot: "
+        "whenever a character speaks, position the camera squarely straight in front of them so their full front face, symmetrical nose bridge, and both eyes face directly straight into the camera lens (0-degree frontal facing while speaking, bright eye catchlights, vivid living micro-expressions and natural blinking); "
     )
     intro = (
         f"{style + '. ' if style else ''}"
         + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
-        + "Observable lived-in human micro-acting with realistic baseline stillness, natural blinking, subtle breathing, eye-focus transitions and weight shifts before reacting to other characters; "
+        + "Observable lived-in human micro-acting with realistic baseline stillness, natural blinking, subtle breathing, and authentic weight shifts; "
         + eyeline_intro
         + "dry matte skin with real pores, no plastic smoothing. Motivated, fluid camera work with subtle organic handheld breathing and natural lens depth. "
         "Strictly no on-screen text, subtitles, captions, logos or watermark. "
+    )
+    _oblique_re = re.compile(
+        r"\b(?:turns?\s+to\s+[^,.;]{1,36}\s+off[- ]?(?:screen|camera)|looking\s+off[- ]?(?:screen|camera)|"
+        r"glances?\s+off[- ]?(?:screen|camera)|in\s+(?:a\s+)?(?:3/4|three[- ]quarter|side)[- ]?profile)\b",
+        re.IGNORECASE,
     )
     windows = scene_beat_windows(shot)
     for i, b in enumerate(beats):
@@ -649,24 +652,37 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
         b_eye = str(b.get("eyeline") or "").strip().lower()
         b_scale = str(b.get("scale") or b.get("shot_scale") or "").strip().lower()
-        if b_eye == "to_camera":
-            seg += "Direct front-facing gaze straight into the camera lens: both eyes locked confidently onto the camera lens with bright catchlights, vivid living micro-expressions and natural blinking. "
+        line = str(b.get("line") or "").strip()
+        spk = str(b.get("speaker") or "").strip()
+        cam_low = cam.lower()
+        is_explicit_non_frontal = (
+            bool(b.get("no_face"))
+            or b_eye in ("profile_left", "profile_right", "at_prop")
+            or b_scale in ("wide", "ots", "extreme_closeup")
+            or "over-the-shoulder" in cam_low
+            or "over the shoulder" in cam_low
+            or "profile" in cam_low
+        )
+        want_frontal_speak = bool(line and spk and not is_explicit_non_frontal)
+        if b_eye == "to_camera" or want_frontal_speak:
+            seg += "Direct full-frontal straight-on framing facing squarely into the camera lens: full front face symmetrical to the lens and both eyes aligned directly straight at the camera while speaking, bright eye catchlights, vivid living micro-expressions and natural blinking. "
+            if act and want_frontal_speak:
+                act = _oblique_re.sub("faces squarely straight toward the camera", act)
         elif b_eye == "near_axis":
-            seg += "Near-axis front-facing framing: face angled squarely toward the camera with confident lively eyes, bright catchlights and vivid facial micro-expressions. "
+            seg += "Direct front-facing framing: full front face angled squarely toward the camera with both eyes aligned straight toward the lens, bright catchlights and vivid facial micro-expressions. "
         elif b_eye in EYELINE_DIRECTIVES and b_eye not in ("each_other", "at_prop"):
             seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
-        elif b_scale == "closeup" and not b.get("no_face") and "profile" not in cam.lower() and "over-the-shoulder" not in cam.lower():
-            seg += "Near-axis front-facing clarity so both eyes, catchlights, and micro-expressions read cleanly. "
+        elif b_scale == "closeup" and not b.get("no_face") and "profile" not in cam_low and "over-the-shoulder" not in cam_low:
+            seg += "Direct front-facing clarity with full front face and both eyes facing squarely toward the camera lens. "
         if act:
             seg += act.rstrip(".") + ". "
         if micro:
             seg += micro.rstrip(".") + ". "
-        line = str(b.get("line") or "").strip()
-        spk = str(b.get("speaker") or "").strip()
         if line and spk:
             tone = str(b.get("tone") or "natural").strip()
             vspec = str(voices.get(spk) or "natural voice speaking crisp standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
-            seg += f"(S{sid[spk]}) says in a {vspec}, {tone}: <d>[Chinese] {line} </d> "
+            frontal_prefix = "Facing squarely front-on with both eyes aligned directly into the camera lens, " if want_frontal_speak else ""
+            seg += f"{frontal_prefix}(S{sid[spk]}) says in a {vspec}, {tone}: <d>[Chinese] {line} </d> "
         parts.append(seg.strip())
     sound = str(shot.get("sound") or "Authentic realistic on-location ambience and natural foley.").strip()
     music = str(shot.get("music") or "None.").strip()
@@ -797,8 +813,8 @@ def build_cinema_h3_prompt(
         surface_guard = (
             "Single continuous unbroken camera take seamlessly continuing from frame 1 to final frame with ZERO mid-shot jump cuts, "
             "ZERO sudden zoom-in crop jumps, ZERO abrupt angle switches, ZERO posture teleporting, and ZERO invented background walls or paintings. "
-            "Restrained authentic prestige-cinema human acting: natural blinking, subtle living eye micro-movements, organic breathing pauses, relaxed realistic mouth articulation — "
-            "strictly ZERO stiff unblinking stare, ZERO exaggerated theatrical mugging, ZERO locked sorrowful furrowed brows, ZERO artificial O-shaped mouth, and ZERO abrupt mask-like mood snaps. "
+            "Restrained authentic prestige-cinema human acting: full front face and both eyes aligned squarely toward the camera lens while speaking, natural blinking, subtle living eye micro-movements, organic breathing pauses, relaxed realistic mouth articulation — "
+            "zero exaggerated theatrical mugging, zero locked sorrowful furrowed brows, zero artificial O-shaped mouth, and zero abrupt mask-like mood snaps. "
             "Keep facial textures realistic and natural with zero plastic smoothing and zero oily forehead glare "
             "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
         )
