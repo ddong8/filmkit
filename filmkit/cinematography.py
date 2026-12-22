@@ -549,6 +549,70 @@ def _fmt_ts(sec: float) -> str:
     return f"{int(sec // 60):02d}:{sec % 60:06.3f}"
 
 
+_FLAT_VOICE_ADJS_RE = re.compile(
+    r"\b(?:unhurried|understated|measured|monotone|even[- ]?toned|poised|crisp\s+standard)\b",
+    re.IGNORECASE,
+)
+
+
+def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str, str, str]:
+    """把泛化情绪词与播音腔人声描述转译为 MiniMax-H3 原生影视级声学表演指令（杜绝念稿/读台词感）。
+
+    返回 (vocal_prep, vocal_style, clean_voice_spec)：
+    - vocal_prep：放在 (S1) 之前的自然呼吸/停顿/肢体发声准备；
+    - vocal_style：紧跟在 (S1) says 后的声学起伏、重音、语速与停顿指示；
+    - clean_voice_spec：剔除 unhurried/measured/understated/poised 等诱发播音腔的扁平修饰词后的声线描述。
+    """
+    t = str(tone or "").strip()
+    tl = t.lower()
+    clean_vs = _FLAT_VOICE_ADJS_RE.sub("natural conversational", str(voice_spec or "").strip())
+    clean_vs = re.sub(r"\s{2,}", " ", clean_vs).strip(" ,")
+    if not clean_vs:
+        clean_vs = "expressive mainland Chinese film actor voice speaking natural conversational Mandarin, zero regional accent"
+
+    if any(k in tl for k in ("angry", "roar", "furious", "bark", "savage", "rage", "fury", "snarl", "暴躁", "怒", "吼", "厉喝", "咆哮")):
+        return (
+            "Jaw clenching with a sharp audible intake of breath, ",
+            "with raw surging volume, gravelly vocal grit, accelerating pace and explosive pitch spikes on key words",
+            clean_vs,
+        )
+    if any(k in tl for k in ("panic", "terrif", "frantic", "urgent", "breathless", "anxious", "trembl", "crack", "shriek", "squeak", "stutter", "慌", "急", "惊恐", "发颤", "破音", "喘")):
+        return (
+            "Catching a hurried audible breath, ",
+            "with breathless uneven pacing, trembling emotional pitch shifts, slight vocal crack and raw live-action urgency",
+            clean_vs,
+        )
+    if any(k in tl for k in ("whisper", "hush", "eerie", "ominous", "venom", "低语", "气声", "耳语", "阴森", "压低")):
+        return (
+            "Dropping breathily into a tight hushed register, ",
+            "with gravelly close-mic whisper dynamics, tense micro-pauses and sudden chilling vocal weight",
+            clean_vs,
+        )
+    if any(k in tl for k in ("mock", "sarcas", "scoff", "smug", "oily", "bait", "ironic", "sly", "冷笑", "嘲讽", "讥讽", "笑里藏刀", "戏谑")):
+        return (
+            "Letting out a faint dry scoff under the breath, ",
+            "with sly fluctuating pitch, stretched biting irony on key words and sharp conversational pauses",
+            clean_vs,
+        )
+    if any(k in tl for k in ("cold", "icy", "arctic", "razor", "cutting", "pierc", "chilling", "deadpan", "冷", "森冷", "锋利", "逼问", "质问")):
+        return (
+            "Taking a short tight exhale and pausing half a beat, ",
+            "with low steel-edged vocal tension, deliberate uneven pauses and sharp piercing emphasis on the decisive words — never flat recitation",
+            clean_vs,
+        )
+    if any(k in tl for k in ("command", "decisive", "stern", "authorit", "warning", "defiant", "威严", "果断", "厉声", "震慑")):
+        return (
+            "Drawing a grounded breath with rising intensity, ",
+            "with resonant theatrical weight, crisp dramatic pauses and hammering vocal stress on the final words",
+            clean_vs,
+        )
+    return (
+        "Taking a natural subtle breath before speaking, ",
+        "with rich live-action conversational prosody, fluctuating pitch, organic micro-pauses and authentic emotional cadence — never flat news-anchor reading",
+        clean_vs,
+    )
+
+
 def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") -> str:
     """整场戏 MiniMax-H3 原生多镜头提示词（官方 [Shot N] + 时间点硬切 + (S1)/(S2) 说话人 + <Picture>/<Audio> 引用）。
 
@@ -612,7 +676,10 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         )
     for j, k in enumerate(audio_spk):
         if k in sid:
-            head.append(f"The exact standard Mainland Mandarin voice timbre of <Audio {j + 1}> is strictly matched for (S{sid[k]}) {names.get(k) or k}.")
+            head.append(
+                f"The exact standard Mainland Mandarin voice timbre of <Audio {j + 1}> is strictly matched for (S{sid[k]}) {names.get(k) or k}, "
+                "performing ONLY the vocal timbre while acting with vivid live-action cinema prosody — rich pitch variation, audible natural breaths, uneven human pacing and intense emotional shifts (never flat recitation or news-anchor reading)."
+            )
 
     same_place = ""
     if location or scene_pic:
@@ -680,9 +747,10 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
             seg += micro.rstrip(".") + ". "
         if line and spk:
             tone = str(b.get("tone") or "natural").strip()
-            vspec = str(voices.get(spk) or "natural voice speaking crisp standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
+            vspec = str(voices.get(spk) or "natural voice speaking standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
+            vocal_prep, vocal_style, clean_vspec = _compile_expressive_vocal_direction(tone, vspec)
             frontal_prefix = "Facing squarely front-on with both eyes aligned directly into the camera lens, " if want_frontal_speak else ""
-            seg += f"{frontal_prefix}(S{sid[spk]}) says in a {vspec}, {tone}: <d>[Chinese] {line} </d> "
+            seg += f"{frontal_prefix}{vocal_prep}(S{sid[spk]}) says {vocal_style} in a {clean_vspec}, {tone}: <d>[Chinese] {line} </d> "
         parts.append(seg.strip())
     sound = str(shot.get("sound") or "Authentic realistic on-location ambience and natural foley.").strip()
     music = str(shot.get("music") or "None.").strip()
@@ -792,10 +860,11 @@ def build_cinema_h3_prompt(
 
     if line:
         tone = str(shot.get("tone") or shot.get("acting") or "natural expressive live-action cadence").strip()
-        vspec = (voice_spec or "natural mainland Chinese voice speaking crisp standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
+        vspec = (voice_spec or "natural mainland Chinese voice speaking conversational Mainland Mandarin with accurate four tones, zero regional accent").strip()
+        vocal_prep, vocal_style, clean_vspec = _compile_expressive_vocal_direction(tone, vspec)
         speech_block = (
             f"Starting smoothly around 0.35 seconds and finishing every single Chinese character cleanly before the clip ends, "
-            f"speaking in a {vspec}, {tone}, (S1) says: <d>[Chinese] {line} </d>"
+            f"{vocal_prep}(S1) says {vocal_style} in a {clean_vspec}, {tone}: <d>[Chinese] {line} </d>"
         )
     else:
         speech_block = (

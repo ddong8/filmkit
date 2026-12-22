@@ -1650,7 +1650,8 @@ def _build_dialogue_prompt(
         "3) 嘴上永远不直接念出潜台词，也不允许角色替编剧做全知科普（严格遵守信息差矩阵 `blind_to`）；\n"
         "4) 严格拉开角色声线差距：对照机械语态卡与标杆原句，让每个角色句长、口癖、压迫感迥异；\n"
         "5) 单句口播严格控制在 6~18 字，每场对白总字数控制在 35~58 字（留出 1~2 个无台词动作/眼神拍制造呼吸感），且必须完整写满全部场次（从第 1 场到末场结尾定格一个不能少！）；\n"
-        "6) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
+        "6) 反平淡与去念稿铁律：严禁汇报总结体白开水台词（如「案子破了，但这笔账才刚起头」「今后务必双人核秤」）；每一句都必须带锋芒、反问、设套、打断或笑里藏刀，善用破折号「——」与省略号「……」制造真实换气停顿与语义急转；`tone` 必须写具体声学表演指示（如「先压低气声冷笑半拍再骤然咬字逼问」「急促喘气发颤语速骤快尾音破音」「咬牙低吼猛然拔高」），禁止只写「冷静/坚定/认真」等空泛标签；\n"
+        "7) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
         f"{fs_block}\n{ex_block}\n"
         f"角色机械语态卡：\n{vc_block}\n\n"
         f"{ld_block}\n{lb_block}\n"
@@ -1680,8 +1681,8 @@ def _build_dialogue_prompt(
         '          "subtext": "角色藏在心底没明说的真实意图",\n'
         '          "physical_tell": "具体可拍的物理微动作与视线转移",\n'
         '          "line": "6-18字口语化带锋芒中文台词（纯动作拍留空）",\n'
-        '          "tone": "冷静克制/虚张声势/冷笑试探/暴躁压迫 等",\n'
-        '          "eyeline_hint": "near_axis|ots|each_other|at_prop|to_camera（仅高光压迫/反转拍用 to_camera，全集<=25%）",\n'
+        '          "tone": "具体声学表演指示（如：先压低气声冷笑再突然咬字逼问 / 急促换气语速骤快尾音微颤）",\n'
+        '          "eyeline_hint": "to_camera（所有开口说话特写/中景默认正脸直视镜头）|at_prop|ots|wide",\n'
         '          "actor_ooc_check": "演员围读一句自检"\n'
         "        }\n"
         "      ]\n"
@@ -1772,7 +1773,7 @@ def _build_director_prompt(
             "2) 把文学剧本里的 `physical_tell` 转成精准英文电影画面与三拍微表演（`camera` 写明机位/焦段/有动机运镜，`action` 写明物理动作与可观测微表情，`micro_acting` 补强基线->眼神转移->生理反应）；\n"
             "3) 视线硬规范（必须遵守）：所有人物开口说话的特写和中景镜头默认必须使用 `eyeline: \"to_camera\"`（正脸 0 度对准镜头、双眼直视镜头自然说话，配合真实眨眼与微表情，严禁说话时把脸偏转 30~45° 看向画外）；仅纯远景入场(`wide`)、纯道具大特写(`at_prop`)或极少数背影过肩(`ots`)才使用非正对视线；\n"
             "4) 英文 `sound` 写明具体物理拟音词（供 MMAudio v2 44k 帧级拟音使用）；\n"
-            "5) 原样忠实保留每拍中文 `line`（不丢字不注水）。\n\n"
+            "5) 原样忠实保留每拍中文 `line`（不丢字不注水），并把 `tone` 译成具体的英文声学表演指示（写明呼吸换气、音高起伏、重音停顿与语速变化，例如 `short dry exhale, voice dropping low then snapping sharp on the final word with uneven dramatic cadence`，严禁只写 calm/firm 等平淡标签）。\n\n"
             f"角色外貌表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
             f"{('画面连戏约束：' + continuity_summary) if continuity_summary else ''}\n"
             f"终审锁定完整文学剧本：\n{_dump_full_json(locked_draft, max_chars=32000)}\n\n"

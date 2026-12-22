@@ -59,8 +59,9 @@ def test_speaking_beats_force_full_frontal_camera_alignment() -> None:
     assert "stiff unblinking stare" not in low
     # 2) 即便脚本没写 eyeline 或写了 each_other，只要开口说话且非 OTS/wide/profile，都注入正脸直对镜头指令
     assert p.count("Direct full-frontal straight-on framing facing squarely into the camera lens") >= 2, p
-    assert "Facing squarely front-on with both eyes aligned directly into the camera lens, (S1) says" in p
-    assert "Facing squarely front-on with both eyes aligned directly into the camera lens, (S2) says" in p
+    assert p.count("Facing squarely front-on with both eyes aligned directly into the camera lens, ") >= 2, p
+    assert "(S1) says " in p and "(S2) says " in p
+    assert "breath" in low and "never flat" in low
 
 
 def test_single_shot_h3_prompt_has_zero_stare_negation() -> None:
@@ -120,9 +121,31 @@ def test_production_gates_angle34_refs_to_ots_or_profile_only() -> None:
     assert "_scene_needs_side_ref" in src
 
 
+def test_expressive_vocal_acting_replaces_flat_recitation() -> None:
+    prep, style, vs = cine._compile_expressive_vocal_direction(
+        "icy, razor-sharp",
+        "deep, calm, measured voice speaking crisp standard Mainland Mandarin with unhurried understated authority",
+    )
+    assert "exhale" in prep.lower()
+    assert "never flat recitation" in style.lower()
+    for flat_w in ("unhurried", "understated", "measured", "crisp standard"):
+        assert flat_w not in vs.lower(), vs
+
+    prep_ang, style_ang, _ = cine._compile_expressive_vocal_direction("furious, barked", "booming voice")
+    assert "intake of breath" in prep_ang.lower() and "explosive pitch spikes" in style_ang.lower()
+
+    dp_dlg = writers_room._build_dialogue_prompt(
+        architect_plan={"title": "测试", "scenes": []},
+        characters=[{"name": "沈归"}],
+        story_ledger={},
+    )
+    assert "反平淡与去念稿铁律" in dp_dlg and "具体声学表演指示" in dp_dlg
+
+
 if __name__ == "__main__":
     test_speaking_beats_force_full_frontal_camera_alignment()
     test_single_shot_h3_prompt_has_zero_stare_negation()
     test_writers_room_and_lorebook_default_to_frontal_to_camera()
     test_production_gates_angle34_refs_to_ots_or_profile_only()
-    print("[ALL PASS] v4.9.3 正脸直视镜头说话硬规则全通")
+    test_expressive_vocal_acting_replaces_flat_recitation()
+    print("[ALL PASS] v4.9.3+v4.9.4 正脸直视镜头说话 + 去念稿影视声学表演硬规则全通")
