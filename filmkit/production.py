@@ -1478,8 +1478,33 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             return rec
 
         tries: list[dict[str, Any]] = []
+        fast_turbo = os.environ.get("FILMKIT_FAST_TURBO", "0").strip().lower() in ("1", "true", "on")
         n_drafts = int(s.get("draft_takes") if s.get("draft_takes") is not None else spec.draft_takes)
-        if n_drafts > 0 and turbo_lora_name:
+        if fast_turbo and turbo_lora_name:
+            # 快速直拍模式（--fast / FILMKIT_FAST_TURBO=1）：8 步 LightX2V Turbo Fusion + SolAttentionPatch(tau=1.0)，
+            # 默认单场 1 遍直出（省 3~4x 时长并保留 .latent 供确认后无损超分）；若首遍台词错读/漏词则自动快补 1 遍纠错
+            fast_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
+            fast_cfg.pop("h3_spectrum", None)
+            if sol_attn_on_drafts and not fast_cfg.get("h3_sol_attn"):
+                fast_cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
+                fast_cfg["h3_safe_sage_attention"] = False
+            fast_cfg["loras"] = _merge_lora_stack(list(shot_cfg.get("loras") or []), (turbo_lora_name, float(graphs.H3_TURBO_PRESET.get("lora_strength", 1.0))))
+            fast_cfg.pop("lora", None)
+            allow_asr_retry = os.environ.get("FILMKIT_FAST_ASR_RETRY", "1").strip().lower() not in ("0", "false", "off")
+            max_fast = 2 if allow_asr_retry else 1
+            last_fix_hint = ""
+            for attempt in range(max_fast):
+                seed = int(s["seed"]) + attempt * 7919
+                cand = spec.cand_dir / f"shot_{idx:02d}_fast{attempt}.mp4"
+                eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint) if (attempt > 0 and last_fix_hint) else prompt
+                rec = _run_and_score_scene_take(fast_cfg, eff_prompt, seed, cand, f"fast{attempt}", attempt, save_latent=True)
+                tries.append(rec)
+                last_fix_hint = str((rec.get("vlm") or {}).get("fix_hint") or "").strip()
+                if rec.get("asr_ok", True):
+                    break
+                if attempt + 1 < max_fast:
+                    log(f"[s{idx:02d}] FAST MODE ASR 未达标 ({rec['asr'].get('match_ratio')})，自动快补 1 遍纠错...")
+        elif n_drafts > 0 and turbo_lora_name:
             # 阶段 1：用 LightX2V Turbo 8 步加速插件 + SolAttentionPatch(tau=1.0) 低成本快抽多版草稿（G4 实测 ~2.46x 叠加提速）
             turbo_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
             turbo_cfg.pop("h3_spectrum", None)
@@ -3176,8 +3201,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--engine", default="", choices=["", "seedvr2", "h3_latent"], help="upscale 超分后端（seedvr2 或 MiniMax-H3 原生 h3_latent）")
     ap.add_argument("--rounds", type=int, default=2, help="polish 多轮打磨轮数")
     ap.add_argument("--llm", action="store_true", help="review 时启用 LLM 深度编剧语义审稿")
+    ap.add_argument("--fast", action="store_true", help="启用快速版 8 步 Turbo+SolAttn 单遍直拍（台词错读自动快补 1 遍）")
     ap.add_argument("--note", default="", help="confirm 时记录的备注")
     args = ap.parse_args(argv)
+    if args.fast:
+        os.environ["FILMKIT_FAST_TURBO"] = "1"
     spec, _ = load_spec(args.script)
     if args.cmd not in ("preflight", "review", "polish"):
         spec.film_dir.mkdir(parents=True, exist_ok=True)

@@ -82,6 +82,7 @@ def test_production_and_assemble_both_gate_neural_foley() -> None:
     assert "should_run_neural_foley_for_shot(" in prod_src
     assert "should_run_neural_foley_for_shot(" in asm_src
     assert "audit_cast_distinctiveness(" in prod_src
+    assert "FILMKIT_FAST_TURBO" in prod_src and '"--fast"' in prod_src
 
 
 def test_audit_cast_distinctiveness_blocks_twin_protagonists() -> None:
