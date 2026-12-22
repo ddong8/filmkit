@@ -460,6 +460,7 @@ def test_v440_motion_qc_luma_grain_shutter_solattn_tara_acestep15_and_novasr() -
         dummy, "p", 7, 243, ["a.jpg"], "s_sol", ref_video_names=["mot.mp4"],
     )
     assert g_sol["16sol"]["class_type"] == "SolAttentionPatch" and "16b" not in g_sol
+    assert g_sol["16sol"]["inputs"]["tau"] == 1.0
     assert g_sol["16sol"]["inputs"]["int8_qk"] is False and g_sol["16sol"]["inputs"]["int8_pv"] is False
     g_sol_i8 = graphs.h3_reference_graph(
         {**prod.DEFAULT_H3_CFG, "h3_sol_attn": {"int8_qk": True, "int8_pv": False, "tau": 1.3}},

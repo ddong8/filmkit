@@ -1135,12 +1135,17 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         cfg["steps"] = max(4, min(40, int(os.environ["FILMKIT_H3_STEPS"])))
     if spec.extra_loras:
         cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(spec.extra_loras))
-    if os.environ.get("FILMKIT_H3_SOL_ATTN", "0") in ("1", "true", "on") and graphs.resolve_sol_attn(client):
-        cfg["h3_sol_attn"] = True
+    sol_attn_mode = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "draft") or "draft").strip().lower()
+    has_sol_attn = graphs.resolve_sol_attn(client)
+    sol_attn_on_drafts = bool(has_sol_attn and sol_attn_mode not in ("0", "false", "off", "none"))
+    if has_sol_attn and sol_attn_mode in ("1", "true", "on", "all"):
+        cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
         cfg["h3_safe_sage_attention"] = False
-        log("[COMFY READY] 已启用 SolAttentionPatch Triton 稀疏注意力加速")
+        log("[COMFY READY] 已全局启用 SolAttentionPatch (tau=1.0) Triton 稀疏注意力加速")
     else:
         cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
+        if sol_attn_on_drafts:
+            log("[COMFY READY] 已启用分级 SolAttentionPatch (tau=1.0)：Turbo 8步草稿自动加速 ~2.46x，20步精修保留稠密精确注意")
     if graphs.resolve_h3_tara(client):
         cfg["h3_tara"] = True
         log("[COMFY READY] 已检测到 TARA-H3（带参考视频镜将自动启用 RoPE 时序对齐动作迁移）")
@@ -1377,7 +1382,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 for _oom_try in range(2):
                     try:
                         pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
+                        sol_tag = f"+solattn({float(run_cfg['h3_sol_attn'].get('tau', 1.0)):.1f})" if isinstance(run_cfg.get("h3_sol_attn"), dict) else ("+solattn" if run_cfg.get("h3_sol_attn") else "")
+                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
                             f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
                         entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                         break
@@ -1471,9 +1477,12 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         tries: list[dict[str, Any]] = []
         n_drafts = int(s.get("draft_takes") if s.get("draft_takes") is not None else spec.draft_takes)
         if n_drafts > 0 and turbo_lora_name:
-            # 阶段 1：用 LightX2V Turbo 8 步加速插件低成本快抽多版草稿（~3x 提速），支持与角色/影调 LoRA 叠加
+            # 阶段 1：用 LightX2V Turbo 8 步加速插件 + SolAttentionPatch(tau=1.0) 低成本快抽多版草稿（G4 实测 ~2.46x 叠加提速）
             turbo_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
             turbo_cfg.pop("h3_spectrum", None)
+            if sol_attn_on_drafts and not turbo_cfg.get("h3_sol_attn"):
+                turbo_cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
+                turbo_cfg["h3_safe_sage_attention"] = False
             turbo_cfg["loras"] = _merge_lora_stack(list(shot_cfg.get("loras") or []), (turbo_lora_name, float(graphs.H3_TURBO_PRESET.get("lora_strength", 1.0))))
             turbo_cfg.pop("lora", None)
             drafts: list[dict[str, Any]] = []

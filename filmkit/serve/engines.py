@@ -1445,10 +1445,10 @@ def _animate_via_comfy_h3(
             h3_prompt = " ".join(ref_clauses) + "\n\n" + h3_prompt
     from filmkit.serve.studio_store import resolve_h3_speed_tier
     h3_steps, use_tc, tc_thresh = resolve_h3_speed_tier(settings)
-    use_sol_attn = bool(
-        (settings.get("h3_sol_attn_enabled") or os.environ.get("FILMKIT_H3_SOL_ATTN", "0") in ("1", "true", "on"))
-        and graphs.resolve_sol_attn(client)
-    )
+    sol_env = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "draft") or "draft").strip().lower()
+    sol_explicit_on = bool(settings.get("h3_sol_attn_enabled") or sol_env in ("1", "true", "on", "all"))
+    sol_draft_auto = bool(sol_env not in ("0", "false", "off", "none") and int(h3_steps) <= 10)
+    use_sol_attn = bool((sol_explicit_on or sol_draft_auto) and graphs.resolve_sol_attn(client))
     cfg = {
         "width": dims[0],
         "height": dims[1],
@@ -1457,7 +1457,7 @@ def _animate_via_comfy_h3(
         "sampler": "res_multistep",
         "scheduler": "simple",
         "ref_image_size": str(settings.get("h3_ref_image_size") or "max").strip() or "max",
-        "h3_sol_attn": use_sol_attn,
+        "h3_sol_attn": ({"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False} if use_sol_attn else False),
         "h3_safe_sage_attention": (False if use_sol_attn else bool(
             settings.get("compute_h3_safe_sage_attention", True)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")

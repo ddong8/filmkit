@@ -240,8 +240,16 @@ def asr_audit_clip(
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = json.loads(r.read().decode("utf-8"))
-    raw_txt = gm.extract_gemini_text(data)
-    parsed = json.loads(raw_txt)
+    raw_txt = (gm.extract_gemini_text(data) or "").strip()
+    if not raw_txt:
+        raise ValueError("ASR 返回空响应")
+    try:
+        parsed = json.loads(raw_txt)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", raw_txt, re.S)
+        if not m:
+            raise
+        parsed = json.loads(m.group(0))
     if not isinstance(parsed, dict):
         parsed = {}
     spoken = str(parsed.get("spoken_text") or "").strip()
