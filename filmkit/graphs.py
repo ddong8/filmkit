@@ -550,6 +550,9 @@ def h3_reference_graph(
     inpaint_source_video=None,
     inpaint_mask_video=None,
     save_video_latent=False,
+    init_video_name=None,
+    init_latent_name=None,
+    refine_denoise=1.0,
 ):
     """ref2va 全模态参考图/声纹/动作视频/5帧尾段续拍/FunControlNet/滑窗/多LoRA 完整图。
 
@@ -793,21 +796,50 @@ def h3_reference_graph(
                                   "shift_video": float(cfg.get("shift_video", 1.0)),
                                   "shift_audio": float(cfg.get("shift_audio", 1.0))}}
         model_out = ["16", 0]
+    denoise_val = max(0.05, min(1.0, float(refine_denoise)))
+    use_latent_refine = bool((init_latent_name or init_video_name) and denoise_val < 0.99)
+    latent_in = ["5", 1]
+    audio_out = ["14", 0]
+    if use_latent_refine:
+        # 二阶段低噪精修：以胜出草稿的视频 Latent（或编码视频）+ 原声 Latent 作为起点，锁住草稿好构图/好表演/好口型，
+        # 用 20 步全精度 Spectrum 只提升皮肤、光影与时序质感，并保留草稿已过审的纯净原声（0ms 口型零漂移）
+        if init_video_name:
+            graph["70"] = {"class_type": "LoadVideo", "inputs": {"file": init_video_name}}
+            graph["71"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["70", 0]}}
+            graph["73"] = {"class_type": "VAEEncodeAudio", "inputs": {"audio": ["71", 1], "vae": ["4", 0]}}
+            audio_out = ["71", 1]
+        else:
+            graph["73s"] = {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["5", 1]}}
+            graph["73"] = {"class_type": "PassThrough", "inputs": {"value": ["73s", 1]}}
+        if init_latent_name:
+            graph["72"] = {"class_type": "LoadLatent", "inputs": {"latent": init_latent_name}}
+        else:
+            graph["72"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["71", 0], "vae": ["3", 0]}}
+        graph["74"] = {
+            "class_type": "LTXVConcatAVLatent",
+            "inputs": {
+                "video_latent": ["72", 0],
+                "audio_latent": ["73", 0] if init_video_name else ["73s", 1],
+            },
+        }
+        if not init_video_name:
+            graph.pop("73", None)
+        latent_in = ["74", 0]
     graph.update({
         "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
         "8": {"class_type": "KSamplerSelect",
               "inputs": {"sampler_name": cfg.get("sampler", "res_multistep")}},
         "9": {"class_type": "BasicScheduler",
               "inputs": {"model": model_out, "scheduler": cfg.get("scheduler", "simple"),
-                         "steps": cfg["steps"], "denoise": 1.0}},
+                         "steps": cfg["steps"], "denoise": denoise_val}},
         "11": {"class_type": "BasicGuider", "inputs": {"model": model_out, "conditioning": cond_out}},
         "12": {"class_type": "SamplerCustomAdvanced",
                "inputs": {"noise": ["7", 0], "guider": ["11", 0], "sampler": ["8", 0],
-                          "sigmas": ["9", 0], "latent_image": ["5", 1]}},
+                          "sigmas": ["9", 0], "latent_image": latent_in}},
         "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}},
         "14": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}},
         "17": {"class_type": "CreateVideo",
-               "inputs": {"images": ["13", 0], "fps": float(cfg["fps"]), "audio": ["14", 0], "bit_depth": 8}},
+               "inputs": {"images": ["13", 0], "fps": float(cfg["fps"]), "audio": audio_out, "bit_depth": 8}},
         "18": _save_video(["17", 0], filename_prefix, cfg.get("gen_crf")),
     })
     if save_video_latent:

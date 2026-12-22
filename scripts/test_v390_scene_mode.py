@@ -67,7 +67,24 @@ def test_multishot_prompt_and_normalize() -> None:
     assert prod._resolve_shot_first_frame(prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: ""), s) is None
     _spec_default = prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
     assert _spec_default.face_closeup_refs is True and _spec_default.min_takes >= 3, "整场戏默认须开启大脸特写锁脸并每场至少抽 3 次"
-    assert "never into the camera lens" in p
+    assert "near-axis front-facing" in p and "strictly NO stiff blank mannequin staring" in p
+    assert "never into the camera lens" not in p
+    # 显式 eyeline="to_camera"（反转/压迫/主观高光镜）必须保留并注入直视镜头提示词，且 enforce 不得清洗 <=25% 预算内的显式直视镜
+    s_cam = _scene()
+    s_cam["beats"][-1]["eyeline"] = "to_camera"
+    s_cam["beats"][1]["eyeline"] = "near_axis"
+    p_cam = cine.build_cinema_h3_prompt({**prod.normalize_scene_shot(s_cam), "_audio_speakers": ["feng", "shen"], "_scene_ref_index": 0})
+    assert "Direct front-facing gaze straight into the camera lens" in p_cam
+    assert "Near-axis front-facing framing" in p_cam
+    deliberate_sb = [
+        {"idx": 1, "speaker": "a", "shot_scale": "medium", "camera_angle": "eye_level", "eyeline": "off_right", "duration": 4.0},
+        {"idx": 2, "speaker": "b", "shot_scale": "medium", "camera_angle": "eye_level", "eyeline": "off_left", "duration": 4.0},
+        {"idx": 3, "speaker": "a", "shot_scale": "medium", "camera_angle": "eye_level", "eyeline": "near_axis", "duration": 4.0},
+        {"idx": 4, "speaker": "b", "shot_scale": "medium", "camera_angle": "eye_level", "eyeline": "to_camera", "duration": 4.0},
+        {"idx": 5, "speaker": "a", "shot_scale": "medium", "camera_angle": "eye_level", "eyeline": "off_right", "duration": 4.0},
+    ]
+    fixed_sb = cine.enforce_storyboard_diversity(deliberate_sb)
+    assert fixed_sb[3]["eyeline"] == "to_camera", f"<=25% 预算内的显式 to_camera 高光镜应被保留: {fixed_sb}"
     wins = cine.scene_beat_windows(s, 10.12)
     assert wins[0][0] == 0.0 and wins[1][0] == 4.0 and wins[2] == (8.2, 10.12)
     print("[PASS] 1) 多镜头提示词、条目规范化与首帧默认不锁")
@@ -500,6 +517,86 @@ def test_v440_motion_qc_luma_grain_shutter_solattn_tara_acestep15_and_novasr() -
     print("[PASS] 8) v4.4 致密光流防呆板+口型同步选片 + SolAttn/TARA-H3 + ACE-Step1.5分幕配乐 + NovaSR 48K + 亮度响应35mm颗粒与180°快门全通")
 
 
+def test_v460_latent_refine_lip_weight_early_stop_cast_lora_and_lufs() -> None:
+    import tempfile
+    from filmkit import video as vid
+    from filmkit.pipeline import h3_lora_trainer as hlt
+
+    # 9a) 二阶段草稿 Latent 低噪精修图（保留草稿好表演与原声 0ms 零漂移，denoise=0.52）
+    dummy = {"diffusion": "ref2va.safetensors", "encoder": "enc.safetensors", "video_vae": "v.safetensors", "audio_vae": "a.safetensors"}
+    g_ref = graphs.h3_reference_graph(
+        {**prod.DEFAULT_H3_CFG, "steps": 20, "h3_spectrum": True},
+        dummy, "p", 42, 328, ["a.jpg"], "s_latref",
+        init_video_name="draft_win.mp4", init_latent_name="draft_win.latent", refine_denoise=0.52,
+    )
+    assert g_ref["70"]["class_type"] == "LoadVideo" and g_ref["72"]["class_type"] == "LoadLatent"
+    assert g_ref["74"]["class_type"] == "LTXVConcatAVLatent"
+    assert g_ref["9"]["inputs"]["denoise"] == 0.52
+    assert g_ref["12"]["inputs"]["latent_image"] == ["74", 0]
+    assert g_ref["17"]["inputs"]["audio"] == ["71", 1]
+
+    # 9b) 选片口型权重：复现 ep07 s01 draft2（真口型 0.88 / DYN 0.94 / VLM 6.60）必须击败 draft3（弱口型 0.44 / VLM 6.66）
+    d2_good_lip = {
+        "tag": "draft2", "asr_ok": True, "vlm_ok": False,
+        "judge": {"passed": False, "primary_mean": 0.619},
+        "vlm": {"overall_score": 6.60, "scores": {"performance": 6.8, "framing": 6.6, "style": 6.6}},
+        "dynamics": {
+            "skipped": False, "dynamics_score": 0.94, "stiff_flag": False,
+            "gnm_face": {"skipped": False, "lip_sync_score": 0.88, "gnm_face_score": 0.94, "lip_frozen_flag": False, "dead_stare_flag": False},
+        },
+    }
+    d3_weak_lip = {
+        "tag": "draft3", "asr_ok": True, "vlm_ok": False,
+        "judge": {"passed": False, "primary_mean": 0.652},
+        "vlm": {"overall_score": 6.66, "scores": {"performance": 6.7, "framing": 6.6, "style": 6.7}},
+        "dynamics": {
+            "skipped": False, "dynamics_score": 0.81, "stiff_flag": False,
+            "gnm_face": {"skipped": False, "lip_sync_score": 0.44, "gnm_face_score": 0.78, "lip_frozen_flag": False, "dead_stare_flag": False},
+        },
+    }
+    assert prod.pick_best([d3_weak_lip, d2_good_lip])["tag"] == "draft2"
+
+    # 9c) 草稿高分早停门禁
+    hi = {
+        "asr_ok": True, "vlm_ok": True,
+        "judge": {"passed": True, "primary_mean": 0.76},
+        "vlm": {"overall_score": 7.5},
+        "dynamics": {"skipped": False, "stiff_flag": False, "gnm_face": {"skipped": False, "gnm_face_score": 0.92}},
+    }
+    assert prod._is_high_score_draft(hi) is True
+    assert prod._is_high_score_draft({**hi, "vlm": {"overall_score": 6.9}}) is False
+    assert prod._is_high_score_draft({**hi, "dynamics": {"skipped": False, "stiff_flag": False, "gnm_face": {"skipped": False, "gnm_face_score": 0.82}}}) is False
+
+    # 9d) 多角色 H3 Ref2VA LoRA 自动挖掘与自动装配 + 跨场 EBU R128 LUFS 测量与对齐
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    with tempfile.TemporaryDirectory(prefix="filmkit_v46_test_") as td:
+        td_p = Path(td)
+        lora_dir = td_p / "loras"
+        lora_dir.mkdir()
+        (lora_dir / "xqz_shen_h3_r16.safetensors").write_bytes(b"0" * 64)
+        (lora_dir / "xqz_feng_h3_r16.safetensors").write_bytes(b"0" * 64)
+        l_stack, trigs = hlt.resolve_auto_character_loras(["shen", "qian", "feng"], lora_dir, "xqz", strength=0.72)
+        assert l_stack == [("xqz_shen_h3_r16.safetensors", 0.72), ("xqz_feng_h3_r16.safetensors", 0.72)], l_stack
+        assert trigs == ["xqz_shen", "xqz_feng"], trigs
+
+        # 真实 FFmpeg EBU R128 响度测量 + 跨场 -16 LUFS 对齐
+        c_quiet = td_p / "quiet.mp4"
+        c_loud = td_p / "loud.mp4"
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:size=128x128:rate=24:duration=1.2",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2", "-af", "volume=-18dB",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(c_quiet)])
+        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:size=128x128:rate=24:duration=1.2",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2", "-af", "volume=-4dB",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(c_loud)])
+        l_q = vid.probe_integrated_lufs(ff, c_quiet)
+        l_l = vid.probe_integrated_lufs(ff, c_loud)
+        assert l_q is not None and l_l is not None and l_l > l_q + 8.0, (l_q, l_l)
+        cat_a = vid.concat_audio(ff, td_p, ["quiet.mp4", "loud.mp4"], [1.2, 1.2], "cat_lufs.m4a", fp, normalize_shots=True, shot_target_lufs=-16.0)
+        assert cat_a and (td_p / cat_a).is_file() and vid.probe_duration(td_p / cat_a, ff, fp) >= 2.2
+    print("[PASS] 9) v4.6 二阶段草稿 Latent 精修 + 真口型选片加权 + 高分早停 + 多角色 LoRA 自动装配 + EBU R128 跨场响度对齐全通")
+
+
 if __name__ == "__main__":
     test_multishot_prompt_and_normalize()
     test_scene_judge_and_reroll()
@@ -509,4 +606,5 @@ if __name__ == "__main__":
     test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity()
     test_v430_spectrum_zero_loss_latent_clearvoice_and_mmaudio_foley()
     test_v440_motion_qc_luma_grain_shutter_solattn_tara_acestep15_and_novasr()
-    print("=== ALL v4.4 ABSOLUTE OPTIMAL CINEMA PIPELINE TESTS PASSED ===")
+    test_v460_latent_refine_lip_weight_early_stop_cast_lora_and_lufs()
+    print("=== ALL v4.6 ABSOLUTE OPTIMAL CINEMA PIPELINE TESTS PASSED ===")

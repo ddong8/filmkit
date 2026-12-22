@@ -23,6 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+os.environ.setdefault("FILMKIT_KEEPALIVE_DIR", str(Path(tempfile.gettempdir()) / f"filmkit_test_ka_cli_{os.getpid()}"))
 
 from filmkit.serve.compute import ColabComputeManager
 from filmkit.serve.studio_store import StudioStore

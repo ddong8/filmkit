@@ -157,6 +157,29 @@ def test_gnm_aggregate_distinguishes_vivid_vs_frozen_stare_vs_ots():
     assert r_dist["face_distortion_flag"] is True
     assert r_dist["face_integrity"] < 0.55
 
+    # 5) 高鲜活度近轴正脸/有戏直视镜头特写：正脸直面镜头但有自然眨眼、丰富微表情与精准口型同步 -> 不得误判 dead_stare_flag 且不重扣分
+    front_expressive_frames = []
+    for i in range(n):
+        ear = 0.08 if i in (9, 23) else 0.28 + 0.02 * math.sin(i * 0.6)
+        front_expressive_frames.append(
+            gnm_face_qc.extract_frame_face_metrics(
+                *_make_synthetic_729(
+                    lip_open_px=3.0 + 65.0 * env[i],
+                    mouth_w_px=58.0 + 10.0 * env[i],
+                    ear=ear,
+                    brow_h_px=26.0 + 4.5 * math.sin(i * 0.45),
+                    gaze_dx=0.01,
+                    gaze_dy=0.0,
+                    yaw_px=0.5,
+                    sigma_px=1.0,
+                ),
+                (768, 1344),
+            )
+        )
+    r_front = gnm_face_qc.aggregate_gnm_face_sequence(front_expressive_frames, eff_fps=fps, vocal_env=env, has_speech=True)
+    assert r_front["dead_stare_flag"] is False, f"有表情与眨眼的正脸特写不得误判死盯: {r_front}"
+    assert r_front["gnm_face_score"] >= 0.85, f"高鲜活度正脸特写不应被盯镜惩罚压低总分: {r_front}"
+
 
 def test_production_pick_best_penalizes_gnm_defects():
     base = {

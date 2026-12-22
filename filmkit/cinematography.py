@@ -63,13 +63,14 @@ CAMERA_MOVE_DIRECTIVES: dict[str, str] = {
 }
 
 EYELINE_DIRECTIVES: dict[str, str] = {
-    "off_left": "character looks naturally off-camera toward screen-left at their scene partner along the 180-degree axis (strictly NOT staring straight into the camera lens)",
-    "off_right": "character looks naturally off-camera toward screen-right at their scene partner along the 180-degree axis (strictly NOT staring straight into the camera lens)",
+    "near_axis": "near-axis front-facing framing: character's face is angled clearly toward the camera so both eyes, catchlights, and facial micro-expressions read vividly, with natural gaze just 5-15 degrees off-lens toward their scene partner (strictly NOT a stiff blank mannequin stare)",
+    "off_left": "character looks naturally toward screen-left at their scene partner along the 180-degree axis with clean near-axis 10-20 degree facial readability on close-ups (strictly NOT a stiff blank unblinking stare and NOT hiding the face in extreme side profile)",
+    "off_right": "character looks naturally toward screen-right at their scene partner along the 180-degree axis with clean near-axis 10-20 degree facial readability on close-ups (strictly NOT a stiff blank unblinking stare and NOT hiding the face in extreme side profile)",
     "profile_left": "3/4 side-angle facing screen-left engaging their opponent in space (NOT mugshot front-facing)",
     "profile_right": "3/4 side-angle facing screen-right engaging their opponent in space (NOT mugshot front-facing)",
     "at_prop": "eyes focused naturally downward on the physical prop/action before glancing up with a sharp reaction",
-    "to_camera": "direct deliberate breaking-the-fourth-wall or final payoff gaze toward camera",
-    "each_other": "characters angle 45 degrees toward each other in genuine dramatic confrontation instead of standing side-by-side staring at camera",
+    "to_camera": "direct deliberate front-facing gaze straight into the camera lens with vivid living micro-expressions and natural blinking (high-tension POV, confrontation, or dramatic reveal — strictly NOT a stiff blank mannequin stare)",
+    "each_other": "characters angle toward each other in genuine dramatic confrontation with clean facial readability instead of standing stiffly side-by-side",
 }
 
 # 建议景别对应的 H3 推荐帧数（24fps）：打破全员死板 141 帧（5.8s）
@@ -122,6 +123,8 @@ def infer_eyeline(shot: dict[str, Any]) -> str:
     if raw in EYELINE_DIRECTIVES:
         return raw
     txt = (str(shot.get("action") or "") + " " + str(shot.get("prompt") or "")).lower()
+    if any(k in txt for k in ("near-axis", "near axis", "off-lens", "近轴", "贴轴")):
+        return "near_axis"
     if any(k in txt for k in ("toward camera-left", "screen-left", "off-camera left")):
         return "off_left"
     if any(k in txt for k in ("toward camera-right", "screen-right", "off-camera right")):
@@ -138,6 +141,8 @@ def infer_eyeline(shot: dict[str, Any]) -> str:
         return "off_right"
     if sc in ("wide", "medium_wide"):
         return "off_left"
+    if sc == "closeup":
+        return "near_axis"
     return "to_camera"
 
 
@@ -309,7 +314,7 @@ def audit_storyboard_diversity(
     min_distinct_scales: int = 3,
     min_distinct_angles: int = 2,
     min_duration_spread_sec: float = 1.2,
-    max_to_camera_ratio: float = 0.55,
+    max_to_camera_ratio: float = 0.25,
 ) -> dict[str, Any]:
     """审计整集分镜是否陷入「站桩报幕模板」，返回 0-100 电影分镜多样性评分与具体缺陷列表。"""
     shots = _flatten_scene_beats_for_audit(list(shots or []))
@@ -340,7 +345,7 @@ def audit_storyboard_diversity(
     to_cam_count = sum(1 for e in eyelines if e == "to_camera")
     to_cam_ratio = round(to_cam_count / n, 3)
     has_wide_or_mw = any(s in ("wide", "medium_wide") for s in scales)
-    has_ots_or_off = any(s == "ots" or e in ("off_left", "off_right", "profile_left", "profile_right", "each_other") for s, e in zip(scales, eyelines))
+    has_ots_or_off = any(s == "ots" or e in ("near_axis", "off_left", "off_right", "profile_left", "profile_right", "each_other") for s, e in zip(scales, eyelines))
     has_insert_or_reaction = any(
         (s == "extreme_closeup") or (not str(sh.get("line") or sh.get("dialogue") or "").strip()) or (d <= 3.5)
         for s, sh, d in zip(scales, shots, durs)
@@ -453,10 +458,18 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
         out[0]["camera_angle"] = out[0].get("camera_angle") or "eye_level"
         out[0]["camera_move"] = out[0].get("camera_move") or "dolly_in"
 
-    # 2) 中段打散连续相同景别并注入 OTS / 仰拍 / 俯拍 / 快切特写节奏
+    # 2) 中段打散连续相同景别并注入 OTS / 近轴正脸 / 仰拍 / 俯拍 / 快切特写节奏；
+    # 显式设定的 to_camera 在 <=25% 预算内予以保留（用于反转/压迫/主观高光），仅裁掉超额站桩直视
     cycle_scales = ["ots", "closeup", "medium_wide", "extreme_closeup", "ots", "closeup", "medium"]
     cycle_angles = ["over_shoulder", "low_angle", "eye_level", "high_angle", "over_shoulder", "low_angle"]
-    cycle_eyes = ["off_right", "off_left", "off_right", "at_prop", "off_left", "off_right"]
+    cycle_eyes = ["off_right", "near_axis", "off_left", "at_prop", "near_axis", "off_right"]
+
+    max_to_cam = max(1, int(n * 0.25))
+    explicit_to_cam_idx = [idx for idx, s in enumerate(out) if str(s.get("eyeline") or "").strip().lower() == "to_camera"]
+    # 优先保留靠后（高潮/反转/收尾）的显式 to_camera 镜头，超出配额的前置镜头改为自然对戏/近轴视线
+    keep_to_cam = set(explicit_to_cam_idx[-max_to_cam:]) if explicit_to_cam_idx else set()
+    if 0 in explicit_to_cam_idx and 0 not in keep_to_cam:
+        out[0]["eyeline"] = "off_right"
 
     for i in range(1, n - 1):
         prev_sc = infer_shot_scale(out[i - 1])
@@ -473,7 +486,8 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
             out[i]["shot_scale"] = cand_sc
         if not out[i].get("camera_angle") or out[i].get("camera_angle") == "eye_level":
             out[i]["camera_angle"] = cycle_angles[(i - 1) % len(cycle_angles)]
-        if not out[i].get("eyeline") or out[i].get("eyeline") == "to_camera":
+        cur_eye = str(out[i].get("eyeline") or "").strip().lower()
+        if not cur_eye or (cur_eye == "to_camera" and i not in keep_to_cam):
             out[i]["eyeline"] = cycle_eyes[(i - 1) % len(cycle_eyes)]
 
     # 确保至少包含 1 个 OTS 过肩镜与 1 个快切特写/反应节拍（即使数据库只持久化 shot_scale/camera_angle/duration）
@@ -605,12 +619,21 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         same_place = " in the same location" + (f" of <Picture {scene_pic}>" if scene_pic else "") + (f" ({lighting})" if lighting else "")
     parts: list[str] = []
     style = (style_base or "").strip()
+    has_to_camera_beat = any(str(b.get("eyeline") or "").strip().lower() == "to_camera" for b in beats)
+    eyeline_intro = (
+        "natural expressive eye-lines with vivid near-axis front-facing close-ups (face clearly angled toward the camera so both eyes and catchlights read cleanly) "
+        "and deliberate direct-to-lens gaze on marked dramatic beats, strictly NO stiff blank mannequin staring; "
+        if has_to_camera_beat
+        else "natural expressive eye-lines along the 180-degree axis — favor near-axis front-facing close-ups "
+        "(face clearly facing toward camera with natural gaze 5-15 degrees off-lens toward the scene partner so both eyes, catchlights, and micro-expressions read clearly) "
+        "alongside OTS and two-shots, strictly NO stiff blank mannequin staring and avoid hiding faces in extreme side profiles; "
+    )
     intro = (
         f"{style + '. ' if style else ''}"
         + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
         + "Observable lived-in human micro-acting with realistic baseline stillness, natural blinking, subtle breathing, eye-focus transitions and weight shifts before reacting to other characters; "
-        "characters look at each other or at the action, never into the camera lens; "
-        "dry matte skin with real pores, no plastic smoothing. Motivated, fluid camera work with subtle organic handheld breathing and natural lens depth. "
+        + eyeline_intro
+        + "dry matte skin with real pores, no plastic smoothing. Motivated, fluid camera work with subtle organic handheld breathing and natural lens depth. "
         "Strictly no on-screen text, subtitles, captions, logos or watermark. "
     )
     windows = scene_beat_windows(shot)
@@ -627,6 +650,16 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
             seg += f"At {_fmt_ts(windows[i][0])}, hard cut to "
         seg += (cam[0].lower() + cam[1:] if (i > 0 and cam) else cam)
         seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
+        b_eye = str(b.get("eyeline") or "").strip().lower()
+        b_scale = str(b.get("scale") or b.get("shot_scale") or "").strip().lower()
+        if b_eye == "to_camera":
+            seg += "Direct front-facing gaze straight into the camera lens with vivid living micro-expressions and natural blinking. "
+        elif b_eye == "near_axis":
+            seg += "Near-axis front-facing framing: face angled clearly toward camera with natural eye-line 5-15 degrees off-lens so both eyes and catchlights read cleanly. "
+        elif b_eye in EYELINE_DIRECTIVES and b_eye not in ("each_other", "at_prop"):
+            seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
+        elif b_scale == "closeup" and not b.get("no_face") and "profile" not in cam.lower() and "over-the-shoulder" not in cam.lower():
+            seg += "Near-axis front-facing clarity so both eyes, catchlights, and micro-expressions read cleanly. "
         if act:
             seg += act.rstrip(".") + ". "
         if micro:

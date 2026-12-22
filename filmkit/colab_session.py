@@ -32,6 +32,11 @@ DEFAULT_KEEPALIVE_INTERVAL_SEC = 180.0
 KEEPALIVE_DIR = Path.home() / ".filmkit"
 
 
+def _keepalive_dir() -> Path:
+    env = (os.environ.get("FILMKIT_KEEPALIVE_DIR") or "").strip()
+    return Path(env) if env else KEEPALIVE_DIR
+
+
 def _record(name: str) -> None:
     SESSION_MARKER.parent.mkdir(parents=True, exist_ok=True)
     SESSION_MARKER.write_text(name, encoding="utf-8")
@@ -410,15 +415,16 @@ def keepalive(
 
 def _keepalive_state_path(session: str) -> Path:
     safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in (session or "default").strip()) or "default"
-    return KEEPALIVE_DIR / f"keepalive_{safe}.json"
+    return _keepalive_dir() / f"keepalive_{safe}.json"
 
 
 def stop_detached_keepalive(session: str = "", *, log: Callable[[str], None] = print) -> int:
     """停止指定（或全部）脱离主进程的 Colab 持久保活守护进程，供 release_colab 停机前清理。"""
     import signal
 
-    KEEPALIVE_DIR.mkdir(parents=True, exist_ok=True)
-    targets = [_keepalive_state_path(session)] if (session or "").strip() else list(KEEPALIVE_DIR.glob("keepalive_*.json"))
+    ka_dir = _keepalive_dir()
+    ka_dir.mkdir(parents=True, exist_ok=True)
+    targets = [_keepalive_state_path(session)] if (session or "").strip() else list(ka_dir.glob("keepalive_*.json"))
     stopped = 0
     for p in targets:
         if not p.is_file():
@@ -583,7 +589,7 @@ def start_detached_keepalive(
     if not sess:
         return {"started": False, "reason": "empty_session"}
     stop_detached_keepalive(sess, log=lambda _m: None)
-    KEEPALIVE_DIR.mkdir(parents=True, exist_ok=True)
+    _keepalive_dir().mkdir(parents=True, exist_ok=True)
     state_p = _keepalive_state_path(sess)
     log_p = state_p.with_suffix(".log")
     repo_root = str(Path(__file__).resolve().parents[1])

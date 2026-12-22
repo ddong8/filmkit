@@ -2333,12 +2333,32 @@ def probe_mean_volume_db(ffmpeg, audio_or_video_path) -> float | None:
         return None
 
 
+def probe_integrated_lufs(ffmpeg, audio_or_video_path) -> float | None:
+    """用 FFmpeg EBU R128（ITU-R BS.1770）测量单镜综合响度（LUFS），比普通 RMS 更贴合人声主观响度。"""
+    p = Path(audio_or_video_path)
+    if not p.is_file():
+        return None
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-v", "info", "-i", str(p), "-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace",
+    )
+    matches = re.findall(r"\bI:\s*(-?[0-9.]+)\s*LUFS", proc.stderr or "")
+    if not matches:
+        return None
+    try:
+        val = float(matches[-1])
+        return val if -70.0 < val < 0.0 else None
+    except ValueError:
+        return None
+
+
 def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *,
                  room_tone=False, room_tone_amp=0.0010,
                  jcut_sec=0.0, lcut_sec=0.0,
                  shot_audio_bridges=None, lip_sync_flags=None,
                  audio_segments=None, audio_durations=None,
-                 normalize_shots=True, shot_target_rms_db=-19.5):
+                 normalize_shots=True, shot_target_rms_db=-19.5,
+                 shot_target_lufs=-18.0):
     """拼原生音轨。每段先解码重写成**诚实的 PCM wav**(不足视频时长的补齐静音),
     再拼接。返回 out_name 或 None。
 
@@ -2366,13 +2386,16 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
         if ok:
             af_parts = [f"apad=whole_dur={duration:.3f}", f"atrim=0:{duration:.3f}", "highpass=f=55"]
             if normalize_shots:
-                mv = probe_mean_volume_db(ffmpeg, workdir / segment)
-                # 仅对有真实对白/声音的镜头做有界对齐（静默/极低底噪空镜 <= -48dB 不拉升防放大底噪）
-                if mv is not None and -48.0 < mv < -5.0:
-                    gain_db = max(-6.0, min(8.0, float(shot_target_rms_db) - mv))
-                    if abs(gain_db) >= 0.8:
-                        af_parts.append(f"volume={gain_db:+.2f}dB")
-                        af_parts.append("alimiter=limit=0.95:attack=3:release=40")
+                # 优先按 EBU R128 综合响度对齐到 -18 LUFS（对白干声标准余量，混入配乐/拟音后恰好落回 -14~-16 LUFS），不支持时回落 RMS
+                lufs = probe_integrated_lufs(ffmpeg, workdir / segment)
+                if lufs is not None and -46.0 < lufs < -4.0:
+                    gain_db = max(-8.0, min(9.0, float(shot_target_lufs) - lufs))
+                else:
+                    mv = probe_mean_volume_db(ffmpeg, workdir / segment)
+                    gain_db = max(-8.0, min(9.0, float(shot_target_rms_db) - mv)) if (mv is not None and -48.0 < mv < -5.0) else 0.0
+                if abs(gain_db) >= 0.8:
+                    af_parts.append(f"volume={gain_db:+.2f}dB")
+                    af_parts.append("alimiter=limit=0.95:attack=3:release=40")
             if duration > 0.25:
                 fade_out_st = max(0.0, duration - 0.040)
                 af_parts.append("afade=t=in:st=0:d=0.030")

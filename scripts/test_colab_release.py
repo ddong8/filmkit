@@ -17,6 +17,7 @@ import threading
 from pathlib import Path
 
 os.environ["FILMKIT_COLAB_SESSION_FILE"] = str(Path(tempfile.gettempdir()) / f"filmkit_test_no_session_{os.getpid()}")
+os.environ["FILMKIT_KEEPALIVE_DIR"] = str(Path(tempfile.gettempdir()) / f"filmkit_test_ka_{os.getpid()}")
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -78,8 +79,15 @@ def main():
     print("[PASS] failed unassign is retried and reported, not assumed stopped")
 
     logs.clear()
+    # 验证空释放调用（无目标 session 且无 control_url）绝不误删/误杀其他活跃保活守护进程
+    ka_dir = Path(os.environ["FILMKIT_KEEPALIVE_DIR"])
+    ka_dir.mkdir(parents=True, exist_ok=True)
+    sentinel_ka = ka_dir / "keepalive_live-g4-sentinel.json"
+    sentinel_ka.write_text(json.dumps({"session": "live-g4-sentinel", "pid": 99999999}), encoding="utf-8")
     assert release_colab("", "", log=logs.append) is False and "手动" in logs[0]
-    print("[PASS] missing control channel asks for manual disconnect")
+    assert sentinel_ka.is_file(), "空释放调用绝不能误删其他活跃会话的保活状态文件"
+    sentinel_ka.unlink(missing_ok=True)
+    print("[PASS] missing control channel asks for manual disconnect & preserves unrelated keepalive")
 
     code = compute._build_colab_cell_code() if hasattr(compute, "_build_colab_cell_code") else Path(compute.__file__).read_text()
     assert 'SHUTDOWN_STATE["error"] = repr(e)' in code

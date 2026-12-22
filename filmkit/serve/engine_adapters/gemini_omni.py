@@ -497,7 +497,7 @@ def animate_via_gemini_omni(
                 if not asr.get("passed") and not asr.get("skipped"):
                     next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
                 if gnm_hard_fail or bool(dyn.get("stiff_flag")):
-                    gnm_hint = "Natural eye gaze away from camera lens, vivid facial micro-expressions, clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
+                    gnm_hint = "Expressive natural eye gaze with near-axis front-facing clarity (strictly no stiff blank unblinking stare), vivid facial micro-expressions, natural blinking, clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
                     next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
                 cur_prompt = next_prompt
             if best_tmp and best_tmp != raw_best and best_tmp.is_file():

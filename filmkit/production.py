@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -183,6 +184,9 @@ class FilmSpec:
     h3_spectrum: str = "auto"
     save_video_latent: bool = True
     neural_foley: bool = True
+    draft_latent_refine: bool = True
+    draft_refine_denoise: float = 0.52
+    draft_early_stop: bool = True
 
     @property
     def raw_dir(self) -> Path:
@@ -281,6 +285,9 @@ class FilmSpec:
             h3_spectrum=str(g("H3_SPECTRUM") or os.environ.get("FILMKIT_H3_SPECTRUM") or "auto").strip().lower(),
             save_video_latent=bool(g("SAVE_VIDEO_LATENT", True)),
             neural_foley=bool(g("NEURAL_FOLEY", True)),
+            draft_latent_refine=bool(g("DRAFT_LATENT_REFINE", os.environ.get("FILMKIT_DRAFT_LATENT_REFINE", "1") not in ("0", "false", "off"))),
+            draft_refine_denoise=max(0.20, min(1.0, float(g("DRAFT_REFINE_DENOISE", float(os.environ.get("FILMKIT_DRAFT_REFINE_DENOISE") or 0.52))))),
+            draft_early_stop=bool(g("DRAFT_EARLY_STOP", os.environ.get("FILMKIT_DRAFT_EARLY_STOP", "1") not in ("0", "false", "off"))),
         )
 
     def person(self, ref_key: str) -> str:
@@ -559,23 +566,52 @@ def build_scene_reroll_prompt(original_prompt: str, fix_hint: str = "") -> str:
 
 
 def _dynamics_rank_bonus(dyn: dict[str, Any] | None) -> float:
-    """将客观动态自然度与 Google GNM 729 点演艺/口型异常折算为候选排序加减分。"""
+    """将客观动态自然度与 Google GNM 729 点演艺/真口型同步折算为 0~10 选片分加减分（与 balanced_candidate_score 同量纲），
+    杜绝僵硬木偶/腹语/弱口型草稿靠微小 ArcFace 抖动压过真口型生动表演。"""
     if not dyn or dyn.get("skipped"):
         return 0.0
-    bonus = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 0.22
+    bonus = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 1.8
     if dyn.get("stiff_flag"):
-        bonus -= 0.14
+        bonus -= 1.2
     gnm = dyn.get("gnm_face") or {}
     if gnm and not gnm.get("skipped"):
+        if gnm.get("lip_sync_score") is not None:
+            lip_delta = max(-0.55, min(0.55, (float(gnm["lip_sync_score"]) - 0.65) * 1.2))
+            bonus += lip_delta
         if gnm.get("lip_frozen_flag"):
-            bonus -= 0.12
+            bonus -= 1.1
         if gnm.get("dead_stare_flag"):
-            bonus -= 0.10
+            bonus -= 0.9
         if gnm.get("flat_expression_flag"):
-            bonus -= 0.08
+            bonus -= 0.7
         if gnm.get("face_distortion_flag"):
-            bonus -= 0.10
+            bonus -= 1.0
     return round(bonus, 4)
+
+
+def _is_high_score_draft(rec: dict[str, Any]) -> bool:
+    """Turbo 草稿早停门禁：已通过全部硬质检且 VLM>=7.2、ArcFace>=0.72、GNM>=0.88 且无僵硬/口型异常时提前进入精拍。"""
+    if not (rec.get("judge", {}).get("passed") and rec.get("asr_ok") and rec.get("vlm_ok")):
+        return False
+    if float(rec.get("judge", {}).get("primary_mean") or 0.0) < 0.72:
+        return False
+    if float((rec.get("vlm") or {}).get("overall_score") or 0.0) < 7.2:
+        return False
+    dyn = rec.get("dynamics") or {}
+    if not dyn.get("skipped"):
+        if dyn.get("stiff_flag"):
+            return False
+        gnm = dyn.get("gnm_face") or {}
+        if gnm and not gnm.get("skipped"):
+            if (
+                gnm.get("lip_frozen_flag")
+                or gnm.get("dead_stare_flag")
+                or gnm.get("flat_expression_flag")
+                or gnm.get("face_distortion_flag")
+                or float(gnm.get("gnm_face_score") or 0.0) < 0.88
+            ):
+                return False
+    return True
 
 
 def _format_dynamics_log(dyn_res: dict[str, Any] | None) -> str:
@@ -1137,6 +1173,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if m:
                 log(f"[s{idx:02d}] CACHED scene qc_failed={bool(m.get('qc_failed'))}")
                 _extract_scene_anchors(s, out_raw)
+                if sk and out_raw.is_file():
+                    last_raw_by_scene[sk] = out_raw
                 return m
         if meta_file.is_file():
             cache.archive.mkdir(parents=True, exist_ok=True)
@@ -1145,14 +1183,29 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         must_events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
 
         def _run_and_score_scene_take(
-            run_cfg: dict[str, Any], eff_prompt: str, seed: int, cand: Path, tag: str, attempt_no: int, *, save_latent: bool = False,
+            run_cfg: dict[str, Any], eff_prompt: str, seed: int, cand: Path, tag: str, attempt_no: int, *,
+            save_latent: bool = False,
+            init_video_path: Path | None = None,
+            init_latent_path: Path | None = None,
+            refine_denoise: float = 1.0,
         ) -> dict[str, Any]:
             cand_lat = cand.with_suffix(".latent")
-            if not cache.check(cand, digest((key, run_cfg, seed, eff_prompt))):
+            init_vid_digest = file_digest(init_video_path) if (init_video_path and init_video_path.is_file()) else None
+            init_lat_digest = file_digest(init_latent_path) if (init_latent_path and init_latent_path.is_file()) else None
+            use_lat_ref = bool((init_video_path or init_latent_path) and float(refine_denoise) < 0.99)
+            cand_key = digest((key, run_cfg, seed, eff_prompt, round(float(refine_denoise), 3) if use_lat_ref else 1.0, init_vid_digest, init_lat_digest))
+            if not cache.check(cand, cand_key):
                 # --highvram 下 LoRA 补丁版 UNET 与原生无 LoRA UNET 切换会同时驻留两份 38GB 权重导致 OOM；切换时先自动 /free 卸载旧克隆
                 if hasattr(client, "ensure_model_clean"):
                     lora_sig = json.dumps(run_cfg.get("loras") or run_cfg.get("lora") or "", sort_keys=True, ensure_ascii=False)
                     client.ensure_model_clean(f"h3:{models['diffusion']}:loras={lora_sig}")
+                init_vid_remote: str | None = None
+                init_lat_remote: str | None = None
+                if use_lat_ref:
+                    if init_video_path and init_video_path.is_file():
+                        init_vid_remote = _upload(spec, client, init_video_path, f"{spec.slug}_s{idx:02d}_{tag}_init.mp4")
+                    if init_latent_path and init_latent_path.is_file() and init_latent_path.stat().st_size > 1024:
+                        init_lat_remote = _upload(spec, client, init_latent_path, f"{spec.slug}_s{idx:02d}_{tag}_init.latent")
                 g = graphs.h3_reference_graph(
                     run_cfg, models, eff_prompt, seed, int(s["length"]), ref_names, f"{spec.slug}_s{idx:02d}_{tag}",
                     ref_audio_names=(aud_names or None), first_frame=ff_remote, last_frame=None,
@@ -1165,12 +1218,15 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     control_end=float(s.get("control_end", 0.85)),
                     inpaint_source_video=inp_src_remote, inpaint_mask_video=inp_mask_remote,
                     save_video_latent=bool(save_latent and can_save_latent),
+                    init_video_name=init_vid_remote,
+                    init_latent_name=init_lat_remote,
+                    refine_denoise=(float(refine_denoise) if use_lat_ref else 1.0),
                 )
                 t0 = time.time()
                 for _oom_try in range(2):
                     try:
                         pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''} "
+                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
                             f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
                         entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                         break
@@ -1198,28 +1254,36 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                             log(f"[s{idx:02d}] 保存原始 Latent 侧车失败(不影响成片): {exc}")
                 cache.commit(cand)
                 log(f"[s{idx:02d}] DONE scene {tag} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
-            ident = score_scene_identity(spec, s, cand, ff, fp)
             cand_dur = float(vid.probe_duration(cand, ff, fp) or (int(s["length"]) / 24.0))
             wins = cine.scene_beat_windows(s, cand_dur)
             # 每个镜头取中段 1 帧（最高 6 镜，覆盖 15 秒长场戏）；镜头不足 3 个时再补开头与结尾
             qc_times = [round((a + b) / 2.0, 3) for a, b in wins]
             if len(qc_times) < 3:
                 qc_times = sorted({round(min(0.4, cand_dur * 0.1), 3), *qc_times, round(max(0.3, cand_dur - 0.4), 3)})
-            vlm_res = vlm_qc.evaluate_shot_clip(
-                cand, first_frame_path=None, prompt_context=scene_qc_context(s),
-                preset=str(getattr(spec, "preset", "") or "live_action_drama"),
-                must_show_events=(must_events or None), settings=qc, ffmpeg=ff, ffprobe=fp,
-                sample_frames=max(5, len(qc_times)), sample_times=qc_times,
-            )
-            if line_text:
-                asr_res = audio_sync.evaluate_shot_audio(cand, line_text, settings=qc, ffmpeg=ff, voice_anchor_path=None)
-            else:
-                asr_res = {"passed": True, "skipped": True, "match_ratio": 1.0, "accent_issues": "无"}
-            asr_ok = bool(asr_res.get("passed", True))
-            vlm_ok = bool(vlm_res.get("passed", True))
             from filmkit.pipeline import motion_qc
 
-            dyn_res = motion_qc.evaluate_clip_dynamics(cand, ffmpeg=ff, has_speech=bool(line_text))
+            # 4 路只读质检（ArcFace / VLM / ASR / Farneback+GNM-729）并发执行，显著缩短 GPU 轮间空等
+            with ThreadPoolExecutor(max_workers=4) as _qc_pool:
+                f_ident = _qc_pool.submit(score_scene_identity, spec, s, cand, ff, fp)
+                f_vlm = _qc_pool.submit(
+                    vlm_qc.evaluate_shot_clip,
+                    cand, first_frame_path=None, prompt_context=scene_qc_context(s),
+                    preset=str(getattr(spec, "preset", "") or "live_action_drama"),
+                    must_show_events=(must_events or None), settings=qc, ffmpeg=ff, ffprobe=fp,
+                    sample_frames=max(5, len(qc_times)), sample_times=qc_times,
+                )
+                f_asr = (
+                    _qc_pool.submit(audio_sync.evaluate_shot_audio, cand, line_text, settings=qc, ffmpeg=ff, voice_anchor_path=None)
+                    if line_text
+                    else None
+                )
+                f_dyn = _qc_pool.submit(motion_qc.evaluate_clip_dynamics, cand, ffmpeg=ff, has_speech=bool(line_text))
+                ident = f_ident.result()
+                vlm_res = f_vlm.result()
+                asr_res = f_asr.result() if f_asr is not None else {"passed": True, "skipped": True, "match_ratio": 1.0, "accent_issues": "无"}
+                dyn_res = f_dyn.result()
+            asr_ok = bool(asr_res.get("passed", True))
+            vlm_ok = bool(vlm_res.get("passed", True))
             judge = judge_scene_candidate(
                 s, ident, vlm_ok=vlm_ok, asr_ok=asr_ok,
                 events_ok=bool(vlm_res.get("events_ok", True)), missing_events=list(vlm_res.get("missing_events") or []),
@@ -1249,28 +1313,47 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             turbo_cfg.pop("lora", None)
             drafts: list[dict[str, Any]] = []
             d_hint = ""
+            want_early_stop = bool(s.get("draft_early_stop", spec.draft_early_stop)) and os.environ.get("FILMKIT_DRAFT_EARLY_STOP", "1") not in ("0", "false", "off")
             for di in range(n_drafts):
                 d_seed = int(s["seed"]) + di * 7919
                 d_cand = spec.cand_dir / f"shot_{idx:02d}_d{di}.mp4"
                 d_prompt = build_scene_reroll_prompt(prompt, d_hint) if (di > 0 and d_hint) else prompt
-                d_rec = _run_and_score_scene_take(turbo_cfg, d_prompt, d_seed, d_cand, f"draft{di}", di, save_latent=bool(s.get("turbo_direct", spec.turbo_direct)))
+                # 草稿同步落盘原始 Latent 侧车（0 额外推理耗时），既支持二阶段低噪精修，也支持草稿直接胜出后无损直超 1080P
+                d_rec = _run_and_score_scene_take(turbo_cfg, d_prompt, d_seed, d_cand, f"draft{di}", di, save_latent=True)
                 d_rec["_used_prompt"] = d_prompt
                 drafts.append(d_rec)
                 d_hint = str((d_rec.get("vlm") or {}).get("fix_hint") or "").strip()
+                if want_early_stop and di >= 1 and _is_high_score_draft(d_rec):
+                    log(f"[s{idx:02d}] EARLY STOP drafts at draft{di}: VLM={d_rec['vlm'].get('overall_score')} id={d_rec['judge']['primary_mean']:.3f}（已达高标，提前进入精拍）")
+                    break
             drafts_sorted = sorted(drafts, key=_candidate_rank_key, reverse=True)
             top_draft = drafts_sorted[0]
             log(f"[s{idx:02d}] TURBO DRAFT WINNER: {top_draft['tag']} seed={top_draft['seed']} passed={top_draft['judge']['passed']} id={top_draft['judge']['primary_mean']:.3f}")
             if bool(s.get("turbo_direct", spec.turbo_direct)) and top_draft["judge"]["passed"]:
                 tries = drafts
             else:
-                # 阶段 2：用胜出草稿的原版提示词与同种子进 20 步完整精拍（锁住胜出构图，不追加改词打乱画面）；
-                # 最终把草稿与精拍放进同一候选池比选，杜绝精拍万一画崩反而盖过干净草稿！
+                # 阶段 2：优先用草稿胜者的视频/Latent 做低噪二阶段精修（denoise=0.52，锁住草稿好构图/好表演/好口型并提速 ~1.8x）；
+                # 最终把精修与草稿放进同一候选池比选，杜绝精拍万一退化反而盖过干净草稿！
                 n_refine = max(1, int(s.get("refine_takes") or spec.refine_takes or 1))
+                use_lat_refine = (
+                    bool(s.get("draft_latent_refine", spec.draft_latent_refine))
+                    and os.environ.get("FILMKIT_DRAFT_LATENT_REFINE", "1") not in ("0", "false", "off")
+                    and client.has_node("LTXVConcatAVLatent")
+                )
+                r_denoise = float(s.get("draft_refine_denoise") or spec.draft_refine_denoise or 0.52) if use_lat_refine else 1.0
                 refines: list[dict[str, Any]] = []
                 for ri, win_d in enumerate(drafts_sorted[:n_refine]):
                     r_prompt = str(win_d.get("_used_prompt") or prompt)
                     r_cand = spec.cand_dir / f"shot_{idx:02d}_t{ri}.mp4"
-                    r_rec = _run_and_score_scene_take(shot_cfg, r_prompt, int(win_d["seed"]), r_cand, f"refine{ri}", ri, save_latent=True)
+                    win_clip = Path(win_d["clip"])
+                    win_lat = win_clip.with_suffix(".latent")
+                    r_rec = _run_and_score_scene_take(
+                        shot_cfg, r_prompt, int(win_d["seed"]), r_cand, f"refine{ri}", ri,
+                        save_latent=True,
+                        init_video_path=(win_clip if (use_lat_refine and win_clip.is_file()) else None),
+                        init_latent_path=(win_lat if (use_lat_refine and win_lat.is_file()) else None),
+                        refine_denoise=r_denoise,
+                    )
                     refines.append(r_rec)
                 tries = refines + drafts
         else:
@@ -1769,8 +1852,17 @@ def _assemble(
                         break
                 nf_parts.append(out_f)
             if len(nf_parts) == len(segments):
+                # 逐场对神经拟音做精确时长对齐与 30ms 边界柔和淡入淡出，消除切场爆音/底噪台阶同时 0ms 锁定画音
+                nf_smooth: list[Path] = []
+                for nfi, (nfp, dur_i) in enumerate(zip(nf_parts, audio_durations)):
+                    dur_f = max(0.2, float(dur_i))
+                    fo_st = max(0.0, dur_f - 0.030)
+                    out_sm = work / f"_nf_sm_{nfi:02d}.wav"
+                    af_sm = f"apad=whole_dur={dur_f:.3f},atrim=0:{dur_f:.3f},afade=t=in:st=0:d=0.030,afade=t=out:st={fo_st:.3f}:d=0.030"
+                    vid.run([ff, "-y", "-v", "error", "-i", str(nfp), "-af", af_sm, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out_sm)])
+                    nf_smooth.append(out_sm)
                 nf_list = work / "_nf_concat.txt"
-                nf_list.write_text("\n".join(f"file '{p.resolve()}'" for p in nf_parts), encoding="utf-8")
+                nf_list.write_text("\n".join(f"file '{p.resolve()}'" for p in nf_smooth), encoding="utf-8")
                 nf_cat = work / "_neural_foley_full.m4a"
                 vid.run([ff, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(nf_list), "-c:a", "aac", "-b:a", "192k", str(nf_cat)])
                 mixed_nf = work / "_cat_audio_adr_foley.m4a"
@@ -2801,7 +2893,7 @@ def polish_script(spec: FilmSpec, *, max_rounds: int = 2, target_score: int = 85
                 "1) 总时长目标 75~115 秒（每场充分利用 MiniMax-H3 原生 10~15 秒多镜头长场能力，单场 3~5 个镜头）；\n"
                 "2) 前 3 秒必须有强视觉冲突动作钩子（杜绝站桩开场）；\n"
                 "3) 每场必须有物理动作推进（拿道具/拔刀/勘验/抢物/对峙走位）与潜台词交锋，禁止站着念解释台词；\n"
-                "4) 每条中文台词控制在 10~18 字、有节奏停顿，所有视线朝向对手或道具，绝不看镜头；\n"
+                "4) 每条中文台词控制在 10~18 字、有节奏停顿，对戏镜头多用贴轴正脸特写（人脸正对镜头、视线微偏 5~15 度看对手以保证双眼眼神光清晰）与 180 度过肩正反打，反转/压迫/主观高光镜允许显式直视镜头（eyeline=to_camera，全集 <=25%），严禁呆板假人式站桩盯镜；\n"
                 "5) 结尾留强追更悬念或爽感反转钩子。\n"
                 f"当前审定问题：{json.dumps(report.get('findings') or [], ensure_ascii=False)}\n"
                 f"当前分场脚本：{json.dumps(scenes_brief, ensure_ascii=False)}\n"

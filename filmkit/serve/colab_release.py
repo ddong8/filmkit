@@ -64,8 +64,18 @@ def release_colab(
     )
 
     if not _is_local_mock:
-        # 停表释放前先关闭所有独立后台保活守护进程，杜绝一边停表一边续命冲突
-        stop_detached_keepalive(cli_session, log=log)
+        # 停表释放前仅关闭目标会话对应的独立后台保活守护（优先显式 cli_session，其次 SESSION_MARKER 记录的会话）；
+        # 无目标会话且无控制通道地址的空释放调用绝不盲扫清杀全机其他活跃保活守护进程
+        target_ka_sess = (cli_session or "").strip()
+        if not target_ka_sess and SESSION_MARKER.is_file():
+            try:
+                target_ka_sess = SESSION_MARKER.read_text(encoding="utf-8").strip()
+            except OSError:
+                target_ka_sess = ""
+        if target_ka_sess:
+            stop_detached_keepalive(target_ka_sess, log=log)
+        elif control_url:
+            stop_detached_keepalive("", log=log)
 
         if cli_session or cli_endpoint:
             cli = ColabCli(log=log)

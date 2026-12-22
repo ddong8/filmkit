@@ -691,7 +691,7 @@ def run_ai_breakdown(
         "[Cinema Blocking & Eye-Line Rules (CRITICAL — NO Mugshot Lineups)]\n"
         "- NEVER place two characters standing stiffly side-by-side staring straight into the camera like cut-out portraits.\n"
         "- Use real television drama blocking with foreground/midground depth, natural interpersonal proximity (allies/couples stand close or angled together; rivals confront across a table via Over-The-Shoulder OTS framing where one character's blurred shoulder anchors the foreground edge while focus locks onto the speaker across from them).\n"
-        "- Enforce matched eye-lines (180-degree rule): characters look off-camera toward their scene partner or at each other — NEVER into the camera lens, and NEVER have a defeated rival stand awkwardly behind the seated protagonist staring blankly forward.\n"
+        "- Enforce matched eye-lines (180-degree rule) WITH near-axis front-facing close-ups (`eyeline: \"near_axis\"`: face angled clearly toward camera with natural gaze 5-15 degrees off-lens toward the scene partner so both eyes and catchlights read cleanly); allow deliberate `eyeline: \"to_camera\"` ONLY for high-tension twist/POV/payoff beats (<=25% of shots), and NEVER stage stiff blank mugshot staring.\n"
         "[Natural Live-Action De-AI Directing Rules]\n"
         "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
         "- Physical micro-actions while speaking: anchor characters in real lived-in spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
@@ -706,7 +706,7 @@ def run_ai_breakdown(
             "\n[MiniMax-H3 Whole-Scene Native Multi-Shot Mode (10–15s per Scene)]\n"
             "- Group consecutive same-location exchanges into 10–15 second native multi-shot scene entries instead of choppy 3-second single talking heads.\n"
             "- For each scene entry, ALSO include a `beats` array of 2–5 timed cuts (`at` in seconds starting at `0.0`, `scale`, `camera`, `action`, `micro_acting`, `speaker`, `line`, `tone`) with explicit motivated camera moves (tracking, push-in, arc, OTS) and observable 3-beat micro-acting (baseline -> transition -> physical reaction).\n"
-            "- STRICTLY FORBID static/locked camera handcuffs or looking directly into the camera lens.\n"
+            "- STRICTLY FORBID static/locked camera handcuffs or stiff blank mannequin staring (favor near-axis front-facing close-ups where both eyes read clearly, and reserve explicit `eyeline: \"to_camera\"` for <=25% high-tension twist/POV beats).\n"
         )
     prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
@@ -1619,7 +1619,7 @@ def _animate_via_comfy_h3(
             if not asr.get("passed") and not asr.get("skipped"):
                 next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
             if gnm_hard_fail or bool(dyn.get("stiff_flag")):
-                gnm_hint = "Natural eye gaze away from camera lens, vivid facial micro-expressions, clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
+                gnm_hint = "Expressive natural eye gaze with near-axis front-facing clarity (strictly no stiff blank unblinking stare), vivid facial micro-expressions, natural blinking, clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
                 next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
             cur_prompt = next_prompt
         if best_tmp and best_tmp != raw_best and best_tmp.is_file():
