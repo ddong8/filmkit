@@ -1051,16 +1051,16 @@ def audit_actor_table_read(
                             "issue": f"第 {s_idx} 场角色「{spk}」疑似越界说出尚不知情的情报（命中盲区词：{'/'.join(hits[:3])}）",
                             "rewrite_directive": f"严守信息差：角色「{spk}」尚不知「{blind_fact[:36]}」，改为基于其肉眼可见异象的试探句",
                         })
-        # MiniMax-H3 单场最长 15.08s（电影级松弛自然口播极限约 22~36 字，超过 44 字或连续 >=4 句开口必然急促抢拍）
+        # MiniMax-H3 单场最长 15.08s：通过控制单场开口拍数 <= 3 拍（24~48 字完整自然人话 + 留白/双人同框互动）保证从容语速，绝不把台词砍成谜语短词
         spoken_beats_in_scene = sum(
             1 for b in (sc.get("beats") or [])
             if isinstance(b, dict) and str(b.get("line") or b.get("dialogue") or "").strip()
         )
-        if scene_spoken_chars > 44 or spoken_beats_in_scene >= 4:
+        if scene_spoken_chars > 52 or spoken_beats_in_scene >= 4:
             issues.append({
                 "severity": "warn", "category": "pacing_density", "scene_idx": s_idx,
-                "issue": f"第 {s_idx} 场对白共 {scene_spoken_chars} 字 / {spoken_beats_in_scene} 句开口，超出 15 秒电影呼吸节奏上限（目标 22~36 字、2~3 句开口）",
-                "rewrite_directive": "删去解释性废话并将单句压至 4~13 字精炼短句，留出 1~2 个无台词动作/眼神沉默拍，控制单场总字数 <= 36 字",
+                "issue": f"第 {s_idx} 场对白共 {scene_spoken_chars} 字 / {spoken_beats_in_scene} 句开口，超出 15 秒电影从容节奏上限（目标 24~48 字、每场最多 2~3 句开口）",
+                "rewrite_directive": "减少单场切镜与说话轮次（每场只排 2~3 拍），写出 12~24 字信息清晰完整的自然人话并留出 1 拍双人互动或无声破防反应，控制单场总字数 <= 48 字",
             })
 
     # 跨角色句长同质化（Voice Collapse）检测：至少 3 位角色且每人 >=2 句时，若均值极差 < 1.2 字提示语态趋同
@@ -1073,6 +1073,116 @@ def audit_actor_table_read(
                 "issue": f"跨角色台词平均句长极差仅 {spread:.1f} 字，存在声音坍塌（全员同一节奏播音腔）风险",
                 "rewrite_directive": "拉开角色句法差距：行动派压至 5-10 字短急句，谋略派用冷静反问，油滑派加打断与急促求饶句",
             })
+    return issues
+
+
+_COMMON_CN_SURNAMES = (
+    "陈李张刘王杨黄赵周吴徐孙胡朱高林何郭马罗梁宋郑谢韩唐冯于董萧程曹袁邓许傅沈曾彭吕苏卢蒋蔡贾丁魏薛叶阎余潘杜戴夏钟汪田任姜范方石姚谭廖邹熊金陆郝孔白崔康毛邱秦江史顾侯邵孟龙万段雷钱汤尹黎易常武乔贺赖龚文"
+)
+_MYSTERY_TITLE_RE = re.compile(rf"([{_COMMON_CN_SURNAMES}])(?:董|总|局|厅|书记|老板|会长|行长|院|爷)")
+_GADGET_HALLUCINATION_CN_RE = re.compile(
+    r"(?:执法记录仪|领夹录音|微型摄像|微型录音|隐藏录音|对讲机|body[- ]?cam|walkie[- ]?talkie|lapel\s+(?:camera|recorder))",
+    re.IGNORECASE,
+)
+
+
+def audit_narrative_watchability(
+    draft: dict[str, Any],
+    *,
+    characters: list[dict[str, Any]] | None = None,
+    story_ledger: dict[str, Any] | None = None,
+    genre: str = "",
+) -> list[dict[str, Any]]:
+    """叙事观赏性四大硬检（根治「一人一句轮流报幕」「半截电报谜语短词」「末场天降神秘大佬」「保安对讲机违和道具」）：
+    1) 反轮流报幕（Anti-Turn-Taking Roulette）：全集 >=6 句开口却 0 次同一角色连续追击（100% A->B->C->D 轮换），告警要求加入主角 2~3 拍连续剥皮反杀段与双人同框交锋；
+    2) 反电报谜语短词（Anti-Cryptic-Telegraph）：全集 >=5 句开口且均长 <9.5 字，告警要求恢复 12~24 字信息清楚、前因后果完整的自然人话；
+    3) 防末场天降未铺垫大佬（Unintroduced Last-Act Mystery Title）：末场首次冒出前文/人物表/账本均未提及的「陈董/王总」等神秘称谓；
+    4) 防违和电子小道具幻觉（Anti-Gadget Hallucination）：非警匪/军事剧编造执法记录仪、领夹录音、对讲机等易被视频模型画成黑砖对讲机的词。
+    """
+    issues: list[dict[str, Any]] = []
+    scenes = [s for s in (draft.get("scenes") or []) if isinstance(s, dict)]
+    if not scenes:
+        return issues
+
+    spk_seq: list[str] = []
+    line_lens: list[int] = []
+    is_tactical_genre = any(k in str(genre or "").lower() for k in ("刑侦", "警匪", "军事", "特种", "谍战", "police", "military", "tactical"))
+
+    for si, sc in enumerate(scenes, 1):
+        s_idx = int(sc.get("scene_idx") or si)
+        for b in sc.get("beats") or []:
+            if not isinstance(b, dict):
+                continue
+            spk = str(b.get("speaker") or "").strip()
+            line = str(b.get("line") or b.get("dialogue") or "").strip()
+            tell = str(b.get("physical_tell") or b.get("action") or "").strip()
+            if line:
+                n_u = _count_cn_units(line)
+                if n_u > 0:
+                    line_lens.append(n_u)
+                if spk:
+                    spk_seq.append(spk)
+            if not is_tactical_genre:
+                m_gad = _GADGET_HALLUCINATION_CN_RE.search(f"{tell} {line}")
+                if m_gad:
+                    issues.append({
+                        "severity": "warn",
+                        "category": "causality",
+                        "scene_idx": s_idx,
+                        "issue": f"第 {s_idx} 场出现易诱发视频模型生成保安黑对讲机幻觉的违和道具「{m_gad.group(0)}」",
+                        "rewrite_directive": "改为符合剧情身份的实体纸质/物件证据（如加盖钢印的公证书、不动产证、银行流水回单、竹简官印），严禁使用执法记录仪/领夹录音/对讲机",
+                    })
+
+    # 1) 一人一句机械轮流报幕检测
+    if len(spk_seq) >= 6:
+        consecutive_same = sum(1 for a, b in zip(spk_seq, spk_seq[1:]) if a == b)
+        if consecutive_same == 0:
+            issues.append({
+                "severity": "warn",
+                "category": "pacing_density",
+                "scene_idx": 0,
+                "issue": f"全集 {len(spk_seq)} 句台词呈 100% 机械「一人一句轮流报幕」（零同一角色连续追击段），缺乏主次压迫感与观赏爽感",
+                "rewrite_directive": "打破 A->B->C->D 轮流点名：在高潮反杀段安排主角连续 2~3 拍层层剥皮追击（如先亮物证、再揭底牌、最后封死退路），穿插双人同框互动（two_shot）与对手哑口无言的纯沉默破防反应镜",
+            })
+
+    # 2) 电报谜语碎词检测
+    if len(line_lens) >= 5:
+        avg_len = sum(line_lens) / len(line_lens)
+        if avg_len < 9.5:
+            issues.append({
+                "severity": "warn",
+                "category": "causality",
+                "scene_idx": 0,
+                "issue": f"全集台词平均句长仅 {avg_len:.1f} 字，碎成半截电报谜语，观众难以听懂前因后果与爽点筹码",
+                "rewrite_directive": "写出 12~24 字信息完整、筹码与因果一听就懂的饱满活人台词，通过每场只排 2~3 拍来保证从容语速，严禁为凑字数把完整句子砍成谜语短词",
+            })
+
+    # 3) 末场天降零铺垫大佬称谓检测（如末场突然冒出「陈董」）
+    if len(scenes) >= 2:
+        known_corpus = json.dumps(characters or [], ensure_ascii=False) + " " + json.dumps(story_ledger or {}, ensure_ascii=False)
+        known_corpus += " " + json.dumps(scenes[:-1], ensure_ascii=False)
+        last_sc = scenes[-1]
+        last_idx = int(last_sc.get("scene_idx") or len(scenes))
+        last_lines = " ".join(
+            str(b.get("line") or b.get("dialogue") or "")
+            for b in (last_sc.get("beats") or []) if isinstance(b, dict)
+        )
+        seen_titles: set[str] = set()
+        for m_t in _MYSTERY_TITLE_RE.finditer(last_lines):
+            title_tok = m_t.group(0)
+            surname = m_t.group(1)
+            if title_tok in seen_titles:
+                continue
+            seen_titles.add(title_tok)
+            if title_tok not in known_corpus and not any(str(c.get("name") or "").startswith(surname) for c in (characters or []) if isinstance(c, dict)):
+                issues.append({
+                    "severity": "warn",
+                    "category": "causality",
+                    "scene_idx": last_idx,
+                    "issue": f"末场（第 {last_idx} 场）台词突然冒出前文零铺垫的陌生称谓「{title_tok}」，观众不知其身份，高潮反转悬空",
+                    "rewrite_directive": f"若高潮涉及「{title_tok}」，必须在第 1 场提前铺垫其收购/裁决身份与筹码；否则直接改为由主角本人或已出场角色亮出实名产权/公证底牌完成绝杀",
+                })
+
     return issues
 
 
@@ -1703,12 +1813,12 @@ def audit_writers_room_draft(
                 n_u = _count_cn_units(line)
                 if spk:
                     speaker_lens.setdefault(spk, []).append(n_u)
-                if n_u > 16:
+                if n_u > 26:
                     long_lines += 1
                     findings.append({
                         "severity": "warn", "category": "pacing_density", "scene_idx": s_idx,
-                        "issue": f"第 {s_idx} 场单句台词偏长（{n_u} 字），15 秒整场内语速容易发赶抢拍",
-                        "rewrite_directive": "压短至 4~13 字以内的电影短句，把解释性信息改用眼神与物理道具动作呈现",
+                        "issue": f"第 {s_idx} 场单句台词偏长（{n_u} 字），单拍内语速容易发赶",
+                        "rewrite_directive": "精炼为 12~24 字信息清晰、节奏从容的自然口语完整句，超出信息放入下一拍连击递进",
                     })
                     scores["pacing_density"] -= 6
                 if not subtext or not objective:
@@ -1800,6 +1910,13 @@ def audit_writers_room_draft(
         cat = tr.get("category")
         if cat in scores:
             scores[cat] -= 6
+
+    # 合并 v5.8 叙事观赏性体检（反一人一句轮流报幕 / 反电报谜语短词 / 防末场天降陌生大佬 / 防违和电子道具）
+    for wf in audit_narrative_watchability(draft, characters=characters, story_ledger=story_ledger):
+        findings.append(wf)
+        cat = wf.get("category")
+        if cat in scores:
+            scores[cat] -= 8
 
     # 合并跨场空间动线与物理防瞬移硬追踪
     spatial_rep = audit_spatial_blocking(draft)
@@ -1974,11 +2091,11 @@ def _build_architect_prompt(
         "你是华语顶级爆款影视剧（《长安十二时辰》《风起陇西》《持械入宋》级水准）的首席故事架构师（Architect Agent）。\n"
         "本阶段只做「戏剧结构、严密物理因果、空间调度过场、信息差与反转设计」，严禁操心英文画面 Prompt！\n\n"
         "硬性创作铁律：\n"
-        f"1) 本集共规划恰好 {num_scenes} 场张弛有度的电影推进戏（总时长约 75~90 秒，每场 13~15 秒、含 3~4 拍，其中至少 1~2 拍为无台词眼神对峙/动作/道具留白，单场对白严格控制在 22~36 字以内、每场 2~3 句开口，以保证从容电影语速与真实呼吸感）；\n"
-        "2) 黄金 3 秒（第 1 场第 1 拍）：开局即危机/反常证物/突发冲突，严禁天气描写、寒暄或背景旁白；\n"
-        "3) 物理与空间因果严密：任何角色离开盯防、转场汇合、火场取证、突袭封口都必须写出经得起推敲的物理诱因与过场，严禁降智骗走或瞬移闪现；\n"
-        "4) 严守信息差矩阵：每场明确「谁比谁多知道一条情报」，绝不允许角色说出自己尚不知情的情报；\n"
-        "5) 结尾强悬念（Cliffhanger）必须真正落到末场的具体动作与台词拍中，严禁只写在摘要里。\n\n"
+        f"1) 本集共规划恰好 {num_scenes} 场高观赏性电影推进戏（每场 13~15 秒只排 2~3 拍精炼镜头、绝不硬塞 4~5 次碎切！单场对白控制在 24~48 字以内、每场 1~3 句开口，让每句都能写成 12~24 字信息完整、前因后果清晰、情绪饱满的自然活人话，同时留足动作互动与无声破防反应留白）；\n"
+        "2) 黄金 3 秒与清晰筹码（第 1 场）：开局直接亮明具体冲突筹码（哪套房/哪笔钱/哪份合同/哪件证物、谁在逼谁做什么），让新观众第一眼就完全看懂局势，严禁没头没脑的半截黑话谜语，严禁末场突然天降前文零铺垫的陌生大佬（如某董/某总）；\n"
+        "3) 打破「一人一句轮流报幕」：严禁全集 A->B->C->D 像视频会议一样轮流一人说一句！必须在高潮反杀场安排主角连续 2~3 拍层层剥皮追击（连击递进亮底牌），并穿插双人同框当面交锋（挽臂挑衅、当面递函、甩包翻脸）与对手无声破防反应；\n"
+        "4) 物理与空间因果严密：任何角色离开盯防、转场汇合、取证反制都必须写出经得起推敲的物理逻辑，都市/古装文戏一律用真实纸质契约/钢印公证/账册信物，严禁编造执法记录仪、领夹录音笔、对讲机等违和保安小道具；\n"
+        "5) 严守信息差矩阵与结尾强高潮/悬念：每场明确「谁比谁多知道一条情报」，结尾爽点或悬念必须真正落到末场的具体动作与台词拍中。\n\n"
         f"剧集信息：第 {episode_num} 集《{title or '未命名'}》｜题材/风格：{genre or '古装历史悬疑精品短剧'}\n"
         f"本集核心指令/梗概：\n{topic.strip()}\n\n"
         f"{pitch_block}\n"
@@ -2096,7 +2213,7 @@ def run_ibsen_scene_improvisation(
             f"【场上已发生的对话与动作】\n{visible_hist}\n\n"
             f"{director_cue}\n\n"
             "请以「你此刻的真实第一反应」只回复一个紧凑 JSON（简体中文，无 markdown 围栏）：\n"
-            '{"inner_thought": "20字内此刻心底真实盘算（绝不出口）", "action": "25字内此时手眼或道具微动作", "line": "4-13字脱口而出的精炼电影短句（不赶不啰嗦，严禁破折号腔与排比）"}\n'
+            '{"inner_thought": "20字内此刻心底真实盘算（绝不出口）", "action": "25字内此时手眼或道具微动作", "line": "10-22字信息清晰、脱口而出的自然电影台词（严禁半截电报谜语、破折号腔与排比）"}\n'
         )
         try:
             mod, ans = invoke_stage_json("ibsen_roleplay", actor_prompt, settings, temperature=0.82, llm_caller=llm_caller, max_parse_retries=0)
@@ -2249,7 +2366,7 @@ def _build_dialogue_prompt(
         "2) 强制双层潜台词：每一拍必须写 `objective`（想逼对方干什么）、`subtext`（藏在心底没明说的真实意图）、`physical_tell`（暴露真实情绪的细微物理动作），最后才写出口的 `line`；\n"
         "3) 嘴上永远不直接念出潜台词，也不允许角色替编剧做全知科普（严格遵守信息差矩阵 `blind_to`）；\n"
         "4) 严格拉开角色声线差距：对照机械语态卡与标杆原句，让每个角色句长、口癖、压迫感迥异；\n"
-        "5) 电影呼吸感与留白铁律：单句口播严格控制在 4~13 字（以 6~11 字精炼短句为主，绝不写塞满信息的大长句），每场对白总字数严格控制在 22~36 字（绝不超过 40 字），每场只写 2~3 句核心台词 + 1~2 个无台词动作/眼神沉默拍，让每句之间有 0.8~1.5 秒呼吸余韵，严禁像机关枪一样从头念到尾，且必须完整写满全部场次（从第 1 场到末场结尾定格一个不能少！）；\n"
+        "5) 叙事清晰度与反轮流报幕铁律（最高优先级）：单句口播以 12~24 字信息完整、前因后果清晰、情绪爽点饱满的自然人话为主（可穿插少量 6~11 字犀利反问或打断，严禁把完整意思砍成 4~8 字谁都听不懂的电报谜语！）；通过每场只排 2~3 拍（单场总对白控制在 24~48 字）来保证从容电影语速！严禁全集 A->B->C->D 一人一句机械轮流报幕——高潮反杀必须写出主角连续 2~3 拍层层剥皮追击（同一角色跨拍连击亮底牌）与对手哑口无言的纯沉默破防拍；严禁末场天降前文未铺垫的陌生大佬（如某董/某总），都市/古装文戏严禁出现执法记录仪、领夹录音、对讲机等违和道具，且必须完整写满全部场次；\n"
         "6) 反平淡与去念稿铁律：严禁汇报总结体白开水台词（如「案子破了，但这笔账才刚起头」「今后务必双人核秤」）；每一句都必须带锋芒、反问、设套、打断或笑里藏刀；慎用破折号「——」（整集不超过 2 处，多用短句、半截话与自然停顿，杜绝工整排比）；`tone` 必须写具体声学表演指示（如「先停顿半拍压低气声冷笑再重字逼问」「呼吸微顿带着克制颤音低声反问」「沉住气缓慢逼近尾音骤冷」），禁止只写「冷静/坚定/认真」等空泛标签，也禁止全篇写「语速骤快/急促抢拍」导致全集发赶；\n"
         "7) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
         f"{fs_block}\n{ex_block}\n"
@@ -2280,7 +2397,7 @@ def _build_dialogue_prompt(
         '          "objective": "角色此刻想逼对方做什么",\n'
         '          "subtext": "角色藏在心底没明说的真实意图",\n'
         '          "physical_tell": "具体可拍的物理微动作与视线转移",\n'
-        '          "line": "4-13字精炼锋利中文短句（纯动作/沉默反应拍留空）",\n'
+        '          "line": "12-24字信息清晰完整、带情绪锋芒的自然中文台词（纯动作/沉默破防拍留空）",\n'
         '          "tone": "具体声学表演指示（如：先停顿半拍压低气声冷笑再重字逼问 / 呼吸微顿带着克制颤音低声反问，节奏从容有气口）",\n'
         '          "eyeline_hint": "to_camera（所有开口说话特写/中景默认正脸直视镜头）|at_prop|ots|wide",\n'
         '          "actor_ooc_check": "演员围读一句自检"\n'
@@ -2370,8 +2487,9 @@ def _build_director_prompt(
             "你是精通 MiniMax-H3 原生 10~15 秒多镜头长场拍摄的资深影视分镜导演（Director Agent）。\n"
             "下方是一份已经通过编剧室终审锁定的完整文学剧本——严禁擅自篡改台词含义或删减场次，你的唯一任务是将其精准转译为可直接送拍的 MiniMax-H3 整场戏分镜 JSON！\n\n"
             "拍摄硬规则：\n"
-            f"1) 画幅：{ratio_hint}；保持原剧本全部场次顺序，每场时长 10~15 秒（24fps 对应 `length` 为 243/277/311/328/345 帧的 17k+5 网格）；\n"
-            "2) 把文学剧本里的 `physical_tell` 转成精准英文电影画面与三拍微表演（`camera` 写明机位/焦段与显式 H3 三段式运镜：`运动动词 + 幅度速度 + 终点揭示`，`action` 写明物理动作与可观测微表情，`micro_acting` 补强基线->眼神转移->生理反应）；\n"
+            f"1) 画幅：{ratio_hint}；保持原剧本全部场次顺序，每场时长 13~15 秒（24fps 对应 `length` 为 311/328/345/362 帧的 17k+5 网格），每场严格按原剧本 2~3 拍编排，禁止擅自拆碎成 4~5 拍；\n"
+            "2) 把文学剧本里的 `physical_tell` 转成简洁干净的英文电影画面（`camera` 写明机位/焦段与显式 H3 三段式运镜，`action` 写明物理动作与自然表情，`micro_acting` 限 15 词以内纯动作描写——严禁写 `Baseline:` / `Gaze shift:` / `Physiological reaction:` 等临床前缀，严禁编造 `lapel camera` / `body-cam` / `voice recorder` / `walkie-talkie` 等电子小道具！）；\n"
+            "2a) 双人同框飙戏与反单人轮流点名（重要）：凡是两人当面挑衅、挽臂炫耀、递交文件、夺物翻脸或贴身对峙的拍，优先使用 `scale: \"two_shot\"` 或 `\"ots\"` 把两名角色排进同一画面真实互动，全集双人同框/过肩拍不少于 25%，彻底杜绝全片都是单人孤立半身像轮流切镜；\n"
             "2b) 运镜多样性与防「由远及近」推近泛滥铁律（2026 MiniMax-H3 电影规范）：每场戏最多只允许 1 拍使用 push-in/dolly-in（专留给情绪爆点或真相反转），全集 push-in 严格 <= 20% 且严禁连续两拍推近！其余拍必须积极轮换：① 锁定三脚架定机位（locked-off tripod shot, zero forward push-in or zoom，靠人物走位和微表演制造压迫）、② 前后景移焦（stationary camera racking crisp focus from foreground prop onto the eyes）、③ 横向滑轨横移（trucks left/right with medium amplitude at steady speed, constant distance with zero push-in）、④ 由近及远后拉揭示环境（pulls steadily backward revealing the room）、⑤ 水平摇镜（pans smoothly left/right）、⑥ 垂直升降（pedestals up/down）与⑦ 等距弧线绕拍（constant-distance arc）；每拍必须写清运镜向量或锁定锚点，杜绝留白让模型自动飘成前推！\n"
             "3) 视线硬规范（必须遵守）：所有人物开口说话的特写和中景镜头默认必须使用 `eyeline: \"to_camera\"`（正脸 0 度对准镜头、双眼直视镜头自然说话，配合真实眨眼与微表情，严禁说话时把脸偏转 30~45° 看向画外）；仅纯远景入场(`wide`)、纯道具大特写(`at_prop`)或极少数背影过肩(`ots`)才使用非正对视线；\n"
             "3b) 3D 场景光源地理锁 + 动作遮丑快切 + 带字信物防乱码（2026 院线级短剧铁律）：每场戏必须输出 `light_geography` 锁死主光与阴影方位（例如主光恒定在镜头左侧 3/4、右侧柔和补光，同一场所有正反打/切镜绝不左右翻光）；遇到拔刀/擒拿/摔杯/近身格斗等复杂肢体交互时，严禁单拍连续扭打 >4 秒，必须按「起势 1s -> 撞击瞬切 -> 对手震惊反应」切镜遮丑；遇到竹简/密信/官印/合同/手机屏等带字信物时，动作需保持信物短暂静止清晰、严禁高速翻甩或生成乱码字符；\n"
@@ -2398,7 +2516,7 @@ def _build_director_prompt(
             '          "at": 0.0,\n'
             '          "speaker": "角色名或空",\n'
             '          "focus": "镜头焦点角色名",\n'
-            '          "scale": "wide|medium_wide|medium|ots|closeup|extreme_closeup",\n'
+            '          "scale": "wide|medium_wide|two_shot|medium|ots|closeup|extreme_closeup",\n'
             '          "camera_angle": "eye_level|low_angle|high_angle|over_shoulder|dutch",\n'
             '          "eyeline": "near_axis|off_left|off_right|each_other|at_prop|to_camera",\n'
             '          "camera": "Detailed English cinema framing + explicit H3 3-part camera move (e.g. locked-off tripod with zero forward push-in / rack focus / trucks left at steady speed / pulls backward revealing the room / pedestals up; max 1 push-in per scene)",\n'

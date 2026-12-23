@@ -115,11 +115,11 @@ def test_writers_room_cinema_pacing_budget_and_audit() -> None:
     airy_issues = wr.audit_actor_table_read(airy_draft, story_ledger={})
     assert not any(it.get("category") == "pacing_density" for it in airy_issues), airy_issues
 
-    # 3) 架构师与对白医生提示词均已切换到 22~36 字/场、4~13 字/句标准
+    # 3) 架构师与对白医生提示词均已切换到 24~48 字/场（2~3 拍/场）、12~24 字完整自然人话标准
     arch_p = wr._build_architect_prompt(topic="测试", title="测试集", genre="古装悬疑", num_scenes=5, characters=[], story_ledger={}, continuity_summary="", episode_num=1)
     dlg_p = wr._build_dialogue_prompt(architect_plan={"scenes": []}, characters=[], story_ledger={})
-    assert "22~36 字" in arch_p
-    assert "22~36 字" in dlg_p and "4~13 字" in dlg_p
+    assert "24~48 字" in arch_p
+    assert "24~48 字" in dlg_p and "12~24 字" in dlg_p
 
 
 def test_lorebook_export_applies_pacing_rebalance() -> None:

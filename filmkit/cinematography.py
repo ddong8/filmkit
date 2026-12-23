@@ -26,6 +26,10 @@ SHOT_SCALE_LENS: dict[str, tuple[str, str]] = {
         "35mm cinema prime lens",
         "medium-wide 3/4 framing showing character body posture, surrounding space, doorway/corridor depth and purposeful movement",
     ),
+    "two_shot": (
+        "35mm cinema prime lens at f/2.2",
+        "dynamic vertical two-shot staging two characters together in the same frame with authentic physical interaction while angling the active speaker's face clearly toward the camera",
+    ),
     "medium": (
         "50mm cinema prime lens",
         "natural cinema medium shot from waist up with organic spatial depth and authentic blocking",
@@ -88,6 +92,7 @@ EYELINE_DIRECTIVES: dict[str, str] = {
 RECOMMENDED_LENGTH_BY_SCALE: dict[str, int] = {
     "wide": 97,             # ~4.0s 环境建立 / 出场走位
     "medium_wide": 121,     # ~5.0s 中远景动作推进
+    "two_shot": 141,        # ~5.9s 双人同框飙戏交锋
     "ots": 121,             # ~5.0s 过肩对切交锋
     "medium": 133,          # ~5.5s 标准对白
     "closeup": 109,         # ~4.5s 紧迫情绪特写
@@ -100,6 +105,8 @@ def infer_shot_scale(shot: dict[str, Any]) -> str:
     if raw in SHOT_SCALE_LENS:
         return raw
     txt = (str(shot.get("action") or "") + " " + str(shot.get("prompt") or "")).lower()
+    if any(k in txt for k in ("two-shot", "two shot", "双人同框", "二人同框", "同框")):
+        return "two_shot"
     if any(k in txt for k in ("over-the-shoulder", "over the shoulder", "ots", "过肩")):
         return "ots"
     if any(k in txt for k in ("extreme close-up", "macro insert", "detail insert", "大特写", "道具特写")):
@@ -1206,6 +1213,59 @@ def audit_action_and_prop_safety(shots: list[dict[str, Any]]) -> dict[str, Any]:
 
 _CN_SPOKEN_STRIP_RE = re.compile(r"[\s，。！？、；：“”‘’…—\-,.!?;:（）()\[\]【】<>《》·]+")
 
+_CLINICAL_STAGE_PREFIX_RE = re.compile(
+    r"\b(?:Baseline|Gaze\s+shift|Physiological\s+reaction|Micro[- ]?acting|Phase\s*\d+|Beat\s*\d+)\s*:\s*",
+    re.IGNORECASE,
+)
+_GADGET_HALLUCINATION_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:discreet\s+|miniature\s+|tiny\s+|hidden\s+|clip[- ]on\s+)?lapel\s+(?:evidence\s+)?(?:camera|recorder|mic(?:rophone)?|device)(?:\s+(?:indicator|light|clip))?\b",
+            re.IGNORECASE,
+        ),
+        "tailored blazer lapel",
+    ),
+    (
+        re.compile(r"\b(?:police\s+|tactical\s+)?body[- ]?cam(?:era)?(?:\s+recorder)?\b", re.IGNORECASE),
+        "tailored jacket front",
+    ),
+    (
+        re.compile(r"\b(?:black\s+|handheld\s+)?walkie[- ]?talkies?\b", re.IGNORECASE),
+        "leather document folder",
+    ),
+    (
+        re.compile(
+            r"\b(?:handheld\s+|pocket\s+|digital\s+|miniature\s+|hidden\s+)?voice\s+recorders?\b",
+            re.IGNORECASE,
+        ),
+        "official stamped document",
+    ),
+)
+
+
+def clean_micro_acting_and_gadgets(text: str, *, allow_tactical: bool = False) -> str:
+    """剥离 LLM 机械临床标签（Baseline:/Gaze shift:/Physiological reaction:）并清洗易诱发保安对讲机幻觉的违和电子小道具词。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = _CLINICAL_STAGE_PREFIX_RE.sub("", s)
+    if not allow_tactical:
+        for pat, rep in _GADGET_HALLUCINATION_SUBS:
+            s = pat.sub(rep, s)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s
+
+
+def _compact_tone_hint(tone: str, max_words: int = 18) -> str:
+    """压缩过长的英文声学小作文，防止 40 词 tone 淹没实际中文台词 <d>[Chinese] ... </d>。"""
+    s = re.sub(r"\s+", " ", str(tone or "").strip())
+    if not s:
+        return "natural"
+    words = s.split(" ")
+    if len(words) <= max_words:
+        return s.rstrip(" ,.;:")
+    return " ".join(words[:max_words]).rstrip(" ,.;:")
+
 
 def count_spoken_cn_chars(text: str) -> int:
     """统计中文台词实际需要发声的字数（剔除标点、空格与破折号）。"""
@@ -1215,7 +1275,7 @@ def count_spoken_cn_chars(text: str) -> int:
 def audit_dialogue_pacing(
     shots: list[dict[str, Any]],
     *,
-    max_scene_chars: int = 40,
+    max_scene_chars: int = 48,
     max_beat_cps: float = 3.1,
     min_silent_ratio: float = 0.18,
 ) -> dict[str, Any]:
@@ -1487,10 +1547,13 @@ def build_multishot_scene_prompt(
         re.IGNORECASE,
     )
     windows = scene_beat_windows(shot)
+    allow_tac = bool(shot.get("weapon_action") or shot.get("allow_tactical_gadgets"))
     for i, b in enumerate(beats):
-        cam = str(b.get("camera") or "").strip()
-        act = _face_stain_re.sub("eyes glistening softly with natural even skin tone", str(b.get("action") or "").strip())
-        micro = _face_stain_re.sub("eyes glisten softly with natural even skin tone", str(b.get("micro_acting") or "").strip())
+        cam = clean_micro_acting_and_gadgets(str(b.get("camera") or "").strip(), allow_tactical=allow_tac)
+        raw_act = clean_micro_acting_and_gadgets(str(b.get("action") or "").strip(), allow_tactical=allow_tac)
+        raw_micro = clean_micro_acting_and_gadgets(str(b.get("micro_acting") or "").strip(), allow_tactical=allow_tac)
+        act = _face_stain_re.sub("eyes glistening softly with natural even skin tone", raw_act)
+        micro = _face_stain_re.sub("eyes glisten softly with natural even skin tone", raw_micro)
         for k in refs + spk_order:
             act = act.replace("{" + k + "}", who(k))
             cam = cam.replace("{" + k + "}", who(k))
@@ -1505,6 +1568,11 @@ def build_multishot_scene_prompt(
         seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
         b_eye = str(b.get("eyeline") or "").strip().lower()
         b_scale = str(b.get("scale") or b.get("shot_scale") or "").strip().lower()
+        if b_scale == "two_shot":
+            seg += (
+                "Two-character same-frame staging: both characters appear visibly together in the same vertical frame "
+                "interacting in shared physical space while the active speaker's face and eyes remain clearly angled toward the camera lens. "
+            )
         line = str(b.get("line") or "").strip()
         spk = str(b.get("speaker") or "").strip()
         cam_low = cam.lower()
@@ -1543,7 +1611,7 @@ def build_multishot_scene_prompt(
                 "and rigid straight weapon/prop geometry through the decisive impact pose — zero rubbery bending or fused limbs. "
             )
         if line and spk:
-            tone = str(b.get("tone") or "natural").strip()
+            tone = _compact_tone_hint(str(b.get("tone") or "natural").strip())
             vspec = str(voices.get(spk) or "natural voice speaking standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
             vocal_prep, vocal_style, clean_vspec = _compile_expressive_vocal_direction(tone, vspec)
             frontal_prefix = "Facing squarely front-on with both eyes aligned directly into the camera lens, " if want_frontal_speak else ""
@@ -1639,7 +1707,10 @@ def build_cinema_h3_prompt(
     if line and has_voice_anchor:
         refs = (refs + " The exact standard Mainland Mandarin voice timbre of <Audio 1> is strictly matched for (S1).").strip()
 
-    action = str(shot.get("action") or shot.get("prompt") or "").strip()
+    action = clean_micro_acting_and_gadgets(
+        str(shot.get("action") or shot.get("prompt") or "").strip(),
+        allow_tactical=bool(action_physics or shot.get("weapon_action") or shot.get("allow_tactical_gadgets")),
+    )
     if not no_face and action:
         action = re.sub(r"\bwithout\s+blinking\b", "with calm natural blinks", action, flags=re.I)
         action = re.sub(r"\bunblinking\b", "composed steady", action, flags=re.I)
@@ -1683,7 +1754,7 @@ def build_cinema_h3_prompt(
     )
 
     if line:
-        tone = str(shot.get("tone") or shot.get("acting") or "natural expressive live-action cadence").strip()
+        tone = _compact_tone_hint(str(shot.get("tone") or shot.get("acting") or "natural expressive live-action cadence").strip())
         vspec = (voice_spec or "natural mainland Chinese voice speaking conversational Mainland Mandarin with accurate four tones, zero regional accent").strip()
         vocal_prep, vocal_style, clean_vspec = _compile_expressive_vocal_direction(tone, vspec)
         speech_block = (

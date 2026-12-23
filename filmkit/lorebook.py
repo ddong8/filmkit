@@ -349,6 +349,8 @@ def discover_character_loras(
     ld = Path(loras_dir) if loras_dir else (Path(__file__).resolve().parent.parent / "films" / "_loras")
     if not ld.is_dir() or not ref_keys:
         return {}
+    from filmkit.pipeline.h3_lora_trainer import is_same_project_lora_prefix
+
     slug_norm = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in str(project_slug or "").strip().lower()).strip("_")
     prefixes: list[str] = []
     if slug_norm:
@@ -358,12 +360,18 @@ def discover_character_loras(
             initials = "".join(p[0] for p in parts)
             if initials and initials not in prefixes:
                 prefixes.append(initials)
-    # 同时兼容实际磁盘上任意 <short_prefix>_<ref_key>_h3*.safetensors（例如 xqz_shen / xqz_suhe / xqz_kang）
-    for p in sorted(ld.glob("*_h3*.safetensors"), key=lambda x: x.stat().st_mtime, reverse=True):
-        stem_pref = p.name.split("_")[0]
-        if stem_pref and stem_pref not in prefixes and any(p.name.startswith(f"{stem_pref}_{rk}_") for rk in ref_keys):
-            prefixes.append(stem_pref)
-    prefixes.append("")
+        # 兼容同项目拼音首字母缩写（如 xuanquan_zhi -> xqz），严禁跨项目误挂同名简称（如把 xqz_shen 挂到 day30_deed_reversal 的 shen）
+        for p in sorted(ld.glob("*_h3*.safetensors"), key=lambda x: x.stat().st_mtime, reverse=True):
+            stem_pref = p.name.split("_")[0].lower()
+            if (
+                stem_pref
+                and stem_pref not in prefixes
+                and is_same_project_lora_prefix(stem_pref, slug_norm)
+                and any(p.name.startswith(f"{stem_pref}_{rk}_") for rk in ref_keys)
+            ):
+                prefixes.append(stem_pref)
+    else:
+        prefixes.append("")
 
     found: dict[str, tuple[str, float]] = {}
     st_val = max(0.1, min(1.2, float(default_strength)))
@@ -397,8 +405,15 @@ def export_h3_production_script(
     lora_map: dict[str, tuple[str, float]] | None = None,
     genre: str = "",
     portrait_look: str = "auto",
+    shot_granularity: str = "multishot_scenes",
 ) -> tuple[str, Path | None]:
-    """把多智能体编剧室产出的 `h3_scenes` 一键编译为可执行 `filmkit.production` 制片脚本并通过语法校验。"""
+    """把多智能体编剧室产出的 `h3_scenes` 一键编译为可执行 `filmkit.production` 制片脚本并通过语法校验。
+
+    shot_granularity:
+    - "multishot_scenes"（默认）：保留 13~15 秒整场多拍模式，并自动运行 rebalance_scene_pacing；
+    - "focused_shots"：按原版爆款短剧《离婚冷静期》成功范式，将每个节拍拆为独立 5.2~7.3 秒（124~175 帧 17k+5 网格）聚焦单镜/双人同框镜，
+      每镜仅传入实际登场的 1~2 位角色参考照（大幅提升 ArcFace 锁脸精度与 H3 3D 注意力渲染速度，零镜内乱切）。
+    """
     from filmkit import cinematography as _cine
 
     res = writers_room_result if isinstance(writers_room_result, dict) else {}
@@ -506,79 +521,163 @@ def export_h3_production_script(
 
     # 转换 h3_scenes 为 filmkit.production 标准 SHOTS 列表
     # 若调用方显式传入 characters（已定妆角色池），refs 仅保留定妆角色，防止编剧临时新增龙套生成不存在的 charN.jpg 导致 preflight 失败
+    gran = str(shot_granularity or "multishot_scenes").strip().lower()
     shots_py: list[dict[str, Any]] = []
-    for si, sc in enumerate(h3_scenes, 1):
-        sc_refs = []
-        for cn in sc.get("cast") or []:
-            rk = _to_key(cn)
-            if rk and rk not in sc_refs and (not declared_keys or rk in declared_keys):
-                sc_refs.append(rk)
-        if not sc_refs:
-            pool_vals = [v for v in name_to_key.values() if not declared_keys or v in declared_keys] or list(name_to_key.values())
-            sc_refs = pool_vals[:3]
-        raw_beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
-        max_beat_at = max((float(b.get("at") or 0.0) for b in raw_beats), default=0.0)
-        last_has_line = bool(raw_beats and str(raw_beats[-1].get("line") or "").strip())
-        need_frames = int(round((max_beat_at + (3.2 if last_has_line else 2.2)) * 24.0))
-        raw_len = max(int(sc.get("length") or 328), need_frames)
-        k_grid = max(14, min(21, int((raw_len - 5 + 16) // 17)))
-        length_snapped = 17 * k_grid + 5
-        clip_sec = length_snapped / 24.0
-        max_allowed_at = max(1.0, clip_sec - (2.8 if last_has_line else 1.8))
-        at_scale = (max_allowed_at / max_beat_at) if (max_beat_at > max_allowed_at and max_beat_at > 0) else 1.0
-        beats_out = []
-        for b in raw_beats:
-            spk_k = _to_key(b.get("speaker") or "")
-            foc_k = _to_key(b.get("focus") or "") or spk_k
-            cam = str(b.get("camera") or "").strip()
-            act = str(b.get("action") or "").strip()
-            micro = str(b.get("micro_acting") or "").strip()
-            for cn, rk in name_to_key.items():
-                cam = cam.replace(cn, "{" + rk + "}")
-                act = act.replace(cn, "{" + rk + "}")
-                micro = micro.replace(cn, "{" + rk + "}")
-            raw_eye = str(b.get("eyeline") or "").strip()
-            has_line = bool(str(b.get("line") or "").strip())
-            default_eye = "to_camera" if has_line else "near_axis"
-            beat_item: dict[str, Any] = {
-                "at": round(float(b.get("at") or 0.0) * at_scale, 2),
-                "scale": str(b.get("scale") or "medium").strip(),
-                "eyeline": raw_eye or default_eye,
-                "camera": cam,
-                "action": act,
+    if gran == "focused_shots":
+        shot_seq = 0
+        for si, sc in enumerate(h3_scenes, 1):
+            sc_refs = []
+            for cn in sc.get("cast") or []:
+                rk = _to_key(cn)
+                if rk and rk not in sc_refs and (not declared_keys or rk in declared_keys):
+                    sc_refs.append(rk)
+            if not sc_refs:
+                pool_vals = [v for v in name_to_key.values() if not declared_keys or v in declared_keys] or list(name_to_key.values())
+                sc_refs = pool_vals[:2]
+            raw_beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
+            for bi, b in enumerate(raw_beats, 1):
+                shot_seq += 1
+                spk_k = _to_key(b.get("speaker") or "")
+                foc_k = _to_key(b.get("focus") or "") or spk_k
+                cam = str(b.get("camera") or "").strip()
+                act = str(b.get("action") or "").strip()
+                micro = str(b.get("micro_acting") or "").strip()
+                for cn, rk in name_to_key.items():
+                    cam = cam.replace(cn, "{" + rk + "}")
+                    act = act.replace(cn, "{" + rk + "}")
+                    micro = micro.replace(cn, "{" + rk + "}")
+                raw_eye = str(b.get("eyeline") or "").strip()
+                line_s = str(b.get("line") or "").strip()
+                has_line = bool(line_s)
+                default_eye = "to_camera" if has_line else "near_axis"
+                beat_refs: list[str] = []
+                for cand_k in (spk_k, foc_k):
+                    if cand_k and cand_k not in beat_refs and (not declared_keys or cand_k in declared_keys):
+                        beat_refs.append(cand_k)
+                blob_txt = f"{cam} {act} {micro}"
+                for rk in sc_refs:
+                    if len(beat_refs) >= 2:
+                        break
+                    if rk not in beat_refs and ("{" + rk + "}") in blob_txt:
+                        beat_refs.append(rk)
+                if not beat_refs and not bool(b.get("no_face")):
+                    beat_refs = sc_refs[:1]
+                beat_item: dict[str, Any] = {
+                    "at": 0.0,
+                    "scale": str(b.get("scale") or "medium").strip(),
+                    "eyeline": raw_eye or default_eye,
+                    "camera": cam,
+                    "action": act,
+                }
+                if micro:
+                    beat_item["micro_acting"] = micro
+                if spk_k:
+                    beat_item["speaker"] = spk_k
+                if foc_k and (not declared_keys or foc_k in declared_keys):
+                    beat_item["focus"] = foc_k
+                elif bool(b.get("no_face")) or not beat_refs:
+                    beat_item["no_face"] = True
+                if line_s:
+                    beat_item["line"] = line_s
+                    beat_item["tone"] = str(b.get("tone") or "restrained, sharp").strip()
+                n_chars = _cine.count_spoken_cn_chars(line_s)
+                if n_chars == 0:
+                    beat_len = 124   # 5.17s 沉默反应/动作镜 (k=7)
+                elif n_chars <= 15:
+                    beat_len = 141   # 5.88s 利落短句镜 (k=8)
+                elif n_chars <= 23:
+                    beat_len = 158   # 6.58s 完整叙事对白镜 (k=9)
+                else:
+                    beat_len = 175   # 7.29s 高能反杀长句镜 (k=10)
+                shot_entry: dict[str, Any] = {
+                    "idx": shot_seq,
+                    "seed": 80000 + ep_n * 100 + shot_seq,
+                    "length": beat_len,
+                    "refs": beat_refs,
+                    "scene_id": f"{film_slug}_s{si:02d}_b{bi:02d}",
+                    "color_group": f"{film_slug}_loc{si:02d}",
+                    "location": str(sc.get("location") or "").strip(),
+                    "lighting": str(sc.get("lighting") or "cinematic natural motivated lighting with clear facial readability").strip(),
+                    "emotion": str(sc.get("emotion") or "tension").strip(),
+                    "sound": str(sc.get("sound") or "realistic cinematic environmental foley, footsteps and cloth rustle").strip(),
+                    "beats": [beat_item],
+                }
+                if str(sc.get("light_geography") or "").strip():
+                    shot_entry["light_geography"] = str(sc.get("light_geography")).strip()
+                shots_py.append(shot_entry)
+    else:
+        for si, sc in enumerate(h3_scenes, 1):
+            sc_refs = []
+            for cn in sc.get("cast") or []:
+                rk = _to_key(cn)
+                if rk and rk not in sc_refs and (not declared_keys or rk in declared_keys):
+                    sc_refs.append(rk)
+            if not sc_refs:
+                pool_vals = [v for v in name_to_key.values() if not declared_keys or v in declared_keys] or list(name_to_key.values())
+                sc_refs = pool_vals[:3]
+            raw_beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
+            max_beat_at = max((float(b.get("at") or 0.0) for b in raw_beats), default=0.0)
+            last_has_line = bool(raw_beats and str(raw_beats[-1].get("line") or "").strip())
+            need_frames = int(round((max_beat_at + (3.2 if last_has_line else 2.2)) * 24.0))
+            raw_len = max(int(sc.get("length") or 328), need_frames)
+            k_grid = max(14, min(21, int((raw_len - 5 + 16) // 17)))
+            length_snapped = 17 * k_grid + 5
+            clip_sec = length_snapped / 24.0
+            max_allowed_at = max(1.0, clip_sec - (2.8 if last_has_line else 1.8))
+            at_scale = (max_allowed_at / max_beat_at) if (max_beat_at > max_allowed_at and max_beat_at > 0) else 1.0
+            beats_out = []
+            for b in raw_beats:
+                spk_k = _to_key(b.get("speaker") or "")
+                foc_k = _to_key(b.get("focus") or "") or spk_k
+                cam = str(b.get("camera") or "").strip()
+                act = str(b.get("action") or "").strip()
+                micro = str(b.get("micro_acting") or "").strip()
+                for cn, rk in name_to_key.items():
+                    cam = cam.replace(cn, "{" + rk + "}")
+                    act = act.replace(cn, "{" + rk + "}")
+                    micro = micro.replace(cn, "{" + rk + "}")
+                raw_eye = str(b.get("eyeline") or "").strip()
+                has_line = bool(str(b.get("line") or "").strip())
+                default_eye = "to_camera" if has_line else "near_axis"
+                beat_item = {
+                    "at": round(float(b.get("at") or 0.0) * at_scale, 2),
+                    "scale": str(b.get("scale") or "medium").strip(),
+                    "eyeline": raw_eye or default_eye,
+                    "camera": cam,
+                    "action": act,
+                }
+                if micro:
+                    beat_item["micro_acting"] = micro
+                if spk_k:
+                    beat_item["speaker"] = spk_k
+                if foc_k and (not declared_keys or foc_k in declared_keys):
+                    beat_item["focus"] = foc_k
+                else:
+                    beat_item["no_face"] = True
+                line_s = str(b.get("line") or "").strip()
+                if line_s:
+                    beat_item["line"] = line_s
+                    beat_item["tone"] = str(b.get("tone") or "restrained, sharp").strip()
+                beats_out.append(beat_item)
+            shot_entry = {
+                "idx": int(sc.get("idx") or si),
+                "seed": 80000 + ep_n * 100 + si,
+                "length": length_snapped,
+                "refs": sc_refs,
+                "scene_id": f"{film_slug}_s{si:02d}",
+                "location": str(sc.get("location") or "").strip(),
+                "lighting": "cinematic dramatic practical lighting with clear facial readability",
+                "emotion": str(sc.get("emotion") or "tension").strip(),
+                "sound": str(sc.get("sound") or "realistic cinematic environmental foley, footsteps and cloth rustle").strip(),
+                "beats": beats_out,
             }
-            if micro:
-                beat_item["micro_acting"] = micro
-            if spk_k:
-                beat_item["speaker"] = spk_k
-            if foc_k and (not declared_keys or foc_k in declared_keys):
-                beat_item["focus"] = foc_k
-            else:
-                beat_item["no_face"] = True
-            line_s = str(b.get("line") or "").strip()
-            if line_s:
-                beat_item["line"] = line_s
-                beat_item["tone"] = str(b.get("tone") or "restrained, sharp").strip()
-            beats_out.append(beat_item)
-        shot_entry: dict[str, Any] = {
-            "idx": int(sc.get("idx") or si),
-            "seed": 80000 + ep_n * 100 + si,
-            "length": length_snapped,
-            "refs": sc_refs,
-            "scene_id": f"{film_slug}_s{si:02d}",
-            "location": str(sc.get("location") or "").strip(),
-            "lighting": "cinematic dramatic practical lighting with clear facial readability",
-            "emotion": str(sc.get("emotion") or "tension").strip(),
-            "sound": str(sc.get("sound") or "realistic cinematic environmental foley, footsteps and cloth rustle").strip(),
-            "beats": beats_out,
-        }
-        if str(sc.get("light_geography") or "").strip():
-            shot_entry["light_geography"] = str(sc.get("light_geography")).strip()
-        shots_py.append(shot_entry)
+            if str(sc.get("light_geography") or "").strip():
+                shot_entry["light_geography"] = str(sc.get("light_geography")).strip()
+            shots_py.append(shot_entry)
 
-    # 电影呼吸感节奏重排：自动拉足 15.08s 帧长并按每拍真实发声字数与气口均衡分配时间窗，杜绝短窗抢拍
-    from filmkit import cinematography as _cine_pace
-    shots_py, _ = _cine_pace.rebalance_scene_pacing(shots_py)
+        # 电影呼吸感节奏重排：自动拉足 15.08s 帧长并按每拍真实发声字数与气口均衡分配时间窗，杜绝短窗抢拍
+        from filmkit import cinematography as _cine_pace
+        shots_py, _ = _cine_pace.rebalance_scene_pacing(shots_py)
 
     loras_cfg = dict(lora_map or {})
     if not loras_cfg:
@@ -684,8 +783,11 @@ def h3_prompt(s: dict[str, Any], *, has_voice_anchor: bool) -> str:
         action_physics=False,
         portrait_look=PORTRAIT_LOOK,
     )
-    if "shen" in (s.get("refs") or []) and "shen" in _LORA_MAP:
-        prompt = "xqz_shen, " + prompt
+    for _rk in (s.get("refs") or []):
+        if _rk in _LORA_MAP:
+            _trig = str(_LORA_MAP[_rk][0]).split("_h3")[0].replace(".safetensors", "").strip("_")
+            if _trig and _trig not in prompt:
+                prompt = _trig + ", " + prompt
     return prompt
 
 

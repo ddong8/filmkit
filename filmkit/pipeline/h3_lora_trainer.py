@@ -434,6 +434,16 @@ def prepare_cast_lora_datasets(
     return summary
 
 
+def is_same_project_lora_prefix(candidate_prefix: str, project_slug: str) -> bool:
+    """判断 LoRA 文件名前缀（如 xqz）是否属于当前项目（如 xuanquan_zhi），严防跨项目同名简称（如 shen）误挂串脸。"""
+    cand = "".join(ch for ch in str(candidate_prefix or "").strip().lower() if ch.isalnum())
+    slug = "".join(ch for ch in str(project_slug or "").strip().lower() if ch.isalnum())
+    if not cand or not slug or len(cand) < 2 or cand[0] != slug[0]:
+        return False
+    it = iter(slug)
+    return all(ch in it for ch in cand)
+
+
 def resolve_auto_character_loras(
     refs: list[str],
     lora_dir: Path,

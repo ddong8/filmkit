@@ -634,18 +634,23 @@ def _apply_auto_character_loras(
         prefixes.append(spec.character_lora_prefix)
     if spec.project_slug:
         prefixes.append(spec.project_slug)
-        # 兼容常见拼音缩写前缀（如 xuanquan_zhi -> xqz）
+        # 兼容同项目常见拼音缩写前缀（如 xuanquan_zhi -> xqz），严禁跨项目误挂同名简称（如把 xqz_shen 挂到 day30_deed_reversal）
         parts = [p for p in spec.project_slug.replace("-", "_").split("_") if p]
         if len(parts) >= 2:
-            # 对双音节词（如 xuanquan -> xq, zhi -> z -> xqz）亦做自动匹配
             initials = "".join(p[0] for p in parts)
-            if initials not in prefixes:
+            if initials and initials not in prefixes:
                 prefixes.append(initials)
-            for p in spec.lora_dir.glob("*_h3_*.safetensors"):
-                stem_pref = p.name.split("_")[0]
-                if stem_pref and stem_pref not in prefixes and any(p.name.startswith(f"{stem_pref}_{r}_") for r in refs):
-                    prefixes.append(stem_pref)
-    prefixes.append("")
+        for p in spec.lora_dir.glob("*_h3*.safetensors"):
+            stem_pref = p.name.split("_")[0]
+            if (
+                stem_pref
+                and stem_pref not in prefixes
+                and hlt.is_same_project_lora_prefix(stem_pref, spec.project_slug)
+                and any(p.name.startswith(f"{stem_pref}_{r}_") for r in refs)
+            ):
+                prefixes.append(stem_pref)
+    if not prefixes:
+        prefixes.append("")
 
     found_loras: list[tuple[str, float]] = []
     found_trigs: list[str] = []

@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 13（✅ 13 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 14（✅ 14 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L86 |
 | 2. 关键流程 | L88-L121 |
-| 3. 业务规则 | L123-L216 |
-| 4. 状态归属 | L218-L276 |
-| 自动核对 (Auto Check) | L279-L327 |
+| 3. 业务规则 | L123-L223 |
+| 4. 状态归属 | L225-L283 |
+| 自动核对 (Auto Check) | L286-L335 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -215,6 +215,13 @@
 - 要求: `def run_writers_room` @ `filmkit/writers_room.py`; `def normalize_voice_card` @ `filmkit/writers_room.py`; `def merge_story_ledger` @ `filmkit/writers_room.py`; `def audit_writers_room_draft` @ `filmkit/writers_room.py`; `def audit_actor_table_read` @ `filmkit/writers_room.py`; `def audit_spatial_blocking` @ `filmkit/writers_room.py`; `def run_blind_line_attribution` @ `filmkit/writers_room.py`; `def discover_openai_compat_model` @ `filmkit/writers_room.py`; `def resolve_stage_route` @ `filmkit/writers_room.py`; `def query_lorebook_hybrid` @ `filmkit/lorebook.py`; `def export_h3_production_script` @ `filmkit/lorebook.py`; `writers_room_enabled` @ `filmkit/serve/studio_store.py`; `writers_room_pitch_count` @ `filmkit/serve/studio_store.py`; `voice_card_json` @ `filmkit/serve/studio_store.py`; `lorebook_json` @ `filmkit/serve/studio_store.py`; `/episodes/{eid}/writers-room` @ `filmkit/serve/routes_script_review.py`; `/projects/{pid}/story-ledger` @ `filmkit/serve/routes_script_review.py`; `/projects/{pid}/lorebook` @ `filmkit/serve/routes_script_review.py`; `/episodes/{eid}/writers-room/export-script` @ `filmkit/serve/routes_script_review.py`
 - 说明: 1) 把「写好故事」与「填分镜工程 JSON」彻底解耦为全栈 SOTA 闭环：超长剧 Lorebook Hybrid RAG（实体图谱 + 中英双粒度 BM25 + 未回收暗桩保底，支撑 30~60+ 集零失忆）-> 3 路差异化反转提案头脑风暴择优（结合全季弧光与上一集结构指纹防连续两集三板斧复刻）-> 故事结构师（强制输出每场 `spatial_state` 空间位置与跨场物理移动动因）-> 对白医生（内置分题材正反 Few-Shot 标杆库、历史高分集风格锚点与机械人物语态卡 `secret_motive/speech_syntax/deflection_tactic/forbidden_words/anchor_lines`，输出 `objective/subtext/physical_tell/line` 双层潜台词剧本）-> 独立盲测去角色名台词归因（`<80%` 判定声音坍塌自动打回）+ 跨场空间动线防瞬移硬检（无过渡瞬移直接触发结构级回炉）+ 独立演员围读 + 6 维严苛裁判与结构级/对白级智能定向回炉（完整传全剧本防尾场截断，始终保留历史最高分）-> 视听导演转译（支持 `studio_shots` 与 `h3_scenes`）；2) 支持 `export_h3_production_script` 一键导出通过 `compile()` 校验、符合 `filmkit.production.load_spec` 规范的可执行 MiniMax-H3 Python 制片脚本；3) 维护项目级因果伏笔账本 `story_ledger` 与持久化 `lorebook_json`，演播台 `WritersRoomPanel.tsx` 在线展示双层剧本、盲测归因率、空间动线轨迹、伏笔账本、长剧记忆库检索重建与一键导出制片脚本；4) 支持分阶段跨模型接力路由及 OpenAI 兼容网关动态自动发现最新 Claude 模型（`auto:claude`，绝不硬编码死版本号）与 Gemini 深度思考模式。
 
+### R-WATCHABLE-NARRATIVE-NO-ROULETTE 叙事观赏性优先：台词信息完整不拆谜语，打破一人一句轮流报幕，严防跨剧 LoRA 串脸与违和道具
+- 来源: 用户 2026-12-24 审看续集第 4 集反馈「那个第四集几乎就是一镜一个台词轮流来，比最开始什么不优化的那版差远了」「根本没啥观赏价值」「全部优化」
+- 代码: `filmkit/writers_room.py#audit_narrative_watchability`, `filmkit/writers_room.py#audit_actor_table_read`, `filmkit/cinematography.py#clean_micro_acting_and_gadgets`, `filmkit/cinematography.py#build_multishot_scene_prompt`, `filmkit/lorebook.py#discover_character_loras`, `filmkit/lorebook.py#export_h3_production_script`, `filmkit/pipeline/h3_lora_trainer.py#is_same_project_lora_prefix`, `filmkit/production.py#_apply_auto_character_loras`
+- 测试: `scripts/test_v58_watchability_and_anti_turntaking.py#test_cross_project_lora_strict_isolation`, `scripts/test_v58_watchability_and_anti_turntaking.py#test_audit_narrative_watchability_catches_all_four_defects`, `scripts/test_v58_watchability_and_anti_turntaking.py#test_clean_micro_acting_and_two_shot_prompt`, `scripts/test_v58_watchability_and_anti_turntaking.py#test_focused_shots_export_granularity`
+- 要求: `def audit_narrative_watchability` @ `filmkit/writers_room.py`; `def clean_micro_acting_and_gadgets` @ `filmkit/cinematography.py`; `"two_shot": (` @ `filmkit/cinematography.py`; `shot_granularity: str = "multishot_scenes"` @ `filmkit/lorebook.py`; `def is_same_project_lora_prefix` @ `filmkit/pipeline/h3_lora_trainer.py`
+- 说明: 1) 从容节奏靠减少单场切镜数（15 秒整场只排 2~3 拍，或使用 `shot_granularity="focused_shots"` 导出 5.2~7.3 秒 124~175 帧聚焦单镜/双人同框镜，每镜仅传 1~2 位实际入画角色参考照），严禁把完整句子砍成 <9.5 字听不懂前因后果的半截电报谜语，恢复 12~24 字筹码清晰、因果完整的自然人话；2) `audit_narrative_watchability` 硬拦截 100% A->B->C->D 一人一句轮流报幕、电报谜语短词、末场天降零铺垫陌生大佬（如「陈董」）与非警匪剧的执法记录仪/对讲机违和道具，要求高潮安排主角连续 2~3 拍剥皮反杀、双人同框互动（`two_shot`）与无声破防反应；3) `clean_micro_acting_and_gadgets` 自动剥离 `Baseline:` / `Gaze shift:` / `Physiological reaction:` 等临床标签与易诱发保安对讲机幻觉的英文词，并压缩超长 `tone`；4) `is_same_project_lora_prefix` 在导出层与渲染层双保险隔离跨项目同名角色简称（如现代都市剧 `shen` 沈知意绝不误挂古装剧 `xqz_shen` LoRA）。
+
 ## 4. 状态归属
 
 ### S-STORY-SHOTS 剧情文本与分镜
@@ -280,7 +287,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 13（✅ 13 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 14（✅ 14 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -312,6 +319,7 @@
 | `R-SINGLE-DIALOGUE-SUBTITLE` | 成片只保留一种对白字幕，默认不压制剧情解说贴片与大结局/完结字幕 | 4/4 | 1/1 | 3/3 | ✅ |
 | `R-SCENE-MODE-NO-STIFF` | 制片默认用整场戏拍法，杜绝表情动作运镜呆板与拼凑感 | 36/36 | 11/11 | 23/23 | ✅ |
 | `R-WRITERS-ROOM-MULTI-STAGE` | 编剧采用 4 阶段多智能体编剧室与机械语态卡/跨集伏笔账本，禁止单次 Prompt 一锅炖与假循环打磨 | 18/18 | 7/7 | 19/19 | ✅ |
+| `R-WATCHABLE-NARRATIVE-NO-ROULETTE` | 叙事观赏性优先：台词信息完整不拆谜语，打破一人一句轮流报幕，严防跨剧 LoRA 串脸与违和道具 | 8/8 | 4/4 | 5/5 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 7/7 | 2/2 | — | ✅ |

@@ -285,6 +285,10 @@ def test_5_multi_character_lora_discovery_and_harvest_plan() -> None:
         assert discovered["suhe"][0] == "xqz_suhe_h3_r16.safetensors"
         assert discovered["kang"][0] == "xqz_kang_h3_r16.safetensors"
 
+        # 跨项目同名角色键（如现代剧 day30_deed_reversal 也有 shen=沈知意）严禁误挂古装剧 xqz_shen LoRA
+        other_proj = lorebook.discover_character_loras("day30_deed_reversal", ["shen", "lu", "lin"], loras_dir=ld)
+        assert other_proj == {}, f"跨项目 LoRA 串剧污染: {other_proj}"
+
         # 构建多集已成片假目录并检验毫秒级只读采集规划器
         ep1 = td_p / "xqz_ep01"
         ep2 = td_p / "xqz_ep02"
