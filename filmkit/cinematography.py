@@ -53,13 +53,24 @@ CAMERA_ANGLE_DIRECTIVES: dict[str, str] = {
 }
 
 CAMERA_MOVE_DIRECTIVES: dict[str, str] = {
-    "static": "steady tripod cinema framing with subtle organic breathing",
-    "dolly_in": "smooth deliberate slow cinema dolly push-in building dramatic intensity",
-    "dolly_out": "smooth slow pull-back revealing the wider room and onlookers",
-    "tracking": "fluid Steadicam tracking movement following the character striding forward through space",
-    "pan": "smooth motivated horizontal camera pan connecting two characters across the space",
-    "handheld": "organic prestige-drama subtle handheld camera movement conveying live immediacy",
-    "whip_pan": "crisp motivated camera shift snapping attention onto the decisive reaction",
+    "locked_static": "locked-off tripod shot with zero forward push-in or zoom, holding completely stationary camera distance from first to last frame while character blocking carries the tension",
+    "static": "locked-off steady tripod framing with zero forward push-in or zoom drift, keeping identical framing distance from start to finish",
+    "rack_focus": "stationary camera with zero forward push-in, executing a crisp shallow-depth rack focus shifting smoothly from foreground prop or silhouette onto the character's eyes",
+    "truck_left": "the camera trucks smoothly left with medium amplitude at steady speed parallel to the subject, revealing background depth while maintaining constant distance with zero push-in",
+    "truck_right": "the camera trucks smoothly right with medium amplitude at steady speed parallel to the subject, passing foreground elements to open the space while maintaining constant distance with zero push-in",
+    "dolly_out": "the camera pulls steadily backward with medium amplitude at measured speed, widening from the character to reveal the surrounding space and physical stakes",
+    "pull_out": "the camera pulls steadily backward with medium amplitude at measured speed, widening from the character to reveal the surrounding space and physical stakes",
+    "zoom_out": "the camera pulls steadily backward with medium amplitude at measured speed, widening the composition to reveal environmental context",
+    "pan_left": "the camera pans smoothly left with medium amplitude at steady speed on a fluid tripod head, following action across the frame with zero forward zoom",
+    "pan_right": "the camera pans smoothly right with medium amplitude at steady speed on a fluid tripod head, sweeping across the room to land on the reaction with zero forward zoom",
+    "pan": "the camera pans smoothly horizontally with medium amplitude at steady speed on a fluid head, connecting characters across the space with zero forward push-in",
+    "pedestal_up": "the camera pedestals smoothly upward with medium amplitude at steady speed, rising from low detail to eye-level framing with zero forward push-in",
+    "pedestal_down": "the camera pedestals smoothly downward with medium amplitude at steady speed, descending from the space onto decisive hand action or props without zooming forward",
+    "arc_orbit": "the camera orbits smoothly in a subtle constant-distance arc around the subject with small amplitude at steady speed, shifting background parallax without pushing closer",
+    "tracking": "fluid Steadicam lateral tracking shot matching the character's stride with constant framing distance and zero creeping zoom-in",
+    "handheld": "grounded eye-level handheld camera holding consistent distance with subtle organic breathing and zero creeping forward push-in",
+    "whip_pan": "crisp motivated horizontal whip-pan snapping cleanly across the room onto the decisive reaction without zooming in",
+    "dolly_in": "the camera pushes in deliberately with small amplitude at slow speed toward the character's eyes for peak dramatic emphasis",
 }
 
 EYELINE_DIRECTIVES: dict[str, str] = {
@@ -318,7 +329,7 @@ def compile_shot_cinematography(shot: dict[str, Any]) -> str:
     """将单镜结构化电影语言（景别/机位/运镜/视线/服装/场景）编译为可直接拼进 H3/Wan/Gemini 的专业摄影指令。"""
     scale = infer_shot_scale(shot)
     angle = infer_camera_angle(shot)
-    move = str(shot.get("camera_move") or shot.get("motion") or "dolly_in").strip().lower()
+    move = str(shot.get("camera_move") or shot.get("motion") or "locked_static").strip().lower()
     no_face = is_no_face_shot(shot)
     eyeline = "" if no_face else infer_eyeline(shot)
 
@@ -576,11 +587,11 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
         return out
 
     n = len(out)
-    # 1) 首镜若仍是平庸 medium，改为 wide 空间建立镜头（不破坏台词，仅丰富空间景别）
+    # 1) 首镜若仍是平庸 medium，改为 wide 空间建立镜头（默认横向滑轨而非盲目推近）
     if infer_shot_scale(out[0]) == "medium":
         out[0]["shot_scale"] = "wide"
         out[0]["camera_angle"] = out[0].get("camera_angle") or "eye_level"
-        out[0]["camera_move"] = out[0].get("camera_move") or "dolly_in"
+        out[0]["camera_move"] = out[0].get("camera_move") or "truck_right"
 
     # 2) 中段打散连续相同景别并注入 OTS / 仰拍 / 俯拍 / 快切特写节奏；
     # 尊重用户「眼神与正脸对准镜头」规则，不再把显式设定的 to_camera 强行改偏为斜侧视线
@@ -634,6 +645,336 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
             else:
                 s["duration"] = 5.4
     return out
+
+
+# =====================================================================
+# 2026 SOTA 运镜编排审计与防「由远及近」推近泛滥自动纠偏器
+# 参考：MiniMax-H3 官方三段式运镜语法 + Camera Artist / FilmFlow / ShotVerse 运镜预算制
+# =====================================================================
+_CAM_PUSH_IN_RE = re.compile(
+    r"\b(?:push(?:es|ing)?\s+(?:(?!backward\b)\w+\s+)?(?:in(?!\s+front\b)|forward|tightly|closer)|"
+    r"push[- ]?in|dolly[- ]?in|zoom[- ]?in|zoom_in|zoom_in_handheld|shock_zoom|"
+    r"creep(?:s|ing)?\s+(?:(?!backward\b)\w+\s+)?(?:in(?!\s+front\b)|closer|forward)|"
+    r"glid(?:e|es|ing)\s+(?:(?!backward\b)\w+\s+)?(?:forward|closer)|"
+    r"clos(?:e|es|ing)\s+in(?!\s+front\b)|tighten(?:s|ing)\s+(?:(?!backward\b)\w+\s+)?(?:in(?!\s+front\b)|onto|toward)|"
+    r"mov(?:e|es|ing)\s+(?:(?!backward\b)\w+\s+)?closer|"
+    r"slow\s+(?:forward\s+)?dolly\s+toward)\b",
+    re.IGNORECASE,
+)
+_CAM_ANTI_PUSH_PHRASE_RE = re.compile(
+    r"\b(?:zero|no|without)\s+(?:forward\s+|creeping\s+)?(?:push[- ]?in|zoom(?:[- ]?in)?|dolly[- ]?in|pushing\s+closer|drifting\s+closer)\b",
+    re.IGNORECASE,
+)
+_CAM_PULL_OUT_RE = re.compile(
+    r"\b(?:pull(?:s|ing)?\s+(?:\w+\s+)?(?:out|back|backward|away)|pull[- ]?out|pull[- ]?back|dolly[- ]?(?:out|back)|zoom[- ]?out|"
+    r"glid(?:e|es|ing)\s+(?:\w+\s+)?backward|retreat(?:s|ing)?\s+(?:\w+\s+)?back)\b",
+    re.IGNORECASE,
+)
+_CAM_RACK_FOCUS_RE = re.compile(r"\b(?:rack(?:s|ing)?\s+(?:\w+\s+)?focus|focus\s+pull|shift(?:s|ing)?\s+(?:\w+\s+){0,2}focus)\b", re.IGNORECASE)
+_CAM_TRUCK_RE = re.compile(
+    r"\b(?:truck(?:s|ing)?\s+(?:\w+\s+)?(?:left|right|laterally)|lateral\s+(?:slide|track|dolly|truck|drift|glide)|sideways\s+(?:track|dolly|glide)|glid(?:e|es|ing)\s+(?:\w+\s+)?(?:sideways|alongside|parallel))\b",
+    re.IGNORECASE,
+)
+_CAM_ARC_RE = re.compile(r"\b(?:orbit(?:s|ing)?|arc(?:s|ing)?\s+(?:\w+\s+)?(?:around|left|right)|constant[- ]distance\s+arc)\b", re.IGNORECASE)
+_CAM_PAN_RE = re.compile(r"\b(?:whip[- ]?pan|pan(?:s|ning)?\s+(?:\w+\s+)?(?:left|right|across|horizontally|to|from)|sweeping\s+pan|tracking\s+pan)\b", re.IGNORECASE)
+_CAM_PEDESTAL_RE = re.compile(r"\b(?:pedestal(?:s|ing)?\s+(?:\w+\s+)?(?:up|down|upward|downward)|crane\s+(?:\w+\s+)?(?:up|down)|boom\s+(?:\w+\s+)?(?:up|down)|tilt(?:s|ing)?\s+(?:\w+\s+)?(?:up|down|upward|downward)|drop[- ]?track|rising\s+smoothly)\b", re.IGNORECASE)
+_CAM_STATIC_RE = re.compile(r"\b(?:locked[- ]?off|static|tripod|stationary|rock[- ]?steady|holds?\s+steady|motionless\s+framing)\b", re.IGNORECASE)
+
+_PUSH_CLAUSE_STRIP_RE = re.compile(
+    r",?\s*(?:with\s+)?(?:a\s+)?(?:slow|subtle|quick|brisk|aggressive|smooth|measured|disciplined|decisive|motivated|gradual|imperceptible|gentle|cold|sharp)?\s*"
+    r"(?:slow|subtle|decisive|motivated|disciplined|sharp|cold|aggressive|smooth)?\s*"
+    r"(?:dolly[- ]?in|push[- ]?in|pushing\s+(?:(?!backward\b)[a-z]+\s+)?(?:in(?!\s+front\b)|forward|closer|toward[^,.;]*)|"
+    r"creeping\s+(?:(?!backward\b)[a-z]+\s+)?(?:closer|in(?!\s+front\b)|forward)[^,.;]*|"
+    r"gliding\s+(?:(?!backward\b)[a-z]+\s+)?forward[^,.;]*|moving\s+(?:(?!backward\b)[a-z]+\s+)?closer[^,.;]*|"
+    r"tightening\s+(?:(?!backward\b)[a-z]+\s+)?(?:in(?!\s+front\b)|onto|toward)[^,.;]*)",
+    re.IGNORECASE,
+)
+
+# 符合 MiniMax-H3 官方 2026「运动动词 + 幅度速度 + 终点揭示 + 防前推锚点」三段式运镜句库
+_H3_REPLACEMENT_MOVES_BY_SCALE: dict[str, tuple[tuple[str, str], ...]] = {
+    "wide": (
+        ("truck_left", "the camera trucks smoothly left with medium amplitude at steady speed parallel to the scene, revealing spatial depth while maintaining constant distance with zero forward push-in"),
+        ("pull_out", "the camera pulls steadily backward with medium amplitude at measured speed, widening to reveal the full room architecture and surrounding stakes"),
+        ("pan_right", "the camera pans smoothly right with medium amplitude at steady speed on a fluid tripod head, sweeping across the environment with zero forward zoom"),
+        ("locked_static", "locked-off tripod shot with zero forward push-in or zoom, holding completely stationary framing while actors move through the space"),
+    ),
+    "medium_wide": (
+        ("truck_right", "the camera trucks smoothly right with medium amplitude at steady speed parallel to the characters, passing foreground elements at constant distance with zero push-in"),
+        ("pan_left", "the camera pans smoothly left with medium amplitude at steady speed on a fluid head, tracking movement across the space with zero forward zoom"),
+        ("pull_out", "the camera pulls steadily backward with small amplitude at measured speed, opening up the room around the characters"),
+        ("locked_static", "locked-off tripod shot with zero forward push-in or zoom, holding steady distance as staging unfolds cleanly within the frame"),
+    ),
+    "extreme_closeup": (
+        ("locked_static", "locked-off macro tripod shot with zero forward push-in or zoom, holding rock-steady framing so every physical detail reads sharply"),
+        ("rack_focus", "stationary camera with zero forward push-in, executing a crisp shallow-depth rack focus across the key prop detail onto the reaction"),
+        ("pedestal_up", "the camera pedestals smoothly upward with small amplitude at steady speed from the prop detail without zooming forward"),
+    ),
+    "ots": (
+        ("locked_static", "locked-off over-the-shoulder tripod shot with zero forward push-in or zoom, letting the blurred foreground shoulder anchor depth while focus stays crisp on the speaker"),
+        ("rack_focus", "stationary camera with zero forward push-in, racking crisp focus from the foreground shoulder onto the speaker's eyes"),
+        ("truck_left", "the camera trucks subtly left with small amplitude at steady speed behind the foreground shoulder, shifting parallax at constant distance with zero push-in"),
+    ),
+    "closeup": (
+        ("locked_static", "locked-off tripod close-up with zero forward push-in or zoom, holding completely stationary camera distance so subtle eye and facial micro-acting dominate"),
+        ("rack_focus", "stationary close-up camera with zero forward push-in, shifting crisp shallow-depth focus from foreground prop edge directly onto the character's eyes"),
+        ("arc_orbit", "the camera orbits smoothly in a subtle constant-distance arc with small amplitude at steady speed, shifting background light parallax without pushing closer"),
+        ("truck_left", "the camera trucks smoothly left with small amplitude at steady speed parallel to the speaker, keeping constant distance with zero forward push-in"),
+        ("pedestal_up", "the camera pedestals subtly upward with small amplitude at slow speed to eye level, keeping constant framing distance with zero push-in"),
+    ),
+    "medium": (
+        ("locked_static", "locked-off tripod medium shot with zero forward push-in or zoom, holding identical camera distance while the character's posture and gesture carry the beat"),
+        ("truck_right", "the camera trucks smoothly right with medium amplitude at steady speed parallel to the subject, maintaining constant distance with zero forward push-in"),
+        ("rack_focus", "stationary camera with zero forward push-in, executing a crisp rack focus from foreground framing element onto the character's face"),
+        ("pull_out", "the camera pulls steadily backward with small amplitude at measured speed, subtly widening to reveal the surrounding tension"),
+        ("pan_right", "the camera pans smoothly right with small amplitude at steady speed on a fluid tripod head, landing cleanly on the character with zero forward zoom"),
+        ("arc_orbit", "the camera orbits smoothly in a gentle constant-distance arc with small amplitude at steady speed without creeping closer"),
+    ),
+}
+
+_FLAT_NON_PUSH_ROTATION: tuple[str, ...] = (
+    "locked_static", "rack_focus", "truck_left", "dolly_out", "pan_right", "truck_right", "pedestal_up", "arc_orbit",
+)
+
+
+def classify_camera_move(camera_text: str, explicit_move: str = "") -> str:
+    """将英文镜头描述或结构化运镜字段归类为 9 类标准运镜向量（含 unanchored 缺方向风险识别）。"""
+    em = str(explicit_move or "").strip().lower()
+    if em in ("dolly_in", "zoom_in", "zoom_in_handheld", "shock_zoom", "push_in"):
+        return "push_in"
+    if em in ("dolly_out", "pull_out", "zoom_out"):
+        return "pull_out"
+    if em in ("truck_left", "truck_right", "tracking"):
+        return "truck_lateral"
+    if em in ("pan", "pan_left", "pan_right", "whip_pan"):
+        return "pan"
+    if em in ("pedestal_up", "pedestal_down", "tilt_up", "tilt_down", "crane_up", "crane_down"):
+        return "pedestal_tilt"
+    if em in ("rack_focus",):
+        return "rack_focus"
+    if em in ("arc_orbit", "orbit", "arc"):
+        return "arc_orbit"
+    if em in ("locked_static", "static"):
+        return "locked_static"
+
+    raw = str(camera_text or "").strip()
+    if not raw:
+        return "unanchored"
+    cleaned = _CAM_ANTI_PUSH_PHRASE_RE.sub("", raw)
+    if _CAM_PULL_OUT_RE.search(cleaned):
+        return "pull_out"
+    if _CAM_RACK_FOCUS_RE.search(cleaned):
+        return "rack_focus"
+    if _CAM_TRUCK_RE.search(cleaned):
+        return "truck_lateral"
+    if _CAM_ARC_RE.search(cleaned):
+        return "arc_orbit"
+    if _CAM_PAN_RE.search(cleaned):
+        return "pan"
+    if _CAM_PEDESTAL_RE.search(cleaned):
+        return "pedestal_tilt"
+    if _CAM_PUSH_IN_RE.search(cleaned):
+        return "push_in"
+    if _CAM_STATIC_RE.search(cleaned):
+        return "locked_static"
+    return "unanchored"
+
+
+def audit_camera_choreography(
+    shots: list[dict[str, Any]],
+    *,
+    max_push_in_ratio: float = 0.22,
+    max_push_per_scene: int = 1,
+) -> dict[str, Any]:
+    """审计整集运镜编排是否存在「由远及近推近泛滥」或「缺方向锚点导致模型偷飘前推」问题。"""
+    items: list[tuple[int, str]] = []
+    per_scene_push: dict[int, int] = {}
+    for si, s in enumerate(shots or [], 1):
+        if not isinstance(s, dict):
+            continue
+        beats = s.get("beats")
+        if isinstance(beats, list) and beats:
+            for b in beats:
+                if not isinstance(b, dict):
+                    continue
+                mv = classify_camera_move(str(b.get("camera") or ""), str(b.get("camera_move") or b.get("motion") or ""))
+                items.append((si, mv))
+                if mv == "push_in":
+                    per_scene_push[si] = per_scene_push.get(si, 0) + 1
+        else:
+            mv = classify_camera_move(str(s.get("camera") or s.get("prompt") or ""), str(s.get("camera_move") or s.get("motion") or ""))
+            items.append((si, mv))
+            if mv == "push_in":
+                per_scene_push[si] = per_scene_push.get(si, 0) + 1
+
+    total = len(items)
+    if total == 0:
+        return {"passed": True, "total_beats": 0, "push_in_count": 0, "push_in_ratio": 0.0, "consecutive_push_in": 0, "unanchored_count": 0, "distinct_move_types": 0, "distribution": {}, "issues": []}
+
+    dist: dict[str, int] = {}
+    consec_push = 0
+    for idx, (_, mv) in enumerate(items):
+        dist[mv] = dist.get(mv, 0) + 1
+        if idx > 0 and mv == "push_in" and items[idx - 1][1] == "push_in":
+            consec_push += 1
+
+    push_cnt = dist.get("push_in", 0)
+    push_ratio = round(push_cnt / total, 3)
+    unanchored = dist.get("unanchored", 0)
+    real_types = sorted(k for k in dist if k != "unanchored")
+    scene_over = [si for si, cnt in per_scene_push.items() if cnt > max_push_per_scene]
+
+    issues: list[str] = []
+    if total >= 4 and push_cnt > 1 and push_ratio > max_push_in_ratio:
+        issues.append(f"由远及近推近（push-in）占比过高：{push_cnt}/{total} ({push_ratio * 100:.0f}% > {max_push_in_ratio * 100:.0f}%)")
+    if consec_push > 0:
+        issues.append(f"存在 {consec_push} 处连续两拍同向推近（push-in）")
+    if scene_over:
+        issues.append(f"第 {scene_over} 场内单场推近次数超过上限 {max_push_per_scene} 次")
+    if total >= 4 and unanchored > 0:
+        issues.append(f"共有 {unanchored}/{total} 拍未声明明确运镜方向/锁定锚点，易被视频模型本能飘成前推")
+    if total >= 6 and len(real_types) < 3:
+        issues.append(f"全集运镜语汇过于单调（仅 {len(real_types)} 种：{', '.join(real_types)}），缺少锁机位/移焦/横移/后拉交替")
+
+    return {
+        "passed": len(issues) == 0,
+        "total_beats": total,
+        "push_in_count": push_cnt,
+        "push_in_ratio": push_ratio,
+        "consecutive_push_in": consec_push,
+        "unanchored_count": unanchored,
+        "distinct_move_types": len(real_types),
+        "distribution": dist,
+        "issues": issues,
+    }
+
+
+def _rewrite_camera_clause_to_move(camera_text: str, scale: str, move_phrase: str, *, replace_push: bool) -> str:
+    """无损保留焦段/景别/光影与人物机位，仅把冗余 push-in 或未锚定运镜升级为显式 H3 三段式运镜指令（幂等不重复追加）。"""
+    base = str(camera_text or "").strip()
+    if replace_push and base:
+        base = _PUSH_CLAUSE_STRIP_RE.sub("", base)
+        base = re.sub(r"\s*,\s*,+", ", ", base)
+        base = re.sub(r"\s{2,}", " ", base).strip(" ,.;")
+    if move_phrase.lower() in base.lower():
+        return base
+    if not base:
+        sc_label = scale or "medium"
+        return f"9:16 vertical 50mm {sc_label} shot, {move_phrase}"
+    return f"{base.rstrip(' ,.;')}, {move_phrase}"
+
+
+def enforce_camera_choreography(
+    shots: list[dict[str, Any]],
+    *,
+    max_push_in_ratio: float = 0.22,
+    max_push_per_scene: int = 1,
+) -> list[dict[str, Any]]:
+    """确定性运镜多样性与防「由远及近」推近泛滥编排器（同时支持 H3 整场戏 beats 与演播台平铺分镜）。"""
+    if not shots:
+        return shots
+    is_h3 = any(isinstance(s, dict) and isinstance(s.get("beats"), list) and s.get("beats") for s in shots)
+    if not is_h3:
+        out = [dict(s) for s in shots]
+        n = len(out)
+        max_push_global = max(1, int(n * max_push_in_ratio)) if n >= 4 else n
+        push_indices = [
+            i for i, s in enumerate(out)
+            if classify_camera_move(str(s.get("camera") or ""), str(s.get("camera_move") or s.get("motion") or "")) == "push_in"
+        ]
+
+        def _flat_prio(idx: int) -> tuple[int, int]:
+            emo = str(out[idx].get("emotion") or "").lower()
+            return (1 if emo in ("climax", "twist", "reveal") else 0, idx)
+
+        ranked = sorted(push_indices, key=_flat_prio, reverse=True)
+        keep_push: set[int] = set()
+        for idx in ranked:
+            if len(keep_push) >= max_push_global:
+                break
+            if (idx - 1) in keep_push or (idx + 1) in keep_push:
+                continue
+            keep_push.add(idx)
+
+        rot_i = 0
+        for i, s in enumerate(out):
+            cur_mv = classify_camera_move(str(s.get("camera") or ""), str(s.get("camera_move") or s.get("motion") or ""))
+            if (cur_mv == "push_in" and i not in keep_push) or cur_mv == "unanchored":
+                chosen = _FLAT_NON_PUSH_ROTATION[rot_i % len(_FLAT_NON_PUSH_ROTATION)]
+                rot_i += 1
+                s["camera_move"] = chosen
+                s["motion"] = chosen
+        return out
+
+    out_scenes: list[dict[str, Any]] = []
+    flat_refs: list[tuple[int, int, str, str, str]] = []
+    for si, s in enumerate(shots):
+        sc_copy = dict(s)
+        beats_copy = [dict(b) for b in (s.get("beats") or []) if isinstance(b, dict)]
+        sc_copy["beats"] = beats_copy
+        out_scenes.append(sc_copy)
+        emo = str(s.get("emotion") or "").strip().lower()
+        for bi, b in enumerate(beats_copy):
+            sc_name = str(b.get("scale") or b.get("shot_scale") or infer_shot_scale(b)).strip().lower()
+            mv_cls = classify_camera_move(str(b.get("camera") or ""), str(b.get("camera_move") or b.get("motion") or ""))
+            flat_refs.append((si, bi, emo, sc_name, mv_cls))
+
+    total_beats = len(flat_refs)
+    if total_beats == 0:
+        return out_scenes
+    max_push_global = max(1, int(total_beats * max_push_in_ratio)) if total_beats >= 4 else total_beats
+
+    push_positions = [idx for idx, row in enumerate(flat_refs) if row[4] == "push_in"]
+    emo_weight = {"climax": 4, "twist": 3, "reveal": 3, "confrontation": 2, "tension": 1}
+
+    def _beat_prio(pos: int) -> tuple[int, int, int]:
+        si, bi, emo, _sc_name, _ = flat_refs[pos]
+        is_last_in_scene = 1 if bi == len(out_scenes[si]["beats"]) - 1 else 0
+        return (emo_weight.get(emo, 0), is_last_in_scene, pos)
+
+    keep_pos: set[int] = set()
+    kept_per_scene: dict[int, int] = {}
+    for pos in sorted(push_positions, key=_beat_prio, reverse=True):
+        if len(keep_pos) >= max_push_global:
+            break
+        si = flat_refs[pos][0]
+        if kept_per_scene.get(si, 0) >= max_push_per_scene:
+            continue
+        if (pos - 1) in keep_pos or (pos + 1) in keep_pos:
+            continue
+        keep_pos.add(pos)
+        kept_per_scene[si] = kept_per_scene.get(si, 0) + 1
+
+    prev_move_kind = ""
+    rot_cursor = 0
+    for pos, (si, bi, _emo, sc_name, mv_cls) in enumerate(flat_refs):
+        b = out_scenes[si]["beats"][bi]
+        cam_txt = str(b.get("camera") or "").strip()
+        palette = _H3_REPLACEMENT_MOVES_BY_SCALE.get(sc_name, _H3_REPLACEMENT_MOVES_BY_SCALE["medium"])
+
+        if mv_cls == "push_in" and pos not in keep_pos:
+            picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
+            if picked_kind == prev_move_kind and len(palette) > 1:
+                rot_cursor += 1
+                picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
+            rot_cursor += 1
+            b["camera"] = _rewrite_camera_clause_to_move(cam_txt, sc_name, picked_phrase, replace_push=True)
+            prev_move_kind = picked_kind
+        elif mv_cls == "unanchored":
+            picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
+            if picked_kind == prev_move_kind and len(palette) > 1:
+                rot_cursor += 1
+                picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
+            rot_cursor += 1
+            b["camera"] = _rewrite_camera_clause_to_move(cam_txt, sc_name, picked_phrase, replace_push=False)
+            prev_move_kind = picked_kind
+        elif mv_cls == "locked_static":
+            if not _CAM_ANTI_PUSH_PHRASE_RE.search(cam_txt):
+                b["camera"] = f"{cam_txt.rstrip(' ,.;')}, holding locked-off stationary camera distance with zero forward push-in or zoom"
+            prev_move_kind = "locked_static"
+        else:
+            prev_move_kind = mv_cls
+
+    return out_scenes
 
 
 def is_scene_shot(shot: dict[str, Any]) -> bool:
@@ -821,7 +1162,9 @@ def build_multishot_scene_prompt(
         + "Observable lived-in human micro-acting with realistic baseline stillness, natural blinking, subtle breathing, and authentic weight shifts; "
         + eyeline_intro
         + (f"{skin_clause}. " if skin_clause else "")
-        + "Motivated, fluid camera work with subtle organic camera motion and natural lens depth. "
+        + "Disciplined cinema camera choreography: strictly execute each shot's specified movement "
+        "(locked-off static tripod, shallow-depth rack focus, lateral truck, pull-back, pan, pedestal, or constant-distance arc) "
+        "and NEVER add unprompted forward push-in or zoom drift. "
         "Strictly no on-screen text, subtitles, captions, logos or watermark. "
     )
     _oblique_re = re.compile(
@@ -848,6 +1191,9 @@ def build_multishot_scene_prompt(
         seg = f"[Shot {i + 1}] "
         if i > 0:
             seg += f"At {_fmt_ts(windows[i][0])}, hard cut to "
+        cam_cls = classify_camera_move(cam)
+        if cam and cam_cls in ("unanchored", "locked_static") and not _CAM_ANTI_PUSH_PHRASE_RE.search(cam):
+            cam = f"{cam.rstrip(' ,.;')}, holding stationary camera distance with zero forward push-in or zoom"
         seg += (cam[0].lower() + cam[1:] if (i > 0 and cam) else cam)
         seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
         b_eye = str(b.get("eyeline") or "").strip().lower()

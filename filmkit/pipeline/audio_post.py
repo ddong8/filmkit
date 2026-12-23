@@ -515,7 +515,7 @@ def build_act_structured_score_prompt(
     is_action = any(e in ("climax", "confrontation", "action") for e in emotions)
     bpm = 104 if is_action else (88 if not is_warm else 96)
     keyscale = "G major" if is_warm else "D minor"
-    base = (base_prompt or "Prestige Chinese historical investigative film score, acoustic orchestral strings, guzheng, muted percussion, strictly instrumental, zero vocals").strip()
+    base = (base_prompt or "Refined cinematic film score with expressive orchestral strings and subtle atmospheric percussion matching the story's tone, strictly instrumental, zero vocals").strip()
     lyrics_structure = "\n".join(sections) if sections else "[Intro - sparse atmospheric underscore]\n[Climax - sweeping strings]\n[Outro - lingering minor chord]"
     act_summary = "; ".join(sections)
     prompt = f"{base}. Tempo ~{bpm} BPM in {keyscale}. Act-synced dynamic structure: {act_summary}. Strictly instrumental, zero vocals."

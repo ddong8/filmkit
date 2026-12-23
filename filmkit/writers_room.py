@@ -2367,7 +2367,8 @@ def _build_director_prompt(
             "下方是一份已经通过编剧室终审锁定的完整文学剧本——严禁擅自篡改台词含义或删减场次，你的唯一任务是将其精准转译为可直接送拍的 MiniMax-H3 整场戏分镜 JSON！\n\n"
             "拍摄硬规则：\n"
             f"1) 画幅：{ratio_hint}；保持原剧本全部场次顺序，每场时长 10~15 秒（24fps 对应 `length` 为 243/277/311/328/345 帧的 17k+5 网格）；\n"
-            "2) 把文学剧本里的 `physical_tell` 转成精准英文电影画面与三拍微表演（`camera` 写明机位/焦段/有动机运镜，`action` 写明物理动作与可观测微表情，`micro_acting` 补强基线->眼神转移->生理反应）；\n"
+            "2) 把文学剧本里的 `physical_tell` 转成精准英文电影画面与三拍微表演（`camera` 写明机位/焦段与显式 H3 三段式运镜：`运动动词 + 幅度速度 + 终点揭示`，`action` 写明物理动作与可观测微表情，`micro_acting` 补强基线->眼神转移->生理反应）；\n"
+            "2b) 运镜多样性与防「由远及近」推近泛滥铁律（2026 MiniMax-H3 电影规范）：每场戏最多只允许 1 拍使用 push-in/dolly-in（专留给情绪爆点或真相反转），全集 push-in 严格 <= 20% 且严禁连续两拍推近！其余拍必须积极轮换：① 锁定三脚架定机位（locked-off tripod shot, zero forward push-in or zoom，靠人物走位和微表演制造压迫）、② 前后景移焦（stationary camera racking crisp focus from foreground prop onto the eyes）、③ 横向滑轨横移（trucks left/right with medium amplitude at steady speed, constant distance with zero push-in）、④ 由近及远后拉揭示环境（pulls steadily backward revealing the room）、⑤ 水平摇镜（pans smoothly left/right）、⑥ 垂直升降（pedestals up/down）与⑦ 等距弧线绕拍（constant-distance arc）；每拍必须写清运镜向量或锁定锚点，杜绝留白让模型自动飘成前推！\n"
             "3) 视线硬规范（必须遵守）：所有人物开口说话的特写和中景镜头默认必须使用 `eyeline: \"to_camera\"`（正脸 0 度对准镜头、双眼直视镜头自然说话，配合真实眨眼与微表情，严禁说话时把脸偏转 30~45° 看向画外）；仅纯远景入场(`wide`)、纯道具大特写(`at_prop`)或极少数背影过肩(`ots`)才使用非正对视线；\n"
             "4) 英文 `sound` 写明具体物理拟音词（供 MMAudio v2 44k 帧级拟音使用）；\n"
             "5) 原样忠实保留每拍中文 `line`（不丢字不注水），并把 `tone` 译成具体的英文声学表演指示（写明呼吸换气、音高起伏、重音停顿与语速变化，例如 `short dry exhale, voice dropping low then snapping sharp on the final word with uneven dramatic cadence`，严禁只写 calm/firm 等平淡标签）。\n\n"
@@ -2394,7 +2395,7 @@ def _build_director_prompt(
             '          "scale": "wide|medium_wide|medium|ots|closeup|extreme_closeup",\n'
             '          "camera_angle": "eye_level|low_angle|high_angle|over_shoulder|dutch",\n'
             '          "eyeline": "near_axis|off_left|off_right|each_other|at_prop|to_camera",\n'
-            '          "camera": "Detailed English cinema camera framing and motivated movement",\n'
+            '          "camera": "Detailed English cinema framing + explicit H3 3-part camera move (e.g. locked-off tripod with zero forward push-in / rack focus / trucks left at steady speed / pulls backward revealing the room / pedestals up; max 1 push-in per scene)",\n'
             '          "action": "Detailed English physical acting and prop interaction",\n'
             '          "micro_acting": "3-beat observable physiological micro-acting in English",\n'
             '          "subtext": "保留自文学剧本的潜台词说明",\n'
@@ -2412,7 +2413,7 @@ def _build_director_prompt(
         f"忠实转译为约 {num_shots} 条演播台可执行分镜 JSON（绝对忠实保留每一句锁定中文台词与潜台词张力）。\n\n"
         f"画幅：{ratio_hint}；目标引擎：{engine}；题材预设：{preset or 'live_action_drama'}。\n"
         "分镜硬规范：\n"
-        "1) 景别交替：`wide` / `medium_wide` / `ots` / `medium` / `closeup` / `extreme_closeup` 错落推进，禁止连续 >2 镜同景别同角度；\n"
+        "1) 景别与运镜交替：`wide` / `medium_wide` / `ots` / `medium` / `closeup` / `extreme_closeup` 错落推进，禁止连续 >2 镜同景别同角度；运镜积极轮换 `locked_static` / `rack_focus` / `truck_left` / `truck_right` / `dolly_out` / `pan_left` / `pan_right` / `pedestal_up` / `arc_orbit`，`zoom_in`/`dolly_in` 全集严格 <= 20% 且严禁连续推近；\n"
         "2) 视线硬规范：所有人物开口说话的特写/中景镜头默认使用 `eyeline: \"to_camera\"`（正脸与双眼直接对准镜头自然说话，杜绝长期侧脸偏镜）；仅全景走位/纯道具特写才用非正对视线；\n"
         "3) `prompt` 必须写细致的英文电影画面描述，把文学剧本里的 `physical_tell` 具象化为镜头、光线、道具交互与自然微动作（按题材匹配清透柔光人像或对应时代电影质感，无文字水印）；\n"
         "4) `acting` 把 `subtext` 与 `tone` 凝练为给视频模型与配音的表演指导；\n"
@@ -2428,7 +2429,7 @@ def _build_director_prompt(
         "    {\n"
         '      "hero": true,\n'
         '      "duration": 4.2,\n'
-        '      "motion": "zoom_in|zoom_out|pan_left|pan_right|static",\n'
+        '      "motion": "locked_static|rack_focus|truck_left|truck_right|dolly_out|pan_left|pan_right|pedestal_up|arc_orbit|zoom_in",\n'
         '      "shot_scale": "wide|medium_wide|medium|ots|closeup|extreme_closeup",\n'
         '      "camera_angle": "eye_level|low_angle|high_angle|dutch",\n'
         '      "eyeline": "near_axis|off_left|off_right|each_other|at_prop|to_camera",\n'
@@ -2513,10 +2514,13 @@ def _draft_to_fallback_shots(draft: dict[str, Any], *, output_format: str) -> di
             if eye not in cine.EYELINE_DIRECTIVES:
                 eye = "near_axis"
             dur = round(max(2.4, min(5.8, (_count_cn_units(line) / 4.0 + 1.1) if line else 2.6)), 2)
+            fb_motions = ("locked_static", "rack_focus", "truck_left", "dolly_out", "pan_right", "truck_right", "pedestal_up", "arc_orbit")
+            chosen_motion = "dolly_in" if (emo in ("climax", "twist") and bi == len(sc.get("beats") or []) - 1) else fb_motions[(si * 3 + bi) % len(fb_motions)]
             shots_out.append({
                 "hero": bool(bi == 0 or emo in ("climax", "twist")),
                 "duration": dur,
-                "motion": "zoom_in" if line else "pan_left",
+                "motion": chosen_motion,
+                "camera_move": chosen_motion,
                 "shot_scale": "wide" if (si == 1 and bi == 0) else ("closeup" if line else "extreme_closeup"),
                 "camera_angle": "low_angle" if emo in ("climax", "confrontation") else "eye_level",
                 "eyeline": eye,
@@ -3080,12 +3084,17 @@ def run_writers_room(
     if output_format == "h3_scenes":
         if not director_spec or not director_spec.get("h3_scenes"):
             director_spec = _draft_to_fallback_shots(best_draft, output_format="h3_scenes")
+        if isinstance(director_spec.get("h3_scenes"), list) and director_spec["h3_scenes"]:
+            director_spec["h3_scenes"] = cine.enforce_camera_choreography(director_spec["h3_scenes"])
+            director_spec["camera_choreography_audit"] = cine.audit_camera_choreography(director_spec["h3_scenes"])
     else:
         if not director_spec or not director_spec.get("shots"):
             director_spec = _draft_to_fallback_shots(best_draft, output_format="studio_shots")
         if isinstance(director_spec.get("shots"), list) and director_spec["shots"]:
             director_spec["shots"] = cine.enforce_storyboard_diversity(director_spec["shots"])
+            director_spec["shots"] = cine.enforce_camera_choreography(director_spec["shots"])
             director_spec["storyboard_audit"] = cine.audit_storyboard_diversity(director_spec["shots"])
+            director_spec["camera_choreography_audit"] = cine.audit_camera_choreography(director_spec["shots"])
 
     # ---------- 更新跨集因果伏笔账本 + StoryGraph/DraMaze 冷却记忆 + 沉淀超长剧 Lorebook 条目 ----------
     ep_tag = f"ep{int(episode_num):02d}"

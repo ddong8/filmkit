@@ -702,7 +702,7 @@ def run_ai_breakdown(
         "[Natural Live-Action Directing Rules]\n"
         "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
         "- Physical micro-actions while speaking: anchor characters in real spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
-        "- Varied camera & depth: alternate establishing wide shots, medium/OTS coverage, expressive speaker close-ups, and tactile prop inserts (`extreme_closeup`) with motivated smooth camera movement.\n"
+        "- Varied camera choreography (ANTI-PUSH-IN RULE): actively rotate across `locked_static` (locked-off tripod with zero forward zoom), `rack_focus` (foreground-to-eyes focus shift), `truck_left`/`truck_right` (lateral slide at constant distance), `dolly_out` (pulling back to reveal the space), `pan_left`/`pan_right`, `pedestal_up`/`pedestal_down`, and `arc_orbit` — keep `zoom_in`/`dolly_in` strictly <= 20% of shots (reserve ONLY for climax/reveal beats, NEVER two consecutive push-ins).\n"
         "[Anti-Repetition & Cross-Episode Evolution Rules]\n"
         "- Avoid repeating the exact same `shot_scale` and `camera_angle` for more than 2 consecutive shots.\n"
         "- For sequel episodes (Ep 2+), evolve the physical location, lighting atmosphere, wardrobe styling, and dramatic conflict beat order so episodes feel fresh.\n"
@@ -943,13 +943,23 @@ def release_remote_tts_vram(settings: dict[str, Any] | None) -> bool:
 
 
 _H3_MOTION_HINTS = {
-    "zoom_in": "The camera pushes in slowly with subtle organic handheld breathing on a 50mm cinema lens.",
-    "zoom_in_handheld": "The camera pushes in gently with subtle organic handheld camera breathing.",
-    "shock_zoom": "The camera pushes in decisively with natural handheld tension.",
-    "zoom_out": "The camera pulls back gently with subtle organic operator breathing.",
-    "pan_left": "The camera pans smoothly to the left with subtle organic handheld feel.",
-    "pan_right": "The camera pans smoothly to the right with subtle organic handheld feel.",
-    "static": "The camera holds steady with very faint organic operator breathing, never artificially frozen.",
+    "locked_static": "The camera holds a completely locked-off tripod shot with zero forward push-in or zoom, keeping identical framing distance from first to last frame.",
+    "static": "The camera holds a locked-off steady tripod shot with zero forward push-in or zoom drift, letting natural character acting carry the frame.",
+    "rack_focus": "Stationary camera with zero forward push-in, executing a crisp shallow-depth rack focus from foreground element onto the character's eyes.",
+    "truck_left": "The camera trucks smoothly left with medium amplitude at steady speed parallel to the subject, maintaining constant distance with zero forward push-in.",
+    "truck_right": "The camera trucks smoothly right with medium amplitude at steady speed parallel to the subject, maintaining constant distance with zero forward push-in.",
+    "dolly_out": "The camera pulls steadily backward with medium amplitude at measured speed, widening to reveal the surrounding room and stakes.",
+    "pull_out": "The camera pulls steadily backward with medium amplitude at measured speed, widening to reveal the surrounding room and stakes.",
+    "zoom_out": "The camera pulls back steadily with medium amplitude at measured speed, widening the space around the character.",
+    "pan_left": "The camera pans smoothly left with medium amplitude at steady speed on a fluid tripod head with zero forward zoom.",
+    "pan_right": "The camera pans smoothly right with medium amplitude at steady speed on a fluid tripod head with zero forward zoom.",
+    "pedestal_up": "The camera pedestals smoothly upward with medium amplitude at steady speed from low detail to eye level with zero forward push-in.",
+    "pedestal_down": "The camera pedestals smoothly downward with medium amplitude at steady speed onto key action or props with zero forward push-in.",
+    "arc_orbit": "The camera orbits smoothly in a subtle constant-distance arc with small amplitude at steady speed without creeping closer.",
+    "dolly_in": "The camera pushes in deliberately with small amplitude at slow speed toward the character's eyes for peak dramatic emphasis.",
+    "zoom_in": "The camera pushes in deliberately with small amplitude at slow speed and subtle organic handheld breathing toward the character's eyes on a 50mm cinema lens.",
+    "zoom_in_handheld": "The camera pushes in gently with small amplitude and subtle handheld tension.",
+    "shock_zoom": "The camera pushes in decisively with sharp dramatic tension.",
 }
 
 _H3_SOUNDSCAPE_HINTS = {
@@ -1698,7 +1708,7 @@ def _animate_via_comfy_h3(
             if not asr.get("passed") and not asr.get("skipped"):
                 next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
             if gnm_hard_fail or bool(dyn.get("stiff_flag")):
-                gnm_hint = "Expressive natural eye gaze with near-axis front-facing clarity (strictly no stiff blank unblinking stare), vivid facial micro-expressions, natural blinking, clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
+                gnm_hint = "Direct 0-degree frontal facing clarity with both eyes aligned straight into the camera lens (vivid natural blinking and eye micro-movements), clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
                 next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
             cur_prompt = next_prompt
         if best_tmp and best_tmp != raw_best and best_tmp.is_file():
