@@ -188,6 +188,77 @@ def _ensure_episode_poster(video_path: Path, *, size: str = "card", duration_sec
     return None
 
 
+def _ensure_episode_backdrop(video_path: Path, *, duration_sec: float = 0.0) -> Path | None:
+    """为影视站巨幕头图生成 1600x720 宽银幕电影剧照：
+    - 横屏片直接高精裁剪铺满；
+    - 竖屏 9:16 短剧自动抽取全片前/中/后三幕标志性画面拼成无缝三联宽银幕剧照，居中高亮主视觉、左右微暗烘托文字与浮窗剧单。
+    """
+    if not video_path.is_file():
+        return None
+    st = video_path.stat()
+    poster_dir = video_path.parent / "_public_posters"
+    poster_dir.mkdir(parents=True, exist_ok=True)
+    target = poster_dir / f"{video_path.stem}_backdrop_v2_{st.st_mtime_ns}.jpg"
+    if target.is_file() and target.stat().st_size > 4096:
+        return target
+
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    dur = float(duration_sec or 0.0)
+    if dur <= 0.0:
+        dur = float(vid.probe_duration(video_path, ff, fp) or 0.0)
+    res = vid.probe_resolution(video_path, ff, fp) or (768, 1344)
+    is_landscape = int(res[0] or 0) >= int(res[1] or 0)
+    tmp = poster_dir / f".{target.name}.{threading.get_ident()}.tmp.jpg"
+    try:
+        if is_landscape:
+            t0 = min(3.0, max(0.3, dur * 0.18)) if dur > 1.0 else 0.2
+            vid.run([
+                ff, "-y", "-v", "error",
+                "-ss", f"{t0:.2f}", "-i", str(video_path),
+                "-frames:v", "1",
+                "-vf", "scale=1600:720:force_original_aspect_ratio=increase:flags=lanczos,crop=1600:720,eq=brightness=-0.06:contrast=1.06,vignette=PI/4.5",
+                "-q:v", "3",
+                str(tmp),
+            ])
+        else:
+            # 左屏：片头空景/开场（0.25s 无字幕）微暗烘托文字；中屏：开场核心人物正脸特写高亮；右屏：高潮场景
+            # 每屏仅裁取画面上方 70% 人物主体区，天然避开底部烧录字幕，杜绝巨幕中出现截断文字
+            t_left = min(0.35, max(0.08, dur * 0.02)) if dur > 1.0 else 0.10
+            t_center = min(2.4, max(0.6, dur * 0.14)) if dur > 2.0 else max(0.15, dur * 0.35)
+            t_right = max(t_center + 0.5, dur * 0.68) if dur > 4.0 else min(max(0.25, dur * 0.78), max(0.25, dur - 0.15))
+            fc = (
+                "[0:v]crop=iw:ih*0.70:0:0,scale=534:720:force_original_aspect_ratio=increase:flags=lanczos,"
+                "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.18:contrast=1.05:saturation=0.88[p0];"
+                "[1:v]crop=iw:ih*0.70:0:0,scale=532:720:force_original_aspect_ratio=increase:flags=lanczos,"
+                "crop=532:720:(iw-532)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.02:contrast=1.07:saturation=1.05[p1];"
+                "[2:v]crop=iw:ih*0.70:0:0,scale=534:720:force_original_aspect_ratio=increase:flags=lanczos,"
+                "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.14:contrast=1.04:saturation=0.90[p2];"
+                "[p0][p1][p2]hstack=inputs=3,vignette=PI/4.6[out]"
+            )
+            vid.run([
+                ff, "-y", "-v", "error",
+                "-ss", f"{t_left:.2f}", "-i", str(video_path),
+                "-ss", f"{t_center:.2f}", "-i", str(video_path),
+                "-ss", f"{t_right:.2f}", "-i", str(video_path),
+                "-filter_complex", fc,
+                "-map", "[out]", "-frames:v", "1", "-q:v", "3",
+                str(tmp),
+            ])
+        if tmp.is_file() and tmp.stat().st_size >= 2048:
+            tmp.replace(target)
+            for old in poster_dir.glob(f"{video_path.stem}_backdrop_*.jpg"):
+                if old != target:
+                    old.unlink(missing_ok=True)
+            return target
+    except Exception:
+        return _ensure_episode_poster(video_path, size="hero", duration_sec=dur)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return _ensure_episode_poster(video_path, size="hero", duration_sec=dur)
+
+
 def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRouter:
     router = APIRouter(prefix="/api/public", tags=["public-theater"])
     cache_lock = threading.Lock()
@@ -258,6 +329,7 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                     "updated_at": round(max(float(ep.get("updated_at") or 0.0), mtime), 1),
                     "poster_url": f"/api/public/episodes/{eid}/poster?size=card&v={int(mtime)}",
                     "hero_poster_url": f"/api/public/episodes/{eid}/poster?size=hero&v={int(mtime)}",
+                    "backdrop_url": f"/api/public/episodes/{eid}/backdrop?v={int(mtime)}",
                     "play_url": f"/api/public/episodes/{eid}/play",
                     "hd_url": f"/api/public/episodes/{eid}/play?quality=hd",
                     "hls_url": f"/api/public/episodes/{eid}/hls/master.m3u8",
@@ -284,6 +356,7 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                 "featured_episode_id": lead_ep["id"],
                 "poster_url": lead_ep["poster_url"],
                 "hero_poster_url": lead_ep["hero_poster_url"],
+                "backdrop_url": lead_ep["backdrop_url"],
                 "preview_posters": [e["poster_url"] for e in ep_items[:4]],
                 "episodes": ep_items,
             })
@@ -299,11 +372,11 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
         )
         categories_present = [c for c in _CATEGORY_ORDER if c == "全部" or any(d["category"] == c for d in dramas)]
         return {
-            "brand": "原帧影院",
+            "brand": "原帧影视",
             "total_dramas": len(dramas),
             "total_episodes": total_episodes,
             "categories": categories_present,
-            "featured_ids": [d["id"] for d in dramas[:5]],
+            "featured_ids": [d["id"] for d in dramas[:7]],
             "dramas": dramas,
         }
 
@@ -340,6 +413,23 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
         etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
         return FileResponse(
             str(poster),
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+                "ETag": etag,
+            },
+        )
+
+    @router.get("/episodes/{eid}/backdrop")
+    def public_episode_backdrop(eid: str):
+        _proj, _ep, src = _public_episode_and_video(eid)
+        backdrop = _ensure_episode_backdrop(src)
+        if not backdrop or not backdrop.is_file():
+            raise HTTPException(status_code=404, detail="巨幕剧照生成失败")
+        st = backdrop.stat()
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        return FileResponse(
+            str(backdrop),
             media_type="image/jpeg",
             headers={
                 "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",

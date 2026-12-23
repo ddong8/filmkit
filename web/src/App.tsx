@@ -529,7 +529,7 @@ export function App() {
               <Clapperboard className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h1 className="truncate text-sm font-semibold leading-tight text-[#F6F4EF]">原帧影院 · 制作中心</h1>
+              <h1 className="truncate text-sm font-semibold leading-tight text-[#F6F4EF]">原帧影视 · 制作中心</h1>
               <p className="hidden text-[11px] text-[#8E8E9E] sm:block">AI 影视创作与多引擎生产工作台</p>
             </div>
             <a

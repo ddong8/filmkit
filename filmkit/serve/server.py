@@ -245,7 +245,7 @@ class _SecurityAndGZipMiddleware:
         skip_gzip = (
             (not accepts_gzip)
             or path == "/api/log"
-            or path.endswith(("/video", "/api/film", "/play", "/poster", ".ts"))
+            or path.endswith(("/video", "/api/film", "/play", "/poster", "/backdrop", ".ts"))
         )
 
         def _inject_sec_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:

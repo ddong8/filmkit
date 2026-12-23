@@ -10,6 +10,7 @@ export interface PublicEpisode {
   updated_at: number;
   poster_url: string;
   hero_poster_url: string;
+  backdrop_url: string;
   play_url: string;
   hd_url: string;
   hls_url: string;
@@ -28,6 +29,7 @@ export interface PublicDrama {
   featured_episode_id: string;
   poster_url: string;
   hero_poster_url: string;
+  backdrop_url: string;
   preview_posters: string[];
   episodes: PublicEpisode[];
 }

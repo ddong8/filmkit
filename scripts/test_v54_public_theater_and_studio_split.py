@@ -151,6 +151,11 @@ def test_public_theater_catalog_security_and_media_streaming() -> None:
             st, _, img_hero = _http_call(opener, base, f"/api/public/episodes/{ep1['id']}/poster?size=hero")
             assert st == 200 and img_hero[:3] == b"\xff\xd8\xff"
 
+            st, hdrs_bd, img_bd = _http_call(opener, base, f"/api/public/episodes/{ep1['id']}/backdrop")
+            assert st == 200 and img_bd[:3] == b"\xff\xd8\xff"
+            assert hdrs_bd.get("content-type", "").startswith("image/jpeg")
+            assert _http_call(opener, base, f"/api/public/episodes/{priv_ep['id']}/backdrop")[0] == 404
+
             st, hdrs, chunk = _http_call(
                 opener, base, f"/api/public/episodes/{ep1['id']}/play?quality=hd",
                 headers={"Range": "bytes=0-1023"},

@@ -36,7 +36,7 @@ export function LoginModal({ onLogin, onBackHome }: LoginModalProps) {
             <Lock className="h-5 w-5" />
           </div>
           <div>
-            <h2 className="text-base font-semibold text-[#F6F4EF]">原帧影院 · 制作中心</h2>
+            <h2 className="text-base font-semibold text-[#F6F4EF]">原帧影视 · 制作中心</h2>
             <p className="text-xs text-[#9494A4]">管理员可直接输入口令，团队成员请填用户名与密码</p>
           </div>
         </div>
