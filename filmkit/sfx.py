@@ -1084,11 +1084,21 @@ def build_foley_track(
 # 动作/反转点状音效自动卡点规则（按优先级顺序匹配，越具体越靠前）
 _IMPACT_SFX_RULES: tuple[tuple[str, float, str], ...] = (
     ("sword_draw", 0.72, r"draw(?:s|ing)?\s+(?:[a-z]+\s+){0,3}(?:sword|blade|dagger|knife|saber)|unsheath|拔刀|拔剑|亮剑|出鞘|抽刀|刀锋出鞘|寒光出鞘"),
-    ("glass_shatter", 0.76, r"shatter(?:s|ing|ed)?|smash(?:es|ing|ed)?\s+(?:[a-z]+\s+){0,3}(?:cup|teacup|glass|bowl|vase|goblet|porcelain)|摔杯|砸碎|瓷杯碎|酒盏落地|杯碎|碎裂"),
+    (
+        "glass_shatter",
+        0.76,
+        r"(?:shatter|smash)(?:es|s|ing|ed)?\s+(?:[a-z]+\s+){0,3}(?:cup|teacup|glass|window|mirror|bowl|vase|goblet|porcelain|bottle)"
+        r"|(?:cup|teacup|glass|window|mirror|bowl|vase|goblet|porcelain|bottle)\s+shatter(?:s|ing|ed)?"
+        r"|摔杯|砸碎(?:茶杯|瓷杯|酒盏|玻璃|花瓶|碗)|瓷杯碎|酒盏落地|玻璃碎裂|杯盏碎裂",
+    ),
     ("door_burst", 0.78, r"(?:kick|burst|slam|ram|barge)(?:s|ed|ing)?\s+(?:open\s+)?(?:[a-z]+\s+){0,3}door|踹门|撞门|破门|一脚踢开|撞开大门|砰地推开"),
-    ("desk_slam", 0.76, r"(?:slam|bang|pound|slap)(?:s|ed|ing)?\s+(?:[a-z]+\s+){0,3}(?:palm|hand|fist|seal|bamboo|slip|document|folder|table|desk)|拍案|拍桌|重重拍|重拍木案|狠拍|一巴掌拍|重砸案几|摔简"),
+    ("desk_slam", 0.76, r"(?:slam|bang|pound|slap)(?:s|ed|ing)?\s+(?:[a-z]+\s+){0,3}(?:palm|hand|fist|seal|bamboo|slip|document|contract|folder|table|desk)|拍案|拍桌|重重拍|重拍木案|狠拍|一巴掌拍|重砸案几|摔简"),
     ("armor_clang", 0.68, r"(?:armor|blade|sword|metal|chain|shackle|iron).{0,24}(?:clang|clash|clank|rattle)|兵器相交|刀剑相撞|甲胄碰撞|铁链哗啦|铁甲铿锵"),
-    ("thunder_crack", 0.74, r"thunder(?:clap|bolt)?|lightning\s+(?:bolt|flash|strike)|惊雷|霹雳|雷声轰鸣"),
+    (
+        "thunder_crack",
+        0.74,
+        r"(?<!like\s)(?<!as\s)(?<!a\s)\bthunder(?:clap|bolt)\b(?:\s+(?:cracks?|booms?|roars?|overhead))|lightning\s+(?:bolt|flash|strike)\s+(?:splits?|illuminates?|flashes?)|(?<!如)(?<!似)(?<!晴天)(?:夜空惊雷|雷声轰鸣|电闪雷鸣)",
+    ),
     ("door_open", 0.56, r"(?:push|creak|slide|pull)(?:es|s|ed|ing)?\s+(?:open\s+)?(?:[a-z]+\s+){0,3}door|门栓|推开门|木门吱呀|吱呀推开"),
     ("paper_rustle", 0.48, r"(?:unroll|unfold|flip|rustl|hand)(?:s|ed|ing)?\s+(?:[a-z]+\s+){0,3}(?:bamboo\s+slip|scroll|letter|contract|ledger|document|envelope|tally)|竹简|木牍|展开密信|翻账|账册|信封|契约|虎符"),
     ("heartbeat", 0.52, r"heartbeat|heart\s+pounding|pulse\s+rac|心跳|窒息|呼吸一滞"),

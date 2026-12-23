@@ -356,8 +356,9 @@ def normalize_scene_shot(s: dict[str, Any]) -> dict[str, Any]:
     out.setdefault("speaker", first_spk)
     first_focus = next((str(b.get("focus") or b.get("speaker") or "").strip() for b in beats if str(b.get("focus") or b.get("speaker") or "").strip()), "")
     out.setdefault("arcface_ref", first_focus)
-    out.setdefault("no_trim", True)
-    out.setdefault("shot_scale", "medium")
+    # 多拍整场戏（>=2 拍）因内含 [Shot 2] At X.XXs 硬切时间锚点默认不裁首尾；单拍聚焦有声镜允许 trim_dead_air 裁去说完话后的空白发呆
+    out.setdefault("no_trim", len(beats) >= 2 or not bool(str(out.get("line") or "").strip()))
+    out.setdefault("shot_scale", str(beats[0].get("scale") or "medium") if len(beats) == 1 else "medium")
     max_k = H3_SCENE_LONG_MAX_K if bool(out.get("context_windows") or out.get("allow_long_scene")) else H3_SCENE_MAX_K
     if out.get("length"):
         raw_len = int(out["length"])
@@ -1524,10 +1525,17 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 tries.append(rec)
                 last_fix_hint = str((rec.get("vlm") or {}).get("fix_hint") or "").strip()
                 fast_asr_passed = bool((rec.get("asr") or {}).get("passed", True))
-                if fast_asr_passed:
+                fast_vlm_score = float((rec.get("vlm") or {}).get("overall_score") or 7.0)
+                fast_id_mean = float((rec.get("judge") or {}).get("primary_mean") or 0.70)
+                has_face_target = any(not pb.get("skipped") for pb in (rec.get("identity") or {}).get("per_beat", []))
+                fast_quality_ok = fast_asr_passed and fast_vlm_score >= 6.0 and (not has_face_target or fast_id_mean >= 0.58)
+                if fast_quality_ok:
                     break
                 if attempt + 1 < max_fast:
-                    log(f"[s{idx:02d}] FAST MODE ASR 未达标 ({rec['asr'].get('match_ratio')})，自动快补 1 遍纠错...")
+                    log(
+                        f"[s{idx:02d}] FAST MODE 首遍存在明显短板 "
+                        f"(ASR={rec['asr'].get('match_ratio')}, VLM={fast_vlm_score:.2f}, ID={fast_id_mean:.3f})，自动快补 1 遍择优..."
+                    )
         elif n_drafts > 0 and turbo_lora_name:
             # 阶段 1：用 LightX2V Turbo 8 步加速插件 + SolAttentionPatch(tau=1.0) 低成本快抽多版草稿（G4 实测 ~2.46x 叠加提速）
             turbo_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
@@ -1828,14 +1836,17 @@ def _assemble(
     shot_overlays: list[tuple[float, float, str] | None] = []
     shot_outro: tuple[int, float, float, str] | None = None
     shot_foleys: list[list[dict[str, Any]]] = []
+    eff_fps = max(12, min(60, int(spec.output_fps or 24)))
     for si, (s, src) in enumerate(zip(spec.shots, sources)):
         idx = int(s["idx"])
         seg = work / f"seg_{idx:02d}.mp4"
-        vid.normalize_clip(ff, src, seg, w_out, h_out, 30, crf=crf, preset="medium", threads=6)
+        vid.normalize_clip(ff, src, seg, w_out, h_out, eff_fps, crf=crf, preset="medium", threads=6)
         dur = float(vid.probe_duration(seg, ff, fp) or 5.88)
         line_text = str(s.get("line") or s.get("dialogue") or "").strip()
+        beats_list = list(s.get("beats") or [])
+        is_single_spoken_beat = len(beats_list) <= 1 and bool(line_text)
         want_trim = (
-            (spec.trim_dead_air and not bool(s.get("no_trim")) and not s.get("beats"))
+            (spec.trim_dead_air and not bool(s.get("no_trim")) and is_single_spoken_beat)
             or s.get("trim_head") is not None
             or s.get("trim_tail") is not None
         )
@@ -1904,8 +1915,8 @@ def _assemble(
         segments.append(seg.name)
         durations.append(dur)
 
-    # 按场景分组校色：多场景保留昼夜反差；同地点单场景（如全集都在疏勒官仓日景）同样默认开启温和 LAB 匀色，消除冷暖/曝光跳变
-    scene_keys = [str(s.get("scene_id") or s.get("location") or "").strip().lower() for s in spec.shots]
+    # 按场景物理地点或显式 color_group 分组校色（避免因逐场唯一 scene_id=s01/s02 导致同地点匹配 0 镜）
+    scene_keys = [str(s.get("color_group") or s.get("location") or s.get("scene_id") or "").strip().lower() for s in spec.shots]
     distinct_scenes = {k for k in scene_keys if k}
     cm_strength = float(spec.scene_color_match_strength or 0.38)
     if spec.scene_color_match and len(distinct_scenes) >= 2:

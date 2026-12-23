@@ -239,9 +239,48 @@ def test_focused_shots_export_granularity() -> None:
     assert "xqz_shen" not in code
 
 
+def test_sfx_metaphor_false_positives_and_single_beat_trim_flag() -> None:
+    from filmkit import sfx as sfx_mod
+
+    # 比喻词（shattering composure / 踏碎焦灰 / 如惊雷）严禁误触发碎玻璃或打雷音效；真实摔瓷杯与拍桌正常触发
+    fake_shots = [
+        {
+            "idx": 1,
+            "emotion": "tension",
+            "sound": "Desert wind and horses",
+            "beats": [
+                {"at": 0.0, "action": "Iron hooves shatter the frost and charred ash, shattering his composure like a thunderclap", "line": "铁蹄踏碎焦灰，此话如晴天霹雳！"},
+            ],
+        },
+        {
+            "idx": 2,
+            "emotion": "confrontation",
+            "sound": "Room tone",
+            "beats": [
+                {"at": 0.0, "action": "He smashes a porcelain teacup onto the stone floor", "line": "摔杯为号！"},
+                {"at": 4.0, "action": "She slaps a stamped contract onto the marble table", "line": "看清楚！"},
+            ],
+        },
+    ]
+    cues = sfx_mod.infer_beat_impact_sfx_timeline(fake_shots, [0.0, 10.0], [10.0, 10.0], ending_style="gentle_fade")
+    types_by_shot1 = [c["type"] for c in cues if c["time_sec"] < 9.5]
+    types_by_shot2 = [c["type"] for c in cues if c["time_sec"] >= 9.5]
+    assert "glass_shatter" not in types_by_shot1 and "thunder_crack" not in types_by_shot1, cues
+    assert "glass_shatter" in types_by_shot2 and "desk_slam" in types_by_shot2, cues
+
+    # 单拍聚焦有声镜应默认 no_trim=False（允许裁去说完话后的发呆死寂），单拍无声反应镜与多拍整场镜保持 no_trim=True
+    s_spoken = prod.normalize_scene_shot({"idx": 1, "length": 158, "beats": [{"at": 0.0, "speaker": "shen", "scale": "two_shot", "line": "看清楚这份公证书。"}]})
+    s_silent = prod.normalize_scene_shot({"idx": 2, "length": 124, "beats": [{"at": 0.0, "focus": "lu", "scale": "closeup", "line": ""}]})
+    s_multi = prod.normalize_scene_shot({"idx": 3, "length": 345, "beats": [{"at": 0.0, "speaker": "shen", "line": "第一句"}, {"at": 5.0, "speaker": "lu", "line": "第二句"}]})
+    assert s_spoken["no_trim"] is False and s_spoken["shot_scale"] == "two_shot", s_spoken
+    assert s_silent["no_trim"] is True, s_silent
+    assert s_multi["no_trim"] is True, s_multi
+
+
 if __name__ == "__main__":
     test_cross_project_lora_strict_isolation()
     test_audit_narrative_watchability_catches_all_four_defects()
     test_clean_micro_acting_and_two_shot_prompt()
     test_focused_shots_export_granularity()
-    print("[PASS] v5.8.0 watchability, anti-turntaking & focused_shots tests passed!")
+    test_sfx_metaphor_false_positives_and_single_beat_trim_flag()
+    print("[PASS] v5.8.0/v5.8.1 watchability, anti-turntaking & mastering fixes passed!")
