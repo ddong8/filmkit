@@ -284,6 +284,47 @@ SFX_RECIPES: dict[str, list[str]] = {
         "lowpass=f=900,aecho=0.8:0.6:120|260:0.38|0.22,aformat=sample_rates=48000:channel_layouts=stereo[out]",
         "-map", "[out]",
     ],
+    # 怒拍实木桌案/重砸印鉴（低频木腔共振 + 掌击瞬态）
+    "desk_slam": [
+        "-f", "lavfi", "-i", "sine=frequency=76:duration=0.32",
+        "-f", "lavfi", "-i", "sine=frequency=235:duration=0.20",
+        "-f", "lavfi", "-i", "anoisesrc=color=brown:duration=0.26:amplitude=0.92",
+        "-filter_complex",
+        "[0:a]volume=0.95,afade=t=in:st=0:d=0.004,afade=t=out:st=0.03:d=0.28:curve=exp[sub];"
+        "[1:a]volume=0.55,afade=t=in:st=0:d=0.003,afade=t=out:st=0.02:d=0.17:curve=exp[wood];"
+        "[2:a]bandpass=f=1150:w=1400,afade=t=in:st=0:d=0.002,afade=t=out:st=0.025:d=0.22:curve=exp[slap];"
+        "[sub][wood][slap]amix=inputs=3:duration=longest:normalize=0,"
+        "aecho=0.82:0.5:38:0.24,alimiter=limit=0.94,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 暴力踹门/撞开厚重木门（门栓崩断 + 撞墙沉响 + 门板震颤）
+    "door_burst": [
+        "-f", "lavfi", "-i", "sine=frequency=62:duration=0.52",
+        "-f", "lavfi", "-i", "anoisesrc=color=brown:duration=0.48:amplitude=0.95",
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.22:amplitude=0.72",
+        "-filter_complex",
+        "[0:a]volume=0.95,afade=t=in:st=0:d=0.005,afade=t=out:st=0.05:d=0.45:curve=exp[boom];"
+        "[1:a]lowpass=f=680,afade=t=in:st=0:d=0.004,afade=t=out:st=0.06:d=0.40:curve=exp[wood];"
+        "[2:a]bandpass=f=2200:w=1600,afade=t=in:st=0:d=0.002,afade=t=out:st=0.025:d=0.18:curve=exp,adelay=18|18[crack];"
+        "[boom][wood][crack]amix=inputs=3:duration=longest:normalize=0,"
+        "aecho=0.85:0.55:55|130:0.32|0.18,alimiter=limit=0.94,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
+    # 瓷杯/酒盏/玻璃重摔碎裂（高频脆响 + 碎片四溅余振）
+    "glass_shatter": [
+        "-f", "lavfi", "-i", "anoisesrc=color=white:duration=0.48:amplitude=0.82",
+        "-f", "lavfi", "-i", "sine=frequency=3180:duration=0.28",
+        "-f", "lavfi", "-i", "sine=frequency=4640:duration=0.24",
+        "-f", "lavfi", "-i", "sine=frequency=5890:duration=0.22",
+        "-filter_complex",
+        "[0:a]highpass=f=2800,afade=t=in:st=0:d=0.003,afade=t=out:st=0.04:d=0.42:curve=exp[burst];"
+        "[1:a]volume=0.34,afade=t=out:st=0.015:d=0.25:curve=exp,adelay=12|12[p1];"
+        "[2:a]volume=0.28,afade=t=out:st=0.012:d=0.22:curve=exp,adelay=65|65[p2];"
+        "[3:a]volume=0.22,afade=t=out:st=0.010:d=0.20:curve=exp,adelay=145|145[p3];"
+        "[burst][p1][p2][p3]amix=inputs=4:duration=longest:normalize=0,"
+        "aecho=0.78:0.45:42|95:0.24|0.14,alimiter=limit=0.92,aformat=sample_rates=48000:channel_layouts=stereo[out]",
+        "-map", "[out]",
+    ],
 }
 
 
@@ -297,6 +338,14 @@ _SFX_ALIASES: dict[str, str] = {
     "boom": "horror_boom",
     "braam": "end_slam",
     "slam": "end_slam",
+    "desk": "desk_slam",
+    "table_slam": "desk_slam",
+    "slap_table": "desk_slam",
+    "burst_door": "door_burst",
+    "kick_door": "door_burst",
+    "shatter": "glass_shatter",
+    "glass": "glass_shatter",
+    "cup_break": "glass_shatter",
     "riser": "riser_cut",
     "shutter": "camera_shutter",
     "chime": "warm_chime",
@@ -1030,3 +1079,140 @@ def build_foley_track(
     cmd += ["-filter_complex", ";".join(chains), "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(out_p)]
     vid.run(cmd)
     return out_p if out_p.is_file() and out_p.stat().st_size > 1024 else None
+
+
+# 动作/反转点状音效自动卡点规则（按优先级顺序匹配，越具体越靠前）
+_IMPACT_SFX_RULES: tuple[tuple[str, float, str], ...] = (
+    ("sword_draw", 0.72, r"draw(?:s|ing)?\s+(?:[a-z]+\s+){0,3}(?:sword|blade|dagger|knife|saber)|unsheath|拔刀|拔剑|亮剑|出鞘|抽刀|刀锋出鞘|寒光出鞘"),
+    ("glass_shatter", 0.76, r"shatter(?:s|ing|ed)?|smash(?:es|ing|ed)?\s+(?:[a-z]+\s+){0,3}(?:cup|teacup|glass|bowl|vase|goblet|porcelain)|摔杯|砸碎|瓷杯碎|酒盏落地|杯碎|碎裂"),
+    ("door_burst", 0.78, r"(?:kick|burst|slam|ram|barge)(?:s|ed|ing)?\s+(?:open\s+)?(?:[a-z]+\s+){0,3}door|踹门|撞门|破门|一脚踢开|撞开大门|砰地推开"),
+    ("desk_slam", 0.76, r"(?:slam|bang|pound|slap)(?:s|ed|ing)?\s+(?:[a-z]+\s+){0,3}(?:palm|hand|fist|seal|bamboo|slip|document|folder|table|desk)|拍案|拍桌|重重拍|重拍木案|狠拍|一巴掌拍|重砸案几|摔简"),
+    ("armor_clang", 0.68, r"(?:armor|blade|sword|metal|chain|shackle|iron).{0,24}(?:clang|clash|clank|rattle)|兵器相交|刀剑相撞|甲胄碰撞|铁链哗啦|铁甲铿锵"),
+    ("thunder_crack", 0.74, r"thunder(?:clap|bolt)?|lightning\s+(?:bolt|flash|strike)|惊雷|霹雳|雷声轰鸣"),
+    ("door_open", 0.56, r"(?:push|creak|slide|pull)(?:es|s|ed|ing)?\s+(?:open\s+)?(?:[a-z]+\s+){0,3}door|门栓|推开门|木门吱呀|吱呀推开"),
+    ("paper_rustle", 0.48, r"(?:unroll|unfold|flip|rustl|hand)(?:s|ed|ing)?\s+(?:[a-z]+\s+){0,3}(?:bamboo\s+slip|scroll|letter|contract|ledger|document|envelope|tally)|竹简|木牍|展开密信|翻账|账册|信封|契约|虎符"),
+    ("heartbeat", 0.52, r"heartbeat|heart\s+pounding|pulse\s+rac|心跳|窒息|呼吸一滞"),
+)
+
+_CLIFFHANGER_SFX_EMOTIONS = frozenset({"climax", "twist", "reveal", "confrontation", "tension", "suspense", "peak", "shock"})
+_WARM_SFX_EMOTIONS = frozenset({"warm", "heal", "resolution", "outro"})
+
+
+def infer_beat_impact_sfx_timeline(
+    shots: list[dict],
+    shot_starts: list[float],
+    durations: list[float],
+    *,
+    min_gap_sec: float = 2.0,
+    max_cues: int = 10,
+    default_gain: float = 0.72,
+    existing_cues: list[dict] | None = None,
+    ending_style: str = "auto",
+) -> list[dict]:
+    """根据逐场/逐拍的动作、拟音与情绪自动推导瞬态动作点状音效时间轴（不与手写 foley_cues 冲突，节制卡点防吵闹）。
+
+    - 自动覆盖 H3 整场戏 `beats`（按 `shot_start + beat.at` 精准毫秒卡点）与平铺单镜分镜；
+    - 识别拔刀/摔杯/踹门/拍案/兵器撞击/翻卷/推门等高频物理冲击，以及反转/高潮切点的克制低频 `sub_impact`；
+    - 当结尾判定为悬念硬切砸黑（`smash_black` 或 `auto` 且末场属紧张/反转/高潮情绪）时，在末帧硬切处补一条克制的 `end_slam` 收束重音。
+    """
+    import re as _re
+
+    if not shots or not shot_starts or not durations:
+        return []
+
+    existing_times = [
+        float(c.get("time_sec", 0.0))
+        for c in (existing_cues or [])
+        if isinstance(c, dict) and c.get("time_sec") is not None
+    ]
+    total_end = max(
+        (float(st) + float(du) for st, du in zip(shot_starts, durations)),
+        default=0.0,
+    )
+    candidates: list[tuple[int, float, str, float]] = []  # (priority, time_sec, sfx_name, gain)
+    compiled_rules = [(name, gain, _re.compile(pat, _re.IGNORECASE)) for name, gain, pat in _IMPACT_SFX_RULES]
+    scale = max(0.3, min(1.5, float(default_gain) / 0.72))
+
+    last_emo = ""
+    for si, s in enumerate(shots):
+        if not isinstance(s, dict) or si >= len(shot_starts) or si >= len(durations):
+            continue
+        st_i = float(shot_starts[si])
+        dur_i = float(durations[si])
+        sc_emo = str(s.get("emotion") or "").strip().lower()
+        if sc_emo:
+            last_emo = sc_emo
+        sc_sound = str(s.get("sound") or "").strip()
+        beats = [b for b in (s.get("beats") or []) if isinstance(b, dict)]
+
+        if beats:
+            beat_matched_any = False
+            for bi, b in enumerate(beats):
+                b_at = max(0.0, min(max(0.0, dur_i - 0.15), float(b.get("at") or 0.0)))
+                t_abs = round(st_i + b_at + (0.12 if bi == 0 and b_at < 0.05 else 0.05), 3)
+                blob = " ".join(
+                    str(b.get(k) or "") for k in ("action", "micro_acting", "camera", "line")
+                )
+                if bi == 0:
+                    blob = f"{blob} {sc_sound}"
+                hit_name = ""
+                hit_gain = 0.0
+                for name, g, rx in compiled_rules:
+                    if rx.search(blob):
+                        hit_name, hit_gain = name, g
+                        break
+                if hit_name:
+                    beat_matched_any = True
+                    prio = 3 if hit_name in ("sword_draw", "glass_shatter", "door_burst", "desk_slam", "thunder_crack") else 2
+                    candidates.append((prio, t_abs, hit_name, round(min(0.92, hit_gain * scale), 3)))
+                elif bi == len(beats) - 1 and sc_emo in ("reveal", "twist", "climax", "peak") and b_at >= 1.0:
+                    candidates.append((2, round(st_i + b_at, 3), "sub_impact", round(min(0.75, 0.60 * scale), 3)))
+            if not beat_matched_any and sc_emo in ("reveal", "twist", "climax", "peak") and st_i >= 1.5:
+                candidates.append((1, round(st_i + 0.06, 3), "sub_impact", round(min(0.72, 0.58 * scale), 3)))
+            elif not beat_matched_any and sc_emo in _WARM_SFX_EMOTIONS and si == len(shots) - 1 and st_i >= 1.5:
+                candidates.append((1, round(st_i + 0.20, 3), "warm_chime", round(min(0.55, 0.44 * scale), 3)))
+        else:
+            blob = " ".join(
+                str(s.get(k) or "") for k in ("action", "prompt", "sound", "line", "dialogue", "acting")
+            )
+            hit_name = ""
+            hit_gain = 0.0
+            for name, g, rx in compiled_rules:
+                if rx.search(blob):
+                    hit_name, hit_gain = name, g
+                    break
+            if hit_name:
+                prio = 3 if hit_name in ("sword_draw", "glass_shatter", "door_burst", "desk_slam", "thunder_crack") else 2
+                candidates.append((prio, round(st_i + min(0.25, dur_i * 0.15), 3), hit_name, round(min(0.92, hit_gain * scale), 3)))
+            elif sc_emo in ("reveal", "twist", "climax", "peak") and st_i >= 1.5:
+                candidates.append((1, round(st_i + 0.05, 3), "sub_impact", round(min(0.72, 0.58 * scale), 3)))
+            elif sc_emo in _WARM_SFX_EMOTIONS and si == len(shots) - 1 and st_i >= 1.5:
+                candidates.append((1, round(st_i + 0.18, 3), "warm_chime", round(min(0.55, 0.44 * scale), 3)))
+
+    # 悬念硬切砸黑片尾卡点重击（仅在末场为紧张/反转/高潮或显式指定 smash_black 时触发）
+    es = str(ending_style or "auto").strip().lower()
+    want_cliff_sting = (es == "smash_black") or (es == "auto" and last_emo in _CLIFFHANGER_SFX_EMOTIONS)
+    if want_cliff_sting and total_end >= 3.0:
+        end_t = round(max(0.0, total_end - 0.18), 3)
+        if not any(abs(end_t - et) < 1.0 for et in existing_times):
+            candidates.append((4, end_t, "end_slam", round(min(0.76, 0.64 * scale), 3)))
+
+    # 高优先级先占位，保证关键冲击/砸黑重音不被次要翻纸声挤掉，同时严格遵守 min_gap_sec 与 max_cues 上限
+    gap = max(0.5, float(min_gap_sec))
+    cap = max(1, int(max_cues))
+    chosen: list[dict] = []
+    occupied = list(existing_times)
+    for _prio, t_sec, name, gain in sorted(candidates, key=lambda x: (-x[0], x[1])):
+        if len(chosen) >= cap:
+            break
+        if t_sec < 0.0 or (total_end > 0.2 and t_sec > total_end - 0.05):
+            continue
+        if any(abs(t_sec - ot) < 1.2 for ot in existing_times):
+            continue
+        if any(abs(t_sec - ot) < gap for ot in occupied):
+            continue
+        chosen.append({"type": name, "file": "", "time_sec": t_sec, "gain": gain, "auto": True})
+        occupied.append(t_sec)
+
+    chosen.sort(key=lambda c: float(c["time_sec"]))
+    return chosen

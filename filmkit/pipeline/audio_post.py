@@ -526,3 +526,126 @@ def build_act_structured_score_prompt(
         "keyscale": keyscale,
         "total_sec": round(max(15.0, t), 1),
     }
+
+
+# ----------------------------------------------------------------
+# 逐场景声学空间混响匹配（8%~16% 极克制早期反射，100% 保持中文普通话齿音清透，消灭贴片感）
+# ----------------------------------------------------------------
+SCENE_ACOUSTIC_PROFILES: dict[str, str] = {
+    "hall_reverb": (
+        "aformat=sample_rates=48000:channel_layouts=stereo,"
+        "aecho=0.90:0.88:28|58:0.14|0.08,"
+        "equalizer=f=320:t=q:w=1.2:g=0.8,"
+        "alimiter=limit=0.95"
+    ),
+    "outdoor_wind": (
+        "aformat=sample_rates=48000:channel_layouts=stereo,"
+        "highpass=f=85,lowpass=f=13500,"
+        "equalizer=f=4200:t=q:w=1.4:g=-0.8,"
+        "alimiter=limit=0.95"
+    ),
+    "tight_cabin": (
+        "aformat=sample_rates=48000:channel_layouts=stereo,"
+        "aecho=0.92:0.90:12|24:0.10|0.05,"
+        "equalizer=f=420:t=q:w=1.5:g=0.9,"
+        "alimiter=limit=0.95"
+    ),
+    "indoor_room": (
+        "aformat=sample_rates=48000:channel_layouts=stereo,"
+        "aecho=0.92:0.90:18|36:0.09|0.04,"
+        "alimiter=limit=0.95"
+    ),
+    "warm_living_room": (
+        "aformat=sample_rates=48000:channel_layouts=stereo,"
+        "aecho=0.93:0.91:16|30:0.07|0.03,"
+        "equalizer=f=240:t=q:w=1.1:g=0.6,"
+        "alimiter=limit=0.95"
+    ),
+    "dry": "",
+}
+
+_VOICE_SPACE_TO_ACOUSTIC: dict[str, str] = {
+    "hall_reverb": "hall_reverb",
+    "outdoor_street": "outdoor_wind",
+    "outdoor_wind": "outdoor_wind",
+    "cemetery_outdoor": "outdoor_wind",
+    "car_interior": "tight_cabin",
+    "tight_cabin": "tight_cabin",
+    "indoor_room": "indoor_room",
+    "warm_living_room": "warm_living_room",
+    "dry": "dry",
+}
+
+
+def infer_scene_acoustic_space(location: str = "", sound: str = "", explicit_space: str = "") -> str:
+    """根据场景地点、环境拟音或显式 voice_space 推导最贴合的物理声学空间档案。"""
+    exp = str(explicit_space or "").strip().lower()
+    if exp in _VOICE_SPACE_TO_ACOUSTIC:
+        return _VOICE_SPACE_TO_ACOUSTIC[exp]
+    blob = f"{location or ''} {sound or ''}".lower()
+    if not blob.strip():
+        return "dry"
+    if any(k in blob for k in (
+        "car ", "carriage", "inside a car", "prison cell", "jail cell", "tent", "cabin", "closet", "elevator", "tunnel",
+        "马车", "车内", "车厢", "牢房", "囚室", "帐篷", "军帐", "密室", "电梯", "窄巷",
+    )):
+        return "tight_cabin"
+    if any(k in blob for k in (
+        "palace", "grand hall", "stone hall", "courtyard hall", "granary", "warehouse", "temple", "corridor", "lobby", "chamber hall", "fortress hall",
+        "大殿", "宫殿", "大堂", "官署", "官仓", "粮仓", "仓房", "祠堂", "走廊", "长廊", "大礼堂", "城楼大厅", "仓库",
+    )):
+        return "hall_reverb"
+    if any(k in blob for k in (
+        "desert", "gobi", "outdoor", "courtyard", "street", "alley", "road", "cliff", "wilderness", "sand", "wind", "rain", "gate", "wall", "rooftop", "square", "market",
+        "戈壁", "沙漠", "大漠", "驿道", "官道", "荒野", "户外", "室外", "庭院", "院中", "院子", "街道", "街头", "城墙", "城门", "天台", "广场", "集市", "马厩", "风沙",
+    )):
+        return "outdoor_wind"
+    if any(k in blob for k in (
+        "living room", "bedroom", "cafe", "coffee", "tea house", "teahouse", "home", "apartment", "sofa", "kitchen",
+        "客厅", "卧室", "家里", "家中", "茶室", "茶馆", "咖啡馆", "书桌旁", "餐桌",
+    )):
+        return "warm_living_room"
+    if any(k in blob for k in (
+        "room", "office", "study", "chamber", "inn", "post station", "interior", "desk", "meeting", "studio",
+        "房", "室", "书房", "官房", "内室", "客栈", "驿站", "办公室", "会议室", "屋内", "室内",
+    )):
+        return "indoor_room"
+    return "dry"
+
+
+def apply_scene_acoustic_space(
+    ffmpeg: str,
+    src_media: Path,
+    out_audio: Path,
+    space: str,
+    *,
+    ffprobe: str | None = None,
+) -> dict[str, Any]:
+    """将输入音频（或视频文件中的音轨）按指定声学空间档案施加极克制早期反射与空气吸收滤波，输出 48kHz 立体声音频。
+
+    Fail-open 设计：空间为 dry / 输入无音轨 / 滤镜异常时自动回退安全直出，绝不中断制片流程。
+    """
+    src_p = Path(src_media)
+    out_p = Path(out_audio)
+    sp = _VOICE_SPACE_TO_ACOUSTIC.get(str(space or "").strip().lower(), str(space or "").strip().lower())
+    af = SCENE_ACOUSTIC_PROFILES.get(sp, "")
+    if not src_p.is_file() or not af:
+        return {"applied": False, "space": sp or "dry", "output": str(src_p)}
+    if not vid.has_audio(src_p, ffmpeg, ffprobe):
+        return {"applied": False, "space": sp, "reason": "no_audio", "output": str(src_p)}
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(f".{out_p.stem}_ac_tmp{out_p.suffix}")
+    try:
+        vid.run([
+            ffmpeg, "-y", "-v", "error", "-i", str(src_p), "-vn",
+            "-af", af, *_audio_codec_args(out_p), str(tmp_p),
+        ])
+        if tmp_p.is_file() and tmp_p.stat().st_size > 1024:
+            tmp_p.replace(out_p)
+            return {"applied": True, "space": sp, "output": str(out_p)}
+    except Exception as exc:
+        return {"applied": False, "space": sp, "reason": str(exc)[:160], "output": str(src_p)}
+    finally:
+        if tmp_p.exists():
+            tmp_p.unlink(missing_ok=True)
+    return {"applied": False, "space": sp, "output": str(src_p)}

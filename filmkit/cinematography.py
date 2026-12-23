@@ -1071,6 +1071,139 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
     )
 
 
+_TEXT_PROP_RE = re.compile(
+    r"(?:bamboo\s+slips?|wooden\s+slips?|scroll|sealed\s+letter|secret\s+letter|official\s+seal|jade\s+seal|bronze\s+seal|"
+    r"wax\s+seal|tally|token|ledger|account\s+book|contract|document|resume|certificate|phone\s+screen|handwritten\s+note|newspaper|"
+    r"竹简|木牍|密信|官印|印章|虎符|令牌|账册|账本|合同|契约|休书|圣旨|名片|手机屏|书信|公文)",
+    re.IGNORECASE,
+)
+
+_COMPLEX_ACTION_RE = re.compile(
+    r"(?:sword\s*fight|grappl|wrestl|brawl|punch(?:es|ing)?|kick(?:s|ing)?|slash(?:es|ing)?|stab(?:s|bing)?|"
+    r"draw(?:s|ing)?\s+(?:[a-z]+\s+){0,3}(?:sword|blade|dagger|knife|saber)|unsheath|blade\s+clash|"
+    r"grab(?:s|bing)?\s+[^,.;]{1,28}\b(?:wrist|collar|throat|arm|shoulder|sleeve)|"
+    r"chok(?:e|es|ing)|throw(?:s|ing)?\s+(?:[a-z]+\s+){0,3}(?:cup|chair|table|knife|him|her)|"
+    r"slam(?:s|ming)?\s+(?:down|against|onto)|kick(?:s|ing)?\s+open\s+(?:[a-z]+\s+){0,3}door|"
+    r"拔刀|拔剑|出鞘|挥刀|劈砍|格斗|搏斗|扭打|擒拿|夺刀|掐住|推搡|摔杯|掀桌|踹门|近身肉搏)",
+    re.IGNORECASE,
+)
+
+
+def infer_lighting_geography(location: str = "", lighting: str = "", style_base: str = "") -> str:
+    """为同一场景内所有切镜生成 3D 主光/辅光方位地理锁，防止正反打/切镜时左右受光面胡乱翻转。"""
+    blob = f"{location or ''} {lighting or ''} {style_base or ''}".lower()
+    if any(k in blob for k in (
+        "oil lamp", "candle", "brazier", "torch", "firelight", "hearth", "lantern", "campfire",
+        "油灯", "烛火", "蜡烛", "火盆", "炭火", "火把", "灯笼", "篝火",
+    )):
+        return (
+            "3D lighting geography locked across every cut in this scene: warm amber practical lamp/firelight key "
+            "anchored consistently on camera-left 3/4 side with cool dim shadow fill on camera-right; "
+            "key-light direction and cast-shadow side never flip between cuts"
+        )
+    if any(k in blob for k in (
+        "neon", "streetlamp", "street lamp", "rainy night", "night street", "alley", "cyber", "club", "bar",
+        "霓虹", "路灯", "雨夜", "夜街", "夜市", "酒吧", "深夜街头",
+    )):
+        return (
+            "3D lighting geography locked across every cut in this scene: primary practical street/neon key fixed "
+            "on camera-left with clean rim separation and controlled ambient fill on camera-right; "
+            "directional highlight side never flips between cuts"
+        )
+    if any(k in blob for k in (
+        "desert", "gobi", "courtyard", "outdoor", "street", "road", "plaza", "wall", "gate", "rooftop", "sunlight", "daylight", "dawn", "dusk", "sunset",
+        "戈壁", "沙漠", "大漠", "庭院", "院中", "户外", "室外", "城墙", "城门", "天台", "驿道", "阳光", "日景", "黄昏", "清晨",
+    )):
+        return (
+            "3D lighting geography locked across every cut in this scene: primary directional sky/sunlight raking "
+            "consistently from camera-left 45-degree key side with soft natural environmental bounce fill on camera-right; "
+            "sun angle and shadow fall never flip between cuts"
+        )
+    if any(k in blob for k in (
+        "window", "office", "apartment", "living room", "bedroom", "cafe", "studio", "conference", "hospital", "classroom",
+        "窗", "办公室", "客厅", "卧室", "咖啡馆", "会议室", "教室", "医院", "书房",
+    )):
+        return (
+            "3D lighting geography locked across every cut in this scene: soft diffused window/practical key light "
+            "entering consistently from camera-left with clean balanced bounce fill on camera-right; "
+            "facial key-to-fill side stays locked across every shot and reverse-shot"
+        )
+    return (
+        "3D lighting geography locked across every cut in this scene: primary cinema key light anchored consistently "
+        "on camera-left 3/4 side with gentle balanced fill on camera-right; "
+        "light direction and shadow fall never flip between cuts"
+    )
+
+
+def detect_text_prop_beats(shot: dict[str, Any]) -> list[int]:
+    """检测整场戏或单镜中涉及带字信物/竹简/密信/印章/合同/手机屏的 1-based 节拍编号列表。"""
+    if not isinstance(shot, dict):
+        return []
+    beats = [b for b in (shot.get("beats") or []) if isinstance(b, dict)]
+    if beats:
+        hits: list[int] = []
+        for bi, b in enumerate(beats, 1):
+            blob = " ".join(str(b.get(k) or "") for k in ("action", "micro_acting", "camera", "subtext"))
+            if _TEXT_PROP_RE.search(blob):
+                hits.append(bi)
+        return hits
+    blob = " ".join(str(shot.get(k) or "") for k in ("action", "prompt", "camera", "first_frame_prompt"))
+    return [1] if _TEXT_PROP_RE.search(blob) else []
+
+
+def detect_complex_physical_action(shot: dict[str, Any]) -> list[int]:
+    """检测整场戏或单镜中涉及近身格斗/拔刀/擒拿/摔物等高风险肢体交互的 1-based 节拍编号列表。"""
+    if not isinstance(shot, dict):
+        return []
+    beats = [b for b in (shot.get("beats") or []) if isinstance(b, dict)]
+    if beats:
+        hits: list[int] = []
+        for bi, b in enumerate(beats, 1):
+            blob = " ".join(str(b.get(k) or "") for k in ("action", "micro_acting", "camera"))
+            if _COMPLEX_ACTION_RE.search(blob):
+                hits.append(bi)
+        return hits
+    blob = " ".join(str(shot.get(k) or "") for k in ("action", "prompt", "camera"))
+    return [1] if _COMPLEX_ACTION_RE.search(blob) else []
+
+
+def audit_action_and_prop_safety(shots: list[dict[str, Any]]) -> dict[str, Any]:
+    """巡检全集镜头中带字信物与复杂动作的风险点（如单拍复杂格斗持续 >5.5s 建议按动作撞击点遮丑快切）。"""
+    text_prop_hits: list[dict[str, Any]] = []
+    complex_action_hits: list[dict[str, Any]] = []
+    long_action_warnings: list[str] = []
+    for si, s in enumerate(shots or [], 1):
+        if not isinstance(s, dict):
+            continue
+        tp_beats = detect_text_prop_beats(s)
+        if tp_beats:
+            text_prop_hits.append({"scene": int(s.get("idx") or si), "beats": tp_beats})
+        ca_beats = detect_complex_physical_action(s)
+        if ca_beats:
+            complex_action_hits.append({"scene": int(s.get("idx") or si), "beats": ca_beats})
+            if is_scene_shot(s):
+                wins = scene_beat_windows(s)
+                for bi in ca_beats:
+                    if 1 <= bi <= len(wins):
+                        dur = wins[bi - 1][1] - wins[bi - 1][0]
+                        if dur > 5.5:
+                            long_action_warnings.append(
+                                f"第 {int(s.get('idx') or si)} 场第 {bi} 拍复杂动作持续 {dur:.1f}s (>5.5s)，建议按动作撞击点拆成起势+反应快切"
+                            )
+            else:
+                dur = infer_duration_sec(s)
+                if dur > 5.5:
+                    long_action_warnings.append(
+                        f"第 {int(s.get('idx') or si)} 镜复杂动作持续 {dur:.1f}s (>5.5s)，建议拆成撞击快切"
+                    )
+    return {
+        "passed": len(long_action_warnings) == 0,
+        "text_prop_scenes": text_prop_hits,
+        "complex_action_scenes": complex_action_hits,
+        "warnings": long_action_warnings,
+    }
+
+
 def build_multishot_scene_prompt(
     shot: dict[str, Any],
     *,
@@ -1122,6 +1255,7 @@ def build_multishot_scene_prompt(
         )
     location = str(shot.get("location_desc") or shot.get("location") or "").strip()
     lighting = str(shot.get("lighting") or "").strip()
+    light_geo = str(shot.get("light_geography") or "").strip() or infer_lighting_geography(location, lighting, style_base)
     if scene_pic:
         head.append(
             f"<Picture {scene_pic}> is the exact location of this scene" + (f" ({location})" if location else "") + "; "
@@ -1133,6 +1267,8 @@ def build_multishot_scene_prompt(
             f"ALL shots take place in the same location ({location})" + (f" under the same {lighting}" if lighting else "")
             + " — never cut to a different room, indoors elsewhere, or a different time of day."
         )
+    if light_geo:
+        head.append(light_geo.rstrip(".") + ".")
     if refs:
         head.append(
             "Every character's face must match their reference picture exactly in every shot; "
@@ -1224,6 +1360,17 @@ def build_multishot_scene_prompt(
             seg += act.rstrip(".") + ". "
         if micro:
             seg += micro.rstrip(".") + ". "
+        beat_blob = f"{cam} {act} {micro}"
+        if _TEXT_PROP_RE.search(beat_blob):
+            seg += (
+                "Hero prop stability: hold the inscribed prop steady in crisp focus with clean authentic proportions — "
+                "zero rapid spinning, zero morphing markings, zero garbled floating text. "
+            )
+        if _COMPLEX_ACTION_RE.search(beat_blob):
+            seg += (
+                "Action cut-on-impact clarity: preserve crisp distinct hand silhouettes, natural five-finger anatomy, "
+                "and rigid straight weapon/prop geometry through the decisive impact pose — zero rubbery bending or fused limbs. "
+            )
         if line and spk:
             tone = str(b.get("tone") or "natural").strip()
             vspec = str(voices.get(spk) or "natural voice speaking standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
@@ -1326,6 +1473,14 @@ def build_cinema_h3_prompt(
     sound = str(shot.get("sound") or "Authentic realistic on-location ambient room tone and natural foley.").strip()
     eff_style = strip_human_skin_clauses(style_base) if no_face else style_base.strip()
     style_part = f"{eff_style}. " if eff_style else ""
+    loc_str = str(shot.get("location_desc") or shot.get("location") or "").strip()
+    light_str = str(shot.get("lighting") or "").strip()
+    explicit_geo = str(shot.get("light_geography") or "").strip()
+    light_geo_part = ""
+    if explicit_geo:
+        light_geo_part = explicit_geo.rstrip(".") + ". "
+    elif loc_str or light_str:
+        light_geo_part = infer_lighting_geography(loc_str, light_str, style_base).rstrip(".") + ". "
     weapon_guard = ""
     if action_physics or shot.get("weapon_action"):
         weapon_guard = (
@@ -1337,6 +1492,16 @@ def build_cinema_h3_prompt(
         weapon_guard = (
             "Strictly preserve the exact rigid geometry, material texture, proportions and steady placement of every featured prop from the reference images and first frame — "
             "zero warping, zero morphing, zero unprompted fire, flames, smoke or sparks, zero duplicate objects or mangled hands. "
+        )
+    if _TEXT_PROP_RE.search(action):
+        weapon_guard += (
+            "Hero prop stability: keep the inscribed slip/letter/seal/contract held steady in crisp focus — "
+            "zero rapid spinning, zero morphing markings, zero garbled glyphs. "
+        )
+    if not (action_physics or shot.get("weapon_action")) and _COMPLEX_ACTION_RE.search(action):
+        weapon_guard += (
+            "Action cut-on-impact clarity: keep crisp distinct hand silhouettes, natural five-finger anatomy, "
+            "and rigid straight weapon geometry — zero rubbery bending or fused limbs. "
         )
     events = [str(e).strip() for e in (shot.get("must_show_events") or []) if str(e).strip()]
     events_guard = (
@@ -1376,7 +1541,7 @@ def build_cinema_h3_prompt(
         )
 
     body = (
-        f"integrated_multimodal_description: [Shot 1] {style_part}{cinema}. {action} "
+        f"integrated_multimodal_description: [Shot 1] {style_part}{light_geo_part}{cinema}. {action} "
         f"{weapon_guard}{events_guard}{surface_guard}{speech_block}\n"
     )
     prefix = f"{refs}\n\n" if refs else ""

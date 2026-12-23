@@ -2370,6 +2370,7 @@ def _build_director_prompt(
             "2) 把文学剧本里的 `physical_tell` 转成精准英文电影画面与三拍微表演（`camera` 写明机位/焦段与显式 H3 三段式运镜：`运动动词 + 幅度速度 + 终点揭示`，`action` 写明物理动作与可观测微表情，`micro_acting` 补强基线->眼神转移->生理反应）；\n"
             "2b) 运镜多样性与防「由远及近」推近泛滥铁律（2026 MiniMax-H3 电影规范）：每场戏最多只允许 1 拍使用 push-in/dolly-in（专留给情绪爆点或真相反转），全集 push-in 严格 <= 20% 且严禁连续两拍推近！其余拍必须积极轮换：① 锁定三脚架定机位（locked-off tripod shot, zero forward push-in or zoom，靠人物走位和微表演制造压迫）、② 前后景移焦（stationary camera racking crisp focus from foreground prop onto the eyes）、③ 横向滑轨横移（trucks left/right with medium amplitude at steady speed, constant distance with zero push-in）、④ 由近及远后拉揭示环境（pulls steadily backward revealing the room）、⑤ 水平摇镜（pans smoothly left/right）、⑥ 垂直升降（pedestals up/down）与⑦ 等距弧线绕拍（constant-distance arc）；每拍必须写清运镜向量或锁定锚点，杜绝留白让模型自动飘成前推！\n"
             "3) 视线硬规范（必须遵守）：所有人物开口说话的特写和中景镜头默认必须使用 `eyeline: \"to_camera\"`（正脸 0 度对准镜头、双眼直视镜头自然说话，配合真实眨眼与微表情，严禁说话时把脸偏转 30~45° 看向画外）；仅纯远景入场(`wide`)、纯道具大特写(`at_prop`)或极少数背影过肩(`ots`)才使用非正对视线；\n"
+            "3b) 3D 场景光源地理锁 + 动作遮丑快切 + 带字信物防乱码（2026 院线级短剧铁律）：每场戏必须输出 `light_geography` 锁死主光与阴影方位（例如主光恒定在镜头左侧 3/4、右侧柔和补光，同一场所有正反打/切镜绝不左右翻光）；遇到拔刀/擒拿/摔杯/近身格斗等复杂肢体交互时，严禁单拍连续扭打 >4 秒，必须按「起势 1s -> 撞击瞬切 -> 对手震惊反应」切镜遮丑；遇到竹简/密信/官印/合同/手机屏等带字信物时，动作需保持信物短暂静止清晰、严禁高速翻甩或生成乱码字符；\n"
             "4) 英文 `sound` 写明具体物理拟音词（供 MMAudio v2 44k 帧级拟音使用）；\n"
             "5) 原样忠实保留每拍中文 `line`（不丢字不注水），并把 `tone` 译成具体的英文声学表演指示（写明呼吸换气、音高起伏、重音停顿与语速变化，例如 `short dry exhale, voice dropping low then snapping sharp on the final word with uneven dramatic cadence`，严禁只写 calm/firm 等平淡标签）。\n\n"
             f"角色外貌表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
@@ -2384,6 +2385,7 @@ def _build_director_prompt(
             '      "length": 328,\n'
             '      "duration": 13.7,\n'
             '      "location": "Detailed English location & lighting description",\n'
+            '      "light_geography": "Explicit 3D key-light direction lock across all cuts in this scene (e.g. warm lamp key fixed on camera-left 3/4, cool fill on camera-right, never flipping between cuts)",\n'
             '      "cast": ["角色名1", "角色名2"],\n'
             '      "emotion": "setup|tension|confrontation|reveal|climax|twist",\n'
             '      "sound": "Detailed English physical foley soundscape for MMAudio v2",\n'
@@ -2415,6 +2417,7 @@ def _build_director_prompt(
         "分镜硬规范：\n"
         "1) 景别与运镜交替：`wide` / `medium_wide` / `ots` / `medium` / `closeup` / `extreme_closeup` 错落推进，禁止连续 >2 镜同景别同角度；运镜积极轮换 `locked_static` / `rack_focus` / `truck_left` / `truck_right` / `dolly_out` / `pan_left` / `pan_right` / `pedestal_up` / `arc_orbit`，`zoom_in`/`dolly_in` 全集严格 <= 20% 且严禁连续推近；\n"
         "2) 视线硬规范：所有人物开口说话的特写/中景镜头默认使用 `eyeline: \"to_camera\"`（正脸与双眼直接对准镜头自然说话，杜绝长期侧脸偏镜）；仅全景走位/纯道具特写才用非正对视线；\n"
+        "2b) 3D 场景光源地理锁 + 动作快切防穿帮：同场景连续镜头的 `prompt` 必须锁死同一主光方位（如主光固定镜头左侧、右侧补光，严禁正反打翻光）；复杂近身格斗/摔物用「起势 -> 撞击瞬切 -> 反应」短拍规避多手畸变；带字信物（竹简/合同/手机屏/印章）须保持短暂稳定对焦不乱转防乱码；\n"
         "3) `prompt` 必须写细致的英文电影画面描述，把文学剧本里的 `physical_tell` 具象化为镜头、光线、道具交互与自然微动作（按题材匹配清透柔光人像或对应时代电影质感，无文字水印）；\n"
         "4) `acting` 把 `subtext` 与 `tone` 凝练为给视频模型与配音的表演指导；\n"
         "5) 时长按台词字数与动作节拍错落分布（动作/反应拍 2.0~3.2s，对白拍 3.4~5.8s）。\n\n"

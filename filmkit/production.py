@@ -194,6 +194,10 @@ class FilmSpec:
     character_lora_prefix: str = ""
     character_lora_strength: float = 0.72
     scene_voice_timbre_min_sim: float = 0.50
+    ending_style: str = "auto"
+    auto_impact_sfx: bool = True
+    audio_vacuum: bool = True
+    acoustic_space_match: bool = True
 
     @property
     def raw_dir(self) -> Path:
@@ -302,6 +306,10 @@ class FilmSpec:
             character_lora_prefix=str(g("CHARACTER_LORA_PREFIX") or "").strip(),
             character_lora_strength=max(0.1, min(1.2, float(g("CHARACTER_LORA_STRENGTH", 0.72)))),
             scene_voice_timbre_min_sim=max(0.35, min(0.85, float(g("SCENE_VOICE_TIMBRE_MIN_SIM", 0.50)))),
+            ending_style=str(g("ENDING_STYLE") or os.environ.get("FILMKIT_ENDING_STYLE") or "auto").strip().lower(),
+            auto_impact_sfx=bool(g("AUTO_IMPACT_SFX", os.environ.get("FILMKIT_AUTO_IMPACT_SFX", "1") not in ("0", "false", "off"))),
+            audio_vacuum=bool(g("AUDIO_VACUUM", os.environ.get("FILMKIT_AUDIO_VACUUM", "1") not in ("0", "false", "off"))),
+            acoustic_space_match=bool(g("ACOUSTIC_SPACE_MATCH", os.environ.get("FILMKIT_ACOUSTIC_SPACE_MATCH", "1") not in ("0", "false", "off"))),
         )
 
     def person(self, ref_key: str) -> str:
@@ -1833,10 +1841,13 @@ def _assemble(
                 st0, en0, has_sp = audio_sync.detect_speech_window(ff, seg, dur)
                 if has_sp and en0 > st0 + 0.15:
                     sp_st, sp_en = st0, en0
+            lead_pad, tail_pad = vid.resolve_trim_breath_pads(str(s.get("emotion") or ""))
             _, dur, tinfo = vid.trim_shot_dead_air(
                 ff, fp, seg, seg,
                 is_spoken=bool(line_text),
                 speech_start=sp_st, speech_end=sp_en,
+                speech_lead_pad=lead_pad,
+                speech_tail_pad=tail_pad,
                 explicit_head=s.get("trim_head"),
                 explicit_tail=s.get("trim_tail"),
                 min_duration=float(s.get("min_trim_duration") or (1.5 if not line_text else 1.8)),
@@ -2009,9 +2020,34 @@ def _assemble(
     )
     ass_path.write_text(ass_txt, encoding="utf-8")
 
+    ac_audio_segments: list[str] | None = None
+    if spec.acoustic_space_match:
+        from filmkit.pipeline import audio_post
+
+        ac_segs: list[str] = []
+        ac_hits = 0
+        for si, (s_i, seg_i) in enumerate(zip(spec.shots, segments)):
+            sp_name = audio_post.infer_scene_acoustic_space(
+                str(s_i.get("location") or s_i.get("location_desc") or ""),
+                str(s_i.get("sound") or ""),
+                explicit_space=str(s_i.get("acoustic_space") or s_i.get("voice_space") or ""),
+            )
+            if sp_name and sp_name != "dry":
+                ac_out = work / f"_ac_{si:02d}.m4a"
+                ac_res = audio_post.apply_scene_acoustic_space(ff, work / seg_i, ac_out, sp_name, ffprobe=fp)
+                if ac_res.get("applied") and ac_out.is_file():
+                    ac_segs.append(ac_out.name)
+                    ac_hits += 1
+                    continue
+            ac_segs.append(seg_i)
+        if ac_hits > 0:
+            ac_audio_segments = ac_segs
+            log(f"[ACOUSTIC SPACE] 已按场景物理空间匹配声学早期反射 ({ac_hits}/{len(segments)} 场)")
+
     native_audio = vid.concat_audio(
         ff, work, segments, audio_durations, "_cat_audio.m4a", fp,
-        room_tone=True, jcut_sec=0.10, lcut_sec=0.14, lip_sync_flags=lip_flags, normalize_shots=True,
+        room_tone=True, jcut_sec=0.10, lcut_sec=0.14, lip_sync_flags=lip_flags,
+        audio_segments=ac_audio_segments, audio_durations=audio_durations, normalize_shots=True,
     )
 
     def _resolve_work_audio(aud_ref: str | Path | None) -> Path | None:
@@ -2110,6 +2146,23 @@ def _assemble(
                     native_audio = mixed_nf.name
                     native_audio_path = mixed_nf
                     log(f"[NEURAL FOLEY] 已为 {generated_cnt}/{len(nf_parts)} 场无对白动作镜叠加 {_fb} 帧级神经拟音（对白场纯静音隔离）")
+    shot_emotions = [str(s.get("emotion") or "") for s in spec.shots]
+    vid_fade_out, aud_fade_out, resolved_ending = vid.resolve_ending_fade(
+        spec.ending_style, shot_emotions, default_video_fade=0.7, default_audio_fade=1.2,
+    )
+    if spec.auto_impact_sfx:
+        auto_cues = sfx_mod.infer_beat_impact_sfx_timeline(
+            spec.shots, shot_starts, durations,
+            existing_cues=foley_timeline,
+            ending_style=resolved_ending,
+        )
+        if auto_cues:
+            foley_timeline.extend(auto_cues)
+            foley_timeline.sort(key=lambda c: float(c.get("time_sec", 0.0)))
+            log(
+                f"[AUTO SFX] 自动推导 {len(auto_cues)} 条动作/反转/砸黑点状音效卡点: "
+                + ", ".join(f"{c['type']}@{c['time_sec']}s" for c in auto_cues)
+            )
     foley_track: Path | None = None
     if foley_timeline:
         foley_track = sfx_mod.build_foley_track(
@@ -2120,17 +2173,26 @@ def _assemble(
     rt_path = work / "_room_tone.m4a"
     sfx_mod.build_continuous_room_tone(ff, rt_path, tone=spec.room_tone, total_sec=total + 2.0)
     bgm = _ensure_bgm(spec, api_key, ff, total)
-    bgm_flt = vid.build_emotion_bgm_filter(durations, [s.get("emotion") or "" for s in spec.shots], auto_arc=True)
+    if spec.audio_vacuum:
+        vac_pts = vid.infer_bgm_vacuum_points(spec.shots, shot_starts, durations)
+        bgm_flt = vid.build_emotion_bgm_filter(
+            durations, shot_emotions, auto_arc=True, vacuum_points=vac_pts, auto_vacuum=True,
+        )
+        if vac_pts:
+            log(f"[AUDIO VACUUM] 反转/高潮前 BGM 抽空留白点: {vac_pts}")
+    else:
+        bgm_flt = vid.build_emotion_bgm_filter(durations, shot_emotions, auto_arc=True, auto_vacuum=False)
     eff_mastering = spec.film_finish or "none"
     if eff_mastering != "none":
         log(f"[FILM FINISH] 启用统一电影胶片母带调色与光学收口: {eff_mastering} (output_fps={spec.output_fps}fps)")
+    log(f"[ENDING] 尾帧收口模式: {resolved_ending} (video_fade={vid_fade_out:.2f}s, audio_fade={aud_fade_out:.2f}s)")
     out_mp4 = vid.finalize(
         ff, work, "_cat.mp4", out_name,
         subtitle_filter=vid.build_ass_filter(ass_name), native_audio=native_audio,
         sfx_audio=(str(foley_track) if foley_track else None),
         bgm=str(bgm) if bgm else None, bgm_volume=spec.bgm_volume, native_volume=1.0, duck_bgm=True,
         bgm_emotion_filter=bgm_flt, bgm_vocal_pocket=True, room_tone_audio=str(rt_path), room_tone_volume=0.04,
-        fade_out=1.2, video_fade_out=0.7, total=total, crf=crf, preset="medium", threads=6,
+        fade_out=aud_fade_out, video_fade_out=vid_fade_out, total=total, crf=crf, preset="medium", threads=6,
         loudnorm=True, target_lufs=-15.0, film_finish=False, film_mastering=eff_mastering,
         output_fps=int(spec.output_fps or 24), strip_metadata=True,
     )

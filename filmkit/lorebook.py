@@ -337,6 +337,53 @@ def _make_ref_key(name: str, existing: set[str]) -> str:
     return f"char{idx}"
 
 
+def discover_character_loras(
+    project_slug: str,
+    ref_keys: list[str],
+    *,
+    loras_dir: Path | None = None,
+    default_strength: float = 0.72,
+    max_loras: int = 4,
+) -> dict[str, tuple[str, float]]:
+    """自动扫描 films/_loras 目录，为本集出场的所有已训练角色（主角+高频配角）发现并映射最新 H3 LoRA。"""
+    ld = Path(loras_dir) if loras_dir else (Path(__file__).resolve().parent.parent / "films" / "_loras")
+    if not ld.is_dir() or not ref_keys:
+        return {}
+    slug_norm = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in str(project_slug or "").strip().lower()).strip("_")
+    prefixes: list[str] = []
+    if slug_norm:
+        prefixes.append(slug_norm)
+        parts = [p for p in slug_norm.split("_") if p]
+        if len(parts) >= 2:
+            initials = "".join(p[0] for p in parts)
+            if initials and initials not in prefixes:
+                prefixes.append(initials)
+    # 同时兼容实际磁盘上任意 <short_prefix>_<ref_key>_h3*.safetensors（例如 xqz_shen / xqz_suhe / xqz_kang）
+    for p in sorted(ld.glob("*_h3*.safetensors"), key=lambda x: x.stat().st_mtime, reverse=True):
+        stem_pref = p.name.split("_")[0]
+        if stem_pref and stem_pref not in prefixes and any(p.name.startswith(f"{stem_pref}_{rk}_") for rk in ref_keys):
+            prefixes.append(stem_pref)
+    prefixes.append("")
+
+    found: dict[str, tuple[str, float]] = {}
+    st_val = max(0.1, min(1.2, float(default_strength)))
+    for raw_k in ref_keys:
+        rk = str(raw_k or "").strip()
+        if not rk or rk in found:
+            continue
+        for pref in prefixes:
+            trig = f"{pref}_{rk}" if pref else rk
+            cands = sorted(ld.glob(f"{trig}_h3*.safetensors"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not cands:
+                cands = sorted(ld.glob(f"{trig}*.safetensors"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                found[rk] = (cands[0].name, st_val)
+                break
+        if len(found) >= max(1, int(max_loras)):
+            break
+    return found
+
+
 def export_h3_production_script(
     writers_room_result: dict[str, Any],
     *,
@@ -525,9 +572,13 @@ def export_h3_production_script(
             "sound": str(sc.get("sound") or "realistic cinematic environmental foley, footsteps and cloth rustle").strip(),
             "beats": beats_out,
         }
+        if str(sc.get("light_geography") or "").strip():
+            shot_entry["light_geography"] = str(sc.get("light_geography")).strip()
         shots_py.append(shot_entry)
 
     loras_cfg = dict(lora_map or {})
+    if not loras_cfg:
+        loras_cfg = discover_character_loras(project_slug, used_keys)
     if not loras_cfg and "shen" in used_keys and project_slug == "xuanquan_zhi":
         loras_cfg["shen"] = ("xqz_shen_h3_r16.safetensors", 0.75)
 

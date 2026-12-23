@@ -465,3 +465,113 @@ def resolve_auto_character_loras(
             if len(loras) >= max(1, int(max_loras)):
                 break
     return loras, triggers
+
+
+def build_cast_lora_harvest_plan(
+    film_dirs: list[Path],
+    cast_keys: list[str] | None = None,
+    *,
+    min_sim: float = 0.72,
+    min_presence: float = 0.75,
+    max_clips_per_char: int = 18,
+    min_clips_ready: int = 6,
+    project_prefix: str = "cast",
+) -> dict[str, Any]:
+    """只读高速扫描已成片剧集目录，自动盘点全剧高频主角/配角可用于轻量化 LoRA 训练的高分表演切片计划。
+
+    不触发 FFmpeg 重编，毫秒级返回每个角色的合格片段清单、均分、触发词与 `ready_to_train` 就绪状态。
+    """
+    prefix = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in str(project_prefix or "cast").strip().lower()).strip("_") or "cast"
+    wanted = {str(k).strip() for k in (cast_keys or []) if str(k or "").strip()}
+    buckets: dict[str, list[dict[str, Any]]] = {}
+
+    for fd in film_dirs or []:
+        fdir = Path(fd)
+        raw_dir = fdir / "clips_raw"
+        if not raw_dir.is_dir():
+            continue
+        for mf in sorted(raw_dir.glob("shot_*_meta.json")):
+            try:
+                meta = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            raw_mp4 = mf.with_name(mf.name.replace("_meta.json", "_raw.mp4"))
+            if not raw_mp4.is_file():
+                continue
+            ident = meta.get("identity") or {}
+            per_beat = ident.get("per_beat") or []
+            if per_beat:
+                for pb in per_beat:
+                    if not isinstance(pb, dict) or pb.get("skipped"):
+                        continue
+                    ck = str(pb.get("key") or "").strip()
+                    if not ck or (wanted and ck not in wanted):
+                        continue
+                    sim_v = float(pb.get("mean") or 0.0)
+                    pres_v = float(pb.get("presence") or 0.0)
+                    st = float(pb.get("start") or 0.0)
+                    en = float(pb.get("end") or 0.0)
+                    if sim_v < float(min_sim) or pres_v < float(min_presence) or (en - st) < 1.2:
+                        continue
+                    buckets.setdefault(ck, []).append({
+                        "episode": fdir.name,
+                        "clip": str(raw_mp4),
+                        "shot": int(meta.get("shot") or 0),
+                        "beat": int(pb.get("beat") or 0),
+                        "start": round(st, 3),
+                        "end": round(en, 3),
+                        "similarity": round(sim_v, 4),
+                        "presence": round(pres_v, 4),
+                    })
+            else:
+                fkeys = list(meta.get("face_keys") or [])
+                per_ref = ident.get("per_ref") or []
+                for fk, pr in zip(fkeys, per_ref):
+                    ck = str(fk or "").strip()
+                    if not ck or (wanted and ck not in wanted) or not isinstance(pr, dict):
+                        continue
+                    sim_v = float(pr.get("mean") or 0.0)
+                    pres_v = float(pr.get("presence") or 1.0)
+                    if sim_v < float(min_sim) or pres_v < float(min_presence):
+                        continue
+                    buckets.setdefault(ck, []).append({
+                        "episode": fdir.name,
+                        "clip": str(raw_mp4),
+                        "shot": int(meta.get("shot") or 0),
+                        "beat": 0,
+                        "start": 0.0,
+                        "end": 5.0,
+                        "similarity": round(sim_v, 4),
+                        "presence": round(pres_v, 4),
+                    })
+
+    ordered_keys = list(cast_keys or []) if cast_keys else sorted(buckets.keys(), key=lambda k: len(buckets[k]), reverse=True)
+    characters: dict[str, Any] = {}
+    ready_chars: list[str] = []
+    for raw_k in ordered_keys:
+        ck = str(raw_k or "").strip()
+        if not ck or ck in characters:
+            continue
+        clips = sorted(buckets.get(ck) or [], key=lambda x: (-x["similarity"], x["episode"], x["shot"], x["beat"]))
+        picked = clips[: max(1, int(max_clips_per_char))]
+        mean_sim = round(sum(c["similarity"] for c in picked) / len(picked), 4) if picked else 0.0
+        ready = len(picked) >= max(1, int(min_clips_ready))
+        if ready:
+            ready_chars.append(ck)
+        trig = f"{prefix}_{ck}"
+        characters[ck] = {
+            "trigger_word": trig,
+            "recommended_lora": f"{trig}_h3_r16.safetensors",
+            "eligible_clips": len(picked),
+            "total_found": len(clips),
+            "mean_similarity": mean_sim,
+            "status": "ready_to_train" if ready else "collecting",
+            "clips": picked,
+        }
+    return {
+        "project_prefix": prefix,
+        "min_sim": float(min_sim),
+        "min_clips_ready": int(min_clips_ready),
+        "ready_characters": ready_chars,
+        "characters": characters,
+    }

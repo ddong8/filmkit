@@ -1300,6 +1300,55 @@ def _probe_motion_energies(ffmpeg: str, src: Path, *, sample_fps: float = 6.0) -
     return out
 
 
+_BREATH_GENEROUS_EMOTIONS = frozenset({"reveal", "twist", "pause", "breath", "silence", "warm", "heal", "emotional", "resolution", "outro"})
+_BREATH_CRISP_EMOTIONS = frozenset({"confrontation", "climax", "action", "conflict", "punchline", "peak", "shock"})
+_CLIFFHANGER_ENDING_EMOTIONS = frozenset({"climax", "twist", "reveal", "confrontation", "tension", "suspense", "peak", "shock"})
+
+
+def resolve_trim_breath_pads(emotion: str = "") -> tuple[float, float]:
+    """按情绪节拍返回人声裁边的前后呼吸留白时长 (speech_lead_pad, speech_tail_pad)。
+
+    - 反转/温情/留白/情绪戏：给 0.42s / 0.45s 呼吸气口与余韵，防止短剧切得像机器机关枪；
+    - 正面冲突/高潮/爆梗：收紧至 0.16s / 0.20s，保持爽剧凌厉节奏；
+    - 常规推进：均衡 0.24s / 0.30s。
+    """
+    emo = str(emotion or "").strip().lower()
+    if emo in _BREATH_GENEROUS_EMOTIONS:
+        return (0.42, 0.45)
+    if emo in _BREATH_CRISP_EMOTIONS:
+        return (0.16, 0.20)
+    return (0.24, 0.30)
+
+
+def resolve_ending_fade(
+    ending_style: str = "auto",
+    emotions: list[str] | None = None,
+    *,
+    default_video_fade: float = 0.7,
+    default_audio_fade: float = 1.2,
+) -> tuple[float, float, str]:
+    """根据结尾风格与末场情绪决定成片尾帧收口方式，返回 (video_fade_out, audio_fade_out, resolved_mode)。
+
+    - smash_black（悬念硬切砸黑）：0.06s 瞬切黑场 + 0.35s 音频紧收，悬念钩子留存率远超传统慢淡黑；
+    - fade（柔和淡黑）：用于温情/治愈/喜剧尾声，保留余韵；
+    - auto（默认）：末场情绪属 climax/twist/reveal/confrontation/tension/suspense 时自动硬切砸黑，否则柔和淡黑。
+    """
+    mode = str(ending_style or "auto").strip().lower()
+    if mode in ("smash_black", "smash", "hard_black", "cliffhanger"):
+        return (0.06, 0.35, "smash_black")
+    if mode in ("fade", "gentle", "soft_fade", "warm"):
+        return (float(default_video_fade), float(default_audio_fade), "fade")
+    last_emo = ""
+    for e in reversed(list(emotions or [])):
+        s = str(e or "").strip().lower()
+        if s:
+            last_emo = s
+            break
+    if last_emo in _CLIFFHANGER_ENDING_EMOTIONS:
+        return (0.06, 0.35, "smash_black")
+    return (float(default_video_fade), float(default_audio_fade), "fade")
+
+
 def trim_shot_dead_air(
     ffmpeg,
     ffprobe,
@@ -2619,8 +2668,87 @@ EMOTION_BGM_GAIN: dict[str, float] = {
 }
 
 
-def build_emotion_bgm_filter(durations, emotions=None, *, auto_arc=True):
-    """按逐镜情绪弧线构造平滑动态 BGM 音量包络滤镜（铺垫 -> 升温 -> 留白骤停 -> 反转/高潮推起 -> 温情收口）。
+_VACUUM_PAYOFF_EMOTIONS = frozenset({"reveal", "twist", "climax", "peak", "punchline"})
+
+
+def infer_bgm_vacuum_points(
+    shots: list[dict],
+    shot_starts: list[float],
+    durations: list[float],
+    *,
+    min_gap_sec: float = 5.0,
+    max_points: int = 3,
+) -> list[float]:
+    """自动识别反转/揭晓/高潮爆发前的精确时间点，用于在前 0.65~0.85s 制造「音乐抽空留白（Audio Vacuum）」。"""
+    if not shots or not shot_starts or not durations:
+        return []
+    raw_pts: list[float] = []
+    prev_emo = ""
+    for si, s in enumerate(shots):
+        if not isinstance(s, dict) or si >= len(shot_starts) or si >= len(durations):
+            continue
+        st_i = float(shot_starts[si])
+        dur_i = float(durations[si])
+        emo = str(s.get("emotion") or "").strip().lower()
+        beats = [b for b in (s.get("beats") or []) if isinstance(b, dict)]
+        if emo in _VACUUM_PAYOFF_EMOTIONS:
+            if beats and len(beats) >= 2:
+                # 整场戏内有多个节拍时，在最后爆点拍切入瞬间前抽空 BGM，爆发力最强
+                payoff_at = max(0.0, float(beats[-1].get("at") or 0.0))
+                cand = st_i + payoff_at if payoff_at >= 1.2 else st_i
+                if cand >= 1.2 and cand < st_i + dur_i - 0.3:
+                    raw_pts.append(round(cand, 3))
+            elif st_i >= 1.2 and prev_emo not in _VACUUM_PAYOFF_EMOTIONS:
+                raw_pts.append(round(st_i, 3))
+        if emo:
+            prev_emo = emo
+
+    selected: list[float] = []
+    gap = max(2.0, float(min_gap_sec))
+    for pt in sorted(raw_pts):
+        if len(selected) >= max(1, int(max_points)):
+            break
+        if all(abs(pt - prev) >= gap for prev in selected):
+            selected.append(pt)
+    return selected
+
+
+def _build_vacuum_envelope_factor(vp: float, vac_sec: float, vac_gain: float, total_dur: float) -> str | None:
+    """为单个爆点时刻 vp 构造平滑的 FFmpeg 乘法包络因子：前 vac_sec 骤降至 vac_gain，爆发瞬间推升至 1.18x 后回落 1.0。"""
+    vd = max(0.35, min(1.10, float(vac_sec)))
+    vg = max(0.01, min(0.35, float(vac_gain)))
+    t_end = float(vp)
+    t_start = max(0.05, t_end - vd)
+    if t_end - t_start < 0.30 or t_end >= total_dur - 0.15:
+        return None
+    r_dn = min(0.08, (t_end - t_start) * 0.25)
+    r_up = min(0.06, (t_end - t_start) * 0.20)
+    t_dn_end = t_start + r_dn
+    t_up_start = max(t_dn_end + 0.05, t_end - r_up)
+    t_surge_end = min(total_dur, t_end + 0.45)
+    dn_slope = (vg - 1.0) / max(1e-4, r_dn)
+    up_slope = (1.18 - vg) / max(1e-4, t_end - t_up_start)
+    surge_d = max(0.08, t_surge_end - t_end)
+    sg_slope = (1.0 - 1.18) / surge_d
+    return (
+        f"if(between(t,{t_start:.3f},{t_dn_end:.3f}),(1.000+{dn_slope:.4f}*(t-{t_start:.3f})),"
+        f"if(between(t,{t_dn_end:.3f},{t_up_start:.3f}),{vg:.3f},"
+        f"if(between(t,{t_up_start:.3f},{t_end:.3f}),({vg:.3f}+{up_slope:.4f}*(t-{t_up_start:.3f})),"
+        f"if(between(t,{t_end:.3f},{t_surge_end:.3f}),(1.180+{sg_slope:.4f}*(t-{t_end:.3f})),1.000))))"
+    )
+
+
+def build_emotion_bgm_filter(
+    durations,
+    emotions=None,
+    *,
+    auto_arc=True,
+    vacuum_points=None,
+    auto_vacuum=True,
+    vacuum_sec=0.72,
+    vacuum_gain=0.04,
+):
+    """按逐镜情绪弧线构造平滑动态 BGM 音量包络滤镜（铺垫 -> 升温 -> 反转前 0.72s 音乐抽空 -> 高潮 1.18x 爆发推起 -> 收口）。
 
     返回可直接拼在 BGM 滤镜链上的 `volume='<expr>':eval=frame` 字符串或 None。
     """
@@ -2649,9 +2777,6 @@ def build_emotion_bgm_filter(durations, emotions=None, *, auto_arc=True):
     else:
         return None
 
-    if max(gains) - min(gains) < 0.05:
-        return None
-
     # 构造带 0.35s 线性平滑过渡的分段表达式（从后向前嵌套 if(lt(t,...))，杜绝台阶跳变爆音）
     segments_t = []
     clock = 0.0
@@ -2659,6 +2784,35 @@ def build_emotion_bgm_filter(durations, emotions=None, *, auto_arc=True):
         d_f = max(0.05, float(d or 0.0))
         segments_t.append((clock, clock + d_f, g))
         clock += d_f
+    total_dur = clock
+
+    eff_vacuums: list[float] = []
+    if vacuum_points is not None:
+        for vp in sorted(float(x) for x in vacuum_points if x is not None):
+            if 0.6 <= vp < total_dur - 0.15 and all(abs(vp - prev) >= 2.0 for prev in eff_vacuums):
+                eff_vacuums.append(vp)
+                if len(eff_vacuums) >= 4:
+                    break
+    elif auto_vacuum and has_explicit:
+        prev_key = ""
+        for idx, (t0, _t1, _g) in enumerate(segments_t):
+            key = str(raw_em[idx] if idx < len(raw_em) else "").strip().lower()
+            if (
+                idx > 0
+                and key in _VACUUM_PAYOFF_EMOTIONS
+                and prev_key not in _VACUUM_PAYOFF_EMOTIONS
+                and prev_key not in ("pause", "silence", "breath")
+                and t0 >= 1.2
+                and all(abs(t0 - prev) >= 5.0 for prev in eff_vacuums)
+            ):
+                eff_vacuums.append(t0)
+                if len(eff_vacuums) >= 3:
+                    break
+            if key:
+                prev_key = key
+
+    if max(gains) - min(gains) < 0.05 and not eff_vacuums:
+        return None
 
     expr = f"{segments_t[-1][2]:.3f}"
     for idx in range(len(segments_t) - 2, -1, -1):
@@ -2672,6 +2826,13 @@ def build_emotion_bgm_filter(durations, emotions=None, *, auto_arc=True):
             expr = f"if(lt(t,{r_start:.3f}),{g_cur:.3f},if(lt(t,{t1:.3f}),{ramp_expr},{expr}))"
         else:
             expr = f"if(lt(t,{t1:.3f}),{g_cur:.3f},{expr})"
+
+    vac_factors = [
+        fac for vp in eff_vacuums
+        if (fac := _build_vacuum_envelope_factor(vp, float(vacuum_sec), float(vacuum_gain), total_dur))
+    ]
+    if vac_factors:
+        expr = f"({expr})*" + "*".join(f"({f})" for f in vac_factors)
     return f"volume='{expr}':eval=frame"
 
 

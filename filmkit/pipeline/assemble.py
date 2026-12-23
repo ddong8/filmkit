@@ -515,14 +515,26 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     out_name = f"{cfg['title']}_final.mp4"
     # 有对白时把原生音效压低(给人声让位);没对白时原生音效就是主音,保持原声。
     native_volume = cfg.get("native_volume", 0.6) if dialogue_track else 1.0
-    video_fade_out = float(cfg.get("video_fade_out", 0.6 if is_clean_film else 0.0) or 0.0)
+    if "video_fade_out" in cfg:
+        video_fade_out = float(cfg.get("video_fade_out") or 0.0)
+        audio_fade_out = float(cfg.get("fade_out", 2.5) or 2.5)
+    elif is_clean_film or cfg.get("ending_style"):
+        video_fade_out, audio_fade_out, _ = vid.resolve_ending_fade(
+            str(cfg.get("ending_style") or "auto"),
+            shot_emotions,
+            default_video_fade=(0.6 if is_clean_film else 0.0),
+            default_audio_fade=float(cfg.get("fade_out", 2.5) or 2.5),
+        )
+    else:
+        video_fade_out = 0.0
+        audio_fade_out = float(cfg.get("fade_out", 2.5) or 2.5)
     out = vid.finalize(ffmpeg, workdir, "_cat.mp4", out_name,
                        subtitle_filter=subtitle_filter, native_audio=native, bgm=bgm,
                        dialogue_audio=dialogue_track,
                        sfx_audio=sfx_track,
                        bgm_volume=cfg.get("bgm_volume", 0.35),
                        native_volume=native_volume,
-                       fade_out=cfg.get("fade_out", 2.5),
+                       fade_out=audio_fade_out,
                        total=total, crf=cfg.get("crf", 18), preset=cfg.get("preset", "medium"),
                        threads=int(cfg.get("encode_threads", 1)),
                        transition_filter=transition,

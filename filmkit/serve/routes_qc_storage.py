@@ -634,6 +634,16 @@ def register_qc_storage_routes(
             eff_mastering = str((_eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or fallback_m)
 
         out_name = f"{slug}_final.mp4"
+        shot_emotions = [str(s.get("emotion") or "") for s in shots]
+        if is_viral_skit:
+            fast_vfade, fast_afade = 0.0, 0.8
+        else:
+            fast_vfade, fast_afade, _ = vid.resolve_ending_fade(
+                str(ep.get("ending_style") or "auto"),
+                shot_emotions,
+                default_video_fade=0.5,
+                default_audio_fade=1.0,
+            )
         out_mp4 = vid.finalize(
             ff, cache_dir, cat_name, out_name,
             subtitle_filter=vid.build_ass_filter(ass_name),
@@ -645,7 +655,7 @@ def register_qc_storage_routes(
             bgm_emotion_filter=bgm_flt if (bgm_str and not is_mv_no_speech) else None,
             bgm_vocal_pocket=(False if is_mv_no_speech else bool(st.get("bgm_vocal_pocket", True))),
             room_tone_audio=rt_str, room_tone_volume=0.04,
-            fade_out=1.0, video_fade_out=(0.0 if is_viral_skit else 0.5), total=total,
+            fade_out=fast_afade, video_fade_out=fast_vfade, total=total,
             crf=16, preset="fast", threads=4, loudnorm=True, target_lufs=-15.0,
             film_finish=False, film_mastering=eff_mastering,
             output_fps=(30 if is_viral_skit else int(st.get("output_fps") or 24)), strip_metadata=True,
