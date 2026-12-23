@@ -771,7 +771,7 @@ export function CinemaHome({
                               onClick={() => onWatchDrama(activeFeatured, ep.id)}
                               className="h-9 min-w-9 rounded-md border border-[#303040] bg-[#161621]/90 px-2.5 text-[13px] font-medium text-[#E0DFDA] tabular-nums transition-colors duration-150 hover:border-[#E12D39] hover:text-[#F6F4EF]"
                             >
-                              {ep.episode_num}
+                              {ep.badge_label || ep.episode_num}
                             </button>
                           ))}
                         </div>

@@ -2,6 +2,8 @@ export interface PublicEpisode {
   id: string;
   slug: string;
   episode_num: number;
+  is_compilation?: boolean;
+  badge_label?: string;
   title: string;
   aspect: string;
   duration_sec: number;

@@ -21,8 +21,13 @@ from filmkit.serve.stream_copy import ensure_stream_copy
 
 _SAFE_HLS_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.(?:m3u8|ts)$")
 _INTERNAL_SUFFIX_RE = re.compile(
-    r"[（(]\s*(?:\d+\s*角色)?\s*(?:768[pP]|1080[pP]|576[pP]|4[kK]|15秒|完整微电影)[^）)]*[）)]\s*$"
+    r"[（(]\s*(?:(?:\d+\s*角色)?\s*(?:768[pP]|1080[pP]|576[pP]|4[kK]|15秒|完整微电影)|[^）)]*(?:视频号|合规版|纯净版|无分集))[^）)]*[）)]\s*$"
 )
+_INTERNAL_NOTE_RE = re.compile(
+    r"(?:无缝拼接|零分集|追更尾卡|视频号|合规发布|合规版|纯净版|768[pP]|1080[pP]|终极母带|剧情版)"
+)
+_COMPILATION_SLUG_RE = re.compile(r"(?:full_movie|full_film|compile|complete|heji|合集)", re.IGNORECASE)
+_COMPILATION_TITLE_RE = re.compile(r"(?:完整微电影版|无缝拼接|全集连播合集|合集版)")
 _EP_SLUG_NUM_RE = re.compile(r"(?:ep|episode|e|第)\s*0*(\d+)", re.IGNORECASE)
 _CN_NUM_MAP = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _CN_EP_RE = re.compile(r"第([一二三四五六七八九十]+)[集幕回话]")
@@ -50,9 +55,20 @@ def _extract_episode_num(slug: str, title: str, fallback: int) -> int:
     return fallback
 
 
-def _clean_public_title(raw_title: str, ep_num: int) -> str:
+def _is_compilation_ep(slug: str, title: str, total_eps: int) -> bool:
+    if total_eps <= 1:
+        return False
+    if _COMPILATION_SLUG_RE.search(slug or ""):
+        return True
+    return bool(_COMPILATION_TITLE_RE.search(title or ""))
+
+
+def _clean_public_title(raw_title: str, ep_num: int, *, is_compilation: bool = False) -> str:
     t = str(raw_title or "").strip()
     t = _INTERNAL_SUFFIX_RE.sub("", t).strip()
+    if is_compilation:
+        t = re.sub(r"^\d+分[半\d秒]*", "", t).strip()
+        return t if (t and len(t) <= 24 and not _INTERNAL_NOTE_RE.search(t)) else "完整合集版"
     t = re.sub(r"^(第\s*\d+\s*集)\s*[：:]\s*", r"\1 · ", t)
     t = re.sub(r"^(第[一二三四五六七八九十]+[集幕])\s*[：:]\s*", r"\1 · ", t)
     return t or f"第{ep_num}集"
@@ -93,7 +109,7 @@ def _classify_category(proj: dict[str, Any]) -> str:
 
 def _extract_synopsis(proj: dict[str, Any], clean_ep_titles: list[str], first_story: str) -> str:
     raw = str(first_story or "").strip()
-    if raw and not raw.startswith("{") and not raw.startswith("["):
+    if raw and not raw.startswith("{") and not raw.startswith("[") and not _INTERNAL_NOTE_RE.search(raw):
         cleaned = re.sub(r"[#*`>\[\]]+", "", raw)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         # 过滤纯英文 Prompt 或内部元数据文本，仅向观众展示自然中文简介
@@ -101,7 +117,11 @@ def _extract_synopsis(proj: dict[str, Any], clean_ep_titles: list[str], first_st
         if cjk_count >= 12:
             return cleaned[:68].rstrip("，,、；;") + ("…" if len(cleaned) > 68 else "")
     if clean_ep_titles:
-        joined = "；".join(t.split(" · ", 1)[-1] for t in clean_ep_titles[:2] if t)
+        joined = "；".join(
+            t.split(" · ", 1)[-1]
+            for t in clean_ep_titles[:2]
+            if t and not _INTERNAL_NOTE_RE.search(t) and t != "完整合集版"
+        )
         if joined and joined != str(proj.get("name") or "").strip():
             return joined[:64] + ("…" if len(joined) > 64 else "")
     return f"原创{(_classify_category(proj))}短剧，全集高清连播。"
@@ -300,7 +320,7 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                 continue
             raw_eps = studio.list_episodes(proj["id"])
             ep_items: list[dict[str, Any]] = []
-            first_story = ""
+            story_by_ep_id: dict[str, str] = {}
             latest_video_mtime = float(proj.get("updated_at") or 0.0)
 
             for idx, ep in enumerate(raw_eps, 1):
@@ -308,19 +328,23 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                 src = resolve_episode_video(srv.root, proj, ep, last_task)
                 if not src or not src.is_file():
                     continue
-                if not first_story and str(ep.get("story_text") or "").strip():
-                    first_story = str(ep.get("story_text") or "").strip()
                 meta = _probe_public_meta(src, ff, fp)
                 mtime = src.stat().st_mtime
                 if mtime > latest_video_mtime:
                     latest_video_mtime = mtime
-                ep_num = _extract_episode_num(str(ep.get("slug") or ""), str(ep.get("title") or ""), idx)
-                clean_title = _clean_public_title(str(ep.get("title") or ""), ep_num)
+                slug_s = str(ep.get("slug") or f"ep{idx:02d}")
+                raw_t = str(ep.get("title") or "")
+                is_comp = _is_compilation_ep(slug_s, raw_t, len(raw_eps))
+                ep_num = 9999 if is_comp else _extract_episode_num(slug_s, raw_t, idx)
+                clean_title = _clean_public_title(raw_t, ep_num, is_compilation=is_comp)
                 eid = str(ep["id"])
+                story_by_ep_id[eid] = str(ep.get("story_text") or "").strip()
                 ep_items.append({
                     "id": eid,
-                    "slug": str(ep.get("slug") or f"ep{ep_num:02d}"),
+                    "slug": slug_s,
                     "episode_num": ep_num,
+                    "is_compilation": is_comp,
+                    "badge_label": "合集" if is_comp else str(ep_num),
                     "title": clean_title,
                     "aspect": str(ep.get("aspect") or proj.get("aspect") or "vertical"),
                     "duration_sec": float(meta.get("duration_sec") or 0.0),
@@ -338,19 +362,48 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
             if not ep_items:
                 continue
 
-            ep_items.sort(key=lambda x: (int(x["episode_num"]), str(x["slug"])))
+            # 正片分集严格按自然集数升序且编号去重，完整合集版统一置尾并标「合集」
+            ep_items.sort(key=lambda x: (1 if x["is_compilation"] else 0, int(x["episode_num"]), str(x["slug"])))
+            used_nums: set[int] = set()
+            next_seq = 1
+            for item in ep_items:
+                if item["is_compilation"]:
+                    item["episode_num"] = 0
+                    item["badge_label"] = "合集"
+                    continue
+                n_val = int(item["episode_num"])
+                if n_val <= 0 or n_val in used_nums:
+                    while next_seq in used_nums:
+                        next_seq += 1
+                    n_val = next_seq
+                used_nums.add(n_val)
+                item["episode_num"] = n_val
+                item["badge_label"] = str(n_val)
+                next_seq = max(next_seq, n_val + 1)
+
+            # 仅按排序后的首集提取干净简介，杜绝合集制片备注或尾集剧透污染首页
+            first_story = ""
+            for item in ep_items:
+                if item["is_compilation"]:
+                    continue
+                cand_st = story_by_ep_id.get(item["id"], "")
+                if cand_st and not _INTERNAL_NOTE_RE.search(cand_st):
+                    first_story = cand_st
+                    break
+
+            regular_eps = [e for e in ep_items if not e["is_compilation"]]
             total_episodes += len(ep_items)
             category = _classify_category(proj)
-            lead_ep = ep_items[0]
-            total_dur = round(sum(float(e["duration_sec"] or 0.0) for e in ep_items), 1)
+            lead_ep = regular_eps[0] if regular_eps else ep_items[0]
+            total_dur = round(sum(float(e["duration_sec"] or 0.0) for e in (regular_eps or ep_items)), 1)
             dramas.append({
                 "id": str(proj["id"]),
                 "slug": str(proj.get("slug") or proj["id"]),
                 "name": str(proj.get("name") or "未命名短剧").strip(),
                 "category": category,
                 "aspect": str(proj.get("aspect") or lead_ep["aspect"] or "vertical"),
-                "synopsis": _extract_synopsis(proj, [e["title"] for e in ep_items], first_story),
-                "episode_count": len(ep_items),
+                "synopsis": _extract_synopsis(proj, [e["title"] for e in (regular_eps or ep_items)], first_story),
+                "episode_count": len(regular_eps) if regular_eps else len(ep_items),
                 "total_duration_sec": total_dur,
                 "updated_at": round(latest_video_mtime, 1),
                 "featured_episode_id": lead_ep["id"],

@@ -580,7 +580,8 @@ export function TheaterPlayer({
           <div className="p-4 sm:p-5 lg:max-h-[calc(100dvh-3.5rem)] lg:overflow-y-auto">
             <h1 className="text-xl font-semibold leading-snug text-[#F6F4EF]">{drama.name}</h1>
             <p className="mt-1.5 text-[13px] text-[#8E8E9E] tabular-nums">
-              {drama.category} · 共 {drama.episode_count} 集 · 正在观看第 {episode.episode_num} 集
+              {drama.category} · 共 {drama.episode_count} 集 · 正在观看
+              {episode.is_compilation ? "完整合集" : `第 ${episode.episode_num} 集`}
             </p>
             <p className="mt-3 text-[14px] leading-relaxed text-[#A8A8B6]">{drama.synopsis}</p>
 
@@ -605,7 +606,7 @@ export function TheaterPlayer({
                             : "border-[#252532] bg-[#16161F] text-[#D0CFD9] hover:border-[#46465A] hover:text-[#F6F4EF]"
                         }`}
                       >
-                        {ep.episode_num}
+                        {ep.badge_label || ep.episode_num}
                       </button>
                     );
                   })}
@@ -641,8 +642,8 @@ export function TheaterPlayer({
                             <span className="h-2 w-0.5 bg-[#E12D39]" />
                           </span>
                         ) : (
-                          <span className="w-3.5 shrink-0 text-center text-[12px] text-[#707080] tabular-nums">
-                            {ep.episode_num}
+                          <span className="w-6 shrink-0 text-center text-[12px] text-[#707080] tabular-nums">
+                            {ep.badge_label || ep.episode_num}
                           </span>
                         )}
                         <span className="truncate text-[14px]">{ep.title}</span>

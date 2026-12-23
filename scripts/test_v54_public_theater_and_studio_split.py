@@ -100,9 +100,13 @@ def test_public_theater_catalog_security_and_media_streaming() -> None:
             ep2 = srv.studio.create_episode(
                 pub_proj["id"], title="第2集：黑沙锁门，草药验毒（1080P终极母带）", slug="ep02",
             )
+            ep_full = srv.studio.create_episode(
+                pub_proj["id"], title="完整微电影版（5分钟无分集 · 微信视频号合规版）", slug="full_movie",
+                story_text="五集40镜无缝拼接版，零分集字样，适配微信视频号独立微电影合规发布。",
+            )
             srv.studio.create_episode(pub_proj["id"], title="第11集：草稿未拍", slug="ep11")
 
-            for ep_obj, col in ((ep1, "0x8b2c2c"), (ep2, "0x2c4a6e"), (ep10, "0x4e3c26")):
+            for ep_obj, col in ((ep1, "0x8b2c2c"), (ep2, "0x2c4a6e"), (ep10, "0x4e3c26"), (ep_full, "0x333344")):
                 slug_dir = f"{pub_proj['slug']}_{ep_obj['slug']}"
                 _make_sample_mp4(ff, root / "films" / slug_dir / f"{slug_dir}_final.mp4", color=col, dur=2.2)
 
@@ -120,16 +124,19 @@ def test_public_theater_catalog_security_and_media_streaming() -> None:
                 st, hdrs, _ = _http_call(opener, base, spa_path)
                 assert st == 200 and "text/html" in hdrs.get("content-type", ""), (spa_path, st, hdrs)
 
-            # 4) 公开目录校验：仅含公开成片、自然排序 ep01->ep02->ep10、工程后缀已清洗、私密项目与草稿均不可见
+            # 4) 公开目录校验：仅含公开成片、自然排序 ep01->ep02->ep10->合集、内部备注已清洗、私密项目与草稿均不可见
             st, _, raw = _http_call(opener, base, "/api/public/catalog")
             assert st == 200, (st, raw)
             cat = json.loads(raw.decode("utf-8"))
             assert cat["total_dramas"] == 1, cat
-            assert cat["total_episodes"] == 3, cat
+            assert cat["total_episodes"] == 4, cat
             drama = cat["dramas"][0]
             assert drama["slug"] == "xuanquan_zhi"
             assert drama["category"] == "古装权谋"
-            assert [e["episode_num"] for e in drama["episodes"]] == [1, 2, 10], drama["episodes"]
+            assert drama["episode_count"] == 3, drama
+            assert [e["badge_label"] for e in drama["episodes"]] == ["1", "2", "10", "合集"], drama["episodes"]
+            assert drama["episodes"][-1]["is_compilation"] is True
+            assert "视频号" not in drama["synopsis"] and "无缝拼接" not in drama["synopsis"]
             assert "768P" not in drama["episodes"][0]["title"]
             assert "1080P" not in drama["episodes"][1]["title"]
             assert drama["episodes"][0]["title"] == "第1集 · 书刀刮封泥，孤驿陷狼围"
