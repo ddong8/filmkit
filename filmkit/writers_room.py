@@ -1051,12 +1051,16 @@ def audit_actor_table_read(
                             "issue": f"第 {s_idx} 场角色「{spk}」疑似越界说出尚不知情的情报（命中盲区词：{'/'.join(hits[:3])}）",
                             "rewrite_directive": f"严守信息差：角色「{spk}」尚不知「{blind_fact[:36]}」，改为基于其肉眼可见异象的试探句",
                         })
-        # MiniMax-H3 单场最长 15s（~60-68 字自然口播极限），超过 72 字必然急促抢拍
-        if scene_spoken_chars > 72:
+        # MiniMax-H3 单场最长 15.08s（电影级松弛自然口播极限约 22~36 字，超过 44 字或连续 >=4 句开口必然急促抢拍）
+        spoken_beats_in_scene = sum(
+            1 for b in (sc.get("beats") or [])
+            if isinstance(b, dict) and str(b.get("line") or b.get("dialogue") or "").strip()
+        )
+        if scene_spoken_chars > 44 or spoken_beats_in_scene >= 4:
             issues.append({
                 "severity": "warn", "category": "pacing_density", "scene_idx": s_idx,
-                "issue": f"第 {s_idx} 场对白总字数达 {scene_spoken_chars} 字，超出 15 秒整场自然口播上限（约 62 字）",
-                "rewrite_directive": "删去 1~2 句解释性废话或改用无台词动作/眼神拍承接，控制单场对白 <= 60 字",
+                "issue": f"第 {s_idx} 场对白共 {scene_spoken_chars} 字 / {spoken_beats_in_scene} 句开口，超出 15 秒电影呼吸节奏上限（目标 22~36 字、2~3 句开口）",
+                "rewrite_directive": "删去解释性废话并将单句压至 4~13 字精炼短句，留出 1~2 个无台词动作/眼神沉默拍，控制单场总字数 <= 36 字",
             })
 
     # 跨角色句长同质化（Voice Collapse）检测：至少 3 位角色且每人 >=2 句时，若均值极差 < 1.2 字提示语态趋同
@@ -1699,14 +1703,14 @@ def audit_writers_room_draft(
                 n_u = _count_cn_units(line)
                 if spk:
                     speaker_lens.setdefault(spk, []).append(n_u)
-                if n_u > 24:
+                if n_u > 16:
                     long_lines += 1
                     findings.append({
                         "severity": "warn", "category": "pacing_density", "scene_idx": s_idx,
-                        "issue": f"第 {s_idx} 场台词过长（{n_u} 字），短剧节奏拖沓且 AI 口型易抢拍",
-                        "rewrite_directive": "压短至 8~18 字以内的锋利短句，删去铺垫废话",
+                        "issue": f"第 {s_idx} 场单句台词偏长（{n_u} 字），15 秒整场内语速容易发赶抢拍",
+                        "rewrite_directive": "压短至 4~13 字以内的电影短句，把解释性信息改用眼神与物理道具动作呈现",
                     })
-                    scores["pacing_density"] -= 7
+                    scores["pacing_density"] -= 6
                 if not subtext or not objective:
                     subtext_missing += 1
                 if not tell:
@@ -1970,7 +1974,7 @@ def _build_architect_prompt(
         "你是华语顶级爆款影视剧（《长安十二时辰》《风起陇西》《持械入宋》级水准）的首席故事架构师（Architect Agent）。\n"
         "本阶段只做「戏剧结构、严密物理因果、空间调度过场、信息差与反转设计」，严禁操心英文画面 Prompt！\n\n"
         "硬性创作铁律：\n"
-        f"1) 本集共规划恰好 {num_scenes} 场高密度推进戏（总时长约 65~85 秒，每场 11~15 秒、含 2~4 拍，单场对白严格 <= 55 字以保证自然口播节奏）；\n"
+        f"1) 本集共规划恰好 {num_scenes} 场张弛有度的电影推进戏（总时长约 75~90 秒，每场 13~15 秒、含 3~4 拍，其中至少 1~2 拍为无台词眼神对峙/动作/道具留白，单场对白严格控制在 22~36 字以内、每场 2~3 句开口，以保证从容电影语速与真实呼吸感）；\n"
         "2) 黄金 3 秒（第 1 场第 1 拍）：开局即危机/反常证物/突发冲突，严禁天气描写、寒暄或背景旁白；\n"
         "3) 物理与空间因果严密：任何角色离开盯防、转场汇合、火场取证、突袭封口都必须写出经得起推敲的物理诱因与过场，严禁降智骗走或瞬移闪现；\n"
         "4) 严守信息差矩阵：每场明确「谁比谁多知道一条情报」，绝不允许角色说出自己尚不知情的情报；\n"
@@ -2092,7 +2096,7 @@ def run_ibsen_scene_improvisation(
             f"【场上已发生的对话与动作】\n{visible_hist}\n\n"
             f"{director_cue}\n\n"
             "请以「你此刻的真实第一反应」只回复一个紧凑 JSON（简体中文，无 markdown 围栏）：\n"
-            '{"inner_thought": "20字内此刻心底真实盘算（绝不出口）", "action": "25字内此时手眼或道具微动作", "line": "6-18字脱口而出的锋利口语台词（严禁破折号腔与排比）"}\n'
+            '{"inner_thought": "20字内此刻心底真实盘算（绝不出口）", "action": "25字内此时手眼或道具微动作", "line": "4-13字脱口而出的精炼电影短句（不赶不啰嗦，严禁破折号腔与排比）"}\n'
         )
         try:
             mod, ans = invoke_stage_json("ibsen_roleplay", actor_prompt, settings, temperature=0.82, llm_caller=llm_caller, max_parse_retries=0)
@@ -2245,8 +2249,8 @@ def _build_dialogue_prompt(
         "2) 强制双层潜台词：每一拍必须写 `objective`（想逼对方干什么）、`subtext`（藏在心底没明说的真实意图）、`physical_tell`（暴露真实情绪的细微物理动作），最后才写出口的 `line`；\n"
         "3) 嘴上永远不直接念出潜台词，也不允许角色替编剧做全知科普（严格遵守信息差矩阵 `blind_to`）；\n"
         "4) 严格拉开角色声线差距：对照机械语态卡与标杆原句，让每个角色句长、口癖、压迫感迥异；\n"
-        "5) 单句口播严格控制在 6~18 字，每场对白总字数控制在 35~58 字（留出 1~2 个无台词动作/眼神拍制造呼吸感），且必须完整写满全部场次（从第 1 场到末场结尾定格一个不能少！）；\n"
-        "6) 反平淡与去念稿铁律：严禁汇报总结体白开水台词（如「案子破了，但这笔账才刚起头」「今后务必双人核秤」）；每一句都必须带锋芒、反问、设套、打断或笑里藏刀；慎用破折号「——」（整集不超过 2 处，多用短句、半截话与自然停顿，杜绝工整排比）；`tone` 必须写具体声学表演指示（如「先压低气声冷笑半拍再骤然咬字逼问」「急促喘气发颤语速骤快尾音破音」「咬牙低吼猛然拔高」），禁止只写「冷静/坚定/认真」等空泛标签；\n"
+        "5) 电影呼吸感与留白铁律：单句口播严格控制在 4~13 字（以 6~11 字精炼短句为主，绝不写塞满信息的大长句），每场对白总字数严格控制在 22~36 字（绝不超过 40 字），每场只写 2~3 句核心台词 + 1~2 个无台词动作/眼神沉默拍，让每句之间有 0.8~1.5 秒呼吸余韵，严禁像机关枪一样从头念到尾，且必须完整写满全部场次（从第 1 场到末场结尾定格一个不能少！）；\n"
+        "6) 反平淡与去念稿铁律：严禁汇报总结体白开水台词（如「案子破了，但这笔账才刚起头」「今后务必双人核秤」）；每一句都必须带锋芒、反问、设套、打断或笑里藏刀；慎用破折号「——」（整集不超过 2 处，多用短句、半截话与自然停顿，杜绝工整排比）；`tone` 必须写具体声学表演指示（如「先停顿半拍压低气声冷笑再重字逼问」「呼吸微顿带着克制颤音低声反问」「沉住气缓慢逼近尾音骤冷」），禁止只写「冷静/坚定/认真」等空泛标签，也禁止全篇写「语速骤快/急促抢拍」导致全集发赶；\n"
         "7) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
         f"{fs_block}\n{ex_block}\n"
         f"角色机械语态卡：\n{vc_block}\n\n"
@@ -2276,8 +2280,8 @@ def _build_dialogue_prompt(
         '          "objective": "角色此刻想逼对方做什么",\n'
         '          "subtext": "角色藏在心底没明说的真实意图",\n'
         '          "physical_tell": "具体可拍的物理微动作与视线转移",\n'
-        '          "line": "6-18字口语化带锋芒中文台词（纯动作拍留空）",\n'
-        '          "tone": "具体声学表演指示（如：先压低气声冷笑再突然咬字逼问 / 急促换气语速骤快尾音微颤）",\n'
+        '          "line": "4-13字精炼锋利中文短句（纯动作/沉默反应拍留空）",\n'
+        '          "tone": "具体声学表演指示（如：先停顿半拍压低气声冷笑再重字逼问 / 呼吸微顿带着克制颤音低声反问，节奏从容有气口）",\n'
         '          "eyeline_hint": "to_camera（所有开口说话特写/中景默认正脸直视镜头）|at_prop|ots|wide",\n'
         '          "actor_ooc_check": "演员围读一句自检"\n'
         "        }\n"
@@ -2372,7 +2376,7 @@ def _build_director_prompt(
             "3) 视线硬规范（必须遵守）：所有人物开口说话的特写和中景镜头默认必须使用 `eyeline: \"to_camera\"`（正脸 0 度对准镜头、双眼直视镜头自然说话，配合真实眨眼与微表情，严禁说话时把脸偏转 30~45° 看向画外）；仅纯远景入场(`wide`)、纯道具大特写(`at_prop`)或极少数背影过肩(`ots`)才使用非正对视线；\n"
             "3b) 3D 场景光源地理锁 + 动作遮丑快切 + 带字信物防乱码（2026 院线级短剧铁律）：每场戏必须输出 `light_geography` 锁死主光与阴影方位（例如主光恒定在镜头左侧 3/4、右侧柔和补光，同一场所有正反打/切镜绝不左右翻光）；遇到拔刀/擒拿/摔杯/近身格斗等复杂肢体交互时，严禁单拍连续扭打 >4 秒，必须按「起势 1s -> 撞击瞬切 -> 对手震惊反应」切镜遮丑；遇到竹简/密信/官印/合同/手机屏等带字信物时，动作需保持信物短暂静止清晰、严禁高速翻甩或生成乱码字符；\n"
             "4) 英文 `sound` 写明具体物理拟音词（供 MMAudio v2 44k 帧级拟音使用）；\n"
-            "5) 原样忠实保留每拍中文 `line`（不丢字不注水），并把 `tone` 译成具体的英文声学表演指示（写明呼吸换气、音高起伏、重音停顿与语速变化，例如 `short dry exhale, voice dropping low then snapping sharp on the final word with uneven dramatic cadence`，严禁只写 calm/firm 等平淡标签）。\n\n"
+            "5) 原样忠实保留每拍中文 `line`（不丢字不注水），每场优先铺满 14.3~15.08 秒并给每个说话拍预留 3.8~5.2 秒充足发声与句间气口、无台词反应/动作拍预留 2.4~3.6 秒留白；并把 `tone` 译成具体的英文声学表演指示（写明呼吸换气、音高起伏、重音停顿与从容电影语速，例如 `short dry exhale, half-beat pause, voice dropping low then landing firmly on the final word with deliberate cinematic cadence`，严禁只写 calm/firm 等平淡标签，也严禁滥用 hurried/rushed 导致语速发赶）。\n\n"
             f"角色外貌表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
             f"{('画面连戏约束：' + continuity_summary) if continuity_summary else ''}\n"
             f"终审锁定完整文学剧本：\n{_dump_full_json(locked_draft, max_chars=32000)}\n\n"
@@ -2487,7 +2491,7 @@ def _draft_to_fallback_shots(draft: dict[str, Any], *, output_format: str) -> di
                     "line": line,
                     "tone": str(b.get("tone") or "restrained, sharp"),
                 })
-                cur_t += max(2.8, min(5.0, (_count_cn_units(line) / 4.0 + 1.2) if line else 2.6))
+                cur_t += max(3.2, min(5.4, (_count_cn_units(line) / 2.5 + 1.3) if line else 2.8))
             total_f = max(243, min(362, int(round(cur_t * 24))))
             k = max(14, round((total_f - 5) / 17.0))
             h3_scenes.append({
@@ -2516,7 +2520,7 @@ def _draft_to_fallback_shots(draft: dict[str, Any], *, output_format: str) -> di
             eye = str(b.get("eyeline_hint") or ("near_axis" if line else "at_prop")).strip().lower()
             if eye not in cine.EYELINE_DIRECTIVES:
                 eye = "near_axis"
-            dur = round(max(2.4, min(5.8, (_count_cn_units(line) / 4.0 + 1.1) if line else 2.6)), 2)
+            dur = round(max(2.8, min(6.2, (_count_cn_units(line) / 2.5 + 1.3) if line else 2.8)), 2)
             fb_motions = ("locked_static", "rack_focus", "truck_left", "dolly_out", "pan_right", "truck_right", "pedestal_up", "arc_orbit")
             chosen_motion = "dolly_in" if (emo in ("climax", "twist") and bi == len(sc.get("beats") or []) - 1) else fb_motions[(si * 3 + bi) % len(fb_motions)]
             shots_out.append({

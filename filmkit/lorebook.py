@@ -576,6 +576,10 @@ def export_h3_production_script(
             shot_entry["light_geography"] = str(sc.get("light_geography")).strip()
         shots_py.append(shot_entry)
 
+    # 电影呼吸感节奏重排：自动拉足 15.08s 帧长并按每拍真实发声字数与气口均衡分配时间窗，杜绝短窗抢拍
+    from filmkit import cinematography as _cine_pace
+    shots_py, _ = _cine_pace.rebalance_scene_pacing(shots_py)
+
     loras_cfg = dict(lora_map or {})
     if not loras_cfg:
         loras_cfg = discover_character_loras(project_slug, used_keys)

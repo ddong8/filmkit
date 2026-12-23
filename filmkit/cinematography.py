@@ -1031,13 +1031,13 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
     if any(k in tl for k in ("angry", "roar", "furious", "bark", "savage", "rage", "fury", "snarl", "暴躁", "怒", "吼", "厉喝", "咆哮")):
         return (
             "Jaw clenching with a sharp audible intake of breath, ",
-            "with raw surging volume, gravelly vocal grit, accelerating pace and explosive pitch spikes on key words",
+            "with raw surging volume, gravelly vocal grit, heavy dramatic weight on key words, deliberate half-beat pauses and explosive pitch spikes — never rushed gabbling",
             clean_vs,
         )
     if any(k in tl for k in ("panic", "terrif", "frantic", "urgent", "breathless", "anxious", "trembl", "crack", "shriek", "squeak", "stutter", "慌", "急", "惊恐", "发颤", "破音", "喘")):
         return (
-            "Catching a hurried audible breath, ",
-            "with breathless uneven pacing, trembling emotional pitch shifts, slight vocal crack and raw live-action urgency",
+            "Catching a tight audible breath with a half-beat pause, ",
+            "with trembling emotional pitch shifts, uneven live-action cadence, slight vocal crack and clear natural pauses between phrases — never rushed rapid-fire speech",
             clean_vs,
         )
     if any(k in tl for k in ("whisper", "hush", "eerie", "ominous", "venom", "低语", "气声", "耳语", "阴森", "压低")):
@@ -1204,6 +1204,176 @@ def audit_action_and_prop_safety(shots: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_CN_SPOKEN_STRIP_RE = re.compile(r"[\s，。！？、；：“”‘’…—\-,.!?;:（）()\[\]【】<>《》·]+")
+
+
+def count_spoken_cn_chars(text: str) -> int:
+    """统计中文台词实际需要发声的字数（剔除标点、空格与破折号）。"""
+    return len(_CN_SPOKEN_STRIP_RE.sub("", str(text or "")))
+
+
+def audit_dialogue_pacing(
+    shots: list[dict[str, Any]],
+    *,
+    max_scene_chars: int = 40,
+    max_beat_cps: float = 3.1,
+    min_silent_ratio: float = 0.18,
+) -> dict[str, Any]:
+    """审计整集 H3 整场戏的对白密度、逐拍语速（字/秒）与无声留白占比，检出「台词发赶/机关枪抢拍」风险。"""
+    total_chars = 0
+    total_sec = 0.0
+    silent_sec = 0.0
+    overloaded_scenes: list[dict[str, Any]] = []
+    rushed_beats: list[dict[str, Any]] = []
+    max_observed_cps = 0.0
+
+    for si, s in enumerate(shots or [], 1):
+        if not isinstance(s, dict):
+            continue
+        beats = [b for b in (s.get("beats") or []) if isinstance(b, dict)]
+        sc_idx = int(s.get("idx") or si)
+        if not beats:
+            dur = infer_duration_sec(s)
+            c = count_spoken_cn_chars(str(s.get("line") or s.get("dialogue") or ""))
+            total_sec += dur
+            total_chars += c
+            if c == 0:
+                silent_sec += dur
+            continue
+        tot = float(int(s.get("length") or 345) / 24.0)
+        wins = scene_beat_windows(s, tot)
+        sc_chars = 0
+        sc_spoken_beats = 0
+        for bi, (b, (st, en)) in enumerate(zip(beats, wins), 1):
+            bdur = max(0.3, en - st)
+            c = count_spoken_cn_chars(str(b.get("line") or b.get("dialogue") or ""))
+            sc_chars += c
+            if c == 0:
+                silent_sec += bdur
+            else:
+                sc_spoken_beats += 1
+                cps = c / bdur
+                if cps > max_observed_cps:
+                    max_observed_cps = cps
+                if cps > max_beat_cps:
+                    rushed_beats.append({
+                        "scene": sc_idx,
+                        "beat": bi,
+                        "chars": c,
+                        "window_sec": round(bdur, 2),
+                        "cps": round(cps, 2),
+                    })
+        total_sec += tot
+        total_chars += sc_chars
+        if sc_chars > max_scene_chars or sc_spoken_beats >= 4:
+            overloaded_scenes.append({
+                "scene": sc_idx,
+                "chars": sc_chars,
+                "spoken_beats": sc_spoken_beats,
+                "duration_sec": round(tot, 2),
+                "cps": round(sc_chars / max(1.0, tot), 2),
+            })
+
+    avg_cps = round(total_chars / max(1.0, total_sec), 2)
+    silent_ratio = round(silent_sec / max(1.0, total_sec), 3)
+    issues: list[str] = []
+    if overloaded_scenes:
+        issues.append(
+            f"{len(overloaded_scenes)} 场对白过密（>{max_scene_chars} 字或 >=4 句连续开口），15 秒内易赶台词"
+        )
+    if rushed_beats:
+        worst = max(rushed_beats, key=lambda x: x["cps"])
+        issues.append(
+            f"{len(rushed_beats)} 个对白拍窗口偏挤（最高第 {worst['scene']} 场第 {worst['beat']} 拍 {worst['chars']} 字/{worst['window_sec']}s = {worst['cps']} 字/秒）"
+        )
+    if total_sec > 0 and silent_ratio < min_silent_ratio:
+        issues.append(
+            f"无声动作/眼神留白占比仅 {silent_ratio * 100:.0f}%（低于 {min_silent_ratio * 100:.0f}% 电影呼吸下限）"
+        )
+    return {
+        "passed": len(issues) == 0,
+        "total_chars": total_chars,
+        "total_sec": round(total_sec, 2),
+        "avg_cps": avg_cps,
+        "max_beat_cps": round(max_observed_cps, 2),
+        "silent_ratio": silent_ratio,
+        "overloaded_scenes": overloaded_scenes,
+        "rushed_beats": rushed_beats,
+        "issues": issues,
+    }
+
+
+def rebalance_scene_pacing(
+    shots: list[dict[str, Any]],
+    *,
+    target_cps: float = 2.4,
+    min_spoken_sec: float = 3.2,
+    min_silent_sec: float = 2.8,
+    max_clip_frames: int = 362,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """确定性电影节奏呼吸重排器：
+    1) 当某场对白需要更多气口时，自动将单场帧长沿 MiniMax-H3 17k+5 网格扩足至 362 帧（15.08s），不白白浪费 1~2 秒留白；
+    2) 按每拍真实发声字数 + 句间呼吸气口（1.15s）与无声反应拍权重按比例重分配 `beats[i].at`，
+       彻底消除「17 字塞进 2.8 秒抢拍、9 字却占 4.5 秒」的时间窗失衡。
+    """
+    out: list[dict[str, Any]] = []
+    expanded_scenes = 0
+    rebalanced_beats = 0
+    for s in shots or []:
+        if not isinstance(s, dict):
+            continue
+        sc = dict(s)
+        beats = [dict(b) for b in (sc.get("beats") or []) if isinstance(b, dict)]
+        if not beats:
+            out.append(sc)
+            continue
+
+        weights: list[float] = []
+        spoken_total = 0
+        for b in beats:
+            c = count_spoken_cn_chars(str(b.get("line") or b.get("dialogue") or ""))
+            spoken_total += c
+            if c > 0:
+                weights.append(max(min_spoken_sec, c / max(1.6, target_cps) + 1.15))
+            else:
+                weights.append(min_silent_sec)
+
+        ideal_sec = sum(weights)
+        old_len = int(sc.get("length") or 328)
+        # 若有台词或理想节奏超过当前帧长，主动拉满到 17k+5 网格（最高 362f = 15.08s）换取真实呼吸留白
+        want_frames = max(old_len, int(round(ideal_sec * 24.0)))
+        if spoken_total >= 26:
+            want_frames = max(want_frames, max_clip_frames)
+        max_k = max(14, (int(max_clip_frames) - 5) // 17)
+        k_grid = max(14, min(max_k, int((want_frames - 5 + 16) // 17)))
+        new_len = 17 * k_grid + 5
+        if new_len > old_len:
+            expanded_scenes += 1
+        sc["length"] = new_len
+        clip_sec = new_len / 24.0
+
+        # 按权重重新分配每一拍的起止时间，保证句长越长窗口越宽、末拍至少留足发声+尾韵窗
+        w_sum = sum(weights) or 1.0
+        cur_t = 0.0
+        changed_here = False
+        for idx_b, (b, w) in enumerate(zip(beats, weights)):
+            new_at = 0.0 if idx_b == 0 else round(cur_t, 2)
+            old_at = round(float(b.get("at") or 0.0), 2)
+            if abs(new_at - old_at) >= 0.05:
+                changed_here = True
+            b["at"] = new_at
+            cur_t += clip_sec * (w / w_sum)
+        if changed_here:
+            rebalanced_beats += len(beats)
+        sc["beats"] = beats
+        out.append(sc)
+    return out, {
+        "expanded_scenes": expanded_scenes,
+        "rebalanced_beats": rebalanced_beats,
+        "total_scenes": len(out),
+    }
+
+
 def build_multishot_scene_prompt(
     shot: dict[str, Any],
     *,
@@ -1278,7 +1448,7 @@ def build_multishot_scene_prompt(
         if k in sid:
             head.append(
                 f"The exact standard Mainland Mandarin voice timbre of <Audio {j + 1}> is strictly matched for (S{sid[k]}) {names.get(k) or k}, "
-                "performing ONLY the vocal timbre while acting with vivid live-action cinema prosody — rich pitch variation, audible natural breaths, uneven human pacing and intense emotional shifts (never flat recitation or news-anchor reading)."
+                "performing ONLY the vocal timbre while acting with grounded live-action cinema prosody — natural unhurried conversational cadence (~2.0-2.5 spoken characters per second), rich pitch variation, audible natural breaths and deliberate 0.5-1.0s emotional pauses between lines (never rushed rapid-fire delivery or flat news-anchor reading)."
             )
 
     same_place = ""
@@ -1301,6 +1471,7 @@ def build_multishot_scene_prompt(
         + "Disciplined cinema camera choreography: strictly execute each shot's specified movement "
         "(locked-off static tripod, shallow-depth rack focus, lateral truck, pull-back, pan, pedestal, or constant-distance arc) "
         "and NEVER add unprompted forward push-in or zoom drift. "
+        "Unhurried prestige film dialogue rhythm: deliver every spoken line at a natural conversational cinema pace (~2.0-2.5 Chinese characters per second) with crisp 0.5-1.0s silent breathing pauses and reactive stillness between speakers — never rushed or breathless gabbling. "
         "Strictly no on-screen text, subtitles, captions, logos or watermark. "
     )
     _oblique_re = re.compile(
@@ -1377,6 +1548,8 @@ def build_multishot_scene_prompt(
             vocal_prep, vocal_style, clean_vspec = _compile_expressive_vocal_direction(tone, vspec)
             frontal_prefix = "Facing squarely front-on with both eyes aligned directly into the camera lens, " if want_frontal_speak else ""
             seg += f"{frontal_prefix}{vocal_prep}(S{sid[spk]}) says {vocal_style} in a {clean_vspec}, {tone}: <d>[Chinese] {line} </d> "
+        else:
+            seg += "Silent visual breathing beat with zero spoken dialogue: hold natural lived-in stillness, eye reaction, and environmental foley so the surrounding dialogue lands with cinematic weight. "
         parts.append(seg.strip())
     sound = str(shot.get("sound") or "Authentic realistic on-location ambience and natural foley.").strip()
     music = str(shot.get("music") or "None.").strip()
