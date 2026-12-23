@@ -112,7 +112,7 @@ def test_writers_room_and_lorebook_default_to_frontal_to_camera() -> None:
         ],
     )
     assert "MULTI_ANGLE_REFS = False" in code
-    assert '"eyeline": "to_camera"' in code
+    assert "'eyeline': 'to_camera'" in code or '"eyeline": "to_camera"' in code
     assert '"lu": "陆正使"' in code
 
 
@@ -142,10 +142,45 @@ def test_expressive_vocal_acting_replaces_flat_recitation() -> None:
     assert "反平淡与去念稿铁律" in dp_dlg and "具体声学表演指示" in dp_dlg
 
 
+def test_export_h3_excludes_undeclared_extras_from_refs() -> None:
+    code, _ = lorebook.export_h3_production_script(
+        {
+            "episode_title": "袖底毒信",
+            "overall_score": 88,
+            "director_spec": {
+                "style": "Cinema realism",
+                "h3_scenes": [{
+                    "idx": 1,
+                    "length": 277,
+                    "location": "Courtyard",
+                    "cast": ["沈归", "随行书佐"],
+                    "beats": [
+                        {"at": 0.0, "speaker": "沈归", "focus": "沈归", "scale": "closeup", "camera": "50mm", "action": "speaks", "line": "褪右袖！"},
+                        {"at": 4.0, "speaker": "随行书佐", "focus": "随行书佐", "scale": "closeup", "camera": "50mm", "action": "retorts", "line": "岂容小吏羞辱？"},
+                    ],
+                }],
+            },
+        },
+        project_slug="xuanquan_zhi",
+        project_name="悬泉置",
+        episode_num=14,
+        characters=[{"name": "沈归", "ref_key": "shen", "look": "Han clerk"}],
+    )
+    assert "_REF_KEYS = ['shen']" in code, code
+    assert "'refs': ['shen']" in code or '"refs": ["shen"]' in code, code
+    assert "'no_face': True" in code, code
+    # 关键：确认导出的 Python 脚本能被合法编译且不含裸 JSON true/false 导致的 NameError
+    ns: dict[str, object] = {"__file__": str(ROOT / "scripts" / "productions" / "test_ep14.py")}
+    exec(compile(code, "<test_ep14>", "exec"), ns)
+    assert ns["SHOTS"][0]["refs"] == ["shen"]
+    assert ns["SHOTS"][0]["beats"][1]["no_face"] is True
+
+
 if __name__ == "__main__":
     test_speaking_beats_force_full_frontal_camera_alignment()
     test_single_shot_h3_prompt_has_zero_stare_negation()
     test_writers_room_and_lorebook_default_to_frontal_to_camera()
     test_production_gates_angle34_refs_to_ots_or_profile_only()
     test_expressive_vocal_acting_replaces_flat_recitation()
-    print("[ALL PASS] v4.9.3+v4.9.4 正脸直视镜头说话 + 去念稿影视声学表演硬规则全通")
+    test_export_h3_excludes_undeclared_extras_from_refs()
+    print("[ALL PASS] v4.9.3+v4.9.4 正脸直视镜头说话 + 去念稿影视声学表演 + 龙套防越界硬规则全通")

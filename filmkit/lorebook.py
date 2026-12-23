@@ -385,6 +385,7 @@ def export_h3_production_script(
     # 建立中文角色名 -> ref_key 映射（优先尊重调用方显式指定的 ref_key）
     name_to_key: dict[str, str] = {}
     used_keys: set[str] = set()
+    declared_keys: set[str] = set(tpl_mod.get("cast_names") or {})
     char_list = list(characters or [])
     for ch in char_list:
         cn = str(ch.get("name") or "").strip()
@@ -394,6 +395,7 @@ def export_h3_production_script(
         k = explicit_k if (explicit_k and explicit_k not in used_keys) else _make_ref_key(cn, used_keys)
         name_to_key[cn] = k
         used_keys.add(k)
+        declared_keys.add(k)
     for sc in h3_scenes:
         for cn in list(sc.get("cast") or []):
             cn_s = str(cn or "").strip()
@@ -435,22 +437,29 @@ def export_h3_production_script(
         })
 
     # 转换 h3_scenes 为 filmkit.production 标准 SHOTS 列表
+    # 若调用方显式传入 characters（已定妆角色池），refs 仅保留定妆角色，防止编剧临时新增龙套生成不存在的 charN.jpg 导致 preflight 失败
     shots_py: list[dict[str, Any]] = []
     for si, sc in enumerate(h3_scenes, 1):
         sc_refs = []
         for cn in sc.get("cast") or []:
             rk = _to_key(cn)
-            if rk and rk not in sc_refs:
+            if rk and rk not in sc_refs and (not declared_keys or rk in declared_keys):
                 sc_refs.append(rk)
         if not sc_refs:
-            sc_refs = list(name_to_key.values())[:3]
-        raw_len = int(sc.get("length") or 328)
-        k_grid = max(14, min(21, round((raw_len - 5) / 17.0)))
+            pool_vals = [v for v in name_to_key.values() if not declared_keys or v in declared_keys] or list(name_to_key.values())
+            sc_refs = pool_vals[:3]
+        raw_beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
+        max_beat_at = max((float(b.get("at") or 0.0) for b in raw_beats), default=0.0)
+        last_has_line = bool(raw_beats and str(raw_beats[-1].get("line") or "").strip())
+        need_frames = int(round((max_beat_at + (3.2 if last_has_line else 2.2)) * 24.0))
+        raw_len = max(int(sc.get("length") or 328), need_frames)
+        k_grid = max(14, min(21, int((raw_len - 5 + 16) // 17)))
         length_snapped = 17 * k_grid + 5
+        clip_sec = length_snapped / 24.0
+        max_allowed_at = max(1.0, clip_sec - (2.8 if last_has_line else 1.8))
+        at_scale = (max_allowed_at / max_beat_at) if (max_beat_at > max_allowed_at and max_beat_at > 0) else 1.0
         beats_out = []
-        for b in sc.get("beats") or []:
-            if not isinstance(b, dict):
-                continue
+        for b in raw_beats:
             spk_k = _to_key(b.get("speaker") or "")
             foc_k = _to_key(b.get("focus") or "") or spk_k
             cam = str(b.get("camera") or "").strip()
@@ -464,7 +473,7 @@ def export_h3_production_script(
             has_line = bool(str(b.get("line") or "").strip())
             default_eye = "to_camera" if has_line else "near_axis"
             beat_item: dict[str, Any] = {
-                "at": round(float(b.get("at") or 0.0), 2),
+                "at": round(float(b.get("at") or 0.0) * at_scale, 2),
                 "scale": str(b.get("scale") or "medium").strip(),
                 "eyeline": raw_eye or default_eye,
                 "camera": cam,
@@ -474,9 +483,9 @@ def export_h3_production_script(
                 beat_item["micro_acting"] = micro
             if spk_k:
                 beat_item["speaker"] = spk_k
-            if foc_k:
+            if foc_k and (not declared_keys or foc_k in declared_keys):
                 beat_item["focus"] = foc_k
-            elif not spk_k:
+            else:
                 beat_item["no_face"] = True
             line_s = str(b.get("line") or "").strip()
             if line_s:
@@ -551,8 +560,9 @@ CHARACTERS_META = {json.dumps(chars_meta, ensure_ascii=False, indent=4)}
 STYLE_BASE = {style_base!r}
 PREV_FILM_DIR = Path({str(tpl_mod.get("prev_film_dir") or (Path("films") / prev_slug if prev_slug else ""))!r})
 
+_REF_KEYS = {repr(sorted(declared_keys) if declared_keys else list(cast_names.keys()))}
 REF_FILES: dict[str, Path] = {{}}
-for _rk in CAST_NAMES:
+for _rk in _REF_KEYS:
     _local = ASSETS_DIR / f"char_{{_rk}}.jpg"
     _prev = (PREV_FILM_DIR / "assets" / f"char_{{_rk}}.jpg") if str(PREV_FILM_DIR) else _local
     REF_FILES[_rk] = _local if _local.exists() else (_prev if _prev.exists() else _local)
@@ -583,7 +593,7 @@ def _scene(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-_RAW_SHOTS: list[dict[str, Any]] = {json.dumps(shots_py, ensure_ascii=False, indent=4)}
+_RAW_SHOTS: list[dict[str, Any]] = {repr(shots_py)}
 SHOTS: list[dict[str, Any]] = [_scene(x) for x in _RAW_SHOTS]
 
 

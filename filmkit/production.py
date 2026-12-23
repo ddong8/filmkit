@@ -1507,7 +1507,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 rec = _run_and_score_scene_take(fast_cfg, eff_prompt, seed, cand, f"fast{attempt}", attempt, save_latent=True)
                 tries.append(rec)
                 last_fix_hint = str((rec.get("vlm") or {}).get("fix_hint") or "").strip()
-                if rec.get("asr_ok", True):
+                fast_asr_passed = bool((rec.get("asr") or {}).get("passed", True))
+                if fast_asr_passed:
                     break
                 if attempt + 1 < max_fast:
                     log(f"[s{idx:02d}] FAST MODE ASR 未达标 ({rec['asr'].get('match_ratio')})，自动快补 1 遍纠错...")
