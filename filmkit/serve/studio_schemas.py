@@ -399,6 +399,9 @@ class SettingsPatchReq(BaseModel):
     writers_room_max_rounds: int | None = None
     writers_room_target_score: int | None = None
     writers_room_thinking: bool | None = None
+    writers_room_dsr_prose: bool | None = None
+    writers_room_ibsen_roleplay: bool | None = None
+    writers_room_humanizer: bool | None = None
     writers_room_architect_model: str | None = None
     writers_room_dialogue_model: str | None = None
     writers_room_dialogue_base_url: str | None = None

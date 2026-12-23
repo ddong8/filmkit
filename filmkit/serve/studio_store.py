@@ -445,11 +445,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "h3_auto_character_loras": True,               # 自动按出场角色装配 films/_loras 下已练好的 H3 角色 LoRA 与触发词
     "cinema_audio_polish": True,                   # 演播台母带封装默认启用电影 ADR 对白精修（ClearerVoice+NovaSR/FFmpeg ADR）
     "neural_foley": True,                          # 演播台母带封装支持 ComfyUI MMAudio v2 / HunyuanVideo-Foley 帧级神经拟音
-    "writers_room_enabled": True,                  # 多智能体编剧室（3路提案择优 -> 结构师 -> 语态卡潜台词对白 -> 多轮分级回炉 -> 视听导演）
+    "writers_room_enabled": True,                  # 多智能体编剧室（3路提案 -> 结构师 -> IBSEN飙戏 -> DSR自由起稿 -> 双层对白 -> 去AI味精修 -> 6维裁判 -> 视听导演）
     "writers_room_pitch_count": 3,                 # Stage 1a 差异化提案头脑风暴路数（1~3，3=智斗/险逃/背刺择优）
     "writers_room_max_rounds": 2,                  # 编剧室审稿-改稿自动迭代最大轮次（1~4）
     "writers_room_target_score": 85,               # 编剧室达标分数线（未达标自动打回定向重写）
     "writers_room_thinking": True,                 # Gemini 编剧/审稿阶段开启深度思考模式
+    "writers_room_dsr_prose": True,                # DSR 自由文学创作阶段（零 JSON 枷锁纯文学写活后再编译结构化剧本）
+    "writers_room_ibsen_roleplay": True,           # IBSEN 隔离多角色分身片场飙戏（盲视对手底牌激发真博弈台词）
+    "writers_room_humanizer": True,                # huoren-write 中文活人感去 AI 味精修关（破折号/排比/书面腔清洗 + 自动回滚）
     "writers_room_architect_model": "",            # 可选：故事结构师专用模型（留空自动选 Gemini 4 Carbon 或主网关）
     "writers_room_dialogue_model": "",             # 可选：对白医生去 AI 味专用模型（如 claude-sonnet-4-6）
     "writers_room_dialogue_base_url": "",          # 可选：对白医生独立 OpenAI 兼容网关地址（实现跨模型接力）

@@ -182,6 +182,30 @@ export interface WritersRoomReport {
   summary: string;
   rounds: WritersRoomRound[];
   pitch_selection?: WritersRoomPitchSelection | null;
+  ibsen_improvisation?: {
+    skipped?: boolean;
+    scene_idx?: number;
+    participants?: string[];
+    turns?: Array<{ turn?: number; speaker?: string; action?: string; line?: string; inner_thought?: string }>;
+  } | null;
+  humanizer?: {
+    applied?: boolean;
+    model?: string;
+    before_em_dash_ratio?: number;
+    after_em_dash_ratio?: number;
+    before_flavor_hits?: number;
+    after_flavor_hits?: number;
+    rollback_reason?: string;
+  } | null;
+  ai_flavor_audit?: {
+    passed?: boolean;
+    em_dash_ratio?: number;
+    flavor_hits?: number;
+    parallel_hits?: number;
+  } | null;
+  storygraph_audit?: {
+    passed?: boolean;
+  } | null;
   blind_attribution?: BlindAttributionReport | null;
   spatial_blocking?: SpatialBlockingReport | null;
   lorebook_hits?: LorebookEntry[];
@@ -462,6 +486,9 @@ export interface StudioSettings {
   writers_room_max_rounds?: number;
   writers_room_target_score?: number;
   writers_room_thinking?: boolean;
+  writers_room_dsr_prose?: boolean;
+  writers_room_ibsen_roleplay?: boolean;
+  writers_room_humanizer?: boolean;
   writers_room_architect_model?: string;
   writers_room_dialogue_model?: string;
   writers_room_dialogue_base_url?: string;

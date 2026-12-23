@@ -197,9 +197,9 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
         <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <p className="text-xs font-semibold text-slate-200">多智能体编剧室（Writers&apos; Room v1 · 4 阶段真闭环）</p>
+              <p className="text-xs font-semibold text-slate-200">多智能体编剧室（Writers&apos; Room v3 · SOTA 全闭环）</p>
               <p className="text-[11px] text-slate-400">
-                故事结构师 -&gt; 机械语态卡与潜台词对白医生 -&gt; 6 维严苛裁判多轮改稿 -&gt; 视听导演转译 + 跨集伏笔账本
+                3路提案 -&gt; 结构师 -&gt; IBSEN 隔离角色飙戏 -&gt; DSR 零 JSON 自由起稿 -&gt; 双层对白 -&gt; 活人感去 AI 味 -&gt; 6 维裁判 + StoryGraph 实体图谱
               </p>
             </div>
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-200">
@@ -210,6 +210,35 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 className="h-4 w-4 rounded border-slate-700 bg-slate-900 accent-blue-600"
               />
               启用编剧室
+            </label>
+          </div>
+          <div className="flex flex-wrap gap-x-5 gap-y-2 rounded-md border border-slate-800/80 bg-slate-900/60 px-3 py-2 text-xs text-slate-300">
+            <label className="inline-flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.writers_room_ibsen_roleplay !== false}
+                onChange={(e) => setForm({ ...form, writers_room_ibsen_roleplay: e.target.checked })}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 accent-blue-600"
+              />
+              IBSEN 角色隔离飙戏
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.writers_room_dsr_prose !== false}
+                onChange={(e) => setForm({ ...form, writers_room_dsr_prose: e.target.checked })}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 accent-blue-600"
+              />
+              DSR 零 JSON 自由文学起稿
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.writers_room_humanizer !== false}
+                onChange={(e) => setForm({ ...form, writers_room_humanizer: e.target.checked })}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 accent-blue-600"
+              />
+              huoren-write 活人感去 AI 味精修
             </label>
           </div>
           <div className="grid grid-cols-1 gap-2.5 [&>*]:min-w-0 sm:grid-cols-4">

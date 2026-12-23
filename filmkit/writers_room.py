@@ -1,27 +1,18 @@
-"""多智能体编剧室（Writers' Room v2 · FilmKit v4.8）。
+"""多智能体编剧室（Writers' Room v3 · FilmKit v5.0）。
 
-基于 2025-2026 顶会与短剧工业化实证方法（ICLR 2025 Agents' Room、SIGGRAPH Asia FilmAgent、
-DramaBench / CML-Bench / STAGE、R2 因果账本与微短剧双层潜台词工作流），把「写好故事」与
-「填视听分镜工程 JSON」彻底解耦，并拉齐行业最优的 5 阶段闭环与跨模型接力：
+融合 2025-2026 顶会论文与开源短剧编剧 SOTA 方法论（ICLR 2025 Agents' Room、SIGGRAPH Asia FilmAgent、
+Beyond Direct Generation / DSR arXiv:2510.23163、OpenDFM/ibsen + Magnet 角色隔离飙戏、
+laoguo2025/huoren-write + humanize-writing 中文活人感去 AI 味、DraMaze + sunzaimei/storygraph
+实体图谱与未来伏笔倒推树、DramaBench / CML-Bench / STAGE），实现 8 阶段闭环与多模型按专长接力：
 
-1) Stage 1 · 3 路差异化大纲头脑风暴 + 横向盲选择优（Diverge-then-Select Architect）：
-   先结合项目圣经、全季弧光（Season Plan）、上一集结构指纹（防连续两集三板斧复刻）与跨集因果
-   伏笔账本（Story Ledger），并行生成 3 个反转路径截然不同的提案，由裁判盲选最优提案后再细化
-   为 5 场高密度戏剧结构（完全不碰镜头/JSON 技术字段）。
-2) Stage 2 · 对白医生（内置分题材正反 Few-Shot 标杆库 + 历史高分集风格锚点 + 机械人物语态卡）：
-   输出带 objective（隐藏目标）/ subtext（潜台词）/ physical_tell（泄密微动作）/ line（出口台词）
-   的双层剧本，杜绝全员播音腔（Voice Collapse）与体检报告式直白台词。支持独立配置 OpenAI 兼容网关
-   （如 oneapi.aiphacas.com）动态自动发现最新 Claude 模型做中文对白精修接力。
-3) Stage 2.5 · 独立演员围读试戏与口语节奏硬检（Table-Read & Anti-Collapse Audit）：
-   独立校验跨角色句长差异度（防 Voice Collapse）、每场台词总字数 vs 10-15 秒物理可播时长上限、
-   角色禁词与信息差盲区（blind_to）穿帮。
-4) Stage 3 · 严苛 6 维裁判 + 结构级/对白级智能定向回炉闭环（Structural & Dialogue Revision Routing）：
-   完整传递全剧本（严禁截断尾场！），融合确定性硬检与 6 维 LLM 裁判打分。当结构维度
-   （hook / pacing_density / causality / continuity_payoff）低分或存在逻辑硬伤时，先由故事
-   结构师修补场次因果与脱身逻辑，再由对白医生精修台词；全程保留得分最高版本。
-5) Stage 4 · 视听导演转译（Director）：
-   把终审锁定文学剧本转译为演播台分镜（studio_shots）或 MiniMax-H3 10-15 秒整场戏脚本
-   （h3_scenes），自动落盘更新后的因果伏笔账本供下一集继承。
+1) Stage 0 · Lorebook Hybrid RAG + StoryGraph 实体图谱 + DraMaze 未来伏笔倒推与反转冷却记忆。
+2) Stage 1a/1b · 3 路差异化提案择优 + 故事结构师（严密因果、空间动线 spatial_state、实体图谱更新）。
+3) Stage 1.8 · IBSEN 隔离多角色分身片场飙戏（各 Actor 互不可见对手底牌与私有情报，导演中途注入物理转折）。
+4) Stage 2a · DSR 自由文学创作阶段（零 JSON 枷锁纯文学写活全集张力与口语火花）。
+5) Stage 2b · 对白医生（忠实承接 DSR 文学母稿与 IBSEN 飙戏高光，输出带潜台词/物理泄密动作的双层 JSON）。
+6) Stage 2.4 · huoren-write 中文活人感去 AI 味精修关（破折号腔/工整排比/书面套话清洗 + 确定性安全回滚）。
+7) Stage 3 · 6 维严苛裁判 + 盲测归因 + 空间防瞬移 + StoryGraph 穿帮雷达 + 结构/对白分级回炉。
+8) Stage 4 · 视听导演转译（studio_shots / h3_scenes）并自动回写因果账本、实体图谱与反转冷却记录。
 """
 from __future__ import annotations
 
@@ -98,7 +89,33 @@ GENRE_FEW_SHOT_CONTRASTS: dict[str, str] = {
     ),
 }
 
-WRITERS_ROOM_STAGES = ("architect", "dialogue", "critic", "director", "blind_attribution")
+WRITERS_ROOM_STAGES = (
+    "architect",
+    "ibsen_roleplay",
+    "prose_draft",
+    "dialogue",
+    "humanize",
+    "critic",
+    "director",
+    "blind_attribution",
+)
+# 文学创作与中文活人台词阶段：配置独立网关（如 Claude / DeepSeek）时统一走中文文学旗舰模型，结构与分镜继续走主模型
+_LITERARY_VOICE_STAGES = frozenset({"ibsen_roleplay", "prose_draft", "dialogue", "humanize"})
+
+# 源自 huoren-write / humanize-writing 的中文短剧「AI 味/客服腔/工整排比」高频指纹
+AI_FLAVOR_PATTERNS: tuple[str, ...] = (
+    "一字一顿", "嘴角微微上扬", "眼底闪过", "深吸一口气", "缓缓开口",
+    "声音低沉而坚定", "空气仿佛凝固", "眼神锐利如刀", "脸色瞬间苍白",
+    "我理解你的", "你不必如此", "这说明了一件事", "事实证明", "换言之",
+    "与此同时", "不可否认", "值得一提的是", "不得不说", "无论如何都要",
+)
+PARALLEL_SLOGAN_REGEXES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"不是[^，。！？]{2,14}[，,]而是"),
+    re.compile(r"不仅[^，。！？]{2,14}[，,]而且"),
+    re.compile(r"既[^，。！？]{2,12}[，,]又"),
+    re.compile(r"只有[^，。！？]{2,14}[，,]才"),
+    re.compile(r"这就是[^，。！？]{2,14}的代价"),
+)
 
 StageLLMCaller = Callable[[str, str, dict[str, Any]], str]
 
@@ -278,6 +295,82 @@ def normalize_story_ledger(raw: Any) -> dict[str, Any]:
     ep_log_raw = d.get("episode_log")
     ep_log = [str(x).strip()[:240] for x in (ep_log_raw or []) if str(x or "").strip()][:30] if isinstance(ep_log_raw, list) else []
 
+    # StoryGraph 实体物理状态图谱（追踪角色生死/伤势/拘押与道具归属/损毁，供 Plot-Hole Radar 零毫秒硬检）
+    eg_raw = d.get("entity_graph") if isinstance(d.get("entity_graph"), dict) else {}
+    eg_chars: dict[str, dict[str, str]] = {}
+    for ck, cv in (eg_raw.get("characters") or {}).items() if isinstance(eg_raw.get("characters"), dict) else []:
+        name = str(ck or "").strip()[:60]
+        if not name:
+            continue
+        if isinstance(cv, dict):
+            st_val = str(cv.get("status") or "alive").strip().lower()
+            if st_val not in ("alive", "injured", "captured", "dead", "missing"):
+                st_val = "alive"
+            eg_chars[name] = {
+                "status": st_val,
+                "location": str(cv.get("location") or "").strip()[:80],
+                "condition": str(cv.get("condition") or "").strip()[:120],
+                "last_ep": str(cv.get("last_ep") or "").strip()[:24],
+            }
+        elif isinstance(cv, str) and cv.strip():
+            eg_chars[name] = {"status": "alive", "location": "", "condition": cv.strip()[:120], "last_ep": ""}
+    eg_props: dict[str, dict[str, str]] = {}
+    for pk, pv in (eg_raw.get("props") or {}).items() if isinstance(eg_raw.get("props"), dict) else []:
+        pname = str(pk or "").strip()[:60]
+        if not pname:
+            continue
+        if isinstance(pv, dict):
+            pst = str(pv.get("status") or "intact").strip().lower()
+            if pst not in ("intact", "damaged", "destroyed", "hidden", "lost"):
+                pst = "intact"
+            eg_props[pname] = {
+                "holder": str(pv.get("holder") or "").strip()[:60],
+                "status": pst,
+                "location": str(pv.get("location") or "").strip()[:80],
+                "last_ep": str(pv.get("last_ep") or "").strip()[:24],
+            }
+        elif isinstance(pv, str) and pv.strip():
+            eg_props[pname] = {"holder": "", "status": "intact", "location": pv.strip()[:80], "last_ep": ""}
+
+    # DraMaze 未来感知伏笔倒推树（Backward Narrative Dependency Tree：从未来高潮倒推前置必埋线索）
+    fpt_out: list[dict[str, Any]] = []
+    seen_fpt: set[str] = set()
+    for fi, item in enumerate(d.get("future_payoff_tree") or [], 1) if isinstance(d.get("future_payoff_tree"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        clue = str(item.get("required_clue") or item.get("clue") or item.get("setup") or "").strip()[:200]
+        payoff = str(item.get("payoff") or "").strip()[:200]
+        if not clue and not payoff:
+            continue
+        fid = str(item.get("id") or f"FP{fi:02d}").strip()[:24]
+        dedup_k = f"{fid}:{clue}"
+        if dedup_k in seen_fpt:
+            continue
+        seen_fpt.add(dedup_k)
+        target_ep = max(1, int(item.get("target_ep") or 1))
+        plant_by = max(1, int(item.get("must_plant_by_ep") or max(1, target_ep - 2)))
+        fpt_out.append({
+            "id": fid,
+            "target_ep": target_ep,
+            "must_plant_by_ep": min(plant_by, target_ep),
+            "required_clue": clue,
+            "payoff": payoff,
+            "planted": bool(item.get("planted", False)),
+            "planted_ep": str(item.get("planted_ep") or "").strip()[:24],
+        })
+
+    # DraMaze 反转套路冷却记忆（近 8 集已用反转招式，杜绝长剧三板斧疲劳）
+    tc_out: list[dict[str, str]] = []
+    for item in (d.get("trope_cooldown") or []) if isinstance(d.get("trope_cooldown"), list) else []:
+        if isinstance(item, dict):
+            tw = str(item.get("twist_type") or item.get("angle") or "").strip()[:60]
+            cp = str(item.get("conflict_pattern") or "").strip()[:80]
+            ep_s = str(item.get("ep") or "").strip()[:24]
+            if tw or cp:
+                tc_out.append({"ep": ep_s, "twist_type": tw, "conflict_pattern": cp})
+        elif isinstance(item, str) and item.strip():
+            tc_out.append({"ep": "", "twist_type": item.strip()[:60], "conflict_pattern": ""})
+
     return {
         "open_hooks": _clean_hooks(d.get("open_hooks"), resolved=False),
         "paid_off_hooks": _clean_hooks(d.get("paid_off_hooks"), resolved=True),
@@ -285,6 +378,9 @@ def normalize_story_ledger(raw: Any) -> dict[str, Any]:
         "relationships": _clean_str_map(d.get("relationships")),
         "prop_states": _clean_str_map(d.get("prop_states")),
         "episode_log": ep_log,
+        "entity_graph": {"characters": eg_chars, "props": eg_props},
+        "future_payoff_tree": fpt_out[:24],
+        "trope_cooldown": tc_out[-8:],
     }
 
 
@@ -348,6 +444,52 @@ def merge_story_ledger(base_raw: Any, delta_raw: Any, *, episode_tag: str = "") 
         if tagged not in ep_log:
             ep_log.append(tagged)
 
+    # 合并 StoryGraph 实体物理状态图谱
+    eg_chars = {k: dict(v) for k, v in (base.get("entity_graph", {}).get("characters") or {}).items()}
+    for ck, cv in (delta.get("entity_graph", {}).get("characters") or {}).items():
+        merged_c = dict(eg_chars.get(ck) or {})
+        merged_c.update({k: v for k, v in cv.items() if v})
+        if ep_tag:
+            merged_c["last_ep"] = ep_tag
+        eg_chars[ck] = merged_c
+    eg_props = {k: dict(v) for k, v in (base.get("entity_graph", {}).get("props") or {}).items()}
+    for pk, pv in (delta.get("entity_graph", {}).get("props") or {}).items():
+        merged_p = dict(eg_props.get(pk) or {})
+        merged_p.update({k: v for k, v in pv.items() if v})
+        if ep_tag:
+            merged_p["last_ep"] = ep_tag
+        eg_props[pk] = merged_p
+
+    # 合并 DraMaze 未来伏笔倒推树（支持仅传 {"id": "FP01", "planted": true} 轻量回写或追加新规划）
+    fpt_map: dict[str, dict[str, Any]] = {x["id"]: dict(x) for x in (base.get("future_payoff_tree") or [])}
+    raw_fpt_delta = delta_raw.get("future_payoff_tree") if isinstance(delta_raw, dict) and isinstance(delta_raw.get("future_payoff_tree"), list) else []
+    for item in raw_fpt_delta:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("id") or "").strip()[:24]
+        if fid and fid in fpt_map:
+            cur_fp = fpt_map[fid]
+            if item.get("planted"):
+                cur_fp["planted"] = True
+                cur_fp["planted_ep"] = str(item.get("planted_ep") or ep_tag).strip()[:24]
+            if str(item.get("required_clue") or "").strip():
+                cur_fp["required_clue"] = str(item["required_clue"]).strip()[:200]
+            if str(item.get("payoff") or "").strip():
+                cur_fp["payoff"] = str(item["payoff"]).strip()[:200]
+    for item in delta.get("future_payoff_tree") or []:
+        fid = item["id"]
+        if fid not in fpt_map:
+            fpt_map[fid] = dict(item)
+
+    # 合并 DraMaze 反转套路冷却队列
+    trope_cd = list(base.get("trope_cooldown") or [])
+    for item in delta.get("trope_cooldown") or []:
+        row = dict(item)
+        if ep_tag and not row.get("ep"):
+            row["ep"] = ep_tag
+        if row not in trope_cd:
+            trope_cd.append(row)
+
     return normalize_story_ledger({
         "open_hooks": open_hooks,
         "paid_off_hooks": paid,
@@ -355,11 +497,14 @@ def merge_story_ledger(base_raw: Any, delta_raw: Any, *, episode_tag: str = "") 
         "relationships": rels,
         "prop_states": props,
         "episode_log": ep_log[-30:],
+        "entity_graph": {"characters": eg_chars, "props": eg_props},
+        "future_payoff_tree": list(fpt_map.values()),
+        "trope_cooldown": trope_cd[-8:],
     })
 
 
-def format_story_ledger_prompt(ledger_raw: Any) -> str:
-    """将因果伏笔账本渲染为高信噪比编剧上下文。"""
+def format_story_ledger_prompt(ledger_raw: Any, *, current_ep: int = 0) -> str:
+    """将因果伏笔账本 + StoryGraph 实体图谱 + DraMaze 未来伏笔倒推树与套路冷却渲染为高信噪比编剧上下文。"""
     ld = normalize_story_ledger(ledger_raw)
     lines: list[str] = []
     if ld["episode_log"]:
@@ -372,6 +517,45 @@ def format_story_ledger_prompt(ledger_raw: Any) -> str:
                 for h in ld["open_hooks"][:12]
             )
         )
+    # DraMaze 未来感知伏笔倒推树：提前 2~6 集提醒必须顺手埋下的草蛇灰线
+    fpt = ld.get("future_payoff_tree") or []
+    due_plants = [
+        x for x in fpt
+        if not x.get("planted") and (current_ep <= 0 or (int(x.get("must_plant_by_ep") or 1) - 2 <= current_ep <= int(x.get("target_ep") or 999)))
+    ]
+    if due_plants:
+        lines.append(
+            "【未来高潮伏笔倒推清单（DraMaze Backward Payoff Tree，本集需自然顺手埋下草蛇灰线）】\n"
+            + "\n".join(
+                f"- [{x['id']} 须于 EP{int(x['must_plant_by_ep']):02d} 前埋下 -> EP{int(x['target_ep']):02d} 回收] 必埋物证/细节：{x['required_clue']}（未来反转：{x['payoff']}）"
+                for x in due_plants[:6]
+            )
+        )
+    # DraMaze 近期套路冷却期：避免连着两三集重复同一种反转套路
+    tcd = ld.get("trope_cooldown") or []
+    if tcd:
+        lines.append(
+            "【近期已用反转套路冷却期（DraMaze 反套路疲劳，严禁重复近 2 集相同招式）】\n"
+            + "\n".join(
+                f"- {x.get('ep') or '近期'} 已用：{x.get('twist_type', '')}" + (f" / 冲突形态：{x['conflict_pattern']}" if x.get("conflict_pattern") else "")
+                for x in tcd[-4:]
+            )
+        )
+    # StoryGraph 实体物理状态图谱：生死/拘押/损毁道具硬约束
+    eg = ld.get("entity_graph") or {}
+    eg_lines: list[str] = []
+    for ch, cst in list((eg.get("characters") or {}).items())[:14]:
+        st_tag = cst.get("status", "alive")
+        detail = "，".join(x for x in (cst.get("location"), cst.get("condition")) if x)
+        eg_lines.append(f"- 人物「{ch}」状态={st_tag}" + (f"（{detail}）" if detail else ""))
+    for pn, pst in list((eg.get("props") or {}).items())[:14]:
+        p_tag = pst.get("status", "intact")
+        holder = f"持有者={pst['holder']}" if pst.get("holder") else ""
+        loc = f"位置={pst['location']}" if pst.get("location") else ""
+        detail = "，".join(x for x in (holder, loc) if x)
+        eg_lines.append(f"- 道具「{pn}」状态={p_tag}" + (f"（{detail}）" if detail else ""))
+    if eg_lines:
+        lines.append("【实体状态图谱（StoryGraph 连续性硬约束：已死人物不得复活出场、已毁道具不得完好复用）】\n" + "\n".join(eg_lines))
     if ld["knowledge_gaps"]:
         kg_lines = []
         for ch, kv in ld["knowledge_gaps"].items():
@@ -547,16 +731,26 @@ def discover_openai_compat_model(
 
 
 def resolve_stage_route(stage: str, settings: dict[str, Any] | None = None) -> dict[str, str]:
-    """按编剧阶段解析路由：支持对白精修单独走 Claude/DeepSeek 等 OpenAI 兼容网关（支持 auto:claude 动态选型）。"""
+    """按编剧阶段解析路由：文学/对白/角色飙戏/活人润色阶段统一走独立中文文学网关（如 Claude / DeepSeek），结构与分镜走主模型。"""
     st = settings or {}
     stg = stage if stage in WRITERS_ROOM_STAGES else "architect"
-    cfg_stg = "critic" if stg == "blind_attribution" else stg
+    cfg_stg = "critic" if stg == "blind_attribution" else ("dialogue" if stg in _LITERARY_VOICE_STAGES else stg)
     main_provider = str(st.get("llm_provider") or "gemini").strip().lower()
     stage_model = str(st.get(f"writers_room_{cfg_stg}_model") or "").strip()
 
-    if stg == "dialogue":
-        d_base = str(st.get("writers_room_dialogue_base_url") or os.environ.get("FILMKIT_DIALOGUE_LLM_BASE_URL") or "").strip()
-        d_key = str(st.get("writers_room_dialogue_api_key") or os.environ.get("FILMKIT_DIALOGUE_LLM_API_KEY") or "").strip()
+    if stg in _LITERARY_VOICE_STAGES:
+        d_base = str(
+            st.get("writers_room_dialogue_base_url")
+            or os.environ.get("FILMKIT_DIALOGUE_LLM_BASE_URL")
+            or os.environ.get("ONEAPI_BASE_URL")
+            or ""
+        ).strip()
+        d_key = str(
+            st.get("writers_room_dialogue_api_key")
+            or os.environ.get("FILMKIT_DIALOGUE_LLM_API_KEY")
+            or os.environ.get("ONEAPI_API_KEY")
+            or ""
+        ).strip()
         d_mod = stage_model or str(os.environ.get("FILMKIT_DIALOGUE_LLM_MODEL") or "").strip()
         if d_base and d_key:
             eff_mod = d_mod
@@ -588,15 +782,25 @@ def resolve_stage_route(stage: str, settings: dict[str, Any] | None = None) -> d
     return {"provider": "gemini", "role": role, "model": explicit, "stage": stg}
 
 
-def _call_openai_compat_text(base_url: str, api_key: str, model: str, prompt: str, *, temperature: float = 0.6, timeout: int = 150) -> str:
+def _call_openai_compat_text(
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    *,
+    temperature: float = 0.6,
+    timeout: int = 150,
+    system_prompt: str = "",
+) -> str:
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url = f"{url}/chat/completions"
+    sys_msg = system_prompt or "你是顶级华语爆款影视编剧室专家。请严格只输出有效 JSON 对象，不要附加 markdown 围栏或解释文字。"
     payload = {
         "model": model,
         "temperature": float(temperature),
         "messages": [
-            {"role": "system", "content": "你是顶级华语爆款影视编剧室专家。请严格只输出有效 JSON 对象，不要附加 markdown 围栏或解释文字。"},
+            {"role": "system", "content": sys_msg},
             {"role": "user", "content": prompt},
         ],
     }
@@ -623,6 +827,7 @@ def _call_gemini_stage_text(
     enable_thinking: bool = True,
     thinking_budget: int = 4096,
     timeout: int = 180,
+    json_mode: bool = True,
 ) -> tuple[str, str]:
     key = gs._api_key()
     api_base = os.environ.get("GEMINI_API_BASE", "")
@@ -633,10 +838,11 @@ def _call_gemini_stage_text(
     last_err: Exception | None = None
     for model in models[:4]:
         gen_cfg: dict[str, Any] = {
-            "responseMimeType": "application/json",
             "temperature": float(temperature),
             "maxOutputTokens": 16384,
         }
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
         use_think = bool(
             enable_thinking
             and thinking_budget > 0
@@ -672,6 +878,42 @@ def _call_gemini_stage_text(
     if last_err:
         raise last_err
     raise RuntimeError("未找到可用的 Gemini 编剧推理模型")
+
+
+def invoke_stage_text(
+    stage: str,
+    prompt: str,
+    settings: dict[str, Any] | None = None,
+    *,
+    system_prompt: str = "",
+    temperature: float = 0.80,
+    llm_caller: StageLLMCaller | None = None,
+    timeout: int = 180,
+) -> tuple[str, str]:
+    """零 JSON 束缚自由文学创作通道（供 DSR 自由散文剧本与 IBSEN 角色分身即兴飙戏使用）。"""
+    st = settings or {}
+    if llm_caller is not None:
+        return f"custom:{stage}", str(llm_caller(stage, prompt, st) or "").strip()
+    route = resolve_stage_route(stage, st)
+    if route["provider"] == "openai_compat":
+        txt = _call_openai_compat_text(
+            route["base_url"], route["api_key"], route["model"], prompt,
+            temperature=float(temperature), timeout=timeout,
+            system_prompt=system_prompt or "你是华语顶级电视剧编剧与台词大师。请直接用纯文学中文自由创作，严禁输出任何 JSON 或工程字段。",
+        )
+        return f"openai:{route['model']}", txt
+    want_think = bool(st.get("writers_room_thinking", True)) and stage == "prose_draft"
+    mod, txt = _call_gemini_stage_text(
+        prompt,
+        role=route.get("role") or "script",
+        explicit_model=route.get("model") or "",
+        temperature=float(temperature),
+        enable_thinking=want_think,
+        thinking_budget=2048 if want_think else 0,
+        timeout=timeout,
+        json_mode=False,
+    )
+    return mod, str(txt or "").strip()
 
 
 def invoke_stage_json(
@@ -1227,6 +1469,149 @@ def run_blind_line_attribution(
     }
 
 
+def audit_storygraph_continuity(
+    draft: dict[str, Any],
+    story_ledger: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """StoryGraph Plot-Hole Radar：0 毫秒查出已死/失踪人物无解释复活出场、已毁道具被当完好物件复用等硬穿帮。"""
+    ld = normalize_story_ledger(story_ledger)
+    eg = ld.get("entity_graph") or {}
+    eg_chars = eg.get("characters") or {}
+    eg_props = eg.get("props") or {}
+    findings: list[dict[str, Any]] = []
+    if not eg_chars and not eg_props:
+        return {"passed": True, "findings": [], "checked_chars": 0, "checked_props": 0}
+
+    scenes = list(draft.get("scenes") or [])
+    flashback_kws = ("回忆", "闪回", "梦境", "当年", "旧事", "幻觉", "尸体", "尸身", "灵位", "遗体")
+    escape_kws = ("越狱", "逃脱", "获释", "提审", "押上堂", "押解", "劫走", "放归", "潜逃", "死而复生", "假死")
+    broken_ok_kws = ("残片", "灰烬", "碎屑", "焦灰", "已毁", "被烧", "断刃", "残渣", "遗物", "残骸")
+
+    for si, sc in enumerate(scenes, 1):
+        s_idx = int(sc.get("scene_idx") or si)
+        sc_blob = json.dumps(sc, ensure_ascii=False)
+        is_flashback = any(k in sc_blob for k in flashback_kws)
+        cast_names = {str(x or "").strip() for x in (sc.get("cast") or []) if str(x or "").strip()}
+        speakers = {
+            str(b.get("speaker") or "").strip()
+            for b in (sc.get("beats") or [])
+            if isinstance(b, dict) and str(b.get("speaker") or "").strip() and str(b.get("line") or "").strip()
+        }
+        present = cast_names | speakers
+        for ch_name, cst in eg_chars.items():
+            st = str(cst.get("status") or "alive").lower()
+            if ch_name not in present or is_flashback:
+                continue
+            if st == "dead" and ch_name in speakers and not any(k in sc_blob for k in escape_kws):
+                findings.append({
+                    "severity": "error",
+                    "code": "storygraph_dead_char",
+                    "category": "causality",
+                    "scene_idx": s_idx,
+                    "issue": f"第 {s_idx} 场出现已死亡角色「{ch_name}」开口说话且未标明回忆/闪回或假死反转（StoryGraph 阻断）",
+                    "rewrite_directive": f"移出「{ch_name}」的存活对白，或明确标注闪回/补足假死脱身因果链",
+                })
+            elif st == "captured" and ch_name in speakers and not any(k in sc_blob for k in ("审", "牢", "狱", "押", "绑", "捆", *escape_kws)):
+                findings.append({
+                    "severity": "warn",
+                    "code": "storygraph_captured_char",
+                    "category": "causality",
+                    "scene_idx": s_idx,
+                    "issue": f"第 {s_idx} 场被关押/俘虏角色「{ch_name}」自由发言却未交代提审或脱困过场",
+                    "rewrite_directive": f"补齐「{ch_name}」在监押/提审中的物理状态，或先写脱困路线",
+                })
+
+        for pname, pst in eg_props.items():
+            st = str(pst.get("status") or "intact").lower()
+            if st == "destroyed" and pname in sc_blob and not is_flashback and not any(k in sc_blob for k in broken_ok_kws):
+                findings.append({
+                    "severity": "error",
+                    "code": "storygraph_destroyed_prop",
+                    "category": "causality",
+                    "scene_idx": s_idx,
+                    "issue": f"第 {s_idx} 场复用已在前集损毁/烧毁的道具「{pname}」却未体现其残毁状态（StoryGraph 阻断）",
+                    "rewrite_directive": f"改用「{pname}」的残片/灰烬，或交代该物件另有备份/副本来源",
+                })
+
+    return {
+        "passed": not any(f.get("severity") == "error" for f in findings),
+        "findings": findings,
+        "checked_chars": len(eg_chars),
+        "checked_props": len(eg_props),
+    }
+
+
+def audit_chinese_ai_flavor(draft: dict[str, Any]) -> dict[str, Any]:
+    """源自 huoren-write / humanize-writing 的中文活人感去 AI 味指纹体检：抓破折号腔、工整排比与客服/书面模板词。"""
+    scenes = list(draft.get("scenes") or [])
+    spoken_lines: list[tuple[int, str, str]] = []
+    flavor_hits: list[tuple[int, str]] = []
+    parallel_hits: list[tuple[int, str]] = []
+    em_dash_lines = 0
+
+    for si, sc in enumerate(scenes, 1):
+        s_idx = int(sc.get("scene_idx") or si)
+        for b in sc.get("beats") or []:
+            if not isinstance(b, dict):
+                continue
+            line = str(b.get("line") or b.get("dialogue") or "").strip()
+            tell = str(b.get("physical_tell") or "").strip()
+            spk = str(b.get("speaker") or "").strip()
+            blob = f"{line} {tell}"
+            for pat in AI_FLAVOR_PATTERNS:
+                if pat in blob:
+                    flavor_hits.append((s_idx, pat))
+            if line:
+                spoken_lines.append((s_idx, spk, line))
+                if "——" in line or "--" in line:
+                    em_dash_lines += 1
+                for rgx in PARALLEL_SLOGAN_REGEXES:
+                    m = rgx.search(line)
+                    if m:
+                        parallel_hits.append((s_idx, m.group(0)))
+
+    total_spoken = len(spoken_lines)
+    em_dash_ratio = round(em_dash_lines / total_spoken, 3) if total_spoken > 0 else 0.0
+    findings: list[dict[str, Any]] = []
+    if total_spoken >= 4 and ((em_dash_lines >= 3 and em_dash_ratio > 0.25) or em_dash_ratio >= 0.45):
+        findings.append({
+            "severity": "warn",
+            "code": "ai_em_dash_overuse",
+            "category": "character_voice",
+            "scene_idx": 0,
+            "issue": f"全集 {em_dash_lines}/{total_spoken} 句台词（{em_dash_ratio * 100:.0f}%）使用「——」破折号转折，AI 破折号腔过重",
+            "rewrite_directive": "整集破折号压到 <=2 处，其余改为逗号/句号断句、自然打断或半截口语",
+        })
+    for s_idx, pat in flavor_hits[:5]:
+        findings.append({
+            "severity": "warn",
+            "code": "ai_flavor_template",
+            "category": "subtext",
+            "scene_idx": s_idx,
+            "issue": f"第 {s_idx} 场出现中文 AI 书面/模板指纹「{pat}」",
+            "rewrite_directive": f"删除「{pat}」，改写为脱口而出的口语短句或冷硬白描动作",
+        })
+    for s_idx, seg in parallel_hits[:4]:
+        findings.append({
+            "severity": "warn",
+            "code": "ai_parallel_slogan",
+            "category": "character_voice",
+            "scene_idx": s_idx,
+            "issue": f"第 {s_idx} 场台词出现工整排比/鸡汤金句腔「{seg}」",
+            "rewrite_directive": "打散对称句式，改成带生活毛边、不那么工整但直戳痛处的真人口语",
+        })
+
+    return {
+        "passed": len(findings) == 0,
+        "total_spoken": total_spoken,
+        "em_dash_lines": em_dash_lines,
+        "em_dash_ratio": em_dash_ratio,
+        "flavor_hits": len(flavor_hits),
+        "parallel_hits": len(parallel_hits),
+        "findings": findings,
+    }
+
+
 def audit_writers_room_draft(
     draft: dict[str, Any],
     *,
@@ -1418,6 +1803,20 @@ def audit_writers_room_draft(
         findings.append(sf)
         scores["causality"] -= 18
 
+    # 合并 StoryGraph 实体状态图谱连续性硬检（已死人物/已毁道具穿帮雷达）
+    sg_rep = audit_storygraph_continuity(draft, story_ledger=story_ledger)
+    for sgf in sg_rep["findings"]:
+        findings.append(sgf)
+        scores["causality"] -= 22 if sgf.get("severity") == "error" else 8
+
+    # 合并 huoren-write 中文活人感 AI 指纹体检（破折号腔 / 工整排比 / 模板书面语）
+    af_rep = audit_chinese_ai_flavor(draft)
+    for aff in af_rep["findings"]:
+        findings.append(aff)
+        cat = aff.get("category")
+        if cat in scores:
+            scores[cat] -= 6
+
     for k in scores:
         scores[k] = max(20, min(100, int(scores[k])))
 
@@ -1439,6 +1838,8 @@ def audit_writers_room_draft(
         "scores": scores,
         "findings": findings,
         "spatial_blocking": spatial_rep,
+        "storygraph_audit": sg_rep,
+        "ai_flavor_audit": af_rep,
         "metrics": {
             "scene_count": len(scenes),
             "beat_count": len(all_beats),
@@ -1448,6 +1849,9 @@ def audit_writers_room_draft(
             "subtext_leaks": subtext_leaks,
             "long_lines": long_lines,
             "spatial_teleports": len(spatial_rep["teleports"]),
+            "storygraph_errors": sum(1 for x in sg_rep["findings"] if x.get("severity") == "error"),
+            "em_dash_ratio": af_rep["em_dash_ratio"],
+            "ai_flavor_hits": af_rep["flavor_hits"] + af_rep["parallel_hits"],
         },
     }
 
@@ -1489,7 +1893,7 @@ def _build_pitch_brainstorm_prompt(
     lorebook_hits: list[dict[str, Any]] | None = None,
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
-    ld_block = format_story_ledger_prompt(story_ledger)
+    ld_block = format_story_ledger_prompt(story_ledger, current_ep=episode_num)
     af_block = _format_anti_formula_block(prev_fingerprint, season_plan)
     lb_block = lb.format_lorebook_prompt(lorebook_hits)
     return (
@@ -1543,7 +1947,7 @@ def _build_architect_prompt(
     previous_plan: dict[str, Any] | None = None,
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
-    ld_block = format_story_ledger_prompt(story_ledger)
+    ld_block = format_story_ledger_prompt(story_ledger, current_ep=episode_num)
     af_block = _format_anti_formula_block(prev_fingerprint, season_plan)
     lb_block = lb.format_lorebook_prompt(lorebook_hits)
     cont_block = f"【画面连戏约束】\n{continuity_summary.strip()}\n" if (continuity_summary or "").strip() else ""
@@ -1603,9 +2007,188 @@ def _build_architect_prompt(
         '    "knowledge_gaps": {"角色名": {"knows": ["新获知的情报"], "blind_to": ["仍不知道的真相"]}},\n'
         '    "relationships": {"角色A->角色B": "本集后关系/信任变化"},\n'
         '    "prop_states": {"关键证物名": "本集后的物理归属与状态"},\n'
+        '    "entity_graph": {"characters": {"角色名": {"status": "alive|injured|captured|dead|missing", "location": "集末所在", "condition": "伤势/处境"}}, "props": {"关键道具": {"holder": "持有者", "status": "intact|damaged|destroyed|hidden|lost", "location": "位置"}}},\n'
+        '    "future_payoff_tree": [{"id": "FP01", "planted": true}],\n'
+        '    "trope_cooldown": [{"twist_type": "本集核心反转招式类型", "conflict_pattern": "本集冲突形态"}],\n'
         '    "episode_log": ["本集一句话因果结案记录"]\n'
         "  }\n"
         "}\n"
+    )
+
+
+def run_ibsen_scene_improvisation(
+    architect_plan: dict[str, Any],
+    *,
+    characters: list[dict[str, Any]],
+    story_ledger: dict[str, Any],
+    settings: dict[str, Any] | None = None,
+    llm_caller: StageLLMCaller | None = None,
+    max_turns: int = 4,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """IBSEN (OpenDFM/ibsen) + Magnet 隔离多角色分身飙戏：
+    自动锁定全集张力最高的多人对峙场，让角色分身互不可见对方底牌与私有情报，在导演节点触发下真实即兴交锋 3~4 轮，产出真博弈感台词素材。"""
+    log = log_fn or (lambda _m: None)
+    scenes = [s for s in (architect_plan.get("scenes") or []) if isinstance(s, dict)]
+    if not scenes:
+        return {"skipped": True, "reason": "no_scenes", "turns": [], "formatted_transcript": ""}
+
+    # 优先选高潮/对抗/反转且 >=2 位有档案角色同框的核心场次
+    char_by_name = {str(c.get("name") or "").strip(): c for c in (characters or []) if isinstance(c, dict) and str(c.get("name") or "").strip()}
+    prio_emo = {"climax": 4, "confrontation": 3, "twist": 3, "reveal": 2, "tension": 1}
+
+    def _scene_score(sc: dict[str, Any]) -> tuple[int, int, int]:
+        cast_known = [nm for nm in (sc.get("cast") or []) if str(nm or "").strip() in char_by_name]
+        emo_w = prio_emo.get(str(sc.get("emotion") or "").strip().lower(), 0)
+        return (1 if len(cast_known) >= 2 else 0, emo_w, int(sc.get("scene_idx") or 0))
+
+    target_sc = max(scenes, key=_scene_score)
+    participants = [str(nm).strip() for nm in (target_sc.get("cast") or []) if str(nm).strip() in char_by_name][:3]
+    if len(participants) < 2:
+        participants = list(char_by_name.keys())[:2]
+    if len(participants) < 2:
+        return {"skipped": True, "reason": "need_at_least_2_characters", "turns": [], "formatted_transcript": ""}
+
+    ld = normalize_story_ledger(story_ledger)
+    kg = ld.get("knowledge_gaps") or {}
+    turns: list[dict[str, Any]] = []
+    models_hit: list[str] = []
+    n_turns = max(2, min(6, int(max_turns or 4)))
+    s_idx = int(target_sc.get("scene_idx") or 1)
+    loc = str(target_sc.get("location") or "").strip()
+    conflict = str(target_sc.get("conflict") or "").strip()
+    twist = str(target_sc.get("twist") or "").strip()
+    mid_turn = max(2, n_turns // 2 + 1)
+
+    for ti in range(1, n_turns + 1):
+        actor_name = participants[(ti - 1) % len(participants)]
+        actor_obj = char_by_name.get(actor_name) or {}
+        vc = normalize_voice_card(actor_obj.get("voice_card") or actor_obj.get("voice_card_json"))
+        # 严守信息隔离：该 Actor 只能看到自己的 knows，绝不能看到对手的秘密动机与私有底牌！
+        my_kg = kg.get(actor_name) or {}
+        my_knows = "；".join(my_kg.get("knows") or []) or "仅凭现场眼见之物判断"
+        my_blind = "；".join(my_kg.get("blind_to") or []) or "不知道对手藏着的真实底牌"
+        visible_hist = "\n".join(
+            f"- {t['speaker']}（动作：{t['action']}）：「{t['line']}」"
+            for t in turns
+        ) or "（刚入场，尚未有人开口）"
+        director_cue = (
+            f"【导演临场突发事件注入】就在此刻，现场突发转折：{twist}！你必须立刻临场应对！"
+            if (ti == mid_turn and twist) else
+            f"【导演节拍提示】围绕「{conflict}」试探或施压对手，别把底牌一次交完。"
+        )
+        actor_prompt = (
+            f"你现在就是剧中人物「{actor_name}」（不是编剧，也不是旁白），正在真实片场与 {', '.join(p for p in participants if p != actor_name)} 面对面飙戏。\n"
+            "严格保持视角隔离：你完全不知道对手心里在盘算什么，只能从对手刚才说的话和动作里猜、套话、反击或装傻。\n\n"
+            f"【你的私密人设与语态】\n"
+            f"- 秘密动机：{vc.get('secret_motive') or actor_obj.get('role') or '保住自身筹码'}\n"
+            f"- 说话习惯：{vc.get('speech_syntax') or '简短锋利、带真实口语停顿'}\n"
+            f"- 遇压防御本能：{vc.get('deflection_tactic') or '反问或借现场物件转移压力'}\n"
+            f"- 禁用词：{', '.join(vc.get('forbidden_words') or []) or '无'}\n"
+            f"- 你的口吻示范：{' / '.join(vc.get('anchor_lines') or []) or '无'}\n"
+            f"- 你目前掌握的情报：{my_knows}\n"
+            f"- 你绝对不知道的盲区（严禁提前说漏嘴）：{my_blind}\n\n"
+            f"【当前场景】第 {s_idx} 场 · {loc}\n"
+            f"【场上已发生的对话与动作】\n{visible_hist}\n\n"
+            f"{director_cue}\n\n"
+            "请以「你此刻的真实第一反应」只回复一个紧凑 JSON（简体中文，无 markdown 围栏）：\n"
+            '{"inner_thought": "20字内此刻心底真实盘算（绝不出口）", "action": "25字内此时手眼或道具微动作", "line": "6-18字脱口而出的锋利口语台词（严禁破折号腔与排比）"}\n'
+        )
+        try:
+            mod, ans = invoke_stage_json("ibsen_roleplay", actor_prompt, settings, temperature=0.82, llm_caller=llm_caller, max_parse_retries=0)
+            if mod:
+                models_hit.append(mod)
+            if isinstance(ans, dict) and str(ans.get("line") or "").strip():
+                turns.append({
+                    "turn": ti,
+                    "speaker": actor_name,
+                    "inner_thought": str(ans.get("inner_thought") or "").strip()[:80],
+                    "action": str(ans.get("action") or "").strip()[:100],
+                    "line": str(ans.get("line") or "").strip()[:60],
+                })
+        except Exception as exc:
+            log(f"[WRITERS ROOM] IBSEN 第 {ti} 轮角色飙戏异常跳过: {exc}")
+            break
+
+    transcript = "\n".join(
+        f"- 轮{t['turn']} {t['speaker']} [暗想:{t['inner_thought']}] (动作:{t['action']}): 「{t['line']}」"
+        for t in turns
+    )
+    return {
+        "skipped": len(turns) == 0,
+        "scene_idx": s_idx,
+        "location": loc,
+        "participants": participants,
+        "turns": turns,
+        "models": sorted(set(models_hit)),
+        "formatted_transcript": transcript,
+    }
+
+
+def _build_dsr_prose_prompt(
+    *,
+    architect_plan: dict[str, Any],
+    characters: list[dict[str, Any]],
+    story_ledger: dict[str, Any],
+    genre: str = "",
+    episode_num: int = 1,
+    lorebook_hits: list[dict[str, Any]] | None = None,
+    ibsen_result: dict[str, Any] | None = None,
+) -> str:
+    """Beyond Direct Generation (DSR, arXiv:2510.23163) Stage 1：彻底卸掉 JSON 与格式枷锁，纯文学沉浸式写出全集高张力场景戏。"""
+    vc_block = format_voice_cards_prompt(characters)
+    ld_block = format_story_ledger_prompt(story_ledger, current_ep=episode_num)
+    lb_block = lb.format_lorebook_prompt(lorebook_hits)
+    fs_block = pick_genre_few_shot(genre)
+    ibsen_block = ""
+    if isinstance(ibsen_result, dict) and ibsen_result.get("formatted_transcript"):
+        ibsen_block = (
+            f"\n【IBSEN 隔离角色分身片场飙戏实录（第 {ibsen_result.get('scene_idx')} 场高潮鲜活交锋，请吸收其中最锋利、最出人意料的试探与台词火花）】\n"
+            f"{ibsen_result['formatted_transcript']}\n"
+        )
+    return (
+        "你是华语顶级电视剧首席文学编剧（擅长《长安十二时辰》《漫长的季节》《风起陇西》级别的写实张力与活人口语）。\n"
+        "【DSR 自由文学创作阶段——严禁输出任何 JSON、字段名、花括号或工程参数！】\n"
+        "请完全抛开格式束缚，像写一篇刀刀见血、画面感极强的电影文学剧本/短篇小说一样，把下面全集每一场戏沉浸式写活：\n\n"
+        "活人文学铁律：\n"
+        "1) 像真人说话那样写对白：有半截话、有打断、有答非所问的试探、有装傻充愣、有笑里藏刀；严禁工整排比句、严禁鸡汤金句、全集破折号「——」不超过 2 处；\n"
+        "2) 写「具体可感的小动作与物证反应」，严禁「内心无比复杂」「一字一顿」「嘴角微微上扬」「深吸一口气」「空气仿佛凝固」这类 AI 网文废话；\n"
+        "3) 严格按场次顺序写满全部场次（标清【第1场】…【第N场】），每场控制在 3~5 句刀锋对白与 1~2 个无声冷停顿，把每一场的暗流、信息差和结尾钩子推到极致。\n\n"
+        f"{fs_block}\n"
+        f"角色语态与私心：\n{vc_block}\n\n"
+        f"{ld_block}\n{lb_block}\n{ibsen_block}\n"
+        f"故事结构师蓝图：\n{_dump_full_json(architect_plan, max_chars=18000)}\n\n"
+        "请直接输出纯中文电影文学剧本正文（分【第1场】【第2场】…完整写出每场的环境、动作与鲜活对白）："
+    )
+
+
+def _build_humanizer_prompt(
+    *,
+    draft: dict[str, Any],
+    characters: list[dict[str, Any]],
+    ai_flavor_report: dict[str, Any],
+    genre: str = "",
+) -> str:
+    """源自 laoguo2025/huoren-write 与 geyadawang-boop/humanize-writing 的中文短剧活人感去 AI 味精修关。"""
+    vc_block = format_voice_cards_prompt(characters)
+    issue_lines = "\n".join(
+        f"- [第{f.get('scene_idx') or '全'}场] {f.get('issue', '')} -> {f.get('rewrite_directive', '')}"
+        for f in (ai_flavor_report.get("findings") or [])[:10]
+    ) or "- 全面检查全剧台词，把所有像「书面写出来」的句子洗成真人脱口而出的活人口语"
+    return (
+        "你是华语顶流短剧「去 AI 味与活人感精修师」（融合 huoren-write 反模板法则）。\n"
+        "你的唯一任务：在 100% 保留原有剧情因果、场次数量、出场人物、`spatial_state`、`ledger_updates` 和核心反转的前提下，把剧本中残留的「AI 腔、书面腔、工整排比、破折号腔」彻底洗成真正有呼吸、有毛边、演员一开口就立住的活人台词！\n\n"
+        "去 AI 味硬手术清单：\n"
+        "1) 破折号瘦身：全集所有台词加起来最多保留 2 处「——」，其余全部拆成自然短句、逗号停顿、反问或口语打断；\n"
+        "2) 消灭工整排比与金句腔：凡是「不是……而是……」「不仅……而且……」「既……又……」「这就是……的代价」一律打碎重说；\n"
+        "3) 消灭 AI 动作套话：把「一字一顿」「嘴角微微上扬」「眼底闪过」「深吸一口气」「空气仿佛凝固」替换成具体手眼/道具冷白描；\n"
+        "4) 强化口语毛边与声学张力：保留 `tone` 里的具体声学表演细节（呼吸、冷笑、语速骤变、咬字停顿），单句口播保持 6~18 字以利实拍口型；\n"
+        "5) 严禁删减场次、严禁改坏角色名、严禁丢失 `spatial_state` 或 `ledger_updates`，文本内部引用用中文「」不用英文双引号。\n\n"
+        f"题材：{genre or '中文精品剧情短剧'}\n"
+        f"角色语态卡：\n{vc_block}\n\n"
+        f"【本轮检出的 AI 指纹清单】\n{issue_lines}\n\n"
+        f"待精修完整 JSON 剧本：\n{_dump_full_json(draft, max_chars=26000)}\n\n"
+        "请直接返回去 AI 味精修后的同结构完整紧凑 JSON 对象（不要 markdown 围栏）："
     )
 
 
@@ -1615,13 +2198,16 @@ def _build_dialogue_prompt(
     characters: list[dict[str, Any]],
     story_ledger: dict[str, Any],
     genre: str = "",
+    episode_num: int = 1,
     style_exemplars: list[str] | None = None,
     lorebook_hits: list[dict[str, Any]] | None = None,
+    dsr_prose: str = "",
+    ibsen_transcript: str = "",
     rewrite_feedback: list[dict[str, Any]] | None = None,
     previous_draft: dict[str, Any] | None = None,
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
-    ld_block = format_story_ledger_prompt(story_ledger)
+    ld_block = format_story_ledger_prompt(story_ledger, current_ep=episode_num)
     lb_block = lb.format_lorebook_prompt(lorebook_hits)
     fs_block = pick_genre_few_shot(genre)
     ex_block = (
@@ -1630,6 +2216,16 @@ def _build_dialogue_prompt(
         + "\n"
         if style_exemplars else ""
     )
+    dsr_block = (
+        "\n【DSR 自由文学剧本母稿（请完整忠实提炼其中最有活人感、最具张力的对白与物理微动作，严禁在转 JSON 时把鲜活台词洗回干瘪汇报体！）】\n"
+        f"{dsr_prose[:10000]}\n"
+        if (dsr_prose or "").strip() else ""
+    )
+    ibsen_block = (
+        "\n【IBSEN 角色隔离飙戏高光实录（优先吸收其中最锋利、带真实信息差反击的台词）】\n"
+        f"{ibsen_transcript[:3000]}\n"
+        if (ibsen_transcript or "").strip() and not (dsr_prose or "").strip() else ""
+    )
     fb_block = ""
     if rewrite_feedback:
         fb_lines = [
@@ -1637,24 +2233,24 @@ def _build_dialogue_prompt(
             for f in rewrite_feedback[:15]
         ]
         fb_block = (
-            "\n【本轮严苛审稿打回意见（必须逐条改透并完整保留全部 5 场高潮与结尾，严禁遗漏任何场次！）】\n"
+            "\n【本轮严苛审稿打回意见（必须逐条改透并完整保留全部场次高潮与结尾，严禁遗漏任何场次！）】\n"
             + "\n".join(fb_lines)
             + f"\n上一轮完整待改稿：\n{_dump_full_json(previous_draft or {}, max_chars=26000)}\n"
         )
     return (
         "你是华语顶流影视对白医生（Dialogue Doctor）兼演员围读导演（Table-Read Director）。\n"
-        "请严格按照故事结构师的最新全部场次蓝图，写出极其自然、带刀锋与潜台词的「双层文学剧本」。\n\n"
+        "请严格按照故事结构师的最新全部场次蓝图（以及 DSR 文学母稿/角色飙戏火花），输出极其自然、带刀锋与潜台词的「双层文学剧本 JSON」。\n\n"
         "去 AI 味与可拍性铁律（违者直接打回）：\n"
-        "1) 严禁任何情绪总结词与 AI 模板腔（如：内心无比复杂、空气中弥漫、嘴角勾起、瞳孔地震、怒火中烧、怎么会这样、从长计议、令人震惊）；\n"
+        "1) 严禁任何情绪总结词与 AI 模板腔（如：内心无比复杂、空气中弥漫、嘴角勾起、一字一顿、深吸一口气、瞳孔地震、怒火中烧、怎么会这样、从长计议、令人震惊）；\n"
         "2) 强制双层潜台词：每一拍必须写 `objective`（想逼对方干什么）、`subtext`（藏在心底没明说的真实意图）、`physical_tell`（暴露真实情绪的细微物理动作），最后才写出口的 `line`；\n"
         "3) 嘴上永远不直接念出潜台词，也不允许角色替编剧做全知科普（严格遵守信息差矩阵 `blind_to`）；\n"
         "4) 严格拉开角色声线差距：对照机械语态卡与标杆原句，让每个角色句长、口癖、压迫感迥异；\n"
         "5) 单句口播严格控制在 6~18 字，每场对白总字数控制在 35~58 字（留出 1~2 个无台词动作/眼神拍制造呼吸感），且必须完整写满全部场次（从第 1 场到末场结尾定格一个不能少！）；\n"
-        "6) 反平淡与去念稿铁律：严禁汇报总结体白开水台词（如「案子破了，但这笔账才刚起头」「今后务必双人核秤」）；每一句都必须带锋芒、反问、设套、打断或笑里藏刀，善用破折号「——」与省略号「……」制造真实换气停顿与语义急转；`tone` 必须写具体声学表演指示（如「先压低气声冷笑半拍再骤然咬字逼问」「急促喘气发颤语速骤快尾音破音」「咬牙低吼猛然拔高」），禁止只写「冷静/坚定/认真」等空泛标签；\n"
+        "6) 反平淡与去念稿铁律：严禁汇报总结体白开水台词（如「案子破了，但这笔账才刚起头」「今后务必双人核秤」）；每一句都必须带锋芒、反问、设套、打断或笑里藏刀；慎用破折号「——」（整集不超过 2 处，多用短句、半截话与自然停顿，杜绝工整排比）；`tone` 必须写具体声学表演指示（如「先压低气声冷笑半拍再骤然咬字逼问」「急促喘气发颤语速骤快尾音破音」「咬牙低吼猛然拔高」），禁止只写「冷静/坚定/认真」等空泛标签；\n"
         "7) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
         f"{fs_block}\n{ex_block}\n"
         f"角色机械语态卡：\n{vc_block}\n\n"
-        f"{ld_block}\n{lb_block}\n"
+        f"{ld_block}\n{lb_block}\n{dsr_block}{ibsen_block}"
         f"故事架构蓝图（全部场次与 spatial_state 必须完整落地）：\n{_dump_full_json(architect_plan, max_chars=22000)}\n"
         f"{fb_block}\n"
         "严格返回紧凑 JSON（简体中文，不要 markdown 围栏）：\n"
@@ -1688,7 +2284,7 @@ def _build_dialogue_prompt(
         "      ]\n"
         "    }\n"
         "  ],\n"
-        '  "ledger_updates": { ...保留或补充自架构蓝图的伏笔/信息差/关系/道具更新... }\n'
+        '  "ledger_updates": { ...保留或补充自架构蓝图的伏笔/信息差/关系/道具/entity_graph/trope_cooldown更新... }\n'
         "}\n"
     )
 
@@ -1700,12 +2296,13 @@ def _build_critic_prompt(
     story_ledger: dict[str, Any],
     det_audit: dict[str, Any],
     target_score: int,
+    episode_num: int = 1,
     prev_fingerprint: dict[str, Any] | None = None,
     lorebook_hits: list[dict[str, Any]] | None = None,
     blind_attribution: dict[str, Any] | None = None,
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
-    ld_block = format_story_ledger_prompt(story_ledger)
+    ld_block = format_story_ledger_prompt(story_ledger, current_ep=episode_num)
     af_block = _format_anti_formula_block(prev_fingerprint, None)
     lb_block = lb.format_lorebook_prompt(lorebook_hits)
     ba_line = ""
@@ -2013,8 +2610,103 @@ def _needs_structural_revision(ev: dict[str, Any]) -> bool:
     )
 
 
+def _preserve_draft_metadata(orig: dict[str, Any], cand: dict[str, Any]) -> dict[str, Any]:
+    """确保精修/改稿产物不丢失原有账本更新与跨场空间动线字段。"""
+    out = dict(cand)
+    if not out.get("ledger_updates") and orig.get("ledger_updates"):
+        out["ledger_updates"] = orig["ledger_updates"]
+    orig_scenes = [s for s in (orig.get("scenes") or []) if isinstance(s, dict)]
+    cand_scenes = [s for s in (out.get("scenes") or []) if isinstance(s, dict)]
+    if len(orig_scenes) == len(cand_scenes):
+        merged_scenes: list[dict[str, Any]] = []
+        for os_i, cs_i in zip(orig_scenes, cand_scenes):
+            sc_copy = dict(cs_i)
+            if not sc_copy.get("spatial_state") and os_i.get("spatial_state"):
+                sc_copy["spatial_state"] = os_i["spatial_state"]
+            if not sc_copy.get("sound_cue") and os_i.get("sound_cue"):
+                sc_copy["sound_cue"] = os_i["sound_cue"]
+            merged_scenes.append(sc_copy)
+        out["scenes"] = merged_scenes
+    return out
+
+
+def _run_humanizer_pass(
+    draft: dict[str, Any],
+    *,
+    characters: list[dict[str, Any]],
+    story_ledger: dict[str, Any],
+    genre: str,
+    settings: dict[str, Any],
+    llm_caller: StageLLMCaller | None,
+    log: Callable[[str], None],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """执行 huoren-write 去 AI 味活人感精修关，内置确定性安全回滚守卫。"""
+    pre_det = audit_writers_room_draft(draft, characters=characters, story_ledger=story_ledger)
+    pre_af = pre_det.get("ai_flavor_audit") or audit_chinese_ai_flavor(draft)
+    meta: dict[str, Any] = {
+        "applied": False,
+        "model": "",
+        "before_em_dash_ratio": pre_af.get("em_dash_ratio", 0.0),
+        "after_em_dash_ratio": pre_af.get("em_dash_ratio", 0.0),
+        "before_flavor_hits": int(pre_af.get("flavor_hits", 0)) + int(pre_af.get("parallel_hits", 0)),
+        "after_flavor_hits": int(pre_af.get("flavor_hits", 0)) + int(pre_af.get("parallel_hits", 0)),
+        "rollback_reason": "",
+    }
+    hum_prompt = _build_humanizer_prompt(
+        draft=draft,
+        characters=characters,
+        ai_flavor_report=pre_af,
+        genre=genre,
+    )
+    try:
+        m_hum, hum_raw = invoke_stage_json("humanize", hum_prompt, settings, temperature=0.62, llm_caller=llm_caller)
+        meta["model"] = m_hum
+    except Exception as exc:
+        meta["rollback_reason"] = f"invoke_error: {exc}"
+        log(f"[WRITERS ROOM] Stage 2.4 去 AI 味精修跳过: {exc}")
+        return draft, meta
+
+    orig_scenes = [s for s in (draft.get("scenes") or []) if isinstance(s, dict)]
+    hum_scenes = [s for s in ((hum_raw or {}).get("scenes") or []) if isinstance(s, dict)]
+    if not isinstance(hum_raw, dict) or len(hum_scenes) != len(orig_scenes) or any(not (s.get("beats") or []) for s in hum_scenes):
+        meta["rollback_reason"] = f"scene_structure_mismatch({len(hum_scenes)}!={len(orig_scenes)})"
+        log(f"[WRITERS ROOM] Stage 2.4 去 AI 味精修因场次结构变动安全回滚 ({meta['rollback_reason']})")
+        return draft, meta
+
+    cand = _preserve_draft_metadata(draft, hum_raw)
+    post_det = audit_writers_room_draft(cand, characters=characters, story_ledger=story_ledger)
+    post_af = post_det.get("ai_flavor_audit") or audit_chinese_ai_flavor(cand)
+    pre_errs = sum(1 for f in pre_det["findings"] if f.get("severity") == "error")
+    post_errs = sum(1 for f in post_det["findings"] if f.get("severity") == "error")
+    if post_errs > pre_errs:
+        meta["rollback_reason"] = f"introduced_errors({pre_errs}->{post_errs})"
+        log(f"[WRITERS ROOM] Stage 2.4 去 AI 味精修引入硬错，自动回滚 ({meta['rollback_reason']})")
+        return draft, meta
+
+    after_hits = int(post_af.get("flavor_hits", 0)) + int(post_af.get("parallel_hits", 0))
+    improved_flavor = (
+        post_af.get("em_dash_ratio", 0.0) < pre_af.get("em_dash_ratio", 0.0)
+        or after_hits < meta["before_flavor_hits"]
+        or post_det["overall_score"] >= pre_det["overall_score"] - 3
+    )
+    if not improved_flavor:
+        meta["rollback_reason"] = f"score_drop({pre_det['overall_score']}->{post_det['overall_score']})"
+        log(f"[WRITERS ROOM] Stage 2.4 去 AI 味精修分值下滑，自动回滚 ({meta['rollback_reason']})")
+        return draft, meta
+
+    meta["applied"] = True
+    meta["after_em_dash_ratio"] = post_af.get("em_dash_ratio", 0.0)
+    meta["after_flavor_hits"] = after_hits
+    log(
+        f"[WRITERS ROOM] Stage 2.4 huoren-write 去 AI 味精修生效 ({m_hum}): "
+        f"破折号率 {meta['before_em_dash_ratio'] * 100:.0f}%->{meta['after_em_dash_ratio'] * 100:.0f}% | "
+        f"AI腔命中 {meta['before_flavor_hits']}->{after_hits}"
+    )
+    return cand, meta
+
+
 # =====================================================================
-# 7) 多智能体编剧室主调度入口（v2 完整 5 阶段闭环）
+# 7) 多智能体编剧室主调度入口（v3 完整 8 阶段闭环）
 # =====================================================================
 def run_writers_room(
     topic: str,
@@ -2034,6 +2726,10 @@ def run_writers_room(
     pitch_count: int | None = None,
     enable_blind_attribution: bool = True,
     blind_min_accuracy: float = 0.80,
+    enable_dsr_prose: bool | None = None,
+    enable_ibsen_roleplay: bool | None = None,
+    enable_humanizer: bool | None = None,
+    ibsen_max_turns: int = 4,
     engine: str = "h3",
     aspect: str = "vertical",
     output_format: str = "studio_shots",
@@ -2044,7 +2740,7 @@ def run_writers_room(
     initial_draft: dict[str, Any] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """执行完整多智能体编剧室（v4.9）：Lorebook Hybrid RAG -> 3路提案择优 -> 含空间动线结构师 -> 语态卡/Few-Shot对白医生 -> 盲测归因+空间防瞬移+6维裁判(结构/对白分级回炉) -> 视听导演。"""
+    """执行完整多智能体编剧室（v5.0）：Lorebook Hybrid RAG + StoryGraph/DraMaze -> 3路提案择优 -> 结构师 -> IBSEN隔离角色飙戏 -> DSR零JSON自由文学起稿 -> 双层对白医生 -> huoren-write活人感去AI味精修 -> 盲测归因+空间防瞬移+StoryGraph穿帮雷达+6维裁判分级回炉 -> 视听导演。"""
     t_start = time.time()
     log = log_fn or (lambda _m: None)
     st = dict(settings or {})
@@ -2056,9 +2752,25 @@ def run_writers_room(
     tgt = max(65, min(98, int(target_score or 85)))
     p_cnt = int(pitch_count if pitch_count is not None else (st.get("writers_room_pitch_count") if st.get("writers_room_pitch_count") is not None else 3))
     p_cnt = max(1, min(3, p_cnt))
+
+    # 生产环境默认全开 DSR / IBSEN / Humanizer；旧版单测透传自定义 llm_caller 且未显式声明时自动兼容关闭
+    def _resolve_toggle(arg_val: bool | None, st_key: str) -> bool:
+        if arg_val is not None:
+            return bool(arg_val)
+        if st_key in st and st[st_key] is not None:
+            return bool(st[st_key])
+        return llm_caller is None
+
+    use_dsr = _resolve_toggle(enable_dsr_prose, "writers_room_dsr_prose")
+    use_ibsen = _resolve_toggle(enable_ibsen_roleplay, "writers_room_ibsen_roleplay")
+    use_humanizer = _resolve_toggle(enable_humanizer, "writers_room_humanizer")
+
     models_used: dict[str, str] = {}
     pitch_selection: dict[str, Any] | None = None
     winning_pitch: dict[str, Any] | None = None
+    ibsen_res: dict[str, Any] | None = None
+    dsr_prose = ""
+    humanizer_meta: dict[str, Any] = {"applied": False, "model": "", "rollback_reason": "disabled"}
 
     # ---------- Stage 0: 超长剧 Lorebook Hybrid RAG 精准召回 ----------
     char_names_q = [str(c.get("name") or "").strip() for c in chars if isinstance(c, dict) and c.get("name")]
@@ -2075,11 +2787,23 @@ def run_writers_room(
     if lore_hits:
         log(f"[WRITERS ROOM] Lorebook Hybrid RAG 命中 {len(lore_hits)}/{len(lorebook_entries or [])} 条历史记忆与暗桩")
 
-    # ---------- Stage 1a + 1b: 3 路提案头脑风暴择优 + 故事结构师 ----------
+    # ---------- Stage 1a + 1b + 1.8 + 2a + 2b + 2.4 ----------
     if initial_draft is not None:
         architect_plan = dict(initial_draft)
         cur_draft = dict(initial_draft)
-        log("[WRITERS ROOM] 载入既有剧本初稿，直入多轮审稿与结构/对白分级精修闭环")
+        log("[WRITERS ROOM] 载入既有剧本初稿，直入去 AI 味精修与多轮审稿闭环")
+        if use_humanizer:
+            cur_draft, humanizer_meta = _run_humanizer_pass(
+                cur_draft,
+                characters=chars,
+                story_ledger=base_ledger,
+                genre=genre,
+                settings=st,
+                llm_caller=llm_caller,
+                log=log,
+            )
+            if humanizer_meta.get("model"):
+                models_used["humanize"] = humanizer_meta["model"]
     else:
         if p_cnt >= 2:
             log(f"[WRITERS ROOM] Stage 1a 创意头脑风暴：{p_cnt} 路差异化反转提案横向择优...")
@@ -2113,7 +2837,7 @@ def run_writers_room(
             except Exception as exc:
                 log(f"[WRITERS ROOM] Stage 1a 提案择优跳过并直入架构: {exc}")
 
-        log(f"[WRITERS ROOM] Stage 1b 故事结构师起草 {n_scenes} 场严密因果、空间动线与信息差骨架...")
+        log(f"[WRITERS ROOM] Stage 1b 故事结构师起草 {n_scenes} 场严密因果、空间动线与实体图谱骨架...")
         arch_prompt = _build_architect_prompt(
             topic=topic, title=title, genre=genre, num_scenes=n_scenes,
             characters=chars, story_ledger=base_ledger,
@@ -2127,11 +2851,54 @@ def run_writers_room(
             raise RuntimeError("故事结构师未返回有效场次结构 JSON")
         log(f"[WRITERS ROOM] Stage 1b 完成 ({m_arch}): 《{architect_plan.get('episode_title') or title}》 共 {len(architect_plan.get('scenes') or [])} 场")
 
-        # ---------- Stage 2: 对白医生（Few-Shot 正反标杆 + 机械语态卡 + 历史风格锚点） ----------
-        log("[WRITERS ROOM] Stage 2/4 对白医生按机械语态卡与潜台词规范撰写双层剧本...")
+        # ---------- Stage 1.8: IBSEN 隔离多角色分身片场即兴飙戏 ----------
+        if use_ibsen and len(chars) >= 2:
+            log("[WRITERS ROOM] Stage 1.8 IBSEN 隔离角色分身飙戏（盲视对手底牌，激发真博弈台词）...")
+            ibsen_res = run_ibsen_scene_improvisation(
+                architect_plan,
+                characters=chars,
+                story_ledger=base_ledger,
+                settings=st,
+                llm_caller=llm_caller,
+                max_turns=ibsen_max_turns,
+                log_fn=log,
+            )
+            if ibsen_res and not ibsen_res.get("skipped"):
+                if ibsen_res.get("models"):
+                    models_used["ibsen_roleplay"] = ",".join(ibsen_res["models"])
+                log(
+                    f"[WRITERS ROOM] Stage 1.8 飙戏完成: 第 {ibsen_res.get('scene_idx')} 场 "
+                    f"({' vs '.join(ibsen_res.get('participants') or [])}) 共 {len(ibsen_res.get('turns') or [])} 轮"
+                )
+
+        # ---------- Stage 2a: DSR Beyond Direct Generation 零 JSON 自由文学创作 ----------
+        if use_dsr:
+            log("[WRITERS ROOM] Stage 2a DSR 自由文学创作（卸掉 JSON 枷锁，纯文学沉浸式写活全集对白与暗流）...")
+            prose_prompt = _build_dsr_prose_prompt(
+                architect_plan=architect_plan,
+                characters=chars,
+                story_ledger=base_ledger,
+                genre=genre,
+                episode_num=episode_num,
+                lorebook_hits=lore_hits,
+                ibsen_result=ibsen_res,
+            )
+            try:
+                m_prose, raw_prose = invoke_stage_text("prose_draft", prose_prompt, st, temperature=0.82, llm_caller=llm_caller)
+                if raw_prose and len(raw_prose.strip()) >= 40:
+                    dsr_prose = raw_prose.strip()
+                    models_used["prose_draft"] = m_prose
+                    log(f"[WRITERS ROOM] Stage 2a DSR 自由文学母稿完成 ({m_prose}): {len(dsr_prose)} 字")
+            except Exception as exc:
+                log(f"[WRITERS ROOM] Stage 2a DSR 自由起稿跳过并直入对白编译: {exc}")
+
+        # ---------- Stage 2b: 对白医生（忠实编译 DSR 文学母稿/IBSEN 火花 -> 双层剧本 JSON） ----------
+        log("[WRITERS ROOM] Stage 2b 对白医生按机械语态卡与潜台词规范编译双层剧本...")
         dlg_prompt = _build_dialogue_prompt(
             architect_plan=architect_plan, characters=chars, story_ledger=base_ledger,
-            genre=genre, style_exemplars=style_exemplars, lorebook_hits=lore_hits,
+            genre=genre, episode_num=episode_num, style_exemplars=style_exemplars,
+            lorebook_hits=lore_hits, dsr_prose=dsr_prose,
+            ibsen_transcript=str((ibsen_res or {}).get("formatted_transcript") or ""),
         )
         m_dlg, cur_draft = invoke_stage_json("dialogue", dlg_prompt, st, temperature=0.70, llm_caller=llm_caller)
         models_used["dialogue"] = m_dlg
@@ -2139,18 +2906,36 @@ def run_writers_room(
             raise RuntimeError("对白医生未返回有效双层文学剧本 JSON")
         if not cur_draft.get("ledger_updates") and architect_plan.get("ledger_updates"):
             cur_draft["ledger_updates"] = architect_plan["ledger_updates"]
-        log(f"[WRITERS ROOM] Stage 2 初稿完成 ({m_dlg})")
+        log(f"[WRITERS ROOM] Stage 2b 初稿完成 ({m_dlg})")
 
-    # ---------- Stage 3: 空间防瞬移 + 盲测归因 + 独立围读 + 6 维严苛裁判 + 结构/对白分级回炉 ----------
+        # ---------- Stage 2.4: huoren-write 中文活人感去 AI 味精修 ----------
+        if use_humanizer:
+            cur_draft, humanizer_meta = _run_humanizer_pass(
+                cur_draft,
+                characters=chars,
+                story_ledger=base_ledger,
+                genre=genre,
+                settings=st,
+                llm_caller=llm_caller,
+                log=log,
+            )
+            if humanizer_meta.get("model"):
+                models_used["humanize"] = humanizer_meta["model"]
+
+    # ---------- Stage 3: 空间防瞬移 + StoryGraph 穿帮雷达 + AI味硬检 + 盲测归因 + 6 维严苛裁判 + 分级回炉 ----------
     rounds_history: list[dict[str, Any]] = []
     best_draft = cur_draft
     best_eval: dict[str, Any] = {"overall_score": -1, "scores": {}, "findings": [], "summary": ""}
     best_blind_attr: dict[str, Any] | None = None
     best_spatial: dict[str, Any] | None = None
+    best_ai_flavor: dict[str, Any] | None = None
+    best_storygraph: dict[str, Any] | None = None
 
     for rd in range(1, max_rd + 1):
         det = audit_writers_room_draft(cur_draft, characters=chars, story_ledger=base_ledger)
         spatial_rep = det.get("spatial_blocking") or audit_spatial_blocking(cur_draft)
+        ai_flavor_rep = det.get("ai_flavor_audit") or audit_chinese_ai_flavor(cur_draft)
+        sg_rep = det.get("storygraph_audit") or audit_storygraph_continuity(cur_draft, story_ledger=base_ledger)
         blind_attr: dict[str, Any] | None = None
         if enable_blind_attribution:
             blind_attr = run_blind_line_attribution(
@@ -2177,8 +2962,9 @@ def run_writers_room(
 
         crit_prompt = _build_critic_prompt(
             draft=cur_draft, characters=chars, story_ledger=base_ledger,
-            det_audit=det, target_score=tgt, prev_fingerprint=prev_fingerprint,
-            lorebook_hits=lore_hits, blind_attribution=blind_attr,
+            det_audit=det, target_score=tgt, episode_num=episode_num,
+            prev_fingerprint=prev_fingerprint, lorebook_hits=lore_hits,
+            blind_attribution=blind_attr,
         )
         m_crit, llm_crit = invoke_stage_json("critic", crit_prompt, st, temperature=0.32, llm_caller=llm_caller)
         models_used["critic"] = m_crit
@@ -2193,6 +2979,8 @@ def run_writers_room(
             "revision_route": rev_route,
             "blind_accuracy": None if (not blind_attr or blind_attr.get("skipped")) else blind_attr["accuracy"],
             "spatial_teleports": len(spatial_rep.get("teleports") or []),
+            "em_dash_ratio": ai_flavor_rep.get("em_dash_ratio", 0.0),
+            "storygraph_errors": sum(1 for x in (sg_rep.get("findings") or []) if x.get("severity") == "error"),
             "summary": ev["summary"],
             "findings": ev["findings"],
         })
@@ -2205,6 +2993,8 @@ def run_writers_room(
             best_eval = ev
             best_blind_attr = blind_attr
             best_spatial = spatial_rep
+            best_ai_flavor = ai_flavor_rep
+            best_storygraph = sg_rep
         if ev["overall_score"] >= tgt and ev["error_count"] == 0:
             log(f"[WRITERS ROOM] 第 {rd} 轮已达标 ({ev['overall_score']} >= {tgt})，锁定文学定稿！")
             break
@@ -2234,8 +3024,10 @@ def run_writers_room(
                 characters=chars,
                 story_ledger=base_ledger,
                 genre=genre,
+                episode_num=episode_num,
                 style_exemplars=style_exemplars,
                 lorebook_hits=lore_hits,
+                dsr_prose=dsr_prose,
                 rewrite_feedback=ev["findings"],
                 previous_draft=cur_draft,
             )
@@ -2245,6 +3037,22 @@ def run_writers_room(
                 if not next_draft.get("ledger_updates") and architect_plan.get("ledger_updates"):
                     next_draft["ledger_updates"] = architect_plan["ledger_updates"]
                 cur_draft = next_draft
+                if use_humanizer:
+                    rw_af = audit_chinese_ai_flavor(cur_draft)
+                    if rw_af.get("findings"):
+                        cur_draft, hum_rw_meta = _run_humanizer_pass(
+                            cur_draft,
+                            characters=chars,
+                            story_ledger=base_ledger,
+                            genre=genre,
+                            settings=st,
+                            llm_caller=llm_caller,
+                            log=log,
+                        )
+                        if hum_rw_meta.get("applied"):
+                            humanizer_meta = hum_rw_meta
+                            if hum_rw_meta.get("model"):
+                                models_used[f"humanize_r{rd + 1}"] = hum_rw_meta["model"]
             else:
                 log("[WRITERS ROOM] 定向重写未返回有效 JSON，保留当前最高分版本")
                 break
@@ -2279,11 +3087,16 @@ def run_writers_room(
             director_spec["shots"] = cine.enforce_storyboard_diversity(director_spec["shots"])
             director_spec["storyboard_audit"] = cine.audit_storyboard_diversity(director_spec["shots"])
 
-    # ---------- 更新跨集因果伏笔账本 + 沉淀超长剧 Lorebook 条目 ----------
+    # ---------- 更新跨集因果伏笔账本 + StoryGraph/DraMaze 冷却记忆 + 沉淀超长剧 Lorebook 条目 ----------
     ep_tag = f"ep{int(episode_num):02d}"
-    ledger_delta = best_draft.get("ledger_updates") or architect_plan.get("ledger_updates") or {}
+    ledger_delta = dict(best_draft.get("ledger_updates") or architect_plan.get("ledger_updates") or {})
     if not ledger_delta.get("episode_log") and best_draft.get("logline"):
-        ledger_delta = {**ledger_delta, "episode_log": [f"{best_draft.get('episode_title') or title}：{best_draft['logline']}"]}
+        ledger_delta["episode_log"] = [f"{best_draft.get('episode_title') or title}：{best_draft['logline']}"]
+    if not ledger_delta.get("trope_cooldown") and isinstance(winning_pitch, dict) and winning_pitch.get("angle"):
+        ledger_delta["trope_cooldown"] = [{
+            "twist_type": str(winning_pitch.get("angle") or "").strip()[:60],
+            "conflict_pattern": str(best_draft.get("logline") or "").strip()[:60],
+        }]
     updated_ledger = merge_story_ledger(base_ledger, ledger_delta, episode_tag=ep_tag)
     new_lore_entries = lb.extract_lore_entries_from_writers_room(
         {"literary_script": best_draft, "updated_story_ledger": updated_ledger},
@@ -2304,6 +3117,11 @@ def run_writers_room(
         "findings": best_eval["findings"],
         "rounds": rounds_history,
         "pitch_selection": pitch_selection,
+        "ibsen_improvisation": ibsen_res,
+        "dsr_prose": dsr_prose,
+        "humanizer": humanizer_meta,
+        "ai_flavor_audit": best_ai_flavor,
+        "storygraph_audit": best_storygraph,
         "blind_attribution": best_blind_attr,
         "spatial_blocking": best_spatial,
         "lorebook_hits": lore_hits,
@@ -2353,6 +3171,33 @@ def render_writers_room_markdown(result: dict[str, Any]) -> str:
         )
         for cf in (ba.get("confused") or [])[:5]:
             lines.append(f"- 混淆句 [{cf.get('id')}/第{cf.get('scene_idx')}场]：「{cf.get('line', '')}」（实为 {cf.get('actual')}，误判为 {cf.get('predicted')}）")
+    ib = result.get("ibsen_improvisation")
+    if isinstance(ib, dict) and not ib.get("skipped") and ib.get("turns"):
+        lines.append(
+            f"\n## IBSEN 隔离角色分身片场飙戏实录（第 {ib.get('scene_idx')} 场 · {' vs '.join(ib.get('participants') or [])}）"
+        )
+        for t in ib["turns"]:
+            if isinstance(t, dict):
+                lines.append(f"- 轮{t.get('turn')} {t.get('speaker')}（动作：{t.get('action', '')}）：「{t.get('line', '')}」（暗想：{t.get('inner_thought', '')}）")
+    hum = result.get("humanizer")
+    af = result.get("ai_flavor_audit")
+    if isinstance(hum, dict) and hum.get("model"):
+        status = "已生效" if hum.get("applied") else f"已回滚({hum.get('rollback_reason', '')})"
+        lines.append(
+            f"\n## huoren-write 中文活人感去 AI 味精修（{status} · {hum.get('model')}）\n"
+            f"- 破折号腔占比：{float(hum.get('before_em_dash_ratio') or 0) * 100:.0f}% -> {float(hum.get('after_em_dash_ratio') or 0) * 100:.0f}% | "
+            f"AI 模板/工整排比命中：{hum.get('before_flavor_hits', 0)} -> {hum.get('after_flavor_hits', 0)}"
+        )
+    elif isinstance(af, dict):
+        lines.append(
+            f"\n## 中文活人感体检（{'通过' if af.get('passed') else '有待精修'}）\n"
+            f"- 破折号腔占比：{float(af.get('em_dash_ratio') or 0) * 100:.0f}% | AI 模板命中：{af.get('flavor_hits', 0)} | 排比命中：{af.get('parallel_hits', 0)}"
+        )
+    sg = result.get("storygraph_audit")
+    if isinstance(sg, dict) and sg.get("findings"):
+        lines.append(f"\n## StoryGraph 实体状态图谱穿帮检查（{'通过' if sg.get('passed') else '检出穿帮'}）")
+        for sf in sg["findings"][:6]:
+            lines.append(f"- [{sf.get('severity', 'warn')}/第{sf.get('scene_idx', 0)}场] {sf.get('issue', '')}")
     sb = result.get("spatial_blocking")
     if isinstance(sb, dict) and sb.get("tracked_characters"):
         lines.append(
@@ -2417,6 +3262,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--format", dest="fmt", choices=["h3_scenes", "studio_shots"], default="h3_scenes")
     ap.add_argument("--rounds", type=int, default=2, help="审稿改稿最大轮次（1~4）")
     ap.add_argument("--target-score", type=int, default=86, help="达标分数线")
+    ap.add_argument("--no-dsr", action="store_true", help="关闭 DSR 零 JSON 自由文学起稿阶段")
+    ap.add_argument("--no-ibsen", action="store_true", help="关闭 IBSEN 隔离角色分身片场飙戏阶段")
+    ap.add_argument("--no-humanizer", action="store_true", help="关闭 huoren-write 中文活人感去 AI 味精修关")
     ap.add_argument("--characters-json", default="", help="角色语态卡 JSON 文件路径")
     ap.add_argument("--ledger-json", default="", help="跨集因果伏笔账本 JSON 文件路径")
     ap.add_argument("--lorebook-json", default="", help="超长剧 Lorebook 记忆库 JSON 文件路径（自动 Hybrid RAG 检索并回写新条目）")
@@ -2460,6 +3308,9 @@ def main(argv: list[str] | None = None) -> None:
         output_format=args.fmt,
         max_rounds=args.rounds,
         target_score=args.target_score,
+        enable_dsr_prose=not args.no_dsr,
+        enable_ibsen_roleplay=not args.no_ibsen,
+        enable_humanizer=not args.no_humanizer,
         log_fn=lambda m: print(m, flush=True),
     )
     out_dir = Path(args.out_dir)
