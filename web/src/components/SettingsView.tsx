@@ -1598,17 +1598,31 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               />
               <span className="min-w-0">词级卡点渐亮字幕（短剧竖屏逐词高亮，纯净电影模式自动克制）</span>
             </label>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">人物肤质与面光审美</label>
+                <select
+                  value={form.portrait_look ?? "auto"}
+                  onChange={(e) => setForm({ ...form, portrait_look: e.target.value })}
+                  className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="auto">按题材自动匹配（现代白皙通透 / 边塞保留写实）</option>
+                  <option value="luminous_fair">清透白皙人像（对标 Seedance/Kling 柔光通透感）</option>
+                  <option value="natural_balanced">自然质感电影（清澈还原不暗哑）</option>
+                  <option value="gritty_cinema">粗粝胶片写实（边塞/战争/硬派悬疑）</option>
+                </select>
+              </div>
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">整片胶片母带封装</label>
                 <select
-                  value={form.film_mastering ?? "cinema_35mm"}
+                  value={form.film_mastering ?? "auto"}
                   onChange={(e) => setForm({ ...form, film_mastering: e.target.value })}
                   className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                 >
-                  <option value="auto">按题材自动选母带（广告纯净 / 纪录片自然 / 大片35mm）</option>
-                  <option value="natural_2383">Kodak 2383 胶片 + Halation + 有机银盐颗粒（v4.7 旗舰推荐）</option>
+                  <option value="auto">按题材自动选母带（现代清透白皙 / 广告纯净 / 大片35mm）</option>
+                  <option value="luminous_porcelain">清透白皙人像 Pro（1/8 光学柔光通透·对标 Seedance/Kling，零颗粒）</option>
                   <option value="luminous_portrait">高通透商业人像（亮泽白皙+保眼神光+零暗角）</option>
+                  <option value="natural_2383">Kodak 2383 胶片 + Halation + 有机银盐颗粒（边塞/古装电影感）</option>
                   <option value="cinema_35mm">35mm 电影胶片（柔高光+微颗粒+轻暗角）</option>
                   <option value="natural_doc">自然纪实去油（无暗角）</option>
                   <option value="clean_digital">纯净高光保护（零颗粒）</option>

@@ -88,7 +88,7 @@ def test_pixel_face_crop_and_prompt(tmp: Path, ff: str) -> None:
     assert "fifth reference photograph" in p_r2v
     assert "天都要落雨了" in p_r2v
     assert "爷爷 listen and react naturally in complete silence" in p_r2v
-    assert "zero beauty filter" in p_r2v.lower()
+    assert "luminous skin" in p_r2v.lower() and "fine wrinkles" not in p_r2v.lower() and "zero beauty filter" not in p_r2v.lower()
     # 严禁使用已弃用的控制标签
     for banned in ("<IMAGE_REF_0>", "<FIRST_FRAME>", "<LAST_FRAME>", "<VIDEO_REF_0>"):
         assert banned not in p_r2v, f"banned tag found: {banned}"

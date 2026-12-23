@@ -27,7 +27,7 @@ from filmkit.serve.studio_store import StudioStore
 
 
 def test_natural_live_action_presets_and_h3_prompt():
-    # 1) 真人预设不含美颜/瓷白塑料词，也不触发 R-STORY-DRIVEN-LIGHTING 禁用词
+    # 1) 真人预设不走极端假面塑料词，也不触发 R-STORY-DRIVEN-LIGHTING 禁用词，且现代预设默认提供清透自然光影（不再硬塞 35mm 颗粒与显毛孔）
     forbidden_tokens = (
         "porcelain-ivory skin",
         "studio butterfly beauty",
@@ -39,8 +39,8 @@ def test_natural_live_action_presets_and_h3_prompt():
         low = st.lower()
         for bad in forbidden_tokens:
             assert bad not in low, f"{key} preset still contains forbidden token {bad!r}"
-        assert "skin micro-texture" in low and "pores" in low, f"{key} missing natural skin micro-texture cues"
-        assert "35mm film grain" in low, f"{key} missing organic 35mm film grain cue"
+        assert "live-action" in low and "skin" in low, f"{key} missing live-action skin cues"
+        assert "35mm film grain" not in low, f"{key} should not hardcode 35mm film grain"
 
     # 2) AI 拆镜同时包含剧情驱动光影规则与去 AI 感实拍导演规则
     captured: dict[str, str] = {}
@@ -57,7 +57,7 @@ def test_natural_live_action_presets_and_h3_prompt():
         )
     bd_prompt = captured.get("prompt", "")
     assert "[Story-Driven Lighting & Visual Atmosphere]" in bd_prompt
-    assert "[Natural Live-Action De-AI Directing Rules]" in bd_prompt
+    assert "[Natural Live-Action Directing Rules]" in bd_prompt
     assert "[Bright High-Key Visual Lighting Rule" not in bd_prompt
 
     # 3) H3 实拍 Prompt 默认禁止逐镜随机 AI 配乐、使用有机手持呼吸运镜
@@ -409,15 +409,16 @@ def test_chinese_viral_skit_and_localization():
     from filmkit.publish import packager
     from filmkit.serve.server import FilmServer
 
-    # 1) 默认预设切换为 chinese_viral_skit，且全部写实预设均含中国本土骨相与防混血/网红约束
+    # 1) 默认预设切换为 chinese_viral_skit，且全部现代真人预设保持本土东亚审美并默认走清透白皙母带（解除单眼皮/黄皮/强哑光锁）
     keys = list(engines.PROJECT_PRESETS.keys())
     assert keys[0] == "chinese_viral_skit", f"First preset must be chinese_viral_skit, got {keys}"
     for key in ("chinese_viral_skit", "live_action_drama", "urban_romance"):
         low = engines.PROJECT_PRESETS[key]["style"].lower()
-        assert "native mainland han chinese" in low, f"{key} missing native mainland Han Chinese cue"
-        assert "monolid or inner-double eyelids" in low, f"{key} missing authentic eyelid bone cue"
-        assert "zero eurasian or mixed-race" in low, f"{key} missing anti-mixed-race guard"
-        assert "zero korean plastic-surgery" in low, f"{key} missing anti-plastic-idol guard"
+        assert "native mainland chinese" in low, f"{key} missing native mainland Chinese cue"
+        assert "east asian" in low, f"{key} missing East Asian harmony cue"
+        assert "luminous" in low, f"{key} missing luminous complexion cue"
+        assert "monolid or inner-double eyelids" not in low, f"{key} should not hardcode monolid"
+        assert engines.PROJECT_PRESETS[key].get("default_mastering") == "luminous_porcelain"
 
     # 2) AI 拆镜在 chinese_viral_skit 模式下注入 1-2 分钟爆梗三段式节奏与中国本土化规则
     captured_bd: dict[str, str] = {}
@@ -433,7 +434,7 @@ def test_chinese_viral_skit_and_localization():
             preset="chinese_viral_skit",
         )
     bd_p = captured_bd["prompt"]
-    assert "[Authentic Mainland Chinese Character & Environment Localization]" in bd_p
+    assert "[Chinese Character & Environment Authenticity]" in bd_p
     assert "[1-2 Minute Viral Punchline Skit Pacing (Weixin Channels High-Completion Rule)]" in bd_p
     assert "60–110 seconds" in bd_p
 
@@ -477,8 +478,8 @@ def test_chinese_viral_skit_and_localization():
             with patch.object(engines, "generate_image_asset", side_effect=_fake_img):
                 _req("POST", f"/api/studio/characters/{cid}/generate-ref", {})
             cp = captured_img["prompt"].lower()
-            assert "native han chinese facial bone structure" in cp, cp
-            assert "zero eurasian mixed-race" in cp, cp
+            assert "east asian" in cp and "luminous translucent complexion" in cp, cp
+            assert "zero beauty-filter" not in cp, cp
             assert "studio neutral luxury" not in cp, cp
         finally:
             srv.stop()

@@ -709,13 +709,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         st = studio.get_settings()
         is_live = (proj.get("preset") or "chinese_viral_skit") in _LIVE_ACTION_PRESETS
         if is_live:
+            from filmkit import cinematography as _cine
+            look_clause = _cine.portrait_casting_look_clause(
+                str(st.get("portrait_look") or "auto"),
+                preset=str(proj.get("preset") or ""),
+                style_base=str(proj.get("style") or ""),
+            )
             prompt = (
-                f"{proj['style']}, candid natural mainland Chinese character casting photo, "
-                f"ordinary relatable native Han Chinese facial bone structure (natural monolid or inner-double eyelids, "
-                f"soft brow ridge, moderate nose bridge, clean neutral 5200K natural skin tone with subtle real pores "
-                f"and 100% dry velvety powder-set matte finish, strictly zero oily glare, zero sweat shine, everyday Chinese hairstyle and domestic attire, "
-                f"zero Eurasian mixed-race features, zero Korean plastic-surgery V-chin idol face, zero beauty-filter smoothing), "
-                f"waist-up three-quarter natural view, clean neutral 5200K diffused soft front daylight in an everyday mainland Chinese room, "
+                f"{proj['style']}, {look_clause}, "
+                f"waist-up clean front-facing portrait view against a softly defocused uncluttered backdrop, "
                 f"{c['look'] or c['name']}"
             ).strip(", ")
         else:
@@ -817,7 +819,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         st = studio.get_settings()
         is_live = (proj.get("preset") or "chinese_viral_skit") in _LIVE_ACTION_PRESETS
         loc_hint = (
-            "authentic everyday mainland Chinese real-life architecture, natural daylight or practical indoor lighting, "
+            "photorealistic real-world architectural photography with natural daylight or motivated interior lighting matching the story setting, "
             if is_live else ""
         )
         prompt = (

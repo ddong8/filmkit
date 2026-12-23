@@ -397,7 +397,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
     "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
-    "film_mastering": "auto",                # 整片电影胶片母带封装：auto（真人预设走无暗角自然收口，悬疑漫剧走 cinema_35mm）| luminous_portrait | cinema_35mm | natural_doc | clean_digital | none
+    "film_mastering": "auto",                # 整片电影母带封装：auto（现代人像默认走 luminous_porcelain 1/8柔光清透，古装走 clean_digital，悬疑漫剧走 cinema_35mm）| luminous_porcelain | luminous_portrait | natural_2383 | cinema_35mm | natural_doc | clean_digital | none
+    "portrait_look": "auto",                 # 人物肤质与面光审美档位：auto（现代默认白皙通透，边塞/战损自动保留电影粗粝）| luminous_fair | natural_balanced | gritty_cinema
     "room_tone": "auto",                     # 同场景连续底噪：auto | warm_indoor | office_ac | street_distant | night_quiet | rain_window | hall_air | none
     "room_tone_volume": 0.06,                # 连续底噪音量（0.0~0.25，极轻隐形黏合切镜）
     "subtitle_karaoke": True,                # 词级卡点渐亮字幕（纯净电影模式自动克制，短剧竖屏自动开启）

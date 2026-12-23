@@ -790,16 +790,16 @@ GENRE_QC_CRITERIA: dict[str, str] = {
         "restrained grounded acting, and consistent motivated lighting across every sampled frame."
     ),
     "chinese_viral_skit": (
-        "[Genre-Specific Viral Skit QC] Strictly verify lively authentic comedic micro-expressions, mainland Chinese everyday props, "
-        "dry matte natural skin (zero oily plastic shine), and complete full-head framing."
+        "[Genre-Specific Viral Skit QC] Strictly verify lively authentic comedic micro-expressions, consistent everyday props, "
+        "clear natural luminous skin texture (zero waxy distortion or patchy artifacts), and complete full-head framing."
     ),
     "live_action_drama": (
-        "[Genre-Specific Live-Action Drama QC] Strictly verify authentic restrained dramatic acting, natural dry matte Han Chinese skin texture "
-        "(zero oily glare/waxiness), stable hand-held props, and consistent eye-line/framing."
+        "[Genre-Specific Live-Action Drama QC] Strictly verify authentic expressive dramatic acting, clear natural luminous skin texture "
+        "(zero patchy blotches or waxy artifacts), stable hand-held props, and consistent eye-line/framing."
     ),
     "urban_romance": (
-        "[Genre-Specific Urban Romance QC] Strictly verify warm authentic chemistry, natural matte skin texture without over-bright plastic sheen, "
-        "and gentle genuine emotional micro-expressions."
+        "[Genre-Specific Urban Romance QC] Strictly verify warm authentic chemistry, fair clear translucent luminous skin texture "
+        "(zero muddy blotches or unnatural plastic distortion), and genuine emotional micro-expressions."
     ),
     "costume_drama": (
         "[Genre-Specific Costume Drama QC] Strictly verify authentic historical Chinese hairstyle/hairpins/hanfu layering continuity "

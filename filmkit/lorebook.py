@@ -348,8 +348,12 @@ def export_h3_production_script(
     template_script_path: Path | None = None,
     aspect: str = "vertical",
     lora_map: dict[str, tuple[str, float]] | None = None,
+    genre: str = "",
+    portrait_look: str = "auto",
 ) -> tuple[str, Path | None]:
     """把多智能体编剧室产出的 `h3_scenes` 一键编译为可执行 `filmkit.production` 制片脚本并通过语法校验。"""
+    from filmkit import cinematography as _cine
+
     res = writers_room_result if isinstance(writers_room_result, dict) else {}
     dir_spec = res.get("director_spec") if isinstance(res.get("director_spec"), dict) else {}
     h3_scenes = list(dir_spec.get("h3_scenes") or [])
@@ -363,7 +367,23 @@ def export_h3_production_script(
     ep_slug = f"ep{ep_n:02d}"
     film_slug = f"{project_slug}_{ep_slug}"
     film_title = str(res.get("episode_title") or f"第{ep_n}集").strip()
-    style_base = str(dir_spec.get("style") or "Prestige Chinese historical cinema realism, ARRI Alexa 35, dry matte skin with real pores, natural lens depth").strip()
+    eff_genre = str(genre or res.get("genre") or project_name or "").strip()
+    eff_look = _cine.resolve_portrait_look(portrait_look, genre=eff_genre, style_base=str(dir_spec.get("style") or ""))
+    default_style = (
+        "High-clarity Chinese modern cinema photography, soft diffused frontal beauty key light, fair clear translucent luminous skin, crisp eye catchlights, natural lens depth"
+        if eff_look == "luminous_fair"
+        else "Prestige Chinese cinema realism, flattering motivated cinematic lighting, healthy natural skin texture, natural lens depth"
+    )
+    style_base = str(dir_spec.get("style") or default_style).strip()
+    default_film_finish = _cine.recommended_mastering_for_look(portrait_look, genre=eff_genre, style_base=style_base)
+    is_historical = any(k in (eff_genre + " " + style_base).lower() for k in ("古装", "汉", "唐", "宋", "明", "清", "历史", "悬疑", "权谋", "武侠", "historical", "dynasty"))
+    default_bgm_prompt = (
+        "Prestige Chinese historical investigative suspense film score, acoustic orchestral strings, pipa, muted frame drums, "
+        "building taut parallel-action suspense and dramatic cliffhanger peak; strictly instrumental, zero vocals"
+        if is_historical
+        else "Refined contemporary Chinese cinema drama score, warm acoustic piano, expressive solo cello and delicate modern strings "
+        "with subtle emotional swells matching the scene beats; strictly instrumental, zero vocals"
+    )
 
     # 若提供同项目参考模板脚本，尝试复用已有定妆照与声纹/角色描述
     tpl_mod: dict[str, Any] = {}
@@ -428,7 +448,8 @@ def export_h3_production_script(
         cast_names.setdefault(k, cn)
         if ch_obj.get("look") and k not in cast_desc:
             cast_desc[k] = str(ch_obj["look"]).strip()
-        cast_desc.setdefault(k, f"Authentic mainland Han Chinese character {cn}, dry natural matte skin")
+        default_skin_hint = "fair clear translucent luminous East Asian complexion" if eff_look == "luminous_fair" else "natural healthy East Asian complexion"
+        cast_desc.setdefault(k, f"Authentic Chinese character {cn}, {default_skin_hint}")
         voice_specs.setdefault(k, f"natural crisp standard Mainland Mandarin voice for {cn}, zero regional accent")
         chars_meta.append({
             "name": cn,
@@ -548,7 +569,8 @@ SESSION_FILE = Path("/tmp/colab_g4_live_session.json")
 STRICT_CINEMATOGRAPHY = False
 AUTO_FIRST_FRAME = False
 CHAIN_SCENE_KEYFRAMES = True
-FILM_FINISH = "natural_2383"
+FILM_FINISH = {default_film_finish!r}
+PORTRAIT_LOOK = {eff_look!r}
 OUTPUT_FPS = 24
 TRIM_DEAD_AIR = True
 MULTI_ANGLE_REFS = False
@@ -605,6 +627,7 @@ def h3_prompt(s: dict[str, Any], *, has_voice_anchor: bool) -> str:
         voice_spec=VOICE_SPECS.get(spk, ""),
         has_voice_anchor=has_voice_anchor,
         action_physics=False,
+        portrait_look=PORTRAIT_LOOK,
     )
     if "shen" in (s.get("refs") or []) and "shen" in _LORA_MAP:
         prompt = "xqz_shen, " + prompt
@@ -613,10 +636,7 @@ def h3_prompt(s: dict[str, Any], *, has_voice_anchor: bool) -> str:
 
 PERSON_OF: dict[str, str] = {{}}
 BGM_FILE = FILM_DIR / f"score_{{FILM_SLUG}}.mp3"
-BGM_PROMPT = (
-    "Prestige Chinese historical investigative suspense film score, acoustic orchestral strings, pipa, muted frame drums, "
-    "building taut parallel-action suspense and dramatic cliffhanger peak; strictly instrumental, zero vocals"
-)
+BGM_PROMPT = {default_bgm_prompt!r}
 BGM_VOLUME = 0.25
 ROOM_TONE = "warm_indoor"
 COLOR_ANCHOR_SHOT = None

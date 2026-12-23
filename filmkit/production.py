@@ -2805,11 +2805,14 @@ def preflight(spec: FilmSpec) -> None:
                     pinfo = (spec.prop_bible or {}).get(pk)
                     if pinfo and Path(pinfo["path"]).is_file():
                         cast_prop_refs.append(Path(pinfo["path"]))
+                look_clause = cine.portrait_casting_look_clause(
+                    str(plan.get("portrait_look") or getattr(spec, "portrait_look", "auto") or "auto"),
+                    style_base=str(plan.get("character_desc") or ""),
+                )
                 c_prompt = (
                     f"Photorealistic high-budget Chinese cinema character portrait of {plan.get('character_desc') or ref_key}, "
-                    f"wearing {plan['outfit_desc']}. Lighting: {plan.get('scene_lighting') or 'clean neutral 5200K diffused natural light'}. "
-                    "Authentic Han Chinese facial features, dry velvety natural matte skin with zero oily forehead glare and zero plastic beauty filter, "
-                    "ARRI Alexa 35 50mm cinema lens, zero text or watermark."
+                    f"wearing {plan['outfit_desc']}. Lighting: {plan.get('scene_lighting') or 'clean soft diffused 5400K natural frontal daylight'}. "
+                    f"{look_clause}, 50mm cinema portrait prime lens, zero text or watermark."
                 )
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 srv_engines._generate_via_gemini_image(c_prompt, cast_prop_refs, {}, dst, aspect=spec.aspect)

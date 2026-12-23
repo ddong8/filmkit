@@ -2376,7 +2376,7 @@ def _build_director_prompt(
             f"终审锁定完整文学剧本：\n{_dump_full_json(locked_draft, max_chars=32000)}\n\n"
             "严格返回紧凑 JSON（不要 markdown 围栏）：\n"
             "{\n"
-            '  "style": "英文全局院线电影摄影风格描述（dry matte skin, real pores, natural lens depth）",\n'
+            '  "style": "英文全局院线电影摄影风格描述（按题材自然匹配：现代/都市/治愈走清透柔光白皙人像质感，古装/战争走对应时代电影光影，严禁把所有题材写死为粗糙哑光）",\n'
             '  "h3_scenes": [\n'
             "    {\n"
             '      "idx": 1,\n'
@@ -2414,7 +2414,7 @@ def _build_director_prompt(
         "分镜硬规范：\n"
         "1) 景别交替：`wide` / `medium_wide` / `ots` / `medium` / `closeup` / `extreme_closeup` 错落推进，禁止连续 >2 镜同景别同角度；\n"
         "2) 视线硬规范：所有人物开口说话的特写/中景镜头默认使用 `eyeline: \"to_camera\"`（正脸与双眼直接对准镜头自然说话，杜绝长期侧脸偏镜）；仅全景走位/纯道具特写才用非正对视线；\n"
-        "3) `prompt` 必须写细致的英文电影画面描述，把文学剧本里的 `physical_tell` 具象化为镜头、光线、道具交互与自然微动作（真实华语质感、哑光自然肤质，无文字水印）；\n"
+        "3) `prompt` 必须写细致的英文电影画面描述，把文学剧本里的 `physical_tell` 具象化为镜头、光线、道具交互与自然微动作（按题材匹配清透柔光人像或对应时代电影质感，无文字水印）；\n"
         "4) `acting` 把 `subtext` 与 `tone` 凝练为给视频模型与配音的表演指导；\n"
         "5) 时长按台词字数与动作节拍错落分布（动作/反应拍 2.0~3.2s，对白拍 3.4~5.8s）。\n\n"
         f"角色表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
@@ -2496,7 +2496,7 @@ def _draft_to_fallback_shots(draft: dict[str, Any], *, output_format: str) -> di
                 "sound": str(sc.get("sound_cue") or "realistic cinematic environmental foley, subtle footsteps and cloth rustle"),
                 "beats": beats_out,
             })
-        return {"style": "Prestige Chinese cinema realism, dry matte skin with real pores, natural lens depth", "h3_scenes": h3_scenes}
+        return {"style": "High-clarity Chinese cinema photography, soft flattering key light, clear luminous natural skin, organic lens depth", "h3_scenes": h3_scenes}
 
     shots_out: list[dict[str, Any]] = []
     for si, sc in enumerate(scenes, 1):
@@ -2534,7 +2534,7 @@ def _draft_to_fallback_shots(draft: dict[str, Any], *, output_format: str) -> di
                 "prompt": f"Prestige Chinese live-action cinema scene at {loc or 'story location'}. {tell or 'Character reacts with sharp restrained tension'}.",
             })
     return {
-        "style": "Prestige Chinese live-action drama cinematography, natural matte skin texture, dramatic practical lighting",
+        "style": "High-clarity Chinese live-action drama cinematography, soft flattering key light, clear luminous skin texture, natural lens depth",
         "voices": {},
         "shots": shots_out,
     }

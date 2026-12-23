@@ -329,69 +329,64 @@ def _call_openai_compat_storyboard(prompt: str, settings: dict[str, Any]) -> tup
     return model, _extract_json_block(msg)
 
 
-# 通用中国本土化人物与生活场景强约束（彻底纠偏 AI 默认混血脸/韩系网红脸/欧式精装样板房）
+# 通用中国本土化人物与生活场景美学基线（保持真实东亚/中国语境，不再强锁路人单眼皮黄皮或粗糙哑光，充分兼容白皙通透商业质感与多元题材）
 CHINESE_LOCALIZATION_PROMPT = (
-    "authentic everyday native mainland Han Chinese faces with natural ordinary non-influencer appearance, "
-    "soft natural East Asian brow ridge and moderate nose bridge, natural monolid or inner-double eyelids, "
-    "warm natural Chinese yellow-undertone skin with subtle pores and realistic age details, "
-    "everyday mainland Chinese hairstyles and grounded domestic clothing, "
-    "authentic lived-in mainland Chinese everyday environments with real local Chinese details and signage, "
-    "zero Eurasian or mixed-race deep-set eyes, zero Korean plastic-surgery V-chin idol look, "
-    "zero Westernized marble mansion or sterile European interior"
+    "authentic native mainland Chinese visual aesthetic with harmonious East Asian facial proportions, "
+    "clear healthy luminous complexion matching the story's lighting and character appeal, "
+    "natural Chinese styling and wardrobe suited to the character's role and era, "
+    "grounded Chinese environments and props fitting the script's world, "
+    "zero awkward Eurasian distortion, zero uncanny plastic-surgery stiffness"
 )
 
 PROJECT_PRESETS: dict[str, dict[str, Any]] = {
     "chinese_viral_skit": {
         "label": "中国化爆梗短视频（1-2分钟高完播推荐）",
         "style": (
-            "grounded contemporary mainland Chinese slice-of-life comedy and twist short video shot on Sony FX6 and ARRI Alexa Mini "
-            "with 35mm and 50mm documentary-cinema primes, "
+            "polished contemporary mainland Chinese short-drama and viral comedy cinematography shot on cinema prime lenses, "
             f"{CHINESE_LOCALIZATION_PROMPT}, "
-            "realistic human skin micro-texture, subtle pores, zero airbrushing or beauty-filter smoothing, "
-            "tactile everyday woven fabrics and real cluttered local props (ceramic mugs, insulated flasks, phones, neighborhood groceries, Chinese office desks), "
-            "story-driven natural lighting with organic shadow falloff, candid lively relatable micro-expressions and comedic timing, "
-            "subtle organic 35mm film grain, true live-action handheld photography"
+            "clean soft diffused frontal key lighting illuminating fair clear luminous skin and bright eye catchlights, "
+            "tactile realistic fabrics and authentic contemporary Chinese settings matching the plot, "
+            "vivid lively micro-expressions and crisp comedic timing, true high-clarity live-action photography"
         ),
         "subtitle_preset": "skit_variety",
+        "default_mastering": "luminous_porcelain",
     },
     "live_action_drama": {
         "label": "真人写实微故事（国产 S+ 实拍级）",
         "style": (
-            "high-budget contemporary mainland Chinese S+ streaming television drama shot on ARRI Alexa Mini and Sony FX6 "
-            "with 35mm, 50mm, and 85mm cinema prime lenses, "
+            "high-budget contemporary mainland Chinese S+ streaming television drama shot on 35mm, 50mm, and 85mm cinema prime lenses, "
             f"{CHINESE_LOCALIZATION_PROMPT}, "
-            "realistic human skin micro-texture, subtle pores, fine natural expression lines, and organic skin tone variation, "
-            "zero airbrushing or beauty-filter smoothing, natural unstyled hair texture and tactile real woven fabrics, "
-            "lived-in realistic everyday Chinese interiors with practical props and foreground depth, "
-            "story-driven natural lighting with organic shadow falloff, restrained candid micro-expressions, "
-            "subtle organic 35mm film grain, true live-action cinematography, no Western-stereotype Asian features"
+            "flattering soft diffused frontal key light with clean fill illuminating fair clear translucent skin and crisp eye catchlights, "
+            "natural refined facial texture without muddy shadows or harsh blotches, "
+            "atmospheric Chinese interiors and locations with foreground depth, nuanced live-action micro-expressions, true high-clarity cinema photography"
         ),
         "subtitle_preset": "cinema_sub",
+        "default_mastering": "luminous_porcelain",
     },
     "urban_romance": {
-        "label": "都市生活情感（中国实拍质感）",
+        "label": "都市生活情感（清透白皙商业质感）",
         "style": (
-            "contemporary mainland Chinese urban life television cinematography (Tencent/iQIYI S+ live-action look), "
-            "shot on Sony FX6 cinema camera with 35mm and 50mm cinema primes, "
+            "high-end contemporary Chinese urban romance television cinematography (S+ streaming commercial aesthetic), "
+            "shot on 50mm and 85mm cinema portrait primes, "
             f"{CHINESE_LOCALIZATION_PROMPT}, "
-            "realistic human skin micro-texture, subtle pores, understated natural makeup, and organic facial planes, "
-            "zero plastic gloss or beauty-filter skin smoothing, authentic lived-in mainland Chinese apartments, tea shops, and offices "
-            "with real everyday props and foreground depth, story-driven natural daylight or warm practical interior lighting, "
-            "restrained candid human micro-expressions, subtle 35mm film grain, true live-action footage"
+            "clean soft diffused frontal beauty key light with gentle subsurface translucent fair porcelain skin glow, "
+            "bright sparkling eye catchlights, refined natural makeup and clean modern styling, "
+            "chic atmospheric urban apartments, cafes, and offices with soft bokeh depth, tender expressive micro-expressions, crisp high-clarity live-action footage"
         ),
         "subtitle_preset": "manga_gold",
+        "default_mastering": "luminous_porcelain",
     },
     "costume_drama": {
         "label": "古装国风实拍（东方写实美学）",
         "style": (
             "high-budget Chinese historical costume television drama shot on ARRI Alexa LF cinema camera with anamorphic prime lenses, "
-            "authentic live-action native Han Chinese actors with natural East Asian bone structure, soft brow ridge, "
-            "realistic human skin micro-texture and subtle pores, zero mixed-race features or airbrushed CGI look, "
-            "tactile real silk, linen, and hand-stitched embroidery textures, authentic weathered Chinese grey-brick courtyard and wooden architectural details, "
-            "story-driven natural daylight, mist, or warm candlelight with organic shadow falloff, restrained human micro-expressions, "
-            "subtle 35mm film grain, true live-action cinematography"
+            "authentic live-action East Asian actors with harmonious classical Chinese facial aesthetics, "
+            "clear healthy natural skin under flattering motivated lighting, zero uncanny CGI stiffness, "
+            "tactile real silk, linen, and hand-stitched embroidery textures, authentic Chinese architectural and courtyard details matching the dynasty, "
+            "story-driven daylight, mist, or warm candlelight with organic shadow falloff, restrained expressive micro-expressions, true live-action cinematography"
         ),
         "subtitle_preset": "manga_gold",
+        "default_mastering": "clean_digital",
     },
     "guofeng_xuanhuan_epic": {
         "label": "国风玄幻漫剧（华丽 2.5D/3D 燃向）",
@@ -689,38 +684,35 @@ def run_ai_breakdown(
         "- `emotion`: one of `setup`, `tension`, `pause` (brief dramatic music drop right before a revelation or punchline), `twist`, `climax`, `heal` (drives dynamic BGM emotion envelope)\n"
         "- `audio_bridge`: one of `jcut` (incoming room tone/voice leads slightly before cut), `lcut` (outgoing tone/voice carries over next shot's reaction), `jlcut`, or `none`\n"
         "- `sfx`: optional sound cue (`soft_whoosh`, `sub_impact`, `warm_chime`, `paper_rustle`, `door_open`, `camera_shutter`, `page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
-        "For live-action Chinese videos, describe characters as authentic mainland Chinese people photographed with flattering commercial prestige-drama lighting (bright soft diffused off-camera front beauty key light illuminating clear healthy natural skin with bright sparkling eye catchlights against richly defocused deeper-toned interior backgrounds — NEVER harsh backlit white windows darkening the face, NEVER glossy oily forehead hot-spots, NEVER dull muddy gray skin or exaggerated cartoon expressions).\n"
-        "[Two-Person Shot-Reverse-Shot & 180-Degree Axis Continuity]\n"
-        "- In any two-person dialogue scene, shoot genuine TV/film shot-reverse-shot coverage: alternate Over-The-Shoulder (`ots`), tight speaker `closeup`, and silent listener reaction cutaways (`closeup`, `lip_sync: false`) while strictly locking the 180-degree eye-line axis (Speaker A always looks screen-right, Speaker B always looks screen-left).\n"
+        "For live-action Chinese videos, describe characters with flattering commercial prestige-drama lighting (bright soft diffused frontal beauty key light illuminating fair, clear, translucent luminous skin with sparkling eye catchlights against richly defocused backgrounds — NEVER muddy gray shadows, NEVER harsh blotchy textures, NEVER exaggerated cartoon expressions).\n"
+        "[Two-Person Shot-Reverse-Shot & Direct Frontal Eye-Line Clarity]\n"
+        "- In dialogue scenes, alternate varied scales (establishing `wide`, Over-The-Shoulder `ots`, tight speaker `closeup`, reaction cutaways) while keeping speaking characters clearly front-facing (`eyeline: \"to_camera\"` on speaking close-ups and mediums so their full face and both eyes read directly and vividly into the camera lens).\n"
         "- Mark consecutive same-scene coverage shots with `link_prev: true` and use `audio_bridge: \"jcut\"` or `\"lcut\"` so adjacent cuts flow like one continuous take rather than isolated 5-second clips.\n"
-        "[Authentic Mainland Chinese Character & Environment Localization]\n"
-        "- Every character `look` and shot `prompt` MUST specify genuine everyday native Han Chinese facial features (ordinary relatable non-influencer appearance, soft natural brow ridge and moderate nose bridge, natural monolid or inner-double eyelids, warm natural Chinese skin tone, age-appropriate everyday Chinese hairstyles & clothing) — strictly forbid mixed-race/Eurasian deep-set eyes, Korean plastic-surgery V-chin idol looks, or Western fashion-model styling.\n"
-        "- Ground EVERY location in authentic mainland Chinese daily life (Chinese apartment living room with tiled floors/tea table, neighborhood grocery/vegetable market, local diner/tea house, Chinese company pantry/cubicle, community park/square, everyday Chinese props like stainless insulated flasks, ceramic tea cups, Chinese smartphone screens, Chinese street signs) — NEVER generic Western marble mansions or European moldings.\n"
+        "[Chinese Character & Environment Authenticity]\n"
+        "- Match character `look`, wardrobe, makeup, and locations authentically to the story's specific genre, era, and aesthetic (whether modern luxury, warm urban romance, office comedy, historical palace, or frontier drama) — keep East Asian facial harmony natural, photogenic, and clear without forcing a single dull stereotype.\n"
         + skit_addon
         + voice_card_addon
         + cont_addon
         + "[Story-Driven Lighting & Visual Atmosphere]\n"
-        "- Choose time of day, lighting key, and color atmosphere strictly according to the specific plot, genre, and scene mood (e.g., bright sunlit daylight for warm/modern daytime conflicts; atmospheric low-key, warm practical lamps, rain, neon, or candlelight for suspense, mystery, or emotional night scenes) — never force a single global bright or dark look.\n"
-        "- Whether a scene is high-key or low-key, keep characters' faces clearly legible with well-shaped cinematic key/rim lighting and avoid muddy, flat underexposure.\n"
-        "[Cinema Blocking & Eye-Line Rules (CRITICAL — NO Mugshot Lineups)]\n"
-        "- NEVER place two characters standing stiffly side-by-side staring straight into the camera like cut-out portraits.\n"
-        "- Use real television drama blocking with foreground/midground depth, natural interpersonal proximity (allies/couples stand close or angled together; rivals confront across a table via Over-The-Shoulder OTS framing where one character's blurred shoulder anchors the foreground edge while focus locks onto the speaker across from them).\n"
-        "- Enforce matched eye-lines (180-degree rule) WITH near-axis front-facing close-ups (`eyeline: \"near_axis\"`: face angled clearly toward camera with natural gaze 5-15 degrees off-lens toward the scene partner so both eyes and catchlights read cleanly); allow deliberate `eyeline: \"to_camera\"` ONLY for high-tension twist/POV/payoff beats (<=25% of shots), and NEVER stage stiff blank mugshot staring.\n"
-        "[Natural Live-Action De-AI Directing Rules]\n"
+        "- Choose time of day, lighting key, and color atmosphere strictly according to the specific plot, genre, and scene mood (e.g., bright clean diffused daylight for modern/warm/commercial scenes; atmospheric practical lamps, rain, neon, or candlelight for suspense or night drama) — never force a single global dark or gritty look.\n"
+        "- Whether a scene is high-key or low-key, keep characters' faces clearly illuminated, translucent, and legible with well-shaped cinematic key/fill lighting.\n"
+        "[Cinema Blocking & Scale Variety]\n"
+        "- Use real television drama blocking with foreground/midground depth and dynamic movement instead of static frozen standing.\n"
+        "- Default to `eyeline: \"to_camera\"` for speaking close-ups and medium shots so characters' eyes and full front face directly engage the viewer; use `at_prop` / `wide` / `ots` for pure prop inserts, establishing shots, and occasional over-the-shoulder coverage.\n"
+        "[Natural Live-Action Directing Rules]\n"
         "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
-        "- Physical micro-actions while speaking: anchor characters in real lived-in spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
-        "- Candid camera & depth: alternate 45-degree OTS dialogue angles, foreground-occluded medium shots, reaction close-ups, and tactile prop inserts (`extreme_closeup`) with subtle organic handheld camera breathing; avoid static front-on tripod symmetry.\n"
-        "[Anti-Repetition & Cross-Episode Evolution Rules (CRITICAL FOR SERIES)]\n"
-        "- NEVER use the same `shot_scale` and `camera_angle` for more than 2 consecutive shots.\n"
-        "- EVERY episode MUST include at least: 1 wide/medium-wide establishing shot (`28mm`/`35mm`), 2 Over-The-Shoulder (`ots`) or off-camera 180-degree dialogue shots, 1 non-eye-level power angle (`low_angle` or `high_angle`), and 1 fast 2.0-3.2s tactile prop/action insert (`extreme_closeup`) or wordless reaction beat.\n"
-        "- For sequel episodes (Ep 2+), MANDATORILY evolve the physical location, lighting atmosphere (e.g., daylight street / car interior / sunlit corridor / rainy night / rooftop), character wardrobe styling, and dramatic conflict beat order — strictly FORBID copy-pasting the previous episode's scene layout, outfit, or 9-shot formula.\n"
+        "- Physical micro-actions while speaking: anchor characters in real spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
+        "- Varied camera & depth: alternate establishing wide shots, medium/OTS coverage, expressive speaker close-ups, and tactile prop inserts (`extreme_closeup`) with motivated smooth camera movement.\n"
+        "[Anti-Repetition & Cross-Episode Evolution Rules]\n"
+        "- Avoid repeating the exact same `shot_scale` and `camera_angle` for more than 2 consecutive shots.\n"
+        "- For sequel episodes (Ep 2+), evolve the physical location, lighting atmosphere, wardrobe styling, and dramatic conflict beat order so episodes feel fresh.\n"
     )
     if str(engine or "").strip().lower() == "h3" and bool(settings.get("h3_scene_mode", False)):
         drama_addon += (
             "\n[MiniMax-H3 Whole-Scene Native Multi-Shot Mode (10–15s per Scene)]\n"
             "- Group consecutive same-location exchanges into 10–15 second native multi-shot scene entries instead of choppy 3-second single talking heads.\n"
             "- For each scene entry, ALSO include a `beats` array of 2–5 timed cuts (`at` in seconds starting at `0.0`, `scale`, `camera`, `action`, `micro_acting`, `speaker`, `line`, `tone`) with explicit motivated camera moves (tracking, push-in, arc, OTS) and observable 3-beat micro-acting (baseline -> transition -> physical reaction).\n"
-            "- STRICTLY FORBID static/locked camera handcuffs or stiff blank mannequin staring (favor near-axis front-facing close-ups where both eyes read clearly, and reserve explicit `eyeline: \"to_camera\"` for <=25% high-tension twist/POV beats).\n"
+            "- Default to `eyeline: \"to_camera\"` on speaking close-ups and medium shots so characters' eyes and full face directly engage the lens.\n"
         )
     prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
@@ -1537,7 +1529,11 @@ def _animate_via_comfy_h3(
             "_angle_ref_index": {lbl: a_idx for a_idx, _, lbl in angle34_indices},
             "_has_tail_guide": bool(uploaded_guide_video),
         }
-        h3_prompt = cine.build_multishot_scene_prompt(scene_shot)
+        h3_prompt = cine.build_multishot_scene_prompt(
+            scene_shot,
+            portrait_look=str(settings.get("portrait_look") or "auto"),
+            preset=preset,
+        )
     base_seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"
 
@@ -1766,6 +1762,7 @@ def _build_volc_ark_prompt(
     preset: str = "",
     has_bgm: bool = False,
     has_first_frame: bool = False,
+    portrait_look: str = "auto",
 ) -> str:
     from filmkit.serve.engine_adapters.volc_ark import build_volc_ark_prompt
     return build_volc_ark_prompt(
@@ -1773,6 +1770,7 @@ def _build_volc_ark_prompt(
         dialogue=dialogue, acting=acting, speaker_info=speaker_info,
         other_cast=other_cast, sfx=sfx, motion=motion, preset=preset,
         has_bgm=has_bgm, has_first_frame=has_first_frame,
+        portrait_look=portrait_look,
     )
 
 
@@ -2009,6 +2007,7 @@ def build_gemini_omni_prompt(
     preset: str = "",
     motion: str = "",
     has_bgm: bool = False,
+    portrait_look: str = "auto",
 ) -> str:
     """构造 Gemini Omni 自然语言提示词（强制约束 standard Mainland Mandarin Chinese 标准普通话发声）。"""
     from filmkit.serve.engine_adapters.gemini_omni import build_gemini_omni_prompt as _impl
@@ -2019,6 +2018,7 @@ def build_gemini_omni_prompt(
         has_last_frame=has_last_frame, dialogue=dialogue, acting=acting,
         speaker_info=speaker_info, other_cast=other_cast, sfx=sfx,
         voice_space=voice_space, preset=preset, motion=motion, has_bgm=has_bgm,
+        portrait_look=portrait_look,
     )
 
 

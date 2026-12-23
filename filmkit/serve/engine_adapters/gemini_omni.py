@@ -83,6 +83,7 @@ def build_gemini_omni_prompt(
     preset: str = "",
     motion: str = "",
     has_bgm: bool = False,
+    portrait_look: str = "auto",
 ) -> str:
     """构造贴合 Google Gemini Omni Interactions API 最佳实践的自然语言提示词。"""
     ratio_map = {
@@ -163,11 +164,10 @@ def build_gemini_omni_prompt(
     if is_stylized:
         parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")
     else:
-        parts.append(
-            "Authentic 35mm live-action documentary realism, dry matte natural skin with subtle pores and fine wrinkles, "
-            "soft diffused practical light, gentle filmic highlight roll-off, zero beauty filter, zero AI smoothness, "
-            "no background music, no text, no subtitles, no watermark."
-        )
+        from filmkit import cinematography as _cine
+        skin_txt = _cine.video_skin_look_clause(portrait_look, preset=preset, commercial_native=True)
+        tail = f"{skin_txt}, " if skin_txt else ""
+        parts.append(f"{tail}no background music, no text, no subtitles, no watermark.")
     return " ".join(parts)
 
 
@@ -310,6 +310,7 @@ def animate_via_gemini_omni(
             preset=preset,
             motion=motion,
             has_bgm=has_bgm,
+            portrait_look=str(settings.get("portrait_look") or "auto"),
         )
 
         img_parts: list[dict[str, str]] = []

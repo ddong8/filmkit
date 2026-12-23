@@ -155,7 +155,7 @@ def prepare_character_lora_dataset(
                 img_count += 1
                 dst_im = img_dir / f"{character_key}_{img_count:03d}.jpg"
                 vid.run([ff, "-y", "-v", "error", "-i", str(ref_p), "-q:v", "2", str(dst_im)])
-                dst_im.with_suffix(".txt").write_text(f"{caption_base}, portrait, natural dry matte skin, prestige cinema lighting", encoding="utf-8")
+                dst_im.with_suffix(".txt").write_text(f"{caption_base}, portrait, clear natural skin, balanced cinema lighting", encoding="utf-8")
                 # 同步裁出 1024x1024 大脸特写增强五官权重
                 face_dst = img_dir / f"{character_key}_{img_count:03d}_face.jpg"
                 fr = face_lock.make_face_closeup_ref(ref_p, face_dst, ffmpeg=ff, ffprobe=fp)

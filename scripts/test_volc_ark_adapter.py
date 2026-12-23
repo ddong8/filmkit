@@ -138,7 +138,7 @@ def test_volc_ark_no_first_frame_and_audio_compile():
         assert len(post_body["content"]) == 1 and post_body["content"][0]["type"] == "text"
         prompt_text = post_body["content"][0]["text"]
         assert "standard Mainland Mandarin Chinese" in prompt_text
-        assert "zero beauty filter" in prompt_text.lower()
+        assert "luminous skin" in prompt_text.lower() and "zero beauty filter" not in prompt_text.lower()
 
         # Verify studio_store treats volc_ark_audio as native dialogue (tts: none)
         store = StudioStore(td_path / "studio.db")

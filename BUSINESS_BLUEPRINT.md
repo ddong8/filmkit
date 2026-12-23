@@ -137,13 +137,13 @@
 - 要求: `[Story-Driven Lighting & Visual Atmosphere]` @ `filmkit/serve/engines.py`
 - 说明: 项目预设（`live_action_drama` / `urban_romance`）与 AI 拆镜提示词不再强制锁死白天高照度或明亮画风，而是由每部剧的具体剧情、题材和场景氛围自然决定日景/夜景与明暗基调；无论亮场或暗场，保持人物面部布光清晰可辨、避免浑浊发灰即可。
 
-### R-NATURAL-DEAI-REALISM 制作视频时画面与音画表演保持真实实拍质感，尽量让观众看不出是 AI 生成的
-- 来源: 用户 2026-11-25「我感觉现在的视频AI感太强了，能不能再自然一点，尽量让观众看不出是AI视频」
-- 代码: `filmkit/serve/engines.py#PROJECT_PRESETS`, `filmkit/serve/engines.py#run_ai_breakdown`, `filmkit/serve/engines.py#build_h3_multimodal_prompt`, `filmkit/video.py#resolve_film_finish_filter`, `filmkit/video.py#trim_clip_dead_air`, `filmkit/video.py#concat_audio`, `filmkit/serve/studio_store.py#compile_episode_config`
-- 测试: `scripts/test_v10_natural_realism.py#test_natural_live_action_presets_and_h3_prompt`, `scripts/test_v10_natural_realism.py#test_natural_optical_finish_room_tone_and_dead_air_trim_e2e`
+### R-NATURAL-DEAI-REALISM 制作视频时画面与音画表演保持真实实拍质感，尽量让观众看不出是 AI 生成的（按题材适配清透白皙或胶片写实，不再全局硬锁粗糙哑光）
+- 来源: 用户 2026-11-25「我感觉现在的视频AI感太强了，能不能再自然一点，尽量让观众看不出是AI视频」；2026-12-23 用户补充「为什么我这个filmkit里的人物脸做不到seedance，kling里的白皙、通透啊」「可以，还有我们锁定哪些局限的提示词，全面检查一下」
+- 代码: `filmkit/cinematography.py#resolve_portrait_look`, `filmkit/cinematography.py#video_skin_look_clause`, `filmkit/pipeline/film_lut.py#build_luminous_porcelain_chains`, `filmkit/serve/engines.py#PROJECT_PRESETS`, `filmkit/serve/engines.py#run_ai_breakdown`, `filmkit/serve/engines.py#build_h3_multimodal_prompt`, `filmkit/video.py#resolve_film_finish_filter`, `filmkit/video.py#trim_clip_dead_air`, `filmkit/video.py#concat_audio`, `filmkit/serve/studio_store.py#compile_episode_config`
+- 测试: `scripts/test_v10_natural_realism.py#test_natural_live_action_presets_and_h3_prompt`, `scripts/test_v10_natural_realism.py#test_natural_optical_finish_room_tone_and_dead_air_trim_e2e`, `scripts/test_v51_luminous_look_and_prompt_liberation.py#test_portrait_look_auto_resolution_and_prompt_liberation`, `scripts/test_v51_luminous_look_and_prompt_liberation.py#test_luminous_porcelain_promist_ffmpeg_real_render_and_brightening`
 - 禁止: `porcelain-ivory skin` @ `filmkit/serve/engines.py`; `studio butterfly beauty` @ `filmkit/serve/engines.py`; `luminous smooth fair complexion` @ `filmkit/serve/engines.py`
-- 要求: `[Natural Live-Action De-AI Directing Rules]` @ `filmkit/serve/engines.py`; `"natural"` @ `filmkit/serve/studio_store.py`; `def trim_clip_dead_air` @ `filmkit/video.py`
-- 说明: 全链路去 AI 塑料感标准：1) 真人预设去磨皮/瓷白美颜词，使用 ARRI Alexa / Sony FX6 实拍镜头与自然皮肤微肌理（毛孔、细纹、实景生活道具与前景景深）；2) H3 实拍默认关闭逐镜独立 AI 配乐（改为纯现场人声与环境声）并加入有机手持呼吸运镜，统一配乐留至成片母带；3) 母带阶段真人短剧默认启用无暗角自然 35mm 细颗粒收口（`film_finish="natural"`）、全片连续片场环境底噪缝合（`natural_audio_glue=True`）及原生对白去首尾发呆留白剪辑（`trim_dead_air=True`）；4) 适用范围是实拍类预设（`chinese_viral_skit` / `live_action_drama` / `urban_romance` / `costume_drama`），H3 逐镜零配乐只对这四个生效；`guofeng_xuanhuan_epic`、`guofeng_3d_dark`、`suspense_anime` 是风格化 2.5D/3D/国漫预设，按各自美术风格出片、H3 逐镜保留配乐，但同样受 R-SHOT-CONTINUITY-QC 的连续性质检约束；5) CLI `make_film.py#DEFAULTS` 的 `trim_dead_air` 默认 False，只有 Studio 编译在原生对白且非 `suspense_anime` 时默认打开；母带收口只有 `suspense_anime` 用 `cinematic`，其余预设（含国风 3D）都走 `natural`。
+- 要求: `[Natural Live-Action Directing Rules]` @ `filmkit/serve/engines.py`; `def resolve_portrait_look` @ `filmkit/cinematography.py`; `def build_luminous_porcelain_chains` @ `filmkit/pipeline/film_lut.py`; `"natural"` @ `filmkit/serve/studio_store.py`; `def trim_clip_dead_air` @ `filmkit/video.py`
+- 说明: 1) 解绑此前全局硬编码的 `dry matte skin + real pores + zero beauty filter + 35mm film grain`，改为可按题材自动切换的 `portrait_look` 三档审美（`luminous_fair` 清透白皙人像 / `natural_balanced` 自然质感 / `gritty_cinema` 边塞粗粝写实），现代都市/情感/爆梗默认走白皙通透柔光与 `luminous_porcelain`（RGB 空间 1/8 Black Pro-Mist 光学柔光 + 零颗粒），边塞/战损/粗粝古装自动保留电影颗粒与 Kodak 2383 写实质感；2) H3 实拍默认关闭逐镜独立 AI 配乐并保持全片连续片场环境底噪缝合（`natural_audio_glue=True`）及去首尾发呆剪辑（`trim_dead_air=True`）；3) 风格化预设（`guofeng_xuanhuan_epic` / `guofeng_3d_dark` / `suspense_anime`）不注入任何真人肤质约束词。
 
 ### R-SHOT-CONTINUITY-QC 每镜生成后自动做人物与画面连续性质检，不达标趁热卡重抽，不让 AI 穿帮镜头进成片
 - 来源: 用户规则「制作视频时画面要自然，尽量让观众看不出是 AI 生成的」；2026-11-26 `shenyan_dark_chess` 逐帧质检发现 s04 画风偏移、s07 中后段人物出画露出空椅，用户随后问「我这套AI视频工作流还有优化的空间吗」，由提交 7efb359 落地
@@ -152,13 +152,13 @@
 - 要求: `"vlm_qc_enabled": True` @ `filmkit/serve/studio_store.py`; `"qc_fail_policy": "block_render"` @ `filmkit/serve/studio_store.py`; `sub_min >= max(0.0, float(min_score) - 1.5)` @ `filmkit/pipeline/vlm_qc.py`; `Never cut away to an empty background` @ `filmkit/pipeline/vlm_qc.py`; `performance_score` @ `filmkit/pipeline/vlm_qc.py`
 - 说明: 1) 每镜生成完抽 4 格质检条 [首帧参考 | 0.2s | 中段 | 结尾]（没有首帧参考时 3 格），交给视觉模型（由 `filmkit/google_models.py` 动态发现最新代次，当前默认 `gemini-4-helium`，也可走 openai_compat）按 identity（脸/发型/服装）、style（场景/色温/画风）、framing（主体不出画、不切空镜、严禁镜内跳景别硬切）、artifact（双武器/多手/崩坏/黑帧/道具画错/室内无故冒火）、performance（表演自然度：眨眼、眼神流转、眉眼与头肩随台词变化，同时拦截呆滞蜡像脸与夸张八字眉/O型嘴等 AI 假表情；画面无人脸给 10 分；旧回包缺该字段按 8.0 兼容）五项打 0~10 分，performance 来自用户 2026-12-17「我感觉视频里，女主表情有点呆，不够自然」与 2026-12-20「人物表情很不自然啊，过渡也不连贯」；多人同框镜头通过 `ref_face_paths` 对每个角色逐一做 512 维 ArcFace 最佳脸匹配，任一角色不达标均判定未通过并点名角色；2) 平均分 ≥ `vlm_qc_min_score`（默认 7.0）且任一单项不低于阈值减 1.5 才算通过，防止平均分掩盖单点穿帮；3) 不通过就换 seed（每次 +7919），在提示词后追加锁机位 / 锁背景 / 不出画约束和模型给的 fix_hint 重抽，最多 `vlm_qc_max_retries` 次（0~2，默认 1），优先留合格候选；重抽次数用完仍未通过的候选标记 `!` / `.qc.json`，按 `qc_fail_policy` 处理（默认 `block_render`：演播台卡片标红并在 `/render` 与 `/batch-upscale` 合成前返回 400 拦截；`block`：生成时直接丢弃；`warn`：仅提示）；4) 没有 Key、网络错误、限流一律 fail-open 跳过，不阻塞渲染；5) 默认值不一致：Studio 设置和编译出的 YAML 默认开启，CLI `make_film.py#DEFAULTS` 里没有 `vlm_qc_enabled`，手写 YAML 不写就不质检。
 
-### R-WEIXIN-VIRAL-SKIT-CN 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景严格中国本土化，并去短剧视觉/容器指纹
-- 来源: 用户 2026-11-25「我觉得视频号的策略需要调整一下，不做短剧了，做那种1到2分钟的爆梗，太长了都看不完，还有人物建模要中国化」及同日认可去短剧机审指纹改造（30fps 轻综艺包装、全篇完闭环、容器净身与非套话完整文案）
+### R-WEIXIN-VIRAL-SKIT-CN 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景贴合中国本土审美（不强锁单眼皮黄皮），并去短剧视觉/容器指纹
+- 来源: 用户 2026-11-25「我觉得视频号的策略需要调整一下，不做短剧了，做那种1到2分钟的爆梗，太长了都看不完，还有人物建模要中国化」；2026-12-23 用户要求解除单眼皮/黄皮/强哑光局限锁、支持白皙通透商业质感
 - 代码: `filmkit/serve/engines.py#CHINESE_LOCALIZATION_PROMPT`, `filmkit/serve/engines.py#PROJECT_PRESETS`, `filmkit/serve/engines.py#run_ai_breakdown`, `filmkit/serve/studio_api.py#generate_character_ref`, `filmkit/serve/studio_store.py#create_project`, `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/video.py#write_ass`, `filmkit/publish/packager.py#PLATFORMS`, `filmkit/publish/packager.py#dedup_remux_video`
-- 测试: `scripts/test_v10_natural_realism.py#test_chinese_viral_skit_and_localization`, `scripts/test_v6_publish_center.py#test_packager_dedup_covers_and_copy`
+- 测试: `scripts/test_v10_natural_realism.py#test_chinese_viral_skit_and_localization`, `scripts/test_v6_publish_center.py#test_packager_dedup_covers_and_copy`, `scripts/test_v51_luminous_look_and_prompt_liberation.py#test_portrait_look_auto_resolution_and_prompt_liberation`
 - 禁止: `studio neutral luxury` @ `filmkit/serve/studio_api.py`; `comment=filmkit:` @ `filmkit/publish/packager.py`
-- 要求: `"chinese_viral_skit"` @ `filmkit/serve/engines.py`; `[Authentic Mainland Chinese Character & Environment Localization]` @ `filmkit/serve/engines.py`; `native Han Chinese facial bone structure` @ `filmkit/serve/studio_api.py`; `preset: str = "chinese_viral_skit"` @ `filmkit/serve/studio_store.py`; `"skit_variety"` @ `filmkit/video.py`; `"-map_metadata", "-1"` @ `filmkit/publish/packager.py`
-- 说明: 1) 新建项目默认预设由短剧切为 `chinese_viral_skit`（1-2 分钟、60-110 秒、约 12-16 镜高完播爆梗结构：0-10s 冲突钩子 -> 10-70s 密集笑点铺垫 -> 70-110s 意料之外情理之中大反转，严禁结尾说教）；2) 角色定妆图生成与拆镜全链路强制注入中国本土骨相与日常环境约束（单眼皮/内双、自然鼻梁眉骨、偏暖黄调真实肤质、中国日常小区/茶水间/菜场/小馆环境与本土道具，严禁混血脸、韩系网红尖下巴与欧式豪宅）；3) `chinese_viral_skit` 默认启用 `viral_skit` 轻综艺去短剧包装（30fps 手机感帧率、`skit_variety` 亮色花字、顶部生活段子贴条与片尾「全篇完」完整闭环定格）；4) 视频号分发容器 `-map_metadata -1` 彻底净身（严禁写入 `filmkit:` / `ep01` 工程元数据），`sanitize_weixin_copy` 已对 LLM 与规则模板双分支统一确定性补齐「完整」结局说明（见 `scripts/test_v15_full_platform_optimizations.py#test_weixin_copy_deterministic_complete_guard`）。
+- 要求: `"chinese_viral_skit"` @ `filmkit/serve/engines.py`; `[Chinese Character & Environment Authenticity]` @ `filmkit/serve/engines.py`; `portrait_casting_look_clause` @ `filmkit/serve/studio_api.py`; `preset: str = "chinese_viral_skit"` @ `filmkit/serve/studio_store.py`; `"skit_variety"` @ `filmkit/video.py`; `"-map_metadata", "-1"` @ `filmkit/publish/packager.py`
+- 说明: 1) 新建项目默认预设为 `chinese_viral_skit`（1-2 分钟、60-110 秒高完播爆梗结构）；2) 角色定妆图与拆镜保持自然协调的中国/东亚人物审美与契合剧情的本土环境，由 `portrait_look` 控制清透白皙或自然写实档位，不再强制单眼皮/黄皮/菜场模板；3) `chinese_viral_skit` 默认启用 `viral_skit` 轻综艺包装与 `-map_metadata -1` 容器净身。
 
 ### R-AI-LABEL-ON-PUBLISH 视频号发布自动勾选「内容由AI生成」，不勾「声明原创」
 - 来源: 用户反馈视频号「这部剧又被限流了」后由提交 9ac8c39（2026-11-24）落地的发布约定；它和用户规则「尽量让观众看不出是 AI 生成的」并存：那条只管画面和音画质感，不能拿来去掉平台的 AI 内容标注
@@ -301,9 +301,9 @@
 | `F-STORY-THEN-UPSCALE` | 先定剧情、确认后再超分（系统硬门槛闭环） | 7/7 | 1/1 | 4/4 | ✅ |
 | `R-STORY-BEFORE-UPSCALE` | 先完成剧情，确认无误后再超分 | 10/10 | 1/1 | 5/5 | ✅ |
 | `R-STORY-DRIVEN-LIGHTING` | 画面光影按具体剧情与题材决定，不全局写死明亮画风 | 2/2 | — | 3/3 | ✅ |
-| `R-NATURAL-DEAI-REALISM` | 制作视频时画面与音画表演保持真实实拍质感，尽量让观众看不出是 AI 生成的 | 7/7 | 2/2 | 6/6 | ✅ |
+| `R-NATURAL-DEAI-REALISM` | 制作视频时画面与音画表演保持真实实拍质感，尽量让观众看不出是 AI 生成的（按题材适配清透白皙或胶片写实，不再全局硬锁粗糙哑光） | 10/10 | 4/4 | 8/8 | ✅ |
 | `R-SHOT-CONTINUITY-QC` | 每镜生成后自动做人物与画面连续性质检，不达标趁热卡重抽，不让 AI 穿帮镜头进成片 | 8/8 | 6/6 | 5/5 | ✅ |
-| `R-WEIXIN-VIRAL-SKIT-CN` | 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景严格中国本土化，并去短剧视觉/容器指纹 | 9/9 | 2/2 | 8/8 | ✅ |
+| `R-WEIXIN-VIRAL-SKIT-CN` | 视频号转型 1-2 分钟高完播爆梗短视频，人物建模与场景贴合中国本土审美（不强锁单眼皮黄皮），并去短剧视觉/容器指纹 | 9/9 | 3/3 | 8/8 | ✅ |
 | `R-AI-LABEL-ON-PUBLISH` | 视频号发布自动勾选「内容由AI生成」，不勾「声明原创」 | 2/2 | 1/1 | 1/1 | ✅ |
 | `R-FINAL-SELF-CHECK` | 成片必须过自检，黑屏、音轨截断的废片不交付 | 3/3 | 3/3 | 3/3 | ✅ |
 | `R-STUDIO-MOBILE-ADAPT` | 演播台网页手机端完整适配，窄屏不横向溢出 | 7/7 | — | 2/2 | ✅ |

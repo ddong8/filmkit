@@ -61,6 +61,7 @@ def build_volc_ark_prompt(
     preset: str = "",
     has_bgm: bool = False,
     has_first_frame: bool = False,
+    portrait_look: str = "auto",
 ) -> str:
     parts: list[str] = []
     clean_prompt = (prompt or "").strip()
@@ -95,14 +96,11 @@ def build_volc_ark_prompt(
     if is_stylized:
         parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")
     else:
-        parts.append(
-            "Authentic live-action cinematography, dry matte natural skin texture with subtle pores, "
-            "soft diffused practical light, gentle filmic highlight roll-off, zero beauty filter, "
-            "no background music, no text, no subtitles, no watermark."
-            if not has_bgm
-            else "Authentic live-action cinematography, dry matte natural skin texture with subtle pores, "
-            "soft diffused practical light, gentle filmic highlight roll-off, zero beauty filter, no text, no subtitles, no watermark."
-        )
+        from filmkit import cinematography as _cine
+        skin_txt = _cine.video_skin_look_clause(portrait_look, preset=preset, commercial_native=True)
+        tail = f"{skin_txt}, " if skin_txt else ""
+        tail += "no background music, no text, no subtitles, no watermark." if not has_bgm else "no text, no subtitles, no watermark."
+        parts.append(tail)
     return " ".join(p for p in parts if p).strip() or "Cinematic shot, natural movement."
 
 
@@ -155,6 +153,7 @@ def build_volc_ark_multishot_prompt(
     *,
     preset: str = "",
     has_bgm: bool = False,
+    portrait_look: str = "auto",
 ) -> tuple[str, float, bool]:
     """构造火山方舟 Seedance 2.0 / 2.5 原生多镜连续世界提示词，返回 (prompt, total_duration, want_audio)。
 
@@ -210,10 +209,9 @@ def build_volc_ark_multishot_prompt(
     if is_stylized:
         parts.append("Consistent art direction across all cuts, no text, no subtitles, no watermark.")
     else:
-        tail = (
-            "Authentic live-action cinematography, dry matte natural skin texture with subtle pores, "
-            "soft diffused practical light, gentle filmic highlight roll-off, zero beauty filter, "
-        )
+        from filmkit import cinematography as _cine
+        skin_txt = _cine.video_skin_look_clause(portrait_look, preset=preset, commercial_native=True)
+        tail = f"{skin_txt}, " if skin_txt else ""
         tail += "no background music, no text, no subtitles, no watermark." if not has_bgm else "no text, no subtitles, no watermark."
         parts.append(tail)
     return "\n".join(parts), clock, want_audio
@@ -269,12 +267,14 @@ def animate_via_volc_ark(
     has_scene = bool(scene_ref_path and Path(scene_ref_path).is_file())
     is_multishot = bool(multi_shot_segments and len(multi_shot_segments) >= 2)
 
+    portrait_look = str(settings.get("portrait_look") or "auto")
     if is_multishot:
         ark_prompt, ms_dur, want_audio = build_volc_ark_multishot_prompt(
             list(multi_shot_segments or []),
             split_speaker_fn,
             preset=preset,
             has_bgm=has_bgm,
+            portrait_look=portrait_look,
         )
         eff_duration = ms_dur if ms_dur > 0 else float(duration or 10.0)
     else:
@@ -290,6 +290,7 @@ def animate_via_volc_ark(
             preset=preset,
             has_bgm=has_bgm,
             has_first_frame=has_first,
+            portrait_look=portrait_look,
         )
         eff_duration = float(duration or 5.0)
         _, spoken_line = split_speaker_fn(dialogue)

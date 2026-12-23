@@ -180,6 +180,130 @@ _HUMAN_SKIN_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 人物肤质与光影审美档位（彻底解绑此前全局硬编码的 dry matte + real pores 暗哑写实锁）
+PORTRAIT_LOOK_MODES = ("auto", "luminous_fair", "natural_balanced", "gritty_cinema")
+_STYLIZED_PRESETS = frozenset({"guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime"})
+_GRITTY_STYLE_KWS = (
+    "gritty", "weathered", "sun-weathered", "sun-tanned", "bronze skin", "frontier realism",
+    "desert storm", "dry matte", "battlefield", "warfare", "粗粝", "边塞", "战损", "泥泞",
+)
+_BALANCED_PRESETS = frozenset({"costume_drama", "cinematic_documentary", "action_scifi_blockbuster", "feature_film_trailer"})
+_HISTORICAL_GENRE_KWS = ("古装", "汉", "唐", "宋", "明", "清", "历史", "边塞", "武侠", "权谋", "战国", "三国", "historical", "costume", "dynasty")
+
+
+def resolve_portrait_look(
+    mode: str = "auto",
+    *,
+    preset: str = "",
+    genre: str = "",
+    style_base: str = "",
+) -> str:
+    """将 portrait_look（auto / luminous_fair / natural_balanced / gritty_cinema）解析为生效档位。
+
+    - 动漫/3D 风格化预设返回 ""（不注入任何真人皮肤词）；
+    - auto 模式下：若 style_base 明确要求边塞/粗粝/战损/哑光，自动尊重原片风格走 gritty_cinema；
+      古装/纪录片/科幻大片走 natural_balanced；其余现代都市/情感/治愈/爆梗/商业片默认走 luminous_fair（白皙通透柔光审美）。
+    """
+    p = str(preset or "").strip().lower()
+    if p in _STYLIZED_PRESETS:
+        return ""
+    m = str(mode or "auto").strip().lower()
+    if m in ("luminous_fair", "luminous", "porcelain", "fair", "seedance", "kling"):
+        return "luminous_fair"
+    if m in ("natural_balanced", "natural", "balanced"):
+        return "natural_balanced"
+    if m in ("gritty_cinema", "gritty", "matte", "raw"):
+        return "gritty_cinema"
+    sb = str(style_base or "").lower()
+    if any(k in sb for k in _GRITTY_STYLE_KWS):
+        return "gritty_cinema"
+    if p in _BALANCED_PRESETS:
+        return "natural_balanced"
+    g = str(genre or "").lower()
+    if any(k in g for k in _HISTORICAL_GENRE_KWS):
+        return "natural_balanced"
+    return "luminous_fair"
+
+
+def video_skin_look_clause(
+    mode: str = "auto",
+    *,
+    preset: str = "",
+    genre: str = "",
+    style_base: str = "",
+    commercial_native: bool = False,
+) -> str:
+    """按肤质/光影审美档位返回视频提示词中的面光与肤质指令，彻底消除全局硬塞 dry matte + real pores 导致的发灰发糙。"""
+    eff = resolve_portrait_look(mode, preset=preset, genre=genre, style_base=style_base)
+    if not eff:
+        return ""
+    if eff == "luminous_fair":
+        if commercial_native:
+            return (
+                "Clean soft diffused frontal beauty key light with gentle fill bounce, "
+                "fair clear translucent luminous skin glow, bright sparkling eye catchlights, "
+                "refined commercial live-action cinematography"
+            )
+        return (
+            "Clean soft diffused frontal beauty key light with gentle bounce fill removing harsh facial shadows, "
+            "fair clear translucent luminous East Asian complexion with delicate natural subsurface glow and smooth even healthy skin "
+            "(never muddy, chalky, blotchy or overly dry), bright sparkling eye catchlights, refined high-clarity commercial cinema lens depth"
+        )
+    if eff == "gritty_cinema":
+        return (
+            "Authentic lived-in cinema skin texture with natural pores and grounded environmental realism, "
+            "motivated dramatic practical lighting and natural lens depth"
+        )
+    return (
+        "Flattering soft motivated cinema key light keeping facial features clear and evenly illuminated, "
+        "healthy clear natural skin tone with refined realistic texture (never muddy or plastic), bright eye catchlights and natural lens depth"
+    )
+
+
+def portrait_casting_look_clause(
+    mode: str = "auto",
+    *,
+    preset: str = "",
+    genre: str = "",
+    style_base: str = "",
+) -> str:
+    """按肤质/光影审美档位返回角色定妆照/换装照/转面照生图提示词，从参考照源头保证通透白皙底色。"""
+    eff = resolve_portrait_look(mode, preset=preset, genre=genre, style_base=style_base)
+    if eff == "luminous_fair" or not eff:
+        return (
+            "high-clarity East Asian commercial cinema portrait casting photo, "
+            "clean soft diffused 5400K frontal beauty-dish daylight illuminating a fair, clear, luminous translucent complexion "
+            "with delicate natural subsurface glow, bright sparkling eye catchlights, harmonious photogenic facial features, "
+            "smooth even healthy natural skin without muddy shadows or harsh blotches"
+        )
+    if eff == "gritty_cinema":
+        return (
+            "candid authentic cinema character casting portrait, grounded natural skin texture with realistic pores and weathered environmental realism, "
+            "motivated cinema key lighting"
+        )
+    return (
+        "clean natural cinema character casting portrait, well-balanced soft diffused 5400K front daylight, "
+        "healthy clear natural East Asian skin with refined realistic texture and bright eye catchlights"
+    )
+
+
+def recommended_mastering_for_look(
+    mode: str = "auto",
+    *,
+    preset: str = "",
+    genre: str = "",
+    style_base: str = "",
+) -> str:
+    """按肤质/光影审美档位推荐默认后期母带（现代默认清透白皙零颗粒，边塞粗粝走 Kodak 2383）。"""
+    eff = resolve_portrait_look(mode, preset=preset, genre=genre, style_base=style_base)
+    if eff == "luminous_fair":
+        return "luminous_porcelain"
+    if eff == "gritty_cinema":
+        return "natural_2383"
+    if eff == "natural_balanced":
+        return "clean_digital"
+    return "cinema_35mm"
+
 
 def strip_human_skin_clauses(text: str) -> str:
     """从通用影调描述中剔除皮肤/面部/表情词汇，供无脸道具微距镜保持纯物镜语义。"""
@@ -314,7 +438,7 @@ def audit_storyboard_diversity(
     min_distinct_scales: int = 3,
     min_distinct_angles: int = 2,
     min_duration_spread_sec: float = 1.2,
-    max_to_camera_ratio: float = 0.25,
+    max_to_camera_ratio: float = 1.0,
 ) -> dict[str, Any]:
     """审计整集分镜是否陷入「站桩报幕模板」，返回 0-100 电影分镜多样性评分与具体缺陷列表。"""
     shots = _flatten_scene_beats_for_audit(list(shots or []))
@@ -458,18 +582,11 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
         out[0]["camera_angle"] = out[0].get("camera_angle") or "eye_level"
         out[0]["camera_move"] = out[0].get("camera_move") or "dolly_in"
 
-    # 2) 中段打散连续相同景别并注入 OTS / 近轴正脸 / 仰拍 / 俯拍 / 快切特写节奏；
-    # 显式设定的 to_camera 在 <=25% 预算内予以保留（用于反转/压迫/主观高光），仅裁掉超额站桩直视
+    # 2) 中段打散连续相同景别并注入 OTS / 仰拍 / 俯拍 / 快切特写节奏；
+    # 尊重用户「眼神与正脸对准镜头」规则，不再把显式设定的 to_camera 强行改偏为斜侧视线
     cycle_scales = ["ots", "closeup", "medium_wide", "extreme_closeup", "ots", "closeup", "medium"]
     cycle_angles = ["over_shoulder", "low_angle", "eye_level", "high_angle", "over_shoulder", "low_angle"]
-    cycle_eyes = ["off_right", "near_axis", "off_left", "at_prop", "near_axis", "off_right"]
-
-    max_to_cam = max(1, int(n * 0.25))
-    explicit_to_cam_idx = [idx for idx, s in enumerate(out) if str(s.get("eyeline") or "").strip().lower() == "to_camera"]
-    # 优先保留靠后（高潮/反转/收尾）的显式 to_camera 镜头，超出配额的前置镜头改为自然对戏/近轴视线
-    keep_to_cam = set(explicit_to_cam_idx[-max_to_cam:]) if explicit_to_cam_idx else set()
-    if 0 in explicit_to_cam_idx and 0 not in keep_to_cam:
-        out[0]["eyeline"] = "off_right"
+    cycle_eyes = ["to_camera", "to_camera", "at_prop", "to_camera", "to_camera", "to_camera"]
 
     for i in range(1, n - 1):
         prev_sc = infer_shot_scale(out[i - 1])
@@ -487,7 +604,7 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
         if not out[i].get("camera_angle") or out[i].get("camera_angle") == "eye_level":
             out[i]["camera_angle"] = cycle_angles[(i - 1) % len(cycle_angles)]
         cur_eye = str(out[i].get("eyeline") or "").strip().lower()
-        if not cur_eye or (cur_eye == "to_camera" and i not in keep_to_cam):
+        if not cur_eye:
             out[i]["eyeline"] = cycle_eyes[(i - 1) % len(cycle_eyes)]
 
     # 确保至少包含 1 个 OTS 过肩镜与 1 个快切特写/反应节拍（即使数据库只持久化 shot_scale/camera_angle/duration）
@@ -613,7 +730,13 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
     )
 
 
-def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") -> str:
+def build_multishot_scene_prompt(
+    shot: dict[str, Any],
+    *,
+    style_base: str = "",
+    portrait_look: str = "auto",
+    preset: str = "",
+) -> str:
     """整场戏 MiniMax-H3 原生多镜头提示词（官方 [Shot N] + 时间点硬切 + (S1)/(S2) 说话人 + <Picture>/<Audio> 引用）。
 
     与单镜模式的根本区别：不再写死「锁机位 / ZERO zoom / ONLY ONE human」，而是让同一段生成里
@@ -690,12 +813,15 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         "Direct full-frontal camera-aligned cinematography on every speaking close-up and medium shot: "
         "whenever a character speaks, position the camera squarely straight in front of them so their full front face, symmetrical nose bridge, and both eyes face directly straight into the camera lens (0-degree frontal facing while speaking, bright eye catchlights, vivid living micro-expressions and natural blinking); "
     )
+    eff_look = str(shot.get("portrait_look") or portrait_look or "auto")
+    skin_clause = video_skin_look_clause(eff_look, preset=preset, style_base=style)
     intro = (
         f"{style + '. ' if style else ''}"
         + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
         + "Observable lived-in human micro-acting with realistic baseline stillness, natural blinking, subtle breathing, and authentic weight shifts; "
         + eyeline_intro
-        + "dry matte skin with real pores, no plastic smoothing. Motivated, fluid camera work with subtle organic handheld breathing and natural lens depth. "
+        + (f"{skin_clause}. " if skin_clause else "")
+        + "Motivated, fluid camera work with subtle organic camera motion and natural lens depth. "
         "Strictly no on-screen text, subtitles, captions, logos or watermark. "
     )
     _oblique_re = re.compile(
@@ -778,6 +904,8 @@ def generate_character_angle_ref(
     angle: str = "three_quarter",
     aspect: str = "vertical",
     min_arcface: float = 0.52,
+    portrait_look: str = "auto",
+    preset: str = "",
 ) -> Path | None:
     """基于角色正面定妆照生成同光影、同服化的 3/4 侧脸参考照，并用 512 维 ArcFace 拦截变脸废图。"""
     src, dst = Path(portrait_path), Path(dst_path)
@@ -793,11 +921,12 @@ def generate_character_angle_ref(
         if angle == "three_quarter"
         else "clean side-profile chest-up portrait"
     )
+    look_txt = portrait_casting_look_clause(portrait_look, preset=preset, style_base=character_desc)
     prompt = (
         f"Photorealistic high-budget Chinese cinema character turnaround reference of the EXACT same person in the reference image ({character_desc}). "
         f"Show a {ang_desc}. Preserve the exact same facial bone structure, nose bridge, jawline, age, hair, headwear, and wardrobe as the reference portrait. "
-        "Place the subject against a clean, plain, soft out-of-focus neutral grey-taupe studio backdrop with strictly ZERO windows, ZERO oil lamps, ZERO candles, ZERO room furniture or architecture behind them. "
-        "Dry natural matte skin with authentic pores, zero beauty filter, zero oily glare, ARRI Alexa 35 50mm lens, zero text or watermark."
+        "Place the subject against a clean, plain, soft out-of-focus neutral backdrop with strictly ZERO windows, ZERO oil lamps, ZERO candles, ZERO room furniture or architecture behind them. "
+        f"{look_txt}, 50mm portrait prime lens, zero text or watermark."
     )
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = dst.with_suffix(".tmp.jpg")
@@ -825,14 +954,18 @@ def build_cinema_h3_prompt(
     has_voice_anchor: bool = False,
     ref_desc: str = "",
     action_physics: bool = False,
+    portrait_look: str = "auto",
+    preset: str = "",
 ) -> str:
     """标准电影级 MiniMax-H3 多模态提示词构造器：
-    - 自动注入 28mm/35mm/50mm OTS/85mm/100mm 电影景别、机位角度、运镜与 180 度非正脸视线；
+    - 自动注入 28mm/35mm/50mm OTS/85mm/100mm 电影景别、机位角度、运镜与正脸视线；
+    - 按 portrait_look（auto / luminous_fair / natural_balanced / gritty_cinema）自动匹配肤质与布光审美；
     - 正确区分「有对白镜」与「无台词空镜/反应镜/道具大特写」（无台词时彻底省略 <d>...</d> 并禁说胡话）；
     - action_physics=True 或镜头标注 weapon_action=True 时自动追加武器几何刚体锁与实战物理约束（杜绝软枪管/错乱扳机）。
     """
+    eff_look = str(shot.get("portrait_look") or portrait_look or "auto")
     if is_scene_shot(shot):
-        return build_multishot_scene_prompt(shot, style_base=style_base)
+        return build_multishot_scene_prompt(shot, style_base=style_base, portrait_look=eff_look, preset=preset)
     cinema = compile_shot_cinematography(shot)
     no_face = is_no_face_shot(shot)
     refs = (ref_desc or str(shot.get("ref_desc") or "")).strip()
@@ -886,13 +1019,14 @@ def build_cinema_h3_prompt(
             "strictly NO camera cuts, NO on-screen text, NO subtitles, NO captions, NO readable logos, NO watermark. "
         )
     else:
+        skin_clause = video_skin_look_clause(eff_look, preset=preset, style_base=style_base)
         surface_guard = (
             "Single continuous unbroken camera take seamlessly continuing from frame 1 to final frame with ZERO mid-shot jump cuts, "
             "ZERO sudden zoom-in crop jumps, ZERO abrupt angle switches, ZERO posture teleporting, and ZERO invented background walls or paintings. "
             "Restrained authentic prestige-cinema human acting: full front face and both eyes aligned squarely toward the camera lens while speaking, natural blinking, subtle living eye micro-movements, organic breathing pauses, relaxed realistic mouth articulation — "
             "zero exaggerated theatrical mugging, zero locked sorrowful furrowed brows, zero artificial O-shaped mouth, and zero abrupt mask-like mood snaps. "
-            "Keep facial textures realistic and natural with zero plastic smoothing and zero oily forehead glare "
-            "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
+            + (f"{skin_clause} " if skin_clause else "")
+            + "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
         )
 
     body = (
@@ -934,7 +1068,7 @@ def generate_scene_master_plate(
     prompt = (
         f"High-budget Chinese cinema UNINHABITED empty location master plate for Scene Bible: {scene_name} — {scene_desc}. "
         f"Camera framing: {view_hint}. {light_part}{weather_part}"
-        "ARRI Alexa 35 photorealistic set photography, authentic weathered materials, grounded lighting continuity, "
+        "ARRI Alexa 35 photorealistic set photography, authentic tactile materials matching the scene setting and era, grounded lighting continuity, "
         "strictly ZERO people, ZERO humans, ZERO faces, ZERO silhouettes, ZERO text, ZERO watermarks."
     )
     st = dict(settings or {})
@@ -965,7 +1099,7 @@ def generate_prop_reference_sheet(
     prompt = (
         f"High-resolution photorealistic {cat_hint} of: {prop_name} — {prop_desc}. "
         "Clean 3/4 side hero angle resting clearly centered on a matte dark charcoal-slate studio table under soft neutral 5200K diffused studio lighting, "
-        "razor-sharp metallic/leather/polymer micro-textures, authentic weathered film-prop realism, "
+        "razor-sharp metallic/leather/polymer/ceramic micro-textures, authentic cinema hero-prop realism matching its era and condition, "
         "strictly NO human hands, NO background clutter, NO text labels, NO callout arrows, NO watermarks."
     )
     st = dict(settings or {})
@@ -978,10 +1112,12 @@ def generate_wardrobe_identity_ref(
     *,
     character_desc: str,
     outfit_desc: str,
-    scene_lighting: str = "clean neutral 5200K diffused natural daylight",
+    scene_lighting: str = "clean soft diffused 5400K natural frontal daylight",
     aspect: str = "vertical",
     harmonize_anchor: str | Path | None = None,
     harmonize_strength: float = 0.50,
+    portrait_look: str = "auto",
+    preset: str = "",
     settings: dict[str, Any] | None = None,
 ) -> Path:
     """身份与服装解耦换装生图：仅输入纯脸部特写（只锁五官）+ 新服装/新光影描述，生成跨集新造型定妆照。
@@ -997,13 +1133,14 @@ def generate_wardrobe_identity_ref(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     if not face_p.is_file():
         raise FileNotFoundError(f"纯面部身份参考照不存在: {face_p}")
+    eff_look = portrait_look if portrait_look != "auto" else str((settings or {}).get("portrait_look") or "auto")
+    look_txt = portrait_casting_look_clause(eff_look, preset=preset, style_base=character_desc)
     prompt = (
-        f"Photorealistic candid Chinese cinema medium-portrait still of the EXACT same person from the reference face photo ({character_desc}). "
-        f"Preserve 100% of their exact facial bone structure, eyes, eyebrows, nose, lips and natural skin texture, "
+        f"Photorealistic Chinese cinema medium-portrait still of the EXACT same person from the reference face photo ({character_desc}). "
+        f"Preserve 100% of their exact facial bone structure, eyes, eyebrows, nose and lips, "
         f"while dressing them in a BRAND-NEW outfit: {outfit_desc}. "
         f"Lighting and atmosphere: {scene_lighting}. "
-        "Dry velvety natural matte skin with zero oily forehead glare and zero plastic beauty filter; "
-        "shot on ARRI Alexa 35 50mm lens, authentic lived-in cinema film grain, zero text or watermark."
+        f"{look_txt}; shot on 50mm portrait cinema prime lens, zero text or watermark."
     )
     st = dict(settings or {})
     res = srv_engines._generate_via_gemini_image(prompt, [face_p], st, out_p, aspect=aspect)
@@ -1078,10 +1215,12 @@ def generate_scene_first_frame(
             "metallic finish, optics and fasteners on the exact wet surface from the scene reference, strictly NO on-screen text, subtitles, or watermarks."
         )
     else:
+        eff_look = str(shot.get("portrait_look") or (settings or {}).get("portrait_look") or "auto")
+        skin_txt = video_skin_look_clause(eff_look, style_base=scene_desc)
         subject_clause = (
             "Preserve 100% of each referenced character's exact facial identity and every referenced weapon/prop's exact rigid geometry while staging them in natural live-action blocking "
-            "(strictly NO mugshot lineup staring at camera unless explicitly requested, dry velvety natural matte skin with zero oily shine, "
-            "strictly NO on-screen text, subtitles, or watermarks)."
+            + (f"({skin_txt}, " if skin_txt else "(")
+            + "strictly NO on-screen text, subtitles, or watermarks)."
         )
     prompt = (
         f"Single crisp high-budget Chinese cinema movie still frame. {cinema_dir}. "

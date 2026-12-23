@@ -153,7 +153,7 @@ def test_multishot_seedance_and_kling3():
     assert "[Shot 1 | 0.0s-4.0s" in ms_prompt
     assert "[Shot 3 | 7.5s-12.0s" in ms_prompt
     assert "180-degree eye-line" in ms_prompt
-    assert "dry matte natural skin" in ms_prompt
+    assert "luminous skin" in ms_prompt.lower() and "dry matte natural skin" not in ms_prompt.lower()
     assert abs(ms_dur - 12.0) < 0.01 and want_aud is True
 
     # Kling 3.0 Custom Multi-Shot 载荷
@@ -191,7 +191,7 @@ def test_ai_director_breakdown_prompt_upgrade():
             "h3", "vertical", {"llm_provider": "openai_compat"}, preset="live_action_drama",
         )
     p = captured["prompt"]
-    for kw in ("emotion", "audio_bridge", "jcut", "lcut", "soft_whoosh", "180-degree", "eye catchlights"):
+    for kw in ("emotion", "audio_bridge", "jcut", "lcut", "soft_whoosh", "to_camera", "eye catchlights"):
         assert kw in p, f"AI 导演拆镜提示词缺少关键规则: {kw}"
     print("PASS: AI director breakdown prompt upgrade")
 

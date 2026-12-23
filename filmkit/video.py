@@ -1200,6 +1200,16 @@ def build_film_mastering_filter(mode="cinema_35mm"):
     m = str(mode).strip().lower()
     if m in ("", "none", "off", "false", "0"):
         return None
+    if m in ("luminous_porcelain", "porcelain_glow", "seedance_look"):
+        # Seedance/Kling 对标级清透白皙人像母带（中性无品红偏色单滤镜版；finalize 中走完整 1/8 Black Pro-Mist 光学柔光图）
+        return (
+            "curves=master='0/0 0.14/0.155 0.45/0.512 0.68/0.748 0.86/0.898 1/1'"
+            ":r='0/0 0.50/0.504 1/1'"
+            ":g='0/0 0.50/0.502 1/1'"
+            ":b='0/0 0.50/0.506 1/1',"
+            "eq=saturation=0.985:contrast=1.01,"
+            "unsharp=3:3:0.22:3:3:0.0"
+        )
     if m in ("luminous_portrait", "luminous", "beauty", "porcelain"):
         # 高通透清亮商业人像母带（v1.9.3 防过曝柔化版）：对已顺光拍透的 BF16 画面仅做极轻通透修饰与眼神光微锐化，绝不把额头/脸颊推爆
         return (
@@ -2813,6 +2823,20 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             video_label = "[v]"
         else:
             video_label = "[v_2383]"
+    elif fm_key in ("luminous_porcelain", "porcelain_glow", "seedance_look"):
+        from filmkit.pipeline import film_lut
+
+        cur_lbl = "[0:v]"
+        if transition_filter:
+            chains.append(f"{cur_lbl}{transition_filter}[v_tr]")
+            cur_lbl = "[v_tr]"
+        chains.extend(film_lut.build_luminous_porcelain_chains(cur_lbl, "[v_lporc]", glow_opacity=0.11, glow_sigma=6.5))
+        post_chain = ",".join(x for x in (subtitle_filter, vfade_filter, fps_filter) if x)
+        if post_chain:
+            chains.append(f"[v_lporc]{post_chain}[v]")
+            video_label = "[v]"
+        else:
+            video_label = "[v_lporc]"
     else:
         finish_filter = (
             build_film_mastering_filter(film_mastering)

@@ -347,6 +347,7 @@ class SettingsPatchReq(BaseModel):
     mandarin_strict_clone: bool | None = None
     shot_loudness_match: bool | None = None
     film_mastering: str | None = None
+    portrait_look: str | None = None
     room_tone: str | None = None
     room_tone_volume: float | None = None
     subtitle_karaoke: bool | None = None

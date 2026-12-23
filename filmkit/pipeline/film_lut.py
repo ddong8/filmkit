@@ -130,13 +130,13 @@ def build_kodak_2383_halation_chains(
         chains.append(f"{in_label}{pre_shutter}lut3d=file='{esc}':interp=tetrahedral[_k2383_col]")
     else:
         chains.extend([
-            f"{in_label}{pre_shutter}lut3d=file='{esc}':interp=tetrahedral,split=2[_kbase][_khal_in]",
+            f"{in_label}{pre_shutter}lut3d=file='{esc}':interp=tetrahedral,format=gbrp,split=2[_kbase][_khal_in]",
             (
-                "[_khal_in]format=gbrp,"
+                "[_khal_in]"
                 "lutrgb=r='clip((val-196)*3.2,0,255)':g='clip((val-212)*1.0,0,255)':b='0',"
-                f"gblur=sigma={float(halation_sigma):.1f},format=yuv420p[_khal]"
+                f"gblur=sigma={float(halation_sigma):.1f}[_khal]"
             ),
-            f"[_kbase][_khal]blend=all_mode=screen:all_opacity={op:.3f}[_k2383_col]",
+            f"[_kbase][_khal]blend=all_mode=screen:all_opacity={op:.3f},format=yuv420p[_k2383_col]",
         ])
 
     vig = ",vignette=PI/10.5" if vignette else ""
@@ -159,3 +159,37 @@ def build_kodak_2383_halation_chains(
     else:
         chains.append(f"[_k2383_col]noise=c0s={float(grain):.2f}:c0f=t+u:c1s=0:c2s=0{vig}{out_label}")
     return chains
+
+
+def build_luminous_porcelain_chains(
+    in_label: str,
+    out_label: str,
+    *,
+    glow_opacity: float = 0.11,
+    glow_sigma: float = 6.5,
+) -> list[str]:
+    """构造 Seedance/Kling 对标级「清透白皙人像 Pro」光学母带滤镜段：
+    1) 精准提亮东亚人像中亮调肤色并去黄发灰（清净冷白粉透曲线，高光自然收口不炸白，零胶片颗粒）；
+    2) 真·电影级 1/8 Black Pro-Mist 柔光漫射层（提取中高亮肤色层柔化后以极轻 Screen 叠回，产出次表面通透光感）；
+    3) 轻度眼神/发丝微锐化（只保眼睫与唇线清透锐度，不拉粗毛孔）。
+    """
+    op = max(0.0, min(0.25, float(glow_opacity)))
+    # 中性清净提亮曲线（严控 R/G/B 通道均衡，杜绝紫红/品红偏色，只做干净白皙通透提亮 + 零颗粒）
+    base_grade = (
+        "curves=master='0/0 0.14/0.155 0.45/0.512 0.68/0.748 0.86/0.898 1/1'"
+        ":r='0/0 0.50/0.504 1/1'"
+        ":g='0/0 0.50/0.502 1/1'"
+        ":b='0/0 0.50/0.506 1/1',"
+        "eq=saturation=0.985:contrast=1.01"
+    )
+    if op <= 0.005:
+        return [f"{in_label}{base_grade},unsharp=3:3:0.22:3:3:0.0{out_label}"]
+    return [
+        f"{in_label}{base_grade},format=gbrp,split=2[_lp_base][_lp_glow_in]",
+        (
+            "[_lp_glow_in]"
+            "lutrgb=r='clip((val-162)*2.15,0,255)':g='clip((val-162)*2.15,0,255)':b='clip((val-160)*2.15,0,255)',"
+            f"gblur=sigma={float(glow_sigma):.1f}[_lp_glow]"
+        ),
+        f"[_lp_base][_lp_glow]blend=all_mode=screen:all_opacity={op:.3f},format=yuv420p,unsharp=3:3:0.22:3:3:0.0{out_label}",
+    ]
