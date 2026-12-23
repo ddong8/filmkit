@@ -63,3 +63,107 @@
     }
   }
 }
+
+/* 制作中心全局黑曜石+朱砂红商业质感视觉统一层（覆盖子面板旧 slate/blue 默认灰蓝，零渐变色） */
+.studio-shell {
+  background-color: #0a0a0d;
+  color: #f6f4ef;
+  accent-color: #e12d39;
+}
+.studio-shell .bg-slate-950,
+.studio-shell .bg-slate-950\/90,
+.studio-shell .bg-slate-950\/70,
+.studio-shell .bg-slate-950\/60 {
+  background-color: #0c0c11;
+}
+.studio-shell .bg-slate-900,
+.studio-shell .bg-slate-900\/95 {
+  background-color: #121218;
+}
+.studio-shell .bg-slate-800 {
+  background-color: #1b1b25;
+}
+.studio-shell .border-slate-800 {
+  border-color: #21212c;
+}
+.studio-shell .border-slate-700 {
+  border-color: #2b2b38;
+}
+.studio-shell .text-slate-100 {
+  color: #f6f4ef;
+}
+.studio-shell .text-slate-200 {
+  color: #e4e2dc;
+}
+.studio-shell .text-slate-300 {
+  color: #c2c0cc;
+}
+.studio-shell .text-slate-400 {
+  color: #8e8e9e;
+}
+.studio-shell .accent-blue-600,
+.studio-shell .accent-blue-500 {
+  accent-color: #e12d39;
+}
+.studio-shell .bg-blue-600 {
+  background-color: #e12d39;
+}
+.studio-shell .hover\:bg-blue-500:hover {
+  background-color: #c81e2b;
+}
+.studio-shell .bg-blue-600\/20 {
+  background-color: rgba(225, 45, 57, 0.14);
+}
+.studio-shell .hover\:bg-blue-600\/30:hover {
+  background-color: rgba(225, 45, 57, 0.24);
+}
+.studio-shell .bg-blue-950\/30,
+.studio-shell .bg-blue-950\/40,
+.studio-shell .bg-blue-950\/50,
+.studio-shell .bg-blue-950\/60,
+.studio-shell .bg-blue-950\/70 {
+  background-color: #1a1419;
+}
+.studio-shell .hover\:bg-blue-900\/50:hover,
+.studio-shell .hover\:bg-blue-900\/60:hover {
+  background-color: #261920;
+}
+.studio-shell .border-blue-500,
+.studio-shell .border-blue-500\/60,
+.studio-shell .border-blue-500\/40,
+.studio-shell .border-blue-600\/80,
+.studio-shell .border-blue-400 {
+  border-color: rgba(225, 45, 57, 0.58);
+}
+.studio-shell .border-blue-700,
+.studio-shell .border-blue-700\/70,
+.studio-shell .border-blue-800,
+.studio-shell .border-blue-800\/80,
+.studio-shell .border-blue-900\/60 {
+  border-color: #3a262e;
+}
+.studio-shell .text-blue-200,
+.studio-shell .text-blue-300 {
+  color: #f2d5d8;
+}
+.studio-shell .text-blue-400 {
+  color: #e12d39;
+}
+.studio-shell .hover\:border-blue-500:hover,
+.studio-shell .focus\:border-blue-500:focus {
+  border-color: #5a5a70;
+}
+.studio-shell ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.studio-shell ::-webkit-scrollbar-track {
+  background: #0c0c11;
+}
+.studio-shell ::-webkit-scrollbar-thumb {
+  background: #2b2b38;
+  border-radius: 3px;
+}
+.studio-shell ::-webkit-scrollbar-thumb:hover {
+  background: #3f3f52;
+}

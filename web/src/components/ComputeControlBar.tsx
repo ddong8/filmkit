@@ -138,12 +138,12 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
 
   const pillBorder =
     st === "ready"
-      ? "border-emerald-700/80 bg-emerald-950/60 text-emerald-200"
+      ? "border-emerald-700/70 bg-emerald-950/50 text-emerald-200"
       : st === "awaiting_gpu" || st === "connecting" || st === "booting"
-      ? "border-amber-700/80 bg-amber-950/60 text-amber-200"
+      ? "border-amber-700/70 bg-amber-950/50 text-amber-200"
       : st === "error"
-      ? "border-red-700/80 bg-red-950/60 text-red-200"
-      : "border-slate-700 bg-slate-950 text-slate-300 hover:border-blue-500";
+      ? "border-red-700/70 bg-red-950/50 text-red-200"
+      : "border-[#282836] bg-[#14141D] text-[#C8C6D0] hover:border-[#4A4A5E] hover:text-[#F6F4EF]";
 
   const pillLabel =
     st === "ready"

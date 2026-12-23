@@ -92,7 +92,10 @@ export function StoryboardStudio({
   onRendered,
   onUnauthorized,
 }: Props) {
-  const [showAiBox, setShowAiBox] = useState(true);
+  const [showAiBox, setShowAiBox] = useState(() => (detail?.shots?.length ?? 0) === 0);
+  const [showPackaging, setShowPackaging] = useState(false);
+  const [showContinuityDrawer, setShowContinuityDrawer] = useState(false);
+  const [showWritersArchive, setShowWritersArchive] = useState(false);
   const [storyText, setStoryText] = useState("");
   const [shotCount, setShotCount] = useState(6);
   const [aiBusy, setAiBusy] = useState(false);
@@ -151,6 +154,9 @@ export function StoryboardStudio({
     setRenameEpTitle(detail?.episode?.title || "");
     setRenamingEp(false);
     setConfirmDeleteEp(false);
+    if (detail) {
+      setShowAiBox((detail.shots?.length ?? 0) === 0);
+    }
   }, [detail?.episode?.id, detail?.episode?.title_banner, detail?.episode?.title]);
 
   useEffect(() => {
@@ -808,250 +814,277 @@ export function StoryboardStudio({
 
   return (
     <div className="space-y-4">
-      {/* 顶部剧集控制条 */}
-      <div className="min-w-0 space-y-2.5 rounded-xl border border-slate-800 bg-slate-900 p-3.5 md:p-4">
-        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+      {/* 精简 2 行商业制作指挥条（常用操作一屏直达，包装配乐与高级工具按需抽屉展开，零彩虹按钮堆叠） */}
+      <div className="min-w-0 space-y-3 rounded-lg border border-[#22222E] bg-[#111117] p-3.5 md:p-4">
+        {/* 第 1 行：剧集选择、关键进度指标与唯一主行动入口 */}
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:min-w-[260px] sm:flex-1">
-            <select
-              value={activeEpisodeId || ""}
-              onChange={(e) => onSelectEpisode(e.target.value)}
-              className="min-w-[140px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium text-slate-100 sm:max-w-xs"
-            >
-              {episodes.map((ep) => (
-                <option key={ep.id} value={ep.id}>
-                  {ep.title} ({ep.id === episode?.id ? readyCount : ep.ready_count ?? 0}/{ep.shot_count ?? 0} 镜)
-                </option>
-              ))}
-            </select>
+            <div className="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-1 sm:max-w-md">
+              <select
+                value={activeEpisodeId || ""}
+                onChange={(e) => onSelectEpisode(e.target.value)}
+                aria-label="切换当前剧集"
+                className="min-w-0 flex-1 rounded-md border border-[#2B2B38] bg-[#0B0B10] px-3 py-2 text-sm font-medium text-[#F6F4EF] outline-none transition-colors duration-150 focus:border-[#52526A]"
+              >
+                {episodes.map((ep) => (
+                  <option key={ep.id} value={ep.id} className="bg-[#121218]">
+                    {ep.title} ({ep.id === episode?.id ? readyCount : ep.ready_count ?? 0}/{ep.shot_count ?? 0} 镜)
+                  </option>
+                ))}
+              </select>
 
-            <button
-              type="button"
-              onClick={() => {
-                setRenamingEp(false);
-                setCreatingEp((v) => !v);
-              }}
-              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500"
-            >
-              <Plus className="h-3.5 w-3.5 shrink-0" />
-              新集
-            </button>
+              {episode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingEp(false);
+                    setConfirmDeleteEp(false);
+                    setRenameEpTitle(episode.title);
+                    setRenamingEp((v) => !v);
+                  }}
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-[#282836] bg-[#161620] text-xs text-[#A8A8B6] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF]"
+                  title="重命名或删除当前剧集"
+                >
+                  <Pencil className="h-3.5 w-3.5 shrink-0" />
+                </button>
+              )}
+            </div>
 
-            <button
-              type="button"
-              disabled={nextEpBusy}
-              onClick={handleCreateNextSeriesEpisode}
-              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-sky-700/80 bg-sky-950/50 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900/50 disabled:opacity-45"
-            >
-              <Zap className="h-3.5 w-3.5 shrink-0" />
-              {nextEpBusy ? "续建中…" : "一键续拍"}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowCompileModal(true)}
-              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/50 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50"
-            >
-              <Layers className="h-3.5 w-3.5 shrink-0" />
-              合集海报
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowPropModal(true)}
-              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-700/80 bg-amber-950/50 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-900/50"
-            >
-              <Wand2 className="h-3.5 w-3.5 shrink-0" />
-              道具库
-            </button>
-
-            {episode && (
+            <div className="flex w-full items-center gap-1.5 sm:w-auto">
               <button
                 type="button"
                 onClick={() => {
-                  setCreatingEp(false);
-                  setConfirmDeleteEp(false);
-                  setRenameEpTitle(episode.title);
-                  setRenamingEp((v) => !v);
+                  setRenamingEp(false);
+                  setCreatingEp((v) => !v);
                 }}
-                className="inline-flex min-h-9 shrink-0 items-center justify-center rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-300 hover:border-blue-500"
-                title="重命名或删除当前剧集"
+                className="inline-flex min-h-9 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-[#282836] bg-[#161620] px-2.5 py-1.5 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF] sm:flex-initial"
               >
-                <Pencil className="h-3.5 w-3.5 shrink-0" />
+                <Plus className="h-3.5 w-3.5 shrink-0" />
+                新集
               </button>
-            )}
+
+              <button
+                type="button"
+                disabled={nextEpBusy}
+                onClick={handleCreateNextSeriesEpisode}
+                className="inline-flex min-h-9 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-[#282836] bg-[#161620] px-2.5 py-1.5 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF] disabled:opacity-45 sm:flex-initial"
+              >
+                <Zap className="h-3.5 w-3.5 shrink-0 text-[#D8A85A]" />
+                {nextEpBusy ? "续建中…" : "续写下集"}
+              </button>
+            </div>
+
+            <span className="hidden text-xs text-[#848494] tabular-nums xl:inline">
+              素材 {readyCount}/{shots.length} · 时长 {totalDur.toFixed(1)}s · 角色 {characters.length} · 场景 {scenes.length}
+            </span>
           </div>
 
-          {episode && (
-            <div className="grid w-full grid-cols-2 gap-2 [&>*]:min-w-0 sm:flex sm:w-auto sm:shrink-0 sm:items-center">
-              <select
-                value={episode.aspect}
-                onChange={async (e) => {
-                  await studioApi.patchEpisode(episode.id, { aspect: e.target.value });
-                  await onRefreshAll();
-                }}
-                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-200 sm:w-auto"
+          <div className="flex w-full items-center gap-2 lg:w-auto lg:shrink-0">
+            {episode && (
+              <button
+                type="button"
+                onClick={handleConfirmStory}
+                disabled={unavailable.length > 0 && !episode.story_confirmed}
+                title={unavailable.length > 0 && !episode.story_confirmed ? "存在缺失素材，请先补齐后再确认剧情" : undefined}
+                className={`inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-medium transition-colors duration-150 disabled:opacity-45 lg:flex-initial ${
+                  episode.story_confirmed && episode.media_confirmed
+                    ? "border-emerald-700/70 bg-emerald-950/50 text-emerald-300 hover:bg-emerald-900/40"
+                    : "border-[#363646] bg-[#181822] text-[#E4E2DC] hover:border-[#D8A85A]"
+                }`}
               >
-                <option value="vertical">9:16 竖屏</option>
-                <option value="landscape">16:9 横屏</option>
-                <option value="square">1:1 方屏</option>
-              </select>
+                <Check className="h-3.5 w-3.5 shrink-0" />
+                {episode.story_confirmed
+                  ? unavailable.length > 0
+                    ? "撤销确认（缺素材）"
+                    : episode.media_confirmed
+                      ? "剧情已确认"
+                      : "复核新画面"
+                  : "确认剧情"}
+              </button>
+            )}
 
-              <select
-                value={episode.engine}
-                onChange={async (e) => {
-                  await studioApi.patchEpisode(episode.id, { engine: e.target.value });
-                  await onRefreshAll();
-                }}
-                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-200 sm:w-auto"
-              >
-                <option value="external">混合直出 (Flow + AI 图)</option>
-                <option value="h3">ComfyUI MiniMax-H3</option>
-                <option value="ltx25">ComfyUI LTX-2.5</option>
-              </select>
-            </div>
-          )}
-        </div>
-
-        <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
-          {episode && (
             <button
               type="button"
-              onClick={handleConfirmStory}
-              disabled={unavailable.length > 0 && !episode.story_confirmed}
-              title={unavailable.length > 0 && !episode.story_confirmed ? "存在缺失素材，请先补齐后再确认剧情" : undefined}
-              className={`inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-medium transition disabled:opacity-50 sm:px-3 ${
-                episode.story_confirmed && episode.media_confirmed
-                  ? "border-emerald-700 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/50"
-                  : "border-amber-700/70 bg-amber-950/30 text-amber-200 hover:border-amber-500"
+              disabled={renderBusy || !episode || shots.length === 0 || unavailable.length > 0}
+              onClick={handleRender}
+              className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-[#E12D39] px-4 py-1.5 text-xs font-semibold text-[#F6F4EF] transition-colors duration-150 hover:bg-[#C81E2B] disabled:opacity-45 lg:flex-initial"
+            >
+              <Play className="h-3.5 w-3.5 shrink-0 fill-current" />
+              {renderBusy ? "提交中…" : `合成成片 (${readyCount}/${shots.length})`}
+            </button>
+          </div>
+        </div>
+
+        {/* 第 2 行：统一单色工作流工具带 + 按需展开抽屉开关 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1D1D28] pt-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={Boolean(serverBatch?.running) || missingShots.length === 0}
+              onClick={handleBatchGenerateMissing}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#262634] bg-[#161620] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF] disabled:opacity-40"
+            >
+              <Wand2 className="h-3.5 w-3.5 shrink-0 text-[#A8A8B6]" />
+              {serverBatch?.running && serverBatch.mode === "generate"
+                ? `补图 ${serverBatch.done}/${serverBatch.total}`
+                : `批量补图 (${missingShots.length})`}
+            </button>
+
+            <button
+              type="button"
+              disabled={
+                Boolean(serverBatch?.running) ||
+                !episode ||
+                (videoI2vEngine === "gemini_omni" || isVolcArkVideo ? shots.length === 0 : readyCount === 0)
+              }
+              onClick={handleBatchAnimate}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#262634] bg-[#161620] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF] disabled:opacity-40"
+            >
+              <Film className="h-3.5 w-3.5 shrink-0 text-[#A8A8B6]" />
+              {serverBatch?.running && serverBatch.mode === "animate"
+                ? `动效 ${serverBatch.done}/${serverBatch.total}`
+                : videoI2vEngine === "gemini_omni"
+                ? "批量锁脸转动态"
+                : "批量转动态"}
+            </button>
+
+            <button
+              type="button"
+              disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || clipCount === 0 || unavailable.length > 0}
+              onClick={episode?.media_confirmed ? handleBatchUpscale : handleConfirmAndUpscale}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#262634] bg-[#161620] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF] disabled:opacity-40"
+            >
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#D8A85A]" />
+              {serverBatch?.running && serverBatch.mode === "upscale"
+                ? `超分 ${serverBatch.done}/${serverBatch.total}${serverBatch.workers && serverBatch.workers > 1 ? ` (${serverBatch.workers}路)` : ""}`
+                : confirmUpBusy
+                ? "热卡准备中…"
+                : episode?.media_confirmed
+                ? "1080P 超分"
+                : "确认并1080P超分"}
+            </button>
+
+            <button
+              type="button"
+              disabled={busyShotId === "sync-audio" || !episode || shots.length === 0}
+              onClick={handleSyncAudioDurations}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#262634] bg-[#161620] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF] disabled:opacity-40"
+            >
+              <Volume2 className="h-3.5 w-3.5 shrink-0 text-[#A8A8B6]" />
+              {busyShotId === "sync-audio" ? "对齐配音…" : "以声定画"}
+            </button>
+
+            <button
+              type="button"
+              disabled={!episode || shots.length === 0}
+              onClick={() => setShowTimeline((v) => !v)}
+              className={`inline-flex min-h-8 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors duration-150 disabled:opacity-40 ${
+                showTimeline
+                  ? "border-[#E12D39] bg-[#E12D39]/15 text-[#F6F4EF]"
+                  : "border-[#262634] bg-[#161620] text-[#D8D6D0] hover:border-[#48485E] hover:text-[#F6F4EF]"
               }`}
             >
-              <Check className="h-3.5 w-3.5 shrink-0" />
-              {episode.story_confirmed
-                ? unavailable.length > 0
-                  ? "撤销确认（素材缺失）"
-                  : episode.media_confirmed
-                    ? "已确认剧情"
-                    : "复核新画面"
-                : "确认剧情"}
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+              {showTimeline ? "收起时间轴" : "多轨时间轴"}
             </button>
-          )}
-          <button
-            type="button"
-            disabled={
-              Boolean(serverBatch?.running) ||
-              !episode ||
-              (videoI2vEngine === "gemini_omni" || isVolcArkVideo ? shots.length === 0 : readyCount === 0)
-            }
-            onClick={handleBatchAnimate}
-            className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45 sm:px-3"
-          >
-            <Film className="h-3.5 w-3.5 shrink-0 text-blue-400" />
-            {serverBatch?.running && serverBatch.mode === "animate"
-              ? `动效 ${serverBatch.done}/${serverBatch.total}`
-              : videoI2vEngine === "gemini_omni"
-              ? "批量锁脸转动态"
-              : "批量转动态"}
-          </button>
-          <button
-            type="button"
-            disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || clipCount === 0 || unavailable.length > 0}
-            onClick={episode?.media_confirmed ? handleBatchUpscale : handleConfirmAndUpscale}
-            className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/40 px-2.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-40 sm:px-3"
-          >
-            <Sparkles className="h-3.5 w-3.5 shrink-0" />
-            {serverBatch?.running && serverBatch.mode === "upscale"
-              ? `超分 ${serverBatch.done}/${serverBatch.total}${serverBatch.workers && serverBatch.workers > 1 ? ` (${serverBatch.workers}路)` : ""}`
-              : confirmUpBusy
-              ? "热卡准备中…"
-              : episode?.media_confirmed
-              ? "1080P 超分"
-              : "确认并1080P超分"}
-          </button>
-          <button
-            type="button"
-            disabled={busyShotId === "sync-audio" || !episode || shots.length === 0}
-            onClick={handleSyncAudioDurations}
-            className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-medium text-slate-200 hover:border-blue-500 disabled:opacity-45 sm:px-3"
-          >
-            <Volume2 className="h-3.5 w-3.5 shrink-0 text-blue-400" />
-            {busyShotId === "sync-audio" ? "对齐配音中…" : "以声定画"}
-          </button>
-          <button
-            type="button"
-            disabled={!episode || shots.length === 0}
-            onClick={() => setShowTimeline((v) => !v)}
-            className={`inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-medium disabled:opacity-45 ${
-              showTimeline
-                ? "border-blue-500 bg-blue-600/25 text-blue-200"
-                : "border-slate-700 bg-slate-950 text-slate-200 hover:border-blue-500"
-            }`}
-            title="打开剪映/达芬奇式多轨可视化时间轴（画轨缩略图+人声波形+BPM拍点+字幕拖拽裁切）"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-blue-400" />
-            {showTimeline ? "收起时间轴" : "多轨时间轴"}
-          </button>
-          <button
-            type="button"
-            disabled={fastRepackBusy || !episode || clipCount === 0 || clipCount < shots.length}
-            onClick={async () => {
-              if (!episode) return;
-              setFastRepackBusy(true);
-              setNotice(null);
-              try {
-                const res = await studioApi.fastRepackEpisode(episode.id);
-                setEpisodeVideoSrc(res.video_url);
-                setShowEpisodeVideo(true);
-                const extras = [
-                  res.clause_aligned_subs ? `词句对齐 ${res.clause_aligned_subs} 条` : "",
-                  res.color_matched_segments ? `光色对齐 ${res.color_matched_segments} 镜` : "",
-                  res.overlays_applied ? `产品叠加 ${res.overlays_applied} 镜` : "",
-                  res.bpm_snapped ? `BPM 踩点 ${res.bpm_snapped} 镜` : "",
-                  res.sfx_applied ? `SFX ${res.sfx_applied} 处` : "",
-                  res.lcut_applied ? `真 L-Cut ${res.lcut_applied} 处` : "",
-                  res.karaoke_subs ? "卡点字幕" : "",
-                  res.film_mastering && res.film_mastering !== "none" ? `母带 ${res.film_mastering}` : "",
-                ].filter(Boolean);
-                setNotice({
-                  text: `秒级快封完成（${res.elapsed_sec}s，复用 ${res.reused_segments} 镜缓存 / 编码 ${res.encoded_segments} 镜，${res.resolution}${extras.length ? " · " + extras.join(" · ") : ""}）`,
-                  ok: true,
-                });
-                await onRefreshAll();
-              } catch (err) {
-                if (err instanceof UnauthorizedError) return onUnauthorized();
-                setNotice({ text: err instanceof Error ? err.message : "秒级快封失败", ok: false });
-              } finally {
-                setFastRepackBusy(false);
-              }
-            }}
-            className="inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-700/80 bg-emerald-950/50 px-3 py-2 text-xs font-medium text-emerald-200 hover:border-emerald-500 disabled:opacity-45"
-            title="全部镜已有动态片段时，仅改字幕/配乐/裁帧可直接复用分镜缓存十几秒出成片"
-          >
-            <Zap className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-            {fastRepackBusy ? "快封中…" : "秒级快封"}
-          </button>
-          <button
-            type="button"
-            disabled={renderBusy || !episode || shots.length === 0 || unavailable.length > 0}
-            onClick={handleRender}
-            className="col-span-2 inline-flex min-h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow hover:bg-blue-500 disabled:opacity-45 sm:col-span-1 sm:ml-auto"
-          >
-            <Play className="h-4 w-4 shrink-0" />
-            {renderBusy ? "提交中…" : `一键合成成片 (${readyCount}/${shots.length})`}
-          </button>
+
+            <button
+              type="button"
+              disabled={fastRepackBusy || !episode || clipCount === 0 || clipCount < shots.length}
+              onClick={async () => {
+                if (!episode) return;
+                setFastRepackBusy(true);
+                setNotice(null);
+                try {
+                  const res = await studioApi.fastRepackEpisode(episode.id);
+                  setEpisodeVideoSrc(res.video_url);
+                  setShowEpisodeVideo(true);
+                  const extras = [
+                    res.clause_aligned_subs ? `词句对齐 ${res.clause_aligned_subs} 条` : "",
+                    res.color_matched_segments ? `光色对齐 ${res.color_matched_segments} 镜` : "",
+                    res.overlays_applied ? `产品叠加 ${res.overlays_applied} 镜` : "",
+                    res.bpm_snapped ? `BPM 踩点 ${res.bpm_snapped} 镜` : "",
+                    res.sfx_applied ? `SFX ${res.sfx_applied} 处` : "",
+                    res.lcut_applied ? `真 L-Cut ${res.lcut_applied} 处` : "",
+                    res.karaoke_subs ? "卡点字幕" : "",
+                    res.film_mastering && res.film_mastering !== "none" ? `母带 ${res.film_mastering}` : "",
+                  ].filter(Boolean);
+                  setNotice({
+                    text: `秒级快封完成（${res.elapsed_sec}s，复用 ${res.reused_segments} 镜缓存 / 编码 ${res.encoded_segments} 镜，${res.resolution}${extras.length ? " · " + extras.join(" · ") : ""}）`,
+                    ok: true,
+                  });
+                  await onRefreshAll();
+                } catch (err) {
+                  if (err instanceof UnauthorizedError) return onUnauthorized();
+                  setNotice({ text: err instanceof Error ? err.message : "秒级快封失败", ok: false });
+                } finally {
+                  setFastRepackBusy(false);
+                }
+              }}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#262634] bg-[#161620] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF] disabled:opacity-40"
+            >
+              <Zap className="h-3.5 w-3.5 shrink-0 text-[#A8A8B6]" />
+              {fastRepackBusy ? "快封中…" : "秒级快封"}
+            </button>
+          </div>
+
+          <div className="grid w-full grid-cols-3 gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+            <button
+              type="button"
+              onClick={() => setShowPackaging((v) => !v)}
+              className={`inline-flex min-h-8 items-center justify-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors duration-150 sm:px-2.5 ${
+                showPackaging
+                  ? "border-[#E12D39] bg-[#E12D39]/15 text-[#F6F4EF]"
+                  : "border-[#242430] bg-[#14141C] text-[#A8A8B6] hover:border-[#444458] hover:text-[#F6F4EF]"
+              }`}
+            >
+              <Music className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">配乐包装</span>
+              {showPackaging ? <ChevronUp className="hidden h-3 w-3 sm:inline" /> : <ChevronDown className="hidden h-3 w-3 sm:inline" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowContinuityDrawer((v) => !v)}
+              className={`inline-flex min-h-8 items-center justify-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors duration-150 sm:px-2.5 ${
+                showContinuityDrawer
+                  ? "border-[#E12D39] bg-[#E12D39]/15 text-[#F6F4EF]"
+                  : "border-[#242430] bg-[#14141C] text-[#A8A8B6] hover:border-[#444458] hover:text-[#F6F4EF]"
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">连戏质检</span>
+              {showContinuityDrawer ? <ChevronUp className="hidden h-3 w-3 sm:inline" /> : <ChevronDown className="hidden h-3 w-3 sm:inline" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowWritersArchive((v) => !v)}
+              className={`inline-flex min-h-8 items-center justify-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors duration-150 sm:px-2.5 ${
+                showWritersArchive
+                  ? "border-[#E12D39] bg-[#E12D39]/15 text-[#F6F4EF]"
+                  : "border-[#242430] bg-[#14141C] text-[#A8A8B6] hover:border-[#444458] hover:text-[#F6F4EF]"
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">编剧档案</span>
+              {showWritersArchive ? <ChevronUp className="hidden h-3 w-3 sm:inline" /> : <ChevronDown className="hidden h-3 w-3 sm:inline" />}
+            </button>
+          </div>
         </div>
 
         {creatingEp && (
-          <div className="mt-3 flex gap-2 border-t border-slate-800 pt-3">
+          <div className="mt-3 flex gap-2 border-t border-[#1E1E2A] pt-3">
             <input
               value={newEpTitle}
               onChange={(e) => setNewEpTitle(e.target.value)}
               placeholder={`第${episodes.length + 1}集：标题`}
-              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100"
+              className="min-w-0 flex-1 rounded-md border border-[#2B2B38] bg-[#0B0B10] px-3 py-1.5 text-sm text-[#F6F4EF]"
             />
             <button
               type="button"
               onClick={handleCreateEpisode}
-              className="shrink-0 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white"
+              className="shrink-0 rounded-md bg-[#E12D39] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#C81E2B]"
             >
               创建
             </button>
@@ -1059,17 +1092,17 @@ export function StoryboardStudio({
         )}
 
         {renamingEp && episode && (
-          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[#1E1E2A] pt-3">
             <input
               value={renameEpTitle}
               onChange={(e) => setRenameEpTitle(e.target.value)}
               placeholder="修改本集标题"
-              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100"
+              className="min-w-0 flex-1 rounded-md border border-[#2B2B38] bg-[#0B0B10] px-3 py-1.5 text-sm text-[#F6F4EF]"
             />
             <button
               type="button"
               onClick={handleRenameEpisode}
-              className="min-h-9 shrink-0 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
+              className="min-h-9 shrink-0 rounded-md bg-[#E12D39] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#C81E2B]"
             >
               保存标题
             </button>
@@ -1077,7 +1110,7 @@ export function StoryboardStudio({
               <button
                 type="button"
                 onClick={() => setConfirmDeleteEp(true)}
-                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-red-800/80 bg-red-950/40 px-3 py-1.5 text-xs text-red-300 hover:bg-red-900/50"
+                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md border border-red-800/80 bg-red-950/40 px-3 py-1.5 text-xs text-red-300 hover:bg-red-900/50"
               >
                 <Trash2 className="h-3.5 w-3.5 shrink-0" />
                 删除本集
@@ -1087,7 +1120,7 @@ export function StoryboardStudio({
               <button
                 type="button"
                 onClick={handleDeleteEpisode}
-                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
+                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
               >
                 确认删除本集
               </button>
@@ -1095,9 +1128,35 @@ export function StoryboardStudio({
           </div>
         )}
 
-        {/* 商业级包装控制条: 交付规格 / ASS 字幕模板 / 片头标题卡 / BGM 与人声闪避 */}
-        {episode && (
-          <div className="grid grid-cols-1 gap-2 border-t border-slate-800 pt-2.5 [&>*]:min-w-0 sm:grid-cols-2 lg:grid-cols-6">
+        {/* 按需展开抽屉 A：画幅 / 引擎 / 交付规格 / ASS 字幕 / 片头卡 / BGM 与 BPM */}
+        {showPackaging && episode && (
+          <div className="grid grid-cols-1 gap-2 border-t border-[#1E1E2A] pt-3 [&>*]:min-w-0 sm:grid-cols-2 lg:grid-cols-6">
+            <select
+              value={episode.aspect}
+              onChange={async (e) => {
+                await studioApi.patchEpisode(episode.id, { aspect: e.target.value });
+                await onRefreshAll();
+              }}
+              className="w-full min-w-0 rounded-md border border-[#282836] bg-[#0B0B10] px-2.5 py-1.5 text-xs text-[#E4E2DC]"
+            >
+              <option value="vertical">9:16 竖屏</option>
+              <option value="landscape">16:9 横屏</option>
+              <option value="square">1:1 方屏</option>
+            </select>
+
+            <select
+              value={episode.engine}
+              onChange={async (e) => {
+                await studioApi.patchEpisode(episode.id, { engine: e.target.value });
+                await onRefreshAll();
+              }}
+              className="w-full min-w-0 rounded-md border border-[#282836] bg-[#0B0B10] px-2.5 py-1.5 text-xs text-[#E4E2DC] lg:col-span-2"
+            >
+              <option value="external">混合直出 (Flow + AI 图)</option>
+              <option value="h3">ComfyUI MiniMax-H3</option>
+              <option value="ltx25">ComfyUI LTX-2.5</option>
+            </select>
+
             <select
               value={episode.export_profile || "standard"}
               onChange={async (e) => {
@@ -1106,29 +1165,29 @@ export function StoryboardStudio({
                 });
                 await onRefreshAll();
               }}
-              className="w-full min-w-0 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500 lg:col-span-2"
+              className="w-full min-w-0 rounded-md border border-[#282836] bg-[#0B0B10] px-2.5 py-1.5 text-xs text-[#E4E2DC] outline-none lg:col-span-3"
             >
-              <option value="viral_skit" className="bg-slate-900">爆梗轻综艺版（30fps 去短剧指纹）</option>
-              <option value="clean_film" className="bg-slate-900">纯净电影版（去说话人/无尾卡）</option>
-              <option value="standard" className="bg-slate-900">标准花字短剧版</option>
+              <option value="viral_skit" className="bg-[#121218]">爆梗轻综艺版（30fps 去短剧指纹）</option>
+              <option value="clean_film" className="bg-[#121218]">纯净电影版（去说话人/无尾卡）</option>
+              <option value="standard" className="bg-[#121218]">标准花字短剧版</option>
             </select>
 
-            <label className="flex min-w-0 items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-400 lg:col-span-2">
-              <Type className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <label className="flex min-w-0 items-center gap-1.5 rounded-md border border-[#282836] bg-[#0B0B10] px-2.5 py-1.5 text-xs text-[#8E8E9E] lg:col-span-2">
+              <Type className="h-3.5 w-3.5 shrink-0 text-[#D8A85A]" />
               <select
                 value={episode.subtitle_preset || "manga_gold"}
                 onChange={async (e) => {
                   await studioApi.patchEpisode(episode.id, { subtitle_preset: e.target.value });
                   await onRefreshAll();
                 }}
-                className="min-w-0 flex-1 bg-transparent text-xs text-slate-200 outline-none"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[#E4E2DC] outline-none"
                 title="字幕花字样式模板"
               >
-                <option value="skit_variety" className="bg-slate-900">爆梗轻综艺亮色花字 (ASS)</option>
-                <option value="cinema_sub" className="bg-slate-900">电影柔和白字 (ASS)</option>
-                <option value="manga_gold" className="bg-slate-900">国漫金边花字 (ASS)</option>
-                <option value="cyber_neon" className="bg-slate-900">都市霓虹花字 (ASS)</option>
-                <option value="classic_srt" className="bg-slate-900">经典 SRT 字幕</option>
+                <option value="skit_variety" className="bg-[#121218]">爆梗轻综艺亮色花字 (ASS)</option>
+                <option value="cinema_sub" className="bg-[#121218]">电影柔和白字 (ASS)</option>
+                <option value="manga_gold" className="bg-[#121218]">国漫金边花字 (ASS)</option>
+                <option value="cyber_neon" className="bg-[#121218]">都市霓虹花字 (ASS)</option>
+                <option value="classic_srt" className="bg-[#121218]">经典 SRT 字幕</option>
               </select>
             </label>
 
@@ -1142,30 +1201,30 @@ export function StoryboardStudio({
                 }
               }}
               placeholder="片头标题卡 / 顶部段子贴条（可选）"
-              className="w-full min-w-0 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500 lg:col-span-2"
+              className="w-full min-w-0 rounded-md border border-[#282836] bg-[#0B0B10] px-2.5 py-1.5 text-xs text-[#E4E2DC] outline-none lg:col-span-4"
             />
 
             <div className="flex min-w-0 items-center gap-1.5 sm:col-span-2 lg:col-span-4">
-              <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5">
-                <Music className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md border border-[#282836] bg-[#0B0B10] px-2 py-1.5">
+                <Music className="h-3.5 w-3.5 shrink-0 text-[#A8A8B6]" />
                 <select
                   value={episode.bgm_path || ""}
                   onChange={async (e) => {
                     await studioApi.patchEpisode(episode.id, { bgm_path: e.target.value });
                     await onRefreshAll();
                   }}
-                  className="min-w-0 flex-1 bg-transparent text-xs text-slate-200 outline-none"
+                  className="min-w-0 flex-1 bg-transparent text-xs text-[#E4E2DC] outline-none"
                 >
-                  <option value="" className="bg-slate-900">无背景音乐 BGM</option>
+                  <option value="" className="bg-[#121218]">无背景音乐 BGM</option>
                   {bgmList.map((b) => (
-                    <option key={b.path} value={b.path} className="bg-slate-900">
+                    <option key={b.path} value={b.path} className="bg-[#121218]">
                       {b.name}
                     </option>
                   ))}
                 </select>
               </div>
               <label
-                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-500"
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[#282836] bg-[#161620] px-2.5 py-1.5 text-xs text-[#D8D6D0] hover:border-[#48485E]"
                 title="上传 MP3/WAV 背景音乐到 BGM 库"
               >
                 <Upload className="h-3.5 w-3.5 shrink-0" />
@@ -1184,21 +1243,21 @@ export function StoryboardStudio({
               <button
                 type="button"
                 onClick={() => setShowAiBgm((v) => !v)}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs transition-colors duration-150 ${
                   showAiBgm
-                    ? "border-blue-500 bg-blue-600/20 text-blue-200"
-                    : "border-slate-700 bg-slate-950 text-blue-300 hover:border-blue-500"
+                    ? "border-[#E12D39] bg-[#E12D39]/15 text-[#F6F4EF]"
+                    : "border-[#282836] bg-[#161620] text-[#D8D6D0] hover:border-[#48485E]"
                 }`}
                 title="用 Lyria AI 生成本集专属电影配乐"
               >
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#D8A85A]" />
                 AI 配乐
               </button>
             </div>
 
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs sm:col-span-2 lg:col-span-2">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-[#282836] bg-[#0B0B10] px-2.5 py-1.5 text-xs sm:col-span-2 lg:col-span-2">
               <label
-                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-slate-300"
+                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-[#D4D2CC]"
                 title="对白说话时自动压低背景音乐音量（FFmpeg sidechaincompress）"
               >
                 <input
@@ -1208,12 +1267,12 @@ export function StoryboardStudio({
                     await studioApi.patchEpisode(episode.id, { duck_bgm: e.target.checked });
                     await onRefreshAll();
                   }}
-                  className="h-3.5 w-3.5 shrink-0 rounded accent-blue-500"
+                  className="h-3.5 w-3.5 shrink-0 rounded accent-[#E12D39]"
                 />
                 <span>BGM 闪避</span>
               </label>
               <label
-                className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] text-slate-400"
+                className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] text-[#8E8E9E]"
                 title="MV / 预告片音乐踩点拍速（0=关闭；填 120 等即按 BPM 拍点网格自动对齐切镜）"
               >
                 <span>BPM</span>
@@ -1231,7 +1290,7 @@ export function StoryboardStudio({
                       await onRefreshAll();
                     }
                   }}
-                  className="w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[11px] text-slate-100 outline-none focus:border-blue-500"
+                  className="w-12 rounded border border-[#2B2B38] bg-[#14141C] px-1 py-0.5 text-[11px] text-[#F6F4EF] outline-none"
                 />
               </label>
               {(episode.bgm_path || project.bgm_path) && (
@@ -1255,8 +1314,7 @@ export function StoryboardStudio({
                       setBusyShotId(null);
                     }
                   }}
-                  className="inline-flex shrink-0 items-center rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-amber-300 hover:border-amber-500 disabled:opacity-45"
-                  title="自动分析已绑定的 BGM 节拍能量并回填拍速 BPM"
+                  className="inline-flex shrink-0 items-center rounded border border-[#2B2B38] bg-[#161620] px-1.5 py-0.5 text-[11px] text-[#D8A85A] hover:border-[#48485E] disabled:opacity-45"
                 >
                   {busyShotId === "detect-bpm" ? "测速…" : "测速"}
                 </button>
@@ -1282,124 +1340,125 @@ export function StoryboardStudio({
                       setBusyShotId(null);
                     }
                   }}
-                  className="inline-flex shrink-0 items-center rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-emerald-300 hover:border-emerald-500 disabled:opacity-45"
-                  title="生视频前先按 BPM 拍点对齐每镜时长，让 AI 动作高潮精准落在拍点上"
+                  className="inline-flex shrink-0 items-center rounded border border-[#2B2B38] bg-[#161620] px-1.5 py-0.5 text-[11px] text-emerald-300 hover:border-[#48485E] disabled:opacity-45"
                 >
                   {busyShotId === "sync-bpm" ? "对齐…" : "按拍对齐"}
                 </button>
               )}
-              <button
-                type="button"
-                disabled={Boolean(serverBatch?.running) || missingShots.length === 0}
-                onClick={handleBatchGenerateMissing}
-                className="inline-flex shrink-0 items-center gap-1 rounded bg-blue-600/20 px-2 py-0.5 text-[11px] font-medium text-blue-300 hover:bg-blue-600/30 disabled:opacity-40"
-                title="后端并发为所有缺图分镜生成首帧剧照（切屏不中断）"
-              >
-                <Wand2 className="h-3 w-3 shrink-0" />
-                {serverBatch?.running && serverBatch.mode === "generate"
-                  ? `补图 ${serverBatch.done}/${serverBatch.total}`
-                  : `批量补图(${missingShots.length})`}
-              </button>
             </div>
           </div>
         )}
 
-        <Suspense fallback={null}>
-          <ContinuityBiblePanel
-            projectId={project.id}
-            episodeId={episode?.id || null}
-            onUnauthorized={onUnauthorized}
-          />
-        </Suspense>
+        {/* 按需展开抽屉 B：连戏圣经 / 剧情审定 / 道具库 / 合集海报 / 全项目连跑 */}
+        {showContinuityDrawer && (
+          <div className="space-y-2.5 border-t border-[#1E1E2A] pt-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPropModal(true)}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#282836] bg-[#161620] px-3 py-1 text-xs font-medium text-[#D8D6D0] hover:border-[#48485E] hover:text-[#F6F4EF]"
+              >
+                <Wand2 className="h-3.5 w-3.5 text-[#D8A85A]" />
+                道具与武器圣经
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCompileModal(true)}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#282836] bg-[#161620] px-3 py-1 text-xs font-medium text-[#D8D6D0] hover:border-[#48485E] hover:text-[#F6F4EF]"
+              >
+                <Layers className="h-3.5 w-3.5 text-[#A8A8B6]" />
+                全季合集与海报
+              </button>
+              {episodes.length > 1 && (
+                <button
+                  type="button"
+                  disabled={Boolean(projectBatch?.running)}
+                  onClick={handleProjectBatchAnimate}
+                  className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#282836] bg-[#161620] px-3 py-1 text-xs font-medium text-[#D8D6D0] hover:border-[#48485E] hover:text-[#F6F4EF] disabled:opacity-50"
+                >
+                  <Layers className="h-3.5 w-3.5 text-[#E12D39]" />
+                  {projectBatch?.running
+                    ? `多集连跑 ${projectBatch.done_episodes}/${projectBatch.total_episodes}集 (${projectBatch.done_shots}/${projectBatch.total_shots}镜)`
+                    : `全项目多集连跑 (${episodes.length}集)`}
+                </button>
+              )}
+              <a
+                href="https://labs.google/fx/tools/flow"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-xs text-[#9A9AA8] hover:text-[#F6F4EF] sm:ml-auto"
+              >
+                Google Flow 网页端
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
 
-        <Suspense fallback={null}>
-          <ScriptReviewPanel
-            episodeId={episode?.id || null}
-            shots={shots}
-            onRefreshEpisode={onRefreshAll}
-            onUnauthorized={onUnauthorized}
-          />
-        </Suspense>
+            <Suspense fallback={null}>
+              <ContinuityBiblePanel
+                projectId={project.id}
+                episodeId={episode?.id || null}
+                onUnauthorized={onUnauthorized}
+              />
+            </Suspense>
 
-        {showAiBgm && episode && (
-          <div className="mt-2.5 grid grid-cols-1 gap-2 rounded-lg border border-blue-900/50 bg-slate-950/90 p-3 [&>*]:min-w-0 sm:grid-cols-12">
+            <Suspense fallback={null}>
+              <ScriptReviewPanel
+                episodeId={episode?.id || null}
+                shots={shots}
+                onRefreshEpisode={onRefreshAll}
+                onUnauthorized={onUnauthorized}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {showPackaging && showAiBgm && episode && (
+          <div className="mt-2.5 grid grid-cols-1 gap-2 rounded-md border border-[#262634] bg-[#0B0B10] p-3 [&>*]:min-w-0 sm:grid-cols-12">
             <input
               value={aiBgmPrompt}
               onChange={(e) => setAiBgmPrompt(e.target.value)}
-              placeholder="输入配乐风格描述（如：lighthearted Chinese urban comedy acoustic guitar and pizzicato, subtle upbeat groove, instrumental only）"
-              className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 sm:col-span-7"
+              placeholder="输入配乐风格描述（如：lighthearted Chinese urban comedy acoustic guitar, instrumental only）"
+              className="w-full min-w-0 rounded-md border border-[#282836] bg-[#14141C] px-2.5 py-1.5 text-xs text-[#F6F4EF] sm:col-span-7"
             />
             <input
               value={aiBgmName}
               onChange={(e) => setAiBgmName(e.target.value)}
               placeholder="文件名（如 ep01_bgm）"
-              className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 sm:col-span-3"
+              className="w-full min-w-0 rounded-md border border-[#282836] bg-[#14141C] px-2.5 py-1.5 text-xs text-[#F6F4EF] sm:col-span-3"
             />
-              <button
-                type="button"
-                disabled={aiBgmBusy || !aiBgmPrompt.trim()}
-                onClick={handleGenerateAiBgm}
-                className="inline-flex min-h-8 items-center justify-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 sm:col-span-2"
-              >
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                {aiBgmBusy ? "生成中…" : "AI 生成配乐"}
-              </button>
-              <button
-                type="button"
-                disabled={aiBgmBusy}
-                onClick={handleAutoComposeBgm}
-                className="inline-flex min-h-8 items-center justify-center gap-1 rounded-lg border border-emerald-700/70 bg-emerald-950/50 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:border-emerald-500 disabled:opacity-50 sm:col-span-12"
-              >
-                <Music className="h-3.5 w-3.5 shrink-0" />
-                {aiBgmBusy ? "智能谱曲中…" : "免手写提示词：一键按本集剧情与情绪弧线自动谱写并绑定电影配乐"}
-              </button>
+            <button
+              type="button"
+              disabled={aiBgmBusy || !aiBgmPrompt.trim()}
+              onClick={handleGenerateAiBgm}
+              className="inline-flex min-h-8 items-center justify-center gap-1 rounded-md bg-[#E12D39] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#C81E2B] disabled:opacity-50 sm:col-span-2"
+            >
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              {aiBgmBusy ? "生成中…" : "AI 生成配乐"}
+            </button>
+            <button
+              type="button"
+              disabled={aiBgmBusy}
+              onClick={handleAutoComposeBgm}
+              className="inline-flex min-h-8 items-center justify-center gap-1 rounded-md border border-[#2B2B38] bg-[#161620] px-3 py-1.5 text-xs font-medium text-[#E0DFDA] hover:border-[#48485E] disabled:opacity-50 sm:col-span-12"
+            >
+              <Music className="h-3.5 w-3.5 shrink-0 text-[#D8A85A]" />
+              {aiBgmBusy ? "智能谱曲中…" : "免手写提示词：一键按本集剧情与情绪弧线自动谱写并绑定电影配乐"}
+            </button>
           </div>
         )}
 
-        {/* 就绪进度、跨集连跑与全局提示 */}
-        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-slate-400">
-          <span>
-            素材进度 <strong className="text-slate-200">{readyCount}/{shots.length}</strong>
-          </span>
-          {unavailable.length > 0 && (
+        {/* 缺失素材预警（有缺失时精准提示，无缺失不占行） */}
+        {unavailable.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-amber-300">
             <button
               type="button"
-              className="text-amber-300 underline underline-offset-2"
+              className="underline underline-offset-2"
               onClick={() => document.getElementById(`shot-card-${unavailable[0].id}`)?.scrollIntoView({ block: "center" })}
             >
-              {unavailable.length} 镜素材缺失，查看第 {unavailable[0].sort_order} 镜
+              检测到 {unavailable.length} 镜素材缺失，点击定位第 {unavailable[0].sort_order} 镜
             </button>
-          )}
-          <span>
-            预计总时长 <strong className="text-slate-200">{totalDur.toFixed(1)}s</strong>
-          </span>
-          <span>
-            角色 <strong className="text-slate-200">{characters.length}</strong> · 场景{" "}
-            <strong className="text-slate-200">{scenes.length}</strong>
-          </span>
-          {episodes.length > 1 && (
-            <button
-              type="button"
-              disabled={Boolean(projectBatch?.running)}
-              onClick={handleProjectBatchAnimate}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-blue-500 disabled:opacity-50"
-            >
-              <Layers className="h-3 w-3 shrink-0 text-blue-400" />
-              {projectBatch?.running
-                ? `多集连跑 ${projectBatch.done_episodes}/${projectBatch.total_episodes}集 (${projectBatch.done_shots}/${projectBatch.total_shots}镜)`
-                : `全项目多集连跑 (${episodes.length}集)`}
-            </button>
-          )}
-          <a
-            href="https://labs.google/fx/tools/flow"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 sm:ml-auto"
-          >
-            Google Flow 网页端
-            <ExternalLink className="h-3 w-3" />
-          </a>
-        </div>
+          </div>
+        )}
 
         {/* 持久化批量任务进度 / 中断 / 报错条 */}
         {serverBatch && (serverBatch.running || serverBatch.interrupted || serverBatch.errors.length > 0) && (
@@ -1681,18 +1740,20 @@ export function StoryboardStudio({
         )}
       </div>
 
-      {/* 多智能体编剧室双层潜台词剧本与跨集因果伏笔账本 */}
-      <Suspense fallback={null}>
-        <WritersRoomPanel
-          projectId={project.id}
-          episodeId={episode?.id || ""}
-          report={episode?.writers_room_report}
-          onUnauthorized={onUnauthorized}
-        />
-      </Suspense>
+      {/* 多智能体编剧室双层潜台词剧本与跨集因果伏笔账本（由顶栏「编剧室档案」抽屉控制，避免常驻占高） */}
+      {showWritersArchive && (
+        <Suspense fallback={null}>
+          <WritersRoomPanel
+            projectId={project.id}
+            episodeId={episode?.id || ""}
+            report={episode?.writers_room_report}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
+      )}
 
-      {/* 剧集可视化质检接触表与 ASR 语音体检 */}
-      {episode && shots.length > 0 && (
+      {/* 剧集可视化质检接触表与 ASR 语音体检（归入「连戏质检」抽屉，保持首屏故事板高信息密度） */}
+      {showContinuityDrawer && episode && shots.length > 0 && (
         <Suspense fallback={null}>
           <EpisodeQcPanel episodeId={episode.id} onUnauthorized={onUnauthorized} />
         </Suspense>
@@ -1700,21 +1761,21 @@ export function StoryboardStudio({
 
       {/* 可视化时间轴概览条 + 电影分镜多样性体检 */}
       {shots.length > 0 && (
-        <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-900 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+        <div className="space-y-2 rounded-lg border border-[#22222E] bg-[#111117] px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#8E8E9E]">
             <div className="flex flex-wrap items-center gap-2">
-              <span>分镜时间轴概览（点击跳转）</span>
+              <span className="font-medium text-[#C8C6D0]">分镜时间轴</span>
               {cinemaAudit && shots.length >= 4 && (
                 <span
-                  className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                  className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium tabular-nums ${
                     cinemaAudit.score >= 85
-                      ? "border-emerald-700/70 bg-emerald-950/60 text-emerald-300"
+                      ? "border-emerald-800/70 bg-emerald-950/50 text-emerald-300"
                       : cinemaAudit.score >= 65
-                      ? "border-amber-700/70 bg-amber-950/60 text-amber-200"
-                      : "border-rose-700/70 bg-rose-950/60 text-rose-200"
+                      ? "border-[#4A3820] bg-[#1B150E] text-[#E2B878]"
+                      : "border-[#4D2429] bg-[#1D1114] text-[#F08E96]"
                   }`}
                 >
-                  电影分镜多样性 {cinemaAudit.score}/100
+                  景别多样性 {cinemaAudit.score}/100
                 </span>
               )}
               {cinemaAudit && cinemaAudit.score < 85 && episode && (
@@ -1744,21 +1805,21 @@ export function StoryboardStudio({
                       setDiversifyBusy(false);
                     }
                   }}
-                  className="inline-flex items-center gap-1 rounded-md border border-sky-700 bg-sky-950/60 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-900/60 disabled:opacity-45"
+                  className="inline-flex items-center gap-1 rounded border border-[#343444] bg-[#181822] px-2 py-0.5 text-[11px] font-medium text-[#E4E2DC] transition-colors duration-150 hover:border-[#E12D39] hover:text-[#F6F4EF] disabled:opacity-45"
                 >
-                  <Wand2 className="h-3 w-3" />
+                  <Wand2 className="h-3 w-3 text-[#E12D39]" />
                   {diversifyBusy ? "优化排景中…" : "一键电影化排景"}
                 </button>
               )}
             </div>
-            <span>共 {shots.length} 镜 · {totalDur.toFixed(1)}s</span>
+            <span className="tabular-nums">共 {shots.length} 镜 · {totalDur.toFixed(1)}s</span>
           </div>
           {cinemaAudit && (cinemaAudit.issues.length > 0 || cinemaAudit.crossIssues.length > 0) && shots.length >= 4 && (
             <div className="flex flex-wrap gap-1.5 text-[11px]">
               {[...cinemaAudit.issues, ...cinemaAudit.crossIssues].slice(0, 3).map((msg, mi) => (
                 <span
                   key={mi}
-                  className="rounded border border-amber-800/70 bg-amber-950/40 px-2 py-0.5 text-amber-200"
+                  className="rounded border border-[#3A2E1E] bg-[#17130E] px-2 py-0.5 text-[#D8B47A]"
                 >
                   {msg}
                 </span>
@@ -1824,8 +1885,8 @@ export function StoryboardStudio({
               className="rounded-xl border border-slate-800 bg-slate-900 p-3.5 md:p-4"
             >
               {/* 卡片顶栏 */}
-              <div className="mb-3 flex flex-wrap items-center gap-2 border-b border-slate-800 pb-2.5">
-                <span className="rounded-md bg-blue-600/20 px-2 py-0.5 text-xs font-bold text-blue-300">
+              <div className="mb-3 flex flex-wrap items-center gap-2 border-b border-[#20202C] pb-2.5">
+                <span className="rounded border border-[#2C2C3A] bg-[#181822] px-2 py-0.5 font-mono text-xs font-semibold text-[#F6F4EF] tabular-nums">
                   #{String(idx + 1).padStart(2, "0")}
                 </span>
 
@@ -2176,9 +2237,9 @@ export function StoryboardStudio({
                       type="button"
                       disabled={busyShotId === shot.id}
                       onClick={() => handleGenerateShot(shot.id)}
-                      className="inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-blue-600/20 px-2.5 py-1.5 text-xs font-medium text-blue-300 hover:bg-blue-600/30 disabled:opacity-50 sm:flex-1"
+                      className="inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-[#E12D39]/45 bg-[#E12D39]/14 px-2.5 py-1.5 text-xs font-medium text-[#F6F4EF] transition-colors duration-150 hover:bg-[#E12D39]/25 disabled:opacity-50 sm:flex-1"
                     >
-                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#E12D39]" />
                       {busyShotId === shot.id ? "处理中…" : "AI 出图"}
                     </button>
 
@@ -2197,7 +2258,7 @@ export function StoryboardStudio({
                           ))
                       }
                       onClick={() => handleAnimateShot(shot.id)}
-                      className="inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-blue-700/70 bg-blue-950/40 px-2.5 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-900/50 disabled:opacity-40 sm:flex-1"
+                      className="inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-[#2B2B38] bg-[#161620] px-2.5 py-1.5 text-xs font-medium text-[#E4E2DC] transition-colors duration-150 hover:border-[#4A4A60] hover:text-[#F6F4EF] disabled:opacity-40 sm:flex-1"
                     >
                       <Film className="h-3.5 w-3.5 shrink-0" />
                       {busyShotId === `i2v-${shot.id}`

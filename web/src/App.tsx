@@ -412,19 +412,27 @@ export function App() {
   const activeProject = projects.find((p) => p.id === activeProjId) || null;
   const runningCount = tasks.filter((t) => t.status === "running" || t.status === "queued").length;
 
-  const navItems: Array<{ key: NavKey; label: string; shortLabel: string; icon: typeof LayoutGrid; badge?: number }> = [
-    { key: "studio", label: "故事板工作室", shortLabel: "故事板", icon: LayoutGrid },
+  const navItems: Array<{
+    key: NavKey;
+    label: string;
+    shortLabel: string;
+    group: "produce" | "operate";
+    icon: typeof LayoutGrid;
+    badge?: number;
+  }> = [
+    { key: "studio", label: "故事板工作室", shortLabel: "故事板", group: "produce", icon: LayoutGrid },
     {
       key: "characters",
       label: "角色与场景库",
       shortLabel: "资产",
+      group: "produce",
       icon: Users,
       badge: (epDetail?.characters.length || 0) + (epDetail?.scenes?.length || 0),
     },
-    { key: "theater", label: "渲染与成片", shortLabel: "成片", icon: Film, badge: runningCount || tasks.length },
-    { key: "publish", label: "多平台分发", shortLabel: "分发", icon: Send },
-    { key: "analytics", label: "数据与成本", shortLabel: "数据", icon: BarChart3 },
-    { key: "settings", label: "引擎设置", shortLabel: "设置", icon: Settings },
+    { key: "theater", label: "渲染与成片", shortLabel: "成片", group: "produce", icon: Film, badge: runningCount || tasks.length },
+    { key: "publish", label: "多平台分发", shortLabel: "分发", group: "operate", icon: Send },
+    { key: "analytics", label: "数据与成本", shortLabel: "数据", group: "operate", icon: BarChart3 },
+    { key: "settings", label: "引擎设置", shortLabel: "设置", group: "operate", icon: Settings },
   ];
 
   const activeWatchTarget = useMemo<{ drama: PublicDrama; episodeId?: string } | null>(() => {
@@ -520,17 +528,17 @@ export function App() {
   }
 
   return (
-    <div className="min-h-[100dvh] w-full overflow-x-clip bg-[#0A0A0D] pb-[env(safe-area-inset-bottom)] text-slate-100">
-      {/* 顶部栏 */}
-      <header className="border-b border-[#22222C] bg-[#101016]/95 px-3 py-2.5 lg:sticky lg:top-0 lg:z-20 lg:px-5 lg:backdrop-blur">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2">
+    <div className="studio-shell min-h-[100dvh] w-full overflow-x-clip bg-[#0A0A0D] pb-[env(safe-area-inset-bottom)] text-[#F6F4EF]">
+      {/* 顶部栏（单行精致架构，对齐主流 Agent 工作台） */}
+      <header className="border-b border-[#1E1E28] bg-[#0D0D12]/95 px-3 py-2.5 lg:sticky lg:top-0 lg:z-20 lg:px-5 lg:backdrop-blur">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center gap-2.5">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[#E12D39] text-white">
               <Clapperboard className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h1 className="truncate text-sm font-semibold leading-tight text-[#F6F4EF]">原帧影视 · 制作中心</h1>
-              <p className="hidden text-[11px] text-[#8E8E9E] sm:block">AI 影视创作与多引擎生产工作台</p>
+              <h1 className="truncate text-[14px] font-semibold leading-tight text-[#F6F4EF]">原帧影视 · 制作中心</h1>
+              <p className="hidden text-[11px] text-[#7F7F8E] sm:block">AI 短剧导演、分镜与全链路出片工作台</p>
             </div>
             <a
               href="/"
@@ -538,7 +546,7 @@ export function App() {
                 e.preventDefault();
                 navigate("/");
               }}
-              className="ml-1 inline-flex min-h-8 shrink-0 items-center gap-1 rounded-md border border-[#2B2B38] bg-[#16161F] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#4A4A5C] hover:text-[#F6F4EF]"
+              className="ml-1 inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md border border-[#272734] bg-[#15151E] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#46465C] hover:text-[#F6F4EF]"
             >
               <Play className="h-3 w-3 fill-current text-[#E12D39]" />
               <span>放映主页</span>
@@ -556,10 +564,11 @@ export function App() {
             <select
               value={activeProjId || ""}
               onChange={(e) => handleSelectProject(e.target.value)}
-              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 sm:max-w-52 sm:flex-initial"
+              aria-label="切换短剧项目"
+              className="min-w-0 flex-1 rounded-md border border-[#282836] bg-[#14141D] px-2.5 py-1.5 text-xs font-medium text-[#F6F4EF] outline-none transition-colors duration-150 focus:border-[#525268] sm:max-w-56 sm:flex-initial"
             >
               {projects.map((p) => (
-                <option key={p.id} value={p.id}>
+                <option key={p.id} value={p.id} className="bg-[#121218]">
                   {p.name}
                 </option>
               ))}
@@ -571,7 +580,7 @@ export function App() {
                 setEditingProj(false);
                 setCreatingProj((v) => !v);
               }}
-              className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 hover:border-blue-500"
+              className="inline-flex min-h-8 items-center gap-1 rounded-md border border-[#282836] bg-[#14141D] px-2.5 py-1 text-xs text-[#D4D2CC] transition-colors duration-150 hover:border-[#4A4A5E] hover:text-[#F6F4EF]"
               title="新建项目"
             >
               <FolderPlus className="h-3.5 w-3.5 shrink-0" />
@@ -582,11 +591,11 @@ export function App() {
               <button
                 type="button"
                 onClick={openEditProject}
-                className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300 hover:border-blue-500"
-                title="管理当前项目（改名 / 题材预设 / 删除）"
+                className="inline-flex min-h-8 items-center gap-1 rounded-md border border-[#282836] bg-[#14141D] px-2.5 py-1 text-xs text-[#C2C0CC] transition-colors duration-150 hover:border-[#4A4A5E] hover:text-[#F6F4EF]"
+                title="管理当前项目（改名 / 题材预设 / 公开状态 / 删除）"
               >
                 <Pencil className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden sm:inline">管理</span>
+                <span className="hidden sm:inline">项目设置</span>
               </button>
             )}
 
@@ -597,7 +606,7 @@ export function App() {
                   await api.logout();
                   setAuthenticated(false);
                 }}
-                className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:border-slate-500"
+                className="inline-flex min-h-8 items-center gap-1 rounded-md border border-[#282836] px-2.5 py-1 text-xs text-[#A1A1AF] transition-colors duration-150 hover:border-[#4A4A5E] hover:text-[#F6F4EF]"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">退出</span>
@@ -733,57 +742,101 @@ export function App() {
       </header>
 
       {/* 移动端与平板吸顶导航 */}
-      <nav className="sticky top-0 z-20 grid grid-cols-6 gap-1 border-b border-slate-800 bg-slate-900/95 p-1 backdrop-blur lg:hidden">
-        {navItems.map(({ key, shortLabel, icon: Icon, badge }) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => setNav(key)}
-            className={`flex min-h-10 min-w-0 flex-col items-center justify-center rounded-lg px-0.5 py-1 text-[10px] font-medium transition ${
-              nav === key ? "bg-blue-600 text-white" : "text-slate-400 hover:bg-slate-800"
-            }`}
-          >
-            <Icon className="mb-0.5 h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">
-              {shortLabel}
-              {badge ? `(${badge})` : ""}
-            </span>
-          </button>
-        ))}
+      <nav className="sticky top-0 z-20 grid grid-cols-6 gap-0.5 border-b border-[#1E1E28] bg-[#0D0D12]/96 px-1 py-1 backdrop-blur lg:hidden">
+        {navItems.map(({ key, shortLabel, icon: Icon, badge }) => {
+          const active = nav === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setNav(key)}
+              className={`relative flex min-h-11 min-w-0 flex-col items-center justify-center rounded-md px-0.5 py-1 text-[11px] font-medium transition-colors duration-150 ${
+                active ? "bg-[#181822] text-[#F6F4EF]" : "text-[#8A8A9A] hover:text-[#D8D6D0]"
+              }`}
+            >
+              <Icon className={`mb-0.5 h-3.5 w-3.5 shrink-0 ${active ? "text-[#E12D39]" : ""}`} />
+              <span className="truncate tabular-nums">
+                {shortLabel}
+                {badge ? `(${badge})` : ""}
+              </span>
+              {active && <span className="absolute inset-x-2 bottom-0 h-[2px] bg-[#E12D39]" />}
+            </button>
+          );
+        })}
       </nav>
 
-      {/* 主体布局: 桌面端左侧导航 + 右侧主画布 */}
-      <div className="mx-auto flex max-w-[1440px] gap-5 p-3 md:p-5">
-        <aside className="hidden w-56 shrink-0 lg:block">
-          <div className="sticky top-20 space-y-1.5 rounded-xl border border-slate-800 bg-slate-900 p-2.5">
-            {navItems.map(({ key, label, icon: Icon, badge }) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setNav(key)}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition ${
-                  nav === key
-                    ? "bg-blue-600 text-white shadow"
-                    : "text-slate-300 hover:bg-slate-800"
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span className="flex-1 truncate">{label}</span>
-                {badge !== undefined && badge > 0 && (
+      {/* 主体布局: 桌面端固定左侧导航轨 + 右侧宽画布工作区 */}
+      <div className="mx-auto flex max-w-[1600px] lg:min-h-[calc(100dvh-3.5rem)]">
+        <aside className="hidden w-56 shrink-0 border-r border-[#1C1C26] bg-[#0C0C11] lg:block">
+          <div className="sticky top-14 flex h-[calc(100dvh-3.5rem)] flex-col justify-between p-3">
+            <div className="space-y-5">
+              {(
+                [
+                  ["produce", "创作生产"],
+                  ["operate", "发行与配置"],
+                ] as const
+              ).map(([grpKey, grpTitle]) => (
+                <div key={grpKey}>
+                  <div className="mb-1.5 px-2.5 text-[11px] font-medium text-[#6C6C7C]">
+                    {grpTitle}
+                  </div>
+                  <div className="space-y-0.5">
+                    {navItems
+                      .filter((item) => item.group === grpKey)
+                      .map(({ key, label, icon: Icon, badge }) => {
+                        const active = nav === key;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setNav(key)}
+                            className={`relative flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[13px] font-medium transition-colors duration-150 ${
+                              active
+                                ? "bg-[#181822] text-[#F6F4EF]"
+                                : "text-[#9A9AA8] hover:bg-[#14141D] hover:text-[#E4E2DC]"
+                            }`}
+                          >
+                            {active && (
+                              <span className="absolute bottom-1.5 left-0 top-1.5 w-[2px] rounded-r bg-[#E12D39]" />
+                            )}
+                            <Icon
+                              className={`h-4 w-4 shrink-0 ${
+                                active ? "text-[#E12D39]" : "text-[#7A7A8A]"
+                              }`}
+                            />
+                            <span className="flex-1 truncate">{label}</span>
+                            {badge !== undefined && badge > 0 && (
+                              <span className="text-[11px] text-[#848494] tabular-nums">
+                                {badge}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {activeProject && (
+              <div className="border-t border-[#1C1C26] pt-3 text-[12px]">
+                <div className="truncate font-medium text-[#E0DFDA]">{activeProject.name}</div>
+                <div className="mt-1 flex items-center gap-2 text-[11px] text-[#848494] tabular-nums">
                   <span
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] ${
-                      nav === key ? "bg-white/20 text-white" : "bg-slate-800 text-slate-300"
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      activeProject.visibility === "private" ? "bg-[#727280]" : "bg-emerald-400"
                     }`}
-                  >
-                    {badge}
-                  </span>
-                )}
-              </button>
-            ))}
+                  />
+                  <span>{activeProject.visibility === "private" ? "仅后台私密" : "主页公开上映"}</span>
+                  <span>·</span>
+                  <span>{episodes.length} 集</span>
+                </div>
+              </div>
+            )}
           </div>
         </aside>
 
-        <main className="min-w-0 flex-1">
+        <main className="min-w-0 flex-1 p-3 sm:p-4 lg:p-6">
           <Suspense fallback={<div role="status" className="p-4 text-sm text-slate-400">正在加载工作区…</div>}>
           {nav === "studio" && activeProject && (
             <StoryboardStudio
