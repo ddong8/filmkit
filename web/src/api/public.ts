@@ -45,14 +45,63 @@ export interface PublicCatalog {
   dramas: PublicDrama[];
 }
 
-export async function fetchPublicCatalog(): Promise<PublicCatalog> {
-  const res = await fetch("/api/public/catalog", {
-    headers: { Accept: "application/json" },
-  });
-  if (!res.ok) {
-    throw new Error(`加载放映目录失败 (${res.status})`);
+const CATALOG_CACHE_KEY = "filmkit_public_catalog_cache_v1";
+
+export function readCachedPublicCatalog(): PublicCatalog | null {
+  try {
+    const raw = window.localStorage.getItem(CATALOG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PublicCatalog;
+    if (parsed && Array.isArray(parsed.dramas)) {
+      return parsed;
+    }
+  } catch {
+    // 忽略私密模式或损坏缓存
   }
-  return (await res.json()) as PublicCatalog;
+  return null;
+}
+
+function writeCachedPublicCatalog(data: PublicCatalog): void {
+  try {
+    window.localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(data));
+  } catch {
+    // 忽略配额限制
+  }
+}
+
+export async function fetchPublicCatalog(): Promise<PublicCatalog> {
+  const retryDelays = [600, 1400, 2600];
+  let lastErr: Error = new Error("加载放映目录失败");
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 14000);
+    try {
+      const res = await fetch("/api/public/catalog", {
+        headers: { Accept: "application/json" },
+        signal: ctrl.signal,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as PublicCatalog;
+        writeCachedPublicCatalog(data);
+        return data;
+      }
+      const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+      lastErr = new Error(`加载放映目录失败 (${res.status})`);
+      if (!retryable || attempt === retryDelays.length) {
+        throw lastErr;
+      }
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error("网络波动，加载放映目录失败");
+      if (attempt === retryDelays.length) {
+        throw lastErr;
+      }
+    } finally {
+      window.clearTimeout(timer);
+    }
+    await new Promise((r) => window.setTimeout(r, retryDelays[attempt]));
+  }
+  throw lastErr;
 }
 
 export function formatDuration(sec: number): string {

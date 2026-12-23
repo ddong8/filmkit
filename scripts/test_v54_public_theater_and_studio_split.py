@@ -148,7 +148,30 @@ def test_public_theater_catalog_security_and_media_streaming() -> None:
             assert _http_call(opener, base, f"/api/public/episodes/{priv_ep['id']}/play")[0] == 404
             assert _http_call(opener, base, f"/api/public/episodes/{priv_ep['id']}/hls/master.m3u8")[0] == 404
 
-            # 6) 真实 JPEG 海报懒抽取缓存 + HTTP 206 Range 播放验证
+            # 6) 真实 JPEG 海报懒抽取缓存 + 并发单飞防踩踏 + SPA no-cache/HEAD + HTTP 206 Range 播放验证
+            st_home, hdrs_home, _ = _http_call(opener, base, "/")
+            assert st_home == 200
+            assert "no-cache" in (hdrs_home.get("cache-control") or "").lower(), hdrs_home
+            st_head, _, _ = _http_call(opener, base, "/", method="HEAD")
+            assert st_head == 200, f"HEAD / 应返回 200 而非 405，实际 {st_head}"
+            st_head_studio, _, _ = _http_call(opener, base, "/studio", method="HEAD")
+            assert st_head_studio == 200
+
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                futs = [
+                    pool.submit(_http_call, opener, base, f"/api/public/episodes/{ep1['id']}/poster?size=card")
+                    for _ in range(3)
+                ] + [
+                    pool.submit(_http_call, opener, base, f"/api/public/episodes/{ep1['id']}/backdrop")
+                    for _ in range(3)
+                ]
+                results = [f.result() for f in futs]
+            for r_st, r_hdrs, r_body in results:
+                assert r_st == 200, r_st
+                assert r_hdrs.get("content-type", "").startswith("image/jpeg")
+                assert r_body[:3] == b"\xff\xd8\xff"
+
             st, hdrs, img_card = _http_call(opener, base, f"/api/public/episodes/{ep1['id']}/poster?size=card")
             assert st == 200
             assert hdrs.get("content-type", "").startswith("image/jpeg")

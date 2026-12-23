@@ -259,6 +259,8 @@ class _SecurityAndGZipMiddleware:
             ):
                 if hk not in existing:
                     out.append((hk, hv))
+            if path.startswith("/assets/") and b"cache-control" not in existing:
+                out.append((b"cache-control", b"public, max-age=31536000, immutable"))
             return out
 
         if skip_gzip:
@@ -860,19 +862,24 @@ def create_app(srv: "FilmServer") -> FastAPI:
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web-assets")
 
     def _serve_spa_index():
+        no_cache = {
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        }
         dist_index = dist_dir / "index.html"
         if dist_index.is_file():
-            return FileResponse(str(dist_index), media_type="text/html; charset=utf-8")
-        return HTMLResponse(Path(__file__).with_name("ui.html").read_text(encoding="utf-8"))
+            return FileResponse(str(dist_index), media_type="text/html; charset=utf-8", headers=no_cache)
+        return HTMLResponse(Path(__file__).with_name("ui.html").read_text(encoding="utf-8"), headers=no_cache)
 
-    @app.get("/")
+    @app.api_route("/", methods=["GET", "HEAD"])
     def index():
         return _serve_spa_index()
 
-    @app.get("/studio")
-    @app.get("/studio/{rest:path}")
-    @app.get("/drama/{rest:path}")
-    @app.get("/watch/{rest:path}")
+    @app.api_route("/studio", methods=["GET", "HEAD"])
+    @app.api_route("/studio/{rest:path}", methods=["GET", "HEAD"])
+    @app.api_route("/drama/{rest:path}", methods=["GET", "HEAD"])
+    @app.api_route("/watch/{rest:path}", methods=["GET", "HEAD"])
     def spa_routes(rest: str = ""):
         return _serve_spa_index()
 

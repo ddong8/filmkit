@@ -14,7 +14,7 @@ import {
   Users,
 } from "lucide-react";
 import { api, UnauthorizedError, type TaskItem } from "./api/client";
-import { fetchPublicCatalog, type PublicCatalog, type PublicDrama } from "./api/public";
+import { fetchPublicCatalog, readCachedPublicCatalog, type PublicCatalog, type PublicDrama } from "./api/public";
 import {
   isVolcArkVideoSettings,
   studioApi,
@@ -67,8 +67,8 @@ function parseAppRoute(pathname: string): AppRoute {
 export function App() {
   const [route, setRoute] = useState<AppRoute>(() => parseAppRoute(window.location.pathname));
 
-  // 公开放映目录与本地观影记录
-  const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
+  // 公开放映目录与本地观影记录（优先秒出本地缓存，再静默拉取最新剧集，网络瞬断不闪红屏）
+  const [catalog, setCatalog] = useState<PublicCatalog | null>(() => readCachedPublicCatalog());
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState("");
   const [watchHistory, setWatchHistory] = useState<WatchProgressEntry[]>(() => loadWatchHistory());
@@ -136,7 +136,13 @@ export function App() {
       const data = await fetchPublicCatalog();
       setCatalog(data);
     } catch (err) {
-      setCatalogError(err instanceof Error ? err.message : "加载放映目录失败");
+      // 若本地已有有效目录快照，则保持页面可用不弹错误屏；仅在完全无数据时展示可重试提示
+      setCatalog((cur) => {
+        if (!cur) {
+          setCatalogError(err instanceof Error ? err.message : "加载放映目录失败");
+        }
+        return cur;
+      });
     } finally {
       setCatalogLoading(false);
     }

@@ -20,6 +20,25 @@ from filmkit.serve import media_cdn
 from filmkit.serve.stream_copy import ensure_stream_copy
 
 _SAFE_HLS_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.(?:m3u8|ts)$")
+# 限制并发 FFmpeg 封面/巨幕抽帧数量，防止多张未命中缓存的海报同时抽帧打满 CPU 拖慢首页或触发探针超时
+_MEDIA_GEN_SEM = threading.BoundedSemaphore(2)
+_MEDIA_LOCKS_GUARD = threading.Lock()
+_MEDIA_TARGET_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _target_lock(key: str) -> threading.Lock:
+    with _MEDIA_LOCKS_GUARD:
+        lk = _MEDIA_TARGET_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _MEDIA_TARGET_LOCKS[key] = lk
+            if len(_MEDIA_TARGET_LOCKS) > 512:
+                # 仅清理当前空闲的旧锁，防止长期运行内存增长
+                for old_k in list(_MEDIA_TARGET_LOCKS.keys())[:256]:
+                    old_lk = _MEDIA_TARGET_LOCKS.get(old_k)
+                    if old_lk is not None and not old_lk.locked():
+                        _MEDIA_TARGET_LOCKS.pop(old_k, None)
+        return lk
 _INTERNAL_SUFFIX_RE = re.compile(
     r"[（(]\s*(?:(?:\d+\s*角色)?\s*(?:768[pP]|1080[pP]|576[pP]|4[kK]|15秒|完整微电影)|[^）)]*(?:视频号|合规版|纯净版|无分集))[^）)]*[）)]\s*$"
 )
@@ -167,44 +186,50 @@ def _ensure_episode_poster(video_path: Path, *, size: str = "card", duration_sec
     if target.is_file() and target.stat().st_size > 2048:
         return target
 
-    ff = vid.find_ffmpeg(None)
-    fp = vid.find_ffprobe(ff)
-    dur = float(duration_sec or 0.0)
-    if dur <= 0.0:
-        dur = float(vid.probe_duration(video_path, ff, fp) or 0.0)
-    seek_t = min(2.4, max(0.35, dur * 0.16)) if dur > 0.8 else 0.2
-    tmp = poster_dir / f".{target.name}.{threading.get_ident()}.tmp.jpg"
-    try:
-        vid.run([
-            ff, "-y", "-v", "error",
-            "-ss", f"{seek_t:.2f}",
-            "-i", str(video_path),
-            "-frames:v", "1",
-            "-vf", f"scale={width}:-2:flags=lanczos",
-            "-q:v", "3",
-            str(tmp),
-        ])
-        if not tmp.is_file() or tmp.stat().st_size < 1024:
-            vid.run([
-                ff, "-y", "-v", "error",
-                "-i", str(video_path),
-                "-frames:v", "1",
-                "-vf", f"scale={width}:-2:flags=lanczos",
-                "-q:v", "3",
-                str(tmp),
-            ])
-        if tmp.is_file() and tmp.stat().st_size >= 1024:
-            tmp.replace(target)
-            # 清理同规格旧指纹缓存，防止磁盘膨胀
-            for old in poster_dir.glob(f"{video_path.stem}_{tag}_*.jpg"):
-                if old != target:
-                    old.unlink(missing_ok=True)
+    with _target_lock(str(target)):
+        if target.is_file() and target.stat().st_size > 2048:
             return target
-    except Exception:
-        return None
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+        ff = vid.find_ffmpeg(None)
+        fp = vid.find_ffprobe(ff)
+        dur = float(duration_sec or 0.0)
+        if dur <= 0.0:
+            dur = float(vid.probe_duration(video_path, ff, fp) or 0.0)
+        seek_t = min(2.4, max(0.35, dur * 0.16)) if dur > 0.8 else 0.2
+        tmp = poster_dir / f".{target.name}.{threading.get_ident()}.tmp.jpg"
+        try:
+            with _MEDIA_GEN_SEM:
+                vid.run([
+                    ff, "-y", "-v", "error", "-threads", "2",
+                    "-ss", f"{seek_t:.2f}",
+                    "-i", str(video_path),
+                    "-an", "-sn", "-dn",
+                    "-frames:v", "1",
+                    "-vf", f"scale={width}:-2:flags=lanczos",
+                    "-q:v", "3",
+                    str(tmp),
+                ])
+                if not tmp.is_file() or tmp.stat().st_size < 1024:
+                    vid.run([
+                        ff, "-y", "-v", "error", "-threads", "2",
+                        "-i", str(video_path),
+                        "-an", "-sn", "-dn",
+                        "-frames:v", "1",
+                        "-vf", f"scale={width}:-2:flags=lanczos",
+                        "-q:v", "3",
+                        str(tmp),
+                    ])
+            if tmp.is_file() and tmp.stat().st_size >= 1024:
+                tmp.replace(target)
+                # 清理同规格旧指纹缓存，防止磁盘膨胀
+                for old in poster_dir.glob(f"{video_path.stem}_{tag}_*.jpg"):
+                    if old != target:
+                        old.unlink(missing_ok=True)
+                return target
+        except Exception:
+            return None
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
     return None
 
 
@@ -222,67 +247,74 @@ def _ensure_episode_backdrop(video_path: Path, *, duration_sec: float = 0.0) -> 
     if target.is_file() and target.stat().st_size > 4096:
         return target
 
-    ff = vid.find_ffmpeg(None)
-    fp = vid.find_ffprobe(ff)
     dur = float(duration_sec or 0.0)
-    if dur <= 0.0:
-        dur = float(vid.probe_duration(video_path, ff, fp) or 0.0)
-    res = vid.probe_resolution(video_path, ff, fp) or (768, 1344)
-    is_landscape = int(res[0] or 0) >= int(res[1] or 0)
-    tmp = poster_dir / f".{target.name}.{threading.get_ident()}.tmp.jpg"
-    try:
-        if is_landscape:
-            t0 = min(3.0, max(0.3, dur * 0.18)) if dur > 1.0 else 0.2
-            vid.run([
-                ff, "-y", "-v", "error",
-                "-ss", f"{t0:.2f}", "-i", str(video_path),
-                "-frames:v", "1",
-                "-vf", "scale=1600:720:force_original_aspect_ratio=increase:flags=lanczos,crop=1600:720,eq=brightness=-0.06:contrast=1.06,vignette=PI/4.5",
-                "-q:v", "3",
-                str(tmp),
-            ])
-        else:
-            # 左屏：片头空景/开场（0.25s 无字幕）微暗烘托文字；中屏：开场核心人物正脸特写高亮；右屏：高潮场景
-            # 每屏仅裁取画面上方 70% 人物主体区，天然避开底部烧录字幕，杜绝巨幕中出现截断文字
-            t_left = min(0.35, max(0.08, dur * 0.02)) if dur > 1.0 else 0.10
-            t_center = min(2.4, max(0.6, dur * 0.14)) if dur > 2.0 else max(0.15, dur * 0.35)
-            t_right = max(t_center + 0.5, dur * 0.68) if dur > 4.0 else min(max(0.25, dur * 0.78), max(0.25, dur - 0.15))
-            fc = (
-                "[0:v]crop=iw:ih*0.70:0:0,scale=534:720:force_original_aspect_ratio=increase:flags=lanczos,"
-                "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.18:contrast=1.05:saturation=0.88[p0];"
-                "[1:v]crop=iw:ih*0.70:0:0,scale=532:720:force_original_aspect_ratio=increase:flags=lanczos,"
-                "crop=532:720:(iw-532)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.02:contrast=1.07:saturation=1.05[p1];"
-                "[2:v]crop=iw:ih*0.70:0:0,scale=534:720:force_original_aspect_ratio=increase:flags=lanczos,"
-                "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.14:contrast=1.04:saturation=0.90[p2];"
-                "[p0][p1][p2]hstack=inputs=3,vignette=PI/4.6[out]"
-            )
-            vid.run([
-                ff, "-y", "-v", "error",
-                "-ss", f"{t_left:.2f}", "-i", str(video_path),
-                "-ss", f"{t_center:.2f}", "-i", str(video_path),
-                "-ss", f"{t_right:.2f}", "-i", str(video_path),
-                "-filter_complex", fc,
-                "-map", "[out]", "-frames:v", "1", "-q:v", "3",
-                str(tmp),
-            ])
-        if tmp.is_file() and tmp.stat().st_size >= 2048:
-            tmp.replace(target)
-            for old in poster_dir.glob(f"{video_path.stem}_backdrop_*.jpg"):
-                if old != target:
-                    old.unlink(missing_ok=True)
+    with _target_lock(str(target)):
+        if target.is_file() and target.stat().st_size > 4096:
             return target
-    except Exception:
-        return _ensure_episode_poster(video_path, size="hero", duration_sec=dur)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+        ff = vid.find_ffmpeg(None)
+        fp = vid.find_ffprobe(ff)
+        if dur <= 0.0:
+            dur = float(vid.probe_duration(video_path, ff, fp) or 0.0)
+        res = vid.probe_resolution(video_path, ff, fp) or (768, 1344)
+        is_landscape = int(res[0] or 0) >= int(res[1] or 0)
+        tmp = poster_dir / f".{target.name}.{threading.get_ident()}.tmp.jpg"
+        try:
+            with _MEDIA_GEN_SEM:
+                if is_landscape:
+                    t0 = min(3.0, max(0.3, dur * 0.18)) if dur > 1.0 else 0.2
+                    vid.run([
+                        ff, "-y", "-v", "error", "-threads", "2",
+                        "-ss", f"{t0:.2f}", "-i", str(video_path),
+                        "-an", "-sn", "-dn",
+                        "-frames:v", "1",
+                        "-vf", "scale=1600:720:force_original_aspect_ratio=increase:flags=lanczos,crop=1600:720,eq=brightness=-0.06:contrast=1.06,vignette=PI/4.5",
+                        "-q:v", "3",
+                        str(tmp),
+                    ])
+                else:
+                    # 左屏：片头空景/开场（0.25s 无字幕）微暗烘托文字；中屏：开场核心人物正脸特写高亮；右屏：高潮场景
+                    # 每屏仅裁取画面上方 70% 人物主体区，天然避开底部烧录字幕，杜绝巨幕中出现截断文字
+                    t_left = min(0.35, max(0.08, dur * 0.02)) if dur > 1.0 else 0.10
+                    t_center = min(2.4, max(0.6, dur * 0.14)) if dur > 2.0 else max(0.15, dur * 0.35)
+                    t_right = max(t_center + 0.5, dur * 0.68) if dur > 4.0 else min(max(0.25, dur * 0.78), max(0.25, dur - 0.15))
+                    fc = (
+                        "[0:v]crop=iw:ih*0.70:0:0,scale=534:720:force_original_aspect_ratio=increase:flags=lanczos,"
+                        "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.18:contrast=1.05:saturation=0.88[p0];"
+                        "[1:v]crop=iw:ih*0.70:0:0,scale=532:720:force_original_aspect_ratio=increase:flags=lanczos,"
+                        "crop=532:720:(iw-532)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.02:contrast=1.07:saturation=1.05[p1];"
+                        "[2:v]crop=iw:ih*0.70:0:0,scale=534:720:force_original_aspect_ratio=increase:flags=lanczos,"
+                        "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.14:contrast=1.04:saturation=0.90[p2];"
+                        "[p0][p1][p2]hstack=inputs=3,vignette=PI/4.6[out]"
+                    )
+                    vid.run([
+                        ff, "-y", "-v", "error", "-threads", "2",
+                        "-ss", f"{t_left:.2f}", "-i", str(video_path),
+                        "-ss", f"{t_center:.2f}", "-i", str(video_path),
+                        "-ss", f"{t_right:.2f}", "-i", str(video_path),
+                        "-an", "-sn", "-dn",
+                        "-filter_complex", fc,
+                        "-map", "[out]", "-frames:v", "1", "-q:v", "3",
+                        str(tmp),
+                    ])
+            if tmp.is_file() and tmp.stat().st_size >= 2048:
+                tmp.replace(target)
+                for old in poster_dir.glob(f"{video_path.stem}_backdrop_*.jpg"):
+                    if old != target:
+                        old.unlink(missing_ok=True)
+                return target
+        except Exception:
+            return _ensure_episode_poster(video_path, size="hero", duration_sec=dur)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
     return _ensure_episode_poster(video_path, size="hero", duration_sec=dur)
 
 
 def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRouter:
     router = APIRouter(prefix="/api/public", tags=["public-theater"])
     cache_lock = threading.Lock()
-    catalog_cache: dict[str, Any] = {"sig": "", "ts": 0.0, "payload": None}
+    build_lock = threading.Lock()
+    catalog_cache: dict[str, Any] = {"sig": "", "ts": 0.0, "payload": None, "refreshing": False}
 
     def _public_episode_and_video(eid: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
         ep = studio.get_episode(eid)
@@ -433,19 +465,69 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
             "dramas": dramas,
         }
 
+    def _refresh_catalog_locked(sig: str) -> dict[str, Any]:
+        with build_lock:
+            payload = _build_catalog()
+            with cache_lock:
+                catalog_cache["sig"] = sig
+                catalog_cache["ts"] = time.monotonic()
+                catalog_cache["payload"] = payload
+                catalog_cache["refreshing"] = False
+            return payload
+
+    def _spawn_background_refresh(sig: str) -> None:
+        def _run() -> None:
+            try:
+                _refresh_catalog_locked(sig)
+            except Exception:
+                with cache_lock:
+                    catalog_cache["refreshing"] = False
+
+        threading.Thread(target=_run, daemon=True, name="public-catalog-refresh").start()
+
+    def _startup_prewarm() -> None:
+        # 延迟 1.5s 后台预热目录与缺失海报/巨幕，确保访客零等待且不影响单测快速启停
+        time.sleep(1.5)
+        if getattr(srv, "_stopping", False):
+            return
+        try:
+            payload = _refresh_catalog_locked(_db_signature())
+            for d in (payload.get("dramas") or [])[:40]:
+                if getattr(srv, "_stopping", False):
+                    return
+                eid = str(d.get("featured_episode_id") or "")
+                if not eid:
+                    continue
+                try:
+                    _p, _e, src = _public_episode_and_video(eid)
+                    _ensure_episode_poster(src, size="card")
+                    if d["id"] in set(payload.get("featured_ids") or []):
+                        _ensure_episode_backdrop(src)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    threading.Thread(target=_startup_prewarm, daemon=True, name="public-catalog-prewarm").start()
+
     @router.get("/catalog")
     def public_catalog():
         sig = _db_signature()
         now = time.monotonic()
         with cache_lock:
-            if catalog_cache["payload"] is not None and catalog_cache["sig"] == sig and (now - catalog_cache["ts"]) < 20.0:
-                return catalog_cache["payload"]
-        payload = _build_catalog()
-        with cache_lock:
-            catalog_cache["sig"] = sig
-            catalog_cache["ts"] = now
-            catalog_cache["payload"] = payload
-        return payload
+            cached = catalog_cache["payload"]
+            if cached is not None:
+                is_fresh = catalog_cache["sig"] == sig and (now - catalog_cache["ts"]) < 20.0
+                if is_fresh:
+                    return cached
+                # 仅在过期或新剧集落盘时异步刷新：若已有完整旧缓存且仅因 TTL 过期，先秒返旧数据零阻塞；
+                # 若数据库签名已变化（如刚发布新剧/切私密），则同步 singleflight 刷新确保可见性与权限即时一致
+                if catalog_cache["sig"] == sig:
+                    if not catalog_cache["refreshing"]:
+                        catalog_cache["refreshing"] = True
+                        _spawn_background_refresh(sig)
+                    return cached
+        return _refresh_catalog_locked(sig)
 
     @router.get("/dramas/{slug_or_id}")
     def public_drama_detail(slug_or_id: str):
