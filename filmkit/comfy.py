@@ -3,10 +3,12 @@
 编排器不碰 ComfyUI 的文件系统:提交图、等结果、下载产物、上传素材全走 HTTP,
 所以 ComfyUI 跑在本机还是另一台机器都一样。
 """
+import hashlib
 import http.client
 import json
 import mimetypes
 import os
+import tempfile
 import threading
 import time
 import urllib.error
@@ -172,6 +174,72 @@ class ComfyClient:
                 if attempt + 1 >= attempts:
                     raise
                 time.sleep(min(10.0, 1.5 * (2 ** attempt)))
+
+    def upload_chunked_to_remote(
+        self,
+        path,
+        remote_dest: str,
+        exec_fn,
+        *,
+        chunk_mb: int = 70,
+        threshold_mb: int = 80,
+        overwrite: bool = True,
+        log=None,
+    ) -> dict:
+        """大文件（如 >80MB 的 LoRA/权重）自动按 <=70MB 分片上传并在远端校验 SHA256 合并，彻底规避 Cloudflare 隧道 100MB HTTP 413 上限。"""
+        src = Path(path)
+        if not src.is_file():
+            raise FileNotFoundError(f"待上传文件不存在: {src}")
+        raw = src.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        total_bytes = len(raw)
+        chunk_bytes = max(1, int(chunk_mb)) * 1024 * 1024
+        threshold_bytes = max(chunk_bytes, int(threshold_mb) * 1024 * 1024)
+        part_names: list[str] = []
+        if total_bytes <= threshold_bytes:
+            up = self.upload(src, overwrite=overwrite)
+            part_names.append(up["name"] if isinstance(up, dict) else str(up))
+        else:
+            stem = f"_chunk_{uuid.uuid4().hex[:8]}"
+            with tempfile.TemporaryDirectory(prefix="filmkit_chunk_") as td:
+                for idx, off in enumerate(range(0, total_bytes, chunk_bytes)):
+                    slice_bytes = raw[off : off + chunk_bytes]
+                    part_file = Path(td) / f"{stem}_{idx:03d}.bin"
+                    part_file.write_bytes(slice_bytes)
+                    up = self.upload(part_file, overwrite=True)
+                    nm = up["name"] if isinstance(up, dict) else str(up)
+                    part_names.append(nm)
+                    if log:
+                        log(f"[comfy:chunk] 已上传分片 {idx + 1} ({len(slice_bytes) / 1e6:.1f} MB) -> {nm}")
+        reasm_code = (
+            "import hashlib, os\n"
+            f"parts = {part_names!r}\n"
+            f"dst = {str(remote_dest)!r}\n"
+            "os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
+            "h = hashlib.sha256()\n"
+            "with open(dst, 'wb') as out:\n"
+            "    for nm in parts:\n"
+            "        fp = os.path.join('/content/ComfyUI/input', nm)\n"
+            "        data = open(fp, 'rb').read()\n"
+            "        out.write(data)\n"
+            "        h.update(data)\n"
+            "        try:\n"
+            "            os.remove(fp)\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "os.chmod(dst, 0o644)\n"
+            f"assert h.hexdigest() == {sha!r}, f'SHA256 mismatch: {{h.hexdigest()}}'\n"
+            "print('CHUNK_REASM_OK', os.path.getsize(dst), h.hexdigest()[:12])\n"
+        )
+        out = str(exec_fn(reasm_code) or "")
+        if "CHUNK_REASM_OK" not in out:
+            raise ComfyError(f"远端分片合并校验失败: {out[-300:]}")
+        return {
+            "remote_dest": str(remote_dest),
+            "bytes": total_bytes,
+            "sha256": sha,
+            "chunks": len(part_names),
+        }
 
     def download(self, ref, dest, retries=5, chunk_size=262144):
         """按 history 引用流式分块下载产物：支持单块卡顿快速超时、HTTP Range 断点续传与瞬断快退避重试。"""
@@ -369,11 +437,18 @@ class ComfyClient:
         """让 ComfyUI 卸模型放显存。单卡机上生成/超分换阶段时很关键。"""
         try:
             self.post("/free", {"unload_models": unload_models, "free_memory": free_memory}, timeout=120)
-            with self._model_lock:
-                self._active_model_key = ""
+            if unload_models:
+                with self._model_lock:
+                    self._active_model_key = ""
             return True
         except ComfyError:
             return False
+
+    def free_cache_if_idle(self):
+        """后端空闲时做轻量显存碎片回收（unload_models=False, free_memory=True），不卸载已驻留主权重且严守 R-NO-FREE-BUSY-BACKEND。"""
+        if self.busy():
+            return False
+        return self.free(unload_models=False, free_memory=True)
 
     def cancel_owned(self):
         """仅撤回当前 worker 这一次运行的图，绝不发全局 interrupt。"""

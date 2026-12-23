@@ -703,11 +703,18 @@ def build_multishot_scene_prompt(shot: dict[str, Any], *, style_base: str = "") 
         r"glances?\s+off[- ]?(?:screen|camera)|in\s+(?:a\s+)?(?:3/4|three[- ]quarter|side)[- ]?profile)\b",
         re.IGNORECASE,
     )
+    # 清洗容易被视频模型字面涂成亮色块的局部脸部发红描述（如 nose flushing pink -> 桃红鼻尖），不影响任何剧情与人物创作自由
+    _face_stain_re = re.compile(
+        r"\b(?:the\s+tip\s+of\s+(?:her|his|their)\s+nose\s+(?:flushing|turning)\s+(?:pink|red|crimson)|"
+        r"(?:her|his|their)\s+nose\s+tip\s+(?:reddens?|flushes?\s+(?:pink|red)|turns?\s+(?:pink|red))|"
+        r"nose\s+(?:flushing|turning)\s+(?:bright\s+)?(?:pink|red|crimson))\b",
+        re.IGNORECASE,
+    )
     windows = scene_beat_windows(shot)
     for i, b in enumerate(beats):
         cam = str(b.get("camera") or "").strip()
-        act = str(b.get("action") or "").strip()
-        micro = str(b.get("micro_acting") or "").strip()
+        act = _face_stain_re.sub("eyes glistening softly with natural even skin tone", str(b.get("action") or "").strip())
+        micro = _face_stain_re.sub("eyes glisten softly with natural even skin tone", str(b.get("micro_acting") or "").strip())
         for k in refs + spk_order:
             act = act.replace("{" + k + "}", who(k))
             cam = cam.replace("{" + k + "}", who(k))

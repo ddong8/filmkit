@@ -202,12 +202,15 @@ export function StoryboardStudio({
       .catch(() => {});
   }, [project.id]);
 
+  const episodeVideoRev = `${detail?.preview_version || ""}:${episode?.updated_at ?? ""}:${episode?.last_task_id || ""}`;
+
   useEffect(() => {
     if (!episode?.id || !hasEpisodeVideo) {
       setEpisodeVideoSrc("");
       return;
     }
     let cancelled = false;
+    const revParam = encodeURIComponent(episodeVideoRev);
     studioApi
       .checkEpisodeStreamVideo(episode.id)
       .then((chk) => {
@@ -215,19 +218,19 @@ export function StoryboardStudio({
         const ts = Date.now();
         setEpisodeVideoSrc(
           chk.ready
-            ? `/api/studio/episodes/${episode.id}/stream-video?t=${ts}`
-            : `/api/studio/episodes/${episode.id}/video?t=${ts}`
+            ? `/api/studio/episodes/${episode.id}/stream-video?v=${revParam}&t=${ts}`
+            : `/api/studio/episodes/${episode.id}/video?v=${revParam}&t=${ts}`
         );
       })
       .catch(() => {
         if (!cancelled) {
-          setEpisodeVideoSrc(`/api/studio/episodes/${episode.id}/video?t=${Date.now()}`);
+          setEpisodeVideoSrc(`/api/studio/episodes/${episode.id}/video?v=${revParam}&t=${Date.now()}`);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [episode?.id, hasEpisodeVideo]);
+  }, [episode?.id, hasEpisodeVideo, episodeVideoRev]);
 
   useEffect(() => {
     if (!episode?.id || !serverBatch?.running) return;

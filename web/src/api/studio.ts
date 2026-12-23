@@ -265,6 +265,7 @@ export interface Episode {
   shot_count?: number;
   ready_count?: number;
   total_duration?: number;
+  updated_at?: number;
   writers_room_report?: WritersRoomReport | null;
 }
 

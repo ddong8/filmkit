@@ -1365,6 +1365,9 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 if hasattr(client, "ensure_model_clean"):
                     lora_sig = json.dumps(run_cfg.get("loras") or run_cfg.get("lora") or "", sort_keys=True, ensure_ascii=False)
                     client.ensure_model_clean(f"h3:{models['diffusion']}:loras={lora_sig}")
+                # 长场（>=328 帧）提交前若后端空闲则做一次轻量显存碎片回收（不卸载已加载权重），消除连续长镜 CUDA OOM 重试
+                if int(s.get("length") or 0) >= 328 and hasattr(client, "free_cache_if_idle"):
+                    client.free_cache_if_idle()
                 init_vid_remote: str | None = None
                 init_lat_remote: str | None = None
                 if use_lat_ref:
