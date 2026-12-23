@@ -39,6 +39,7 @@ from filmkit.serve.security import (
     validate_outbound_url,
 )
 from filmkit.serve.store import TaskStore
+from filmkit.serve.routes_public import create_public_router
 from filmkit.serve.studio_api import create_studio_router
 from filmkit.serve.studio_store import StudioStore
 
@@ -241,7 +242,11 @@ class _SecurityAndGZipMiddleware:
         accepts_gzip = "gzip" in req_headers.get("accept-encoding", "").lower()
         path = str(scope.get("path") or "")
         # SSE 长连接与媒体流不做整包缓存压缩，确保零延迟流式推送与 Range 拖动
-        skip_gzip = (not accepts_gzip) or path == "/api/log" or path.endswith(("/video", "/api/film"))
+        skip_gzip = (
+            (not accepts_gzip)
+            or path == "/api/log"
+            or path.endswith(("/video", "/api/film", "/play", "/poster", ".ts"))
+        )
 
         def _inject_sec_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
             existing = {k.lower() for k, _ in raw_headers}
@@ -846,6 +851,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
         ctype = _CTYPES.get(p.suffix.lower()) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
         return _stream_file_response(request, p, ctype)
 
+    app.include_router(create_public_router(srv, srv.studio, _stream_file_response))
     app.include_router(create_studio_router(srv, srv.studio, require_auth))
 
     dist_dir = Path(__file__).with_name("web_dist")
@@ -853,12 +859,22 @@ def create_app(srv: "FilmServer") -> FastAPI:
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web-assets")
 
-    @app.get("/")
-    def index():
+    def _serve_spa_index():
         dist_index = dist_dir / "index.html"
         if dist_index.is_file():
             return FileResponse(str(dist_index), media_type="text/html; charset=utf-8")
         return HTMLResponse(Path(__file__).with_name("ui.html").read_text(encoding="utf-8"))
+
+    @app.get("/")
+    def index():
+        return _serve_spa_index()
+
+    @app.get("/studio")
+    @app.get("/studio/{rest:path}")
+    @app.get("/drama/{rest:path}")
+    @app.get("/watch/{rest:path}")
+    def spa_routes(rest: str = ""):
+        return _serve_spa_index()
 
     return app
 

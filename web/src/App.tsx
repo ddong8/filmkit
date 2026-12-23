@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   Clapperboard,
@@ -7,12 +7,14 @@ import {
   LayoutGrid,
   LogOut,
   Pencil,
+  Play,
   Send,
   Settings,
   Trash2,
   Users,
 } from "lucide-react";
 import { api, UnauthorizedError, type TaskItem } from "./api/client";
+import { fetchPublicCatalog, type PublicCatalog, type PublicDrama } from "./api/public";
 import {
   isVolcArkVideoSettings,
   studioApi,
@@ -23,7 +25,12 @@ import {
   type VoiceOption,
 } from "./api/studio";
 import { LoginModal } from "./components/LoginModal";
+import { CinemaHome } from "./components/theater/CinemaHome";
+import { loadWatchHistory, type WatchProgressEntry } from "./components/theater/watchHistory";
 
+const TheaterPlayer = lazy(() =>
+  import("./components/theater/TheaterPlayer").then((m) => ({ default: m.TheaterPlayer }))
+);
 const ComputeControlBar = lazy(() => import("./components/ComputeControlBar").then(m => ({ default: m.ComputeControlBar })));
 const StoryboardStudio = lazy(() => import("./components/StoryboardStudio").then(m => ({ default: m.StoryboardStudio })));
 const TaskDetailPanel = lazy(() => import("./components/TaskDetailPanel").then(m => ({ default: m.TaskDetailPanel })));
@@ -35,7 +42,37 @@ const SettingsView = lazy(() => import("./components/SettingsView").then(m => ({
 
 type NavKey = "studio" | "characters" | "theater" | "publish" | "analytics" | "settings";
 
+type AppRoute =
+  | { mode: "home" }
+  | { mode: "drama"; dramaSlug: string }
+  | { mode: "watch"; episodeId: string }
+  | { mode: "studio" };
+
+function parseAppRoute(pathname: string): AppRoute {
+  const clean = (pathname || "/").replace(/\/+$/, "") || "/";
+  if (clean === "/studio" || clean.startsWith("/studio/")) {
+    return { mode: "studio" };
+  }
+  if (clean.startsWith("/watch/")) {
+    const eid = decodeURIComponent(clean.slice("/watch/".length).split("/")[0] || "");
+    if (eid) return { mode: "watch", episodeId: eid };
+  }
+  if (clean.startsWith("/drama/")) {
+    const slug = decodeURIComponent(clean.slice("/drama/".length).split("/")[0] || "");
+    if (slug) return { mode: "drama", dramaSlug: slug };
+  }
+  return { mode: "home" };
+}
+
 export function App() {
+  const [route, setRoute] = useState<AppRoute>(() => parseAppRoute(window.location.pathname));
+
+  // 公开放映目录与本地观影记录
+  const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
+  const [watchHistory, setWatchHistory] = useState<WatchProgressEntry[]>(() => loadWatchHistory());
+
   const [authChecked, setAuthChecked] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
@@ -59,6 +96,7 @@ export function App() {
   const [editingProj, setEditingProj] = useState(false);
   const [editProjName, setEditProjName] = useState("");
   const [editProjPreset, setEditProjPreset] = useState("chinese_viral_skit");
+  const [editProjVisibility, setEditProjVisibility] = useState<"team" | "private">("team");
   const [applyPresetStyle, setApplyPresetStyle] = useState(false);
   const [confirmDeleteProj, setConfirmDeleteProj] = useState(false);
   const [projNotice, setProjNotice] = useState<string>("");
@@ -67,6 +105,48 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskItem | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
+
+  const isStudioRoute = route.mode === "studio";
+
+  const navigate = useCallback((path: string, { replace = false } = {}) => {
+    const nextRoute = parseAppRoute(path);
+    if (window.location.pathname !== path) {
+      if (replace) {
+        window.history.replaceState({}, "", path);
+      } else {
+        window.history.pushState({}, "", path);
+      }
+    }
+    setRoute(nextRoute);
+    if (!replace) {
+      window.scrollTo({ top: 0 });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setRoute(parseAppRoute(window.location.pathname));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const loadPublicCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    setCatalogError("");
+    try {
+      const data = await fetchPublicCatalog();
+      setCatalog(data);
+    } catch (err) {
+      setCatalogError(err instanceof Error ? err.message : "加载放映目录失败");
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isStudioRoute) {
+      loadPublicCatalog();
+    }
+  }, [isStudioRoute, loadPublicCatalog]);
 
   const handleUnauthorized = useCallback(() => setAuthenticated(false), []);
 
@@ -140,6 +220,7 @@ export function App() {
   );
 
   useEffect(() => {
+    if (!isStudioRoute) return;
     api
       .authStatus()
       .then((st) => {
@@ -148,10 +229,10 @@ export function App() {
       })
       .catch(() => setAuthenticated(true))
       .finally(() => setAuthChecked(true));
-  }, []);
+  }, [isStudioRoute]);
 
   useEffect(() => {
-    if (!authenticated) return;
+    if (!isStudioRoute || !authenticated) return;
     loadStudio();
     refreshTasks();
     const timer = setInterval(() => {
@@ -162,7 +243,7 @@ export function App() {
       });
     }, 4000);
     return () => clearInterval(timer);
-  }, [authenticated]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isStudioRoute, authenticated]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selectTask = useCallback(
     async (id: string) => {
@@ -178,7 +259,7 @@ export function App() {
   );
 
   useEffect(() => {
-    if (!authenticated || !selectedTaskId) return;
+    if (!isStudioRoute || !authenticated || !selectedTaskId) return;
     setLogs([]);
     let stopped = false;
     let lastSeq = 0;
@@ -254,6 +335,7 @@ export function App() {
     setProjNotice("");
     setEditProjName(cur.name);
     setEditProjPreset(cur.preset || "chinese_viral_skit");
+    setEditProjVisibility(cur.visibility === "private" ? "private" : "team");
     setApplyPresetStyle(false);
     setEditingProj((v) => !v);
   }
@@ -265,6 +347,7 @@ export function App() {
       await studioApi.patchProject(activeProjId, {
         name: editProjName.trim(),
         preset: editProjPreset,
+        visibility: editProjVisibility,
         apply_preset_style: applyPresetStyle,
       });
       setEditingProj(false);
@@ -344,28 +427,122 @@ export function App() {
     { key: "settings", label: "引擎设置", shortLabel: "设置", icon: Settings },
   ];
 
-  return (
-    <div className="min-h-[100dvh] w-full overflow-x-clip bg-slate-950 pb-[env(safe-area-inset-bottom)] text-slate-100">
-      {authChecked && authRequired && !authenticated && (
+  const activeWatchTarget = useMemo<{ drama: PublicDrama; episodeId?: string } | null>(() => {
+    const list = catalog?.dramas ?? [];
+    if (!list.length) return null;
+    if (route.mode === "watch") {
+      for (const d of list) {
+        if (d.episodes.some((e) => e.id === route.episodeId)) {
+          return { drama: d, episodeId: route.episodeId };
+        }
+      }
+      return null;
+    }
+    if (route.mode === "drama") {
+      const found = list.find((d) => d.slug === route.dramaSlug || d.id === route.dramaSlug);
+      return found ? { drama: found, episodeId: found.featured_episode_id } : null;
+    }
+    return null;
+  }, [catalog, route]);
+
+  const handleOpenWatch = useCallback(
+    (drama: PublicDrama, episodeId?: string) => {
+      const targetEid = episodeId || drama.featured_episode_id || drama.episodes[0]?.id;
+      if (targetEid) {
+        navigate(`/watch/${encodeURIComponent(targetEid)}`);
+      } else {
+        navigate(`/drama/${encodeURIComponent(drama.slug)}`);
+      }
+    },
+    [navigate]
+  );
+
+  // 公开放映前厅（主页与沉浸播放器，免登录直达）
+  if (!isStudioRoute) {
+    if ((route.mode === "watch" || route.mode === "drama") && activeWatchTarget) {
+      return (
+        <Suspense
+          fallback={
+            <div className="flex min-h-[100dvh] items-center justify-center bg-[#08080B] text-sm text-[#9A9AA8]">
+              正在进入放映厅…
+            </div>
+          }
+        >
+          <TheaterPlayer
+            drama={activeWatchTarget.drama}
+            initialEpisodeId={activeWatchTarget.episodeId}
+            allDramas={catalog?.dramas ?? []}
+            history={watchHistory}
+            onProgressUpdated={setWatchHistory}
+            onBackHome={() => navigate("/")}
+            onSwitchDrama={handleOpenWatch}
+            onEpisodeUrlChange={(eid) => navigate(`/watch/${encodeURIComponent(eid)}`, { replace: true })}
+            onOpenStudio={() => navigate("/studio")}
+          />
+        </Suspense>
+      );
+    }
+
+    return (
+      <CinemaHome
+        catalog={catalog}
+        loading={catalogLoading}
+        error={catalogError}
+        history={watchHistory}
+        onHistoryCleared={() => setWatchHistory([])}
+        onWatchDrama={handleOpenWatch}
+        onOpenStudio={() => navigate("/studio")}
+        onRetry={loadPublicCatalog}
+      />
+    );
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-[100dvh] items-center justify-center bg-[#0A0A0D] text-sm text-[#9A9AA8]">
+        正在校验制作中心权限…
+      </div>
+    );
+  }
+
+  if (authRequired && !authenticated) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-[#0A0A0D] text-[#F6F4EF]">
         <LoginModal
           onLogin={async (pw, uname) => {
             await api.login(pw, uname || "");
             setAuthenticated(true);
           }}
+          onBackHome={() => navigate("/")}
         />
-      )}
+      </div>
+    );
+  }
 
+  return (
+    <div className="min-h-[100dvh] w-full overflow-x-clip bg-[#0A0A0D] pb-[env(safe-area-inset-bottom)] text-slate-100">
       {/* 顶部栏 */}
-      <header className="border-b border-slate-800 bg-slate-900/95 px-3 py-2.5 lg:sticky lg:top-0 lg:z-20 lg:px-5 lg:backdrop-blur">
+      <header className="border-b border-[#22222C] bg-[#101016]/95 px-3 py-2.5 lg:sticky lg:top-0 lg:z-20 lg:px-5 lg:backdrop-blur">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[#E12D39] text-white">
               <Clapperboard className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h1 className="truncate text-sm font-bold leading-tight text-slate-100">filmkit Studio</h1>
-              <p className="hidden text-[11px] text-slate-400 sm:block">AI 影视创作与多引擎生产工作台</p>
+              <h1 className="truncate text-sm font-semibold leading-tight text-[#F6F4EF]">原帧影院 · 制作中心</h1>
+              <p className="hidden text-[11px] text-[#8E8E9E] sm:block">AI 影视创作与多引擎生产工作台</p>
             </div>
+            <a
+              href="/"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate("/");
+              }}
+              className="ml-1 inline-flex min-h-8 shrink-0 items-center gap-1 rounded-md border border-[#2B2B38] bg-[#16161F] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#4A4A5C] hover:text-[#F6F4EF]"
+            >
+              <Play className="h-3 w-3 fill-current text-[#E12D39]" />
+              <span>放映主页</span>
+            </a>
           </div>
 
           <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:w-auto sm:justify-end">
@@ -526,16 +703,29 @@ export function App() {
                 )}
               </div>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-              <label className="inline-flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={applyPresetStyle}
-                  onChange={(e) => setApplyPresetStyle(e.target.checked)}
-                  className="h-3.5 w-3.5 shrink-0 rounded accent-blue-600"
-                />
-                <span>切换预设时同步重置项目全局画风 Prompt</span>
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={applyPresetStyle}
+                    onChange={(e) => setApplyPresetStyle(e.target.checked)}
+                    className="h-3.5 w-3.5 shrink-0 rounded accent-blue-600"
+                  />
+                  <span>切换预设时同步重置项目全局画风 Prompt</span>
+                </label>
+                <label className="inline-flex items-center gap-2">
+                  <span>放映主页展示：</span>
+                  <select
+                    value={editProjVisibility}
+                    onChange={(e) => setEditProjVisibility(e.target.value === "private" ? "private" : "team")}
+                    className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+                  >
+                    <option value="team">公开上映（主页可见）</option>
+                    <option value="private">仅后台私密（主页隐藏）</option>
+                  </select>
+                </label>
+              </div>
               {projNotice && <span className="text-red-400">{projNotice}</span>}
             </div>
           </div>

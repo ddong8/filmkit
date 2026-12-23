@@ -24,6 +24,7 @@ export interface Project {
   default_engine: string;
   bgm_path: string;
   preset?: string;
+  visibility?: "team" | "private";
   episode_count?: number;
   character_count?: number;
   scene_count?: number;

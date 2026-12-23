@@ -94,3 +94,18 @@ test("首屏按需拆包与弱网 SSE 增量断点续传守卫", () => {
   assert.match(studioTsx, /const ScriptReviewPanel = lazy\(/, "ScriptReviewPanel 必须按需拆包");
   assert.match(studioTsx, /disabled=\{unavailable\.length > 0 && !episode\.story_confirmed\}/, "未确认且缺素材时禁止点击确认剧情");
 });
+
+test("公开放映主页与后台制作中心分流及无 transition-all 守卫", () => {
+  const homePath = path.join(SRC_ROOT, "components/theater/CinemaHome.tsx");
+  const playerPath = path.join(SRC_ROOT, "components/theater/TheaterPlayer.tsx");
+  assert.ok(fs.existsSync(homePath), "缺少 CinemaHome 公开放映主页组件");
+  assert.ok(fs.existsSync(playerPath), "缺少 TheaterPlayer 短剧播放器组件");
+
+  for (const p of [homePath, playerPath]) {
+    const txt = fs.readFileSync(p, "utf8");
+    assert.equal(/\btransition-all\b/.test(txt), false, `禁止 transition-all: ${path.basename(p)}`);
+  }
+  const appTsx = fs.readFileSync(path.join(SRC_ROOT, "App.tsx"), "utf8");
+  assert.match(appTsx, /const TheaterPlayer = lazy\(/, "TheaterPlayer 必须按需拆包");
+  assert.match(appTsx, /clean === "\/studio"/, "App 必须把 /studio 独立分流到受保护制作中心");
+});

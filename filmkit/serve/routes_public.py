@@ -1,0 +1,396 @@
+"""公开短剧放映厅只读路由 (/api/public/*)：
+面向公网观众开放剧集目录、实时抽取缓存海报、Range/HLS 流畅播放；
+严格只读、自动屏蔽 visibility='private' 私密项目与未成片草稿，绝不泄露后台提示词/密钥/配置。
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, RedirectResponse
+
+from filmkit import video as vid
+from filmkit.publish.packager import resolve_episode_video
+from filmkit.serve import media_cdn
+from filmkit.serve.stream_copy import ensure_stream_copy
+
+_SAFE_HLS_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.(?:m3u8|ts)$")
+_INTERNAL_SUFFIX_RE = re.compile(
+    r"[（(]\s*(?:\d+\s*角色)?\s*(?:768[pP]|1080[pP]|576[pP]|4[kK]|15秒|完整微电影)[^）)]*[）)]\s*$"
+)
+_EP_SLUG_NUM_RE = re.compile(r"(?:ep|episode|e|第)\s*0*(\d+)", re.IGNORECASE)
+_CN_NUM_MAP = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_CN_EP_RE = re.compile(r"第([一二三四五六七八九十]+)[集幕回话]")
+
+_CATEGORY_ORDER = ("全部", "古装权谋", "都市逆袭", "温情治愈", "悬疑奇幻", "轻松喜剧")
+
+
+def _extract_episode_num(slug: str, title: str, fallback: int) -> int:
+    for text in (slug or "", title or ""):
+        m = _EP_SLUG_NUM_RE.search(text)
+        if m:
+            try:
+                val = int(m.group(1))
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        cm = _CN_EP_RE.search(text)
+        if cm:
+            tok = cm.group(1)
+            if tok in _CN_NUM_MAP:
+                return _CN_NUM_MAP[tok]
+            if tok.startswith("十") and len(tok) == 2 and tok[1] in _CN_NUM_MAP:
+                return 10 + _CN_NUM_MAP[tok[1]]
+    return fallback
+
+
+def _clean_public_title(raw_title: str, ep_num: int) -> str:
+    t = str(raw_title or "").strip()
+    t = _INTERNAL_SUFFIX_RE.sub("", t).strip()
+    t = re.sub(r"^(第\s*\d+\s*集)\s*[：:]\s*", r"\1 · ", t)
+    t = re.sub(r"^(第[一二三四五六七八九十]+[集幕])\s*[：:]\s*", r"\1 · ", t)
+    return t or f"第{ep_num}集"
+
+
+def _classify_category(proj: dict[str, Any]) -> str:
+    name = str(proj.get("name") or "")
+    preset = str(proj.get("preset") or "").strip().lower()
+    if any(k in name for k in ("爆笑", "番外", "催婚", "招标书", "搞笑", "打工日记")):
+        return "轻松喜剧"
+    if any(k in name for k in ("守墓人", "风雪", "世子", "红梅", "悬疑", "奇幻", "铁律")) or preset in (
+        "suspense_anime",
+        "guofeng_3d_dark",
+        "guofeng_xuanhuan_epic",
+    ):
+        return "悬疑奇幻"
+    if any(k in name for k in ("悬泉置", "汴梁", "入宋", "大唐", "御膳", "苏东坡", "古装")) or preset == "costume_drama":
+        return "古装权谋"
+    if any(
+        k in name
+        for k in (
+            "遇见小时候",
+            "妈妈",
+            "土鸡蛋",
+            "三轮车",
+            "拍张照",
+            "皱票子",
+            "早市",
+            "透明伞",
+            "未读语音",
+            "金婚",
+            "恩人",
+        )
+    ):
+        return "温情治愈"
+    return "都市逆袭"
+
+
+def _extract_synopsis(proj: dict[str, Any], clean_ep_titles: list[str], first_story: str) -> str:
+    raw = str(first_story or "").strip()
+    if raw and not raw.startswith("{") and not raw.startswith("["):
+        cleaned = re.sub(r"[#*`>\[\]]+", "", raw)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        # 过滤纯英文 Prompt 或内部元数据文本，仅向观众展示自然中文简介
+        cjk_count = sum(1 for ch in cleaned if "\u4e00" <= ch <= "\u9fff")
+        if cjk_count >= 12:
+            return cleaned[:68].rstrip("，,、；;") + ("…" if len(cleaned) > 68 else "")
+    if clean_ep_titles:
+        joined = "；".join(t.split(" · ", 1)[-1] for t in clean_ep_titles[:2] if t)
+        if joined and joined != str(proj.get("name") or "").strip():
+            return joined[:64] + ("…" if len(joined) > 64 else "")
+    return f"原创{(_classify_category(proj))}短剧，全集高清连播。"
+
+
+def _probe_public_meta(video_path: Path, ff: str, fp: str | None) -> dict[str, Any]:
+    st = video_path.stat()
+    sig = f"{st.st_mtime_ns}:{st.st_size}"
+    meta_file = video_path.parent / f".{video_path.stem}.public_meta.json"
+    if meta_file.is_file():
+        try:
+            cached = json.loads(meta_file.read_text(encoding="utf-8"))
+            if cached.get("sig") == sig:
+                return cached
+        except Exception:
+            pass
+    dur = float(vid.probe_duration(video_path, ff, fp) or 0.0)
+    res = vid.probe_resolution(video_path, ff, fp) or (0, 0)
+    data = {
+        "sig": sig,
+        "duration_sec": round(dur, 1),
+        "width": int(res[0] or 0),
+        "height": int(res[1] or 0),
+        "size_mb": round(st.st_size / (1024 * 1024), 1),
+    }
+    try:
+        meta_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return data
+
+
+def _ensure_episode_poster(video_path: Path, *, size: str = "card", duration_sec: float = 0.0) -> Path | None:
+    """按视频 mtime_ns 指纹懒抽取并持久化缓存剧集高清封面帧（card=540px / hero=900px），零重复开销。"""
+    if not video_path.is_file():
+        return None
+    st = video_path.stat()
+    tag = "hero" if size == "hero" else "card"
+    width = 900 if tag == "hero" else 540
+    poster_dir = video_path.parent / "_public_posters"
+    poster_dir.mkdir(parents=True, exist_ok=True)
+    target = poster_dir / f"{video_path.stem}_{tag}_{st.st_mtime_ns}.jpg"
+    if target.is_file() and target.stat().st_size > 2048:
+        return target
+
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    dur = float(duration_sec or 0.0)
+    if dur <= 0.0:
+        dur = float(vid.probe_duration(video_path, ff, fp) or 0.0)
+    seek_t = min(2.4, max(0.35, dur * 0.16)) if dur > 0.8 else 0.2
+    tmp = poster_dir / f".{target.name}.{threading.get_ident()}.tmp.jpg"
+    try:
+        vid.run([
+            ff, "-y", "-v", "error",
+            "-ss", f"{seek_t:.2f}",
+            "-i", str(video_path),
+            "-frames:v", "1",
+            "-vf", f"scale={width}:-2:flags=lanczos",
+            "-q:v", "3",
+            str(tmp),
+        ])
+        if not tmp.is_file() or tmp.stat().st_size < 1024:
+            vid.run([
+                ff, "-y", "-v", "error",
+                "-i", str(video_path),
+                "-frames:v", "1",
+                "-vf", f"scale={width}:-2:flags=lanczos",
+                "-q:v", "3",
+                str(tmp),
+            ])
+        if tmp.is_file() and tmp.stat().st_size >= 1024:
+            tmp.replace(target)
+            # 清理同规格旧指纹缓存，防止磁盘膨胀
+            for old in poster_dir.glob(f"{video_path.stem}_{tag}_*.jpg"):
+                if old != target:
+                    old.unlink(missing_ok=True)
+            return target
+    except Exception:
+        return None
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return None
+
+
+def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRouter:
+    router = APIRouter(prefix="/api/public", tags=["public-theater"])
+    cache_lock = threading.Lock()
+    catalog_cache: dict[str, Any] = {"sig": "", "ts": 0.0, "payload": None}
+
+    def _public_episode_and_video(eid: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj or str(proj.get("visibility") or "team") == "private":
+            raise HTTPException(status_code=404, detail="该作品未公开上映")
+        last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+        src = resolve_episode_video(srv.root, proj, ep, last_task)
+        if not src or not src.is_file():
+            raise HTTPException(status_code=404, detail="该剧集尚未完成成片")
+        return proj, ep, src
+
+    def _db_signature() -> str:
+        try:
+            with studio._lock:
+                row = studio._conn.execute(
+                    "SELECT (SELECT COUNT(*) FROM projects), (SELECT COALESCE(MAX(updated_at),0) FROM projects), "
+                    "(SELECT COUNT(*) FROM episodes), (SELECT COALESCE(MAX(updated_at),0) FROM episodes)"
+                ).fetchone()
+            return "|".join(str(x) for x in (row or ()))
+        except Exception:
+            return str(time.time())
+
+    def _build_catalog() -> dict[str, Any]:
+        ff = vid.find_ffmpeg(None)
+        fp = vid.find_ffprobe(ff)
+        projects = studio.list_projects(user=None, with_counts=False)
+        dramas: list[dict[str, Any]] = []
+        total_episodes = 0
+
+        for proj in projects:
+            if str(proj.get("visibility") or "team") == "private":
+                continue
+            raw_eps = studio.list_episodes(proj["id"])
+            ep_items: list[dict[str, Any]] = []
+            first_story = ""
+            latest_video_mtime = float(proj.get("updated_at") or 0.0)
+
+            for idx, ep in enumerate(raw_eps, 1):
+                last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+                src = resolve_episode_video(srv.root, proj, ep, last_task)
+                if not src or not src.is_file():
+                    continue
+                if not first_story and str(ep.get("story_text") or "").strip():
+                    first_story = str(ep.get("story_text") or "").strip()
+                meta = _probe_public_meta(src, ff, fp)
+                mtime = src.stat().st_mtime
+                if mtime > latest_video_mtime:
+                    latest_video_mtime = mtime
+                ep_num = _extract_episode_num(str(ep.get("slug") or ""), str(ep.get("title") or ""), idx)
+                clean_title = _clean_public_title(str(ep.get("title") or ""), ep_num)
+                eid = str(ep["id"])
+                ep_items.append({
+                    "id": eid,
+                    "slug": str(ep.get("slug") or f"ep{ep_num:02d}"),
+                    "episode_num": ep_num,
+                    "title": clean_title,
+                    "aspect": str(ep.get("aspect") or proj.get("aspect") or "vertical"),
+                    "duration_sec": float(meta.get("duration_sec") or 0.0),
+                    "width": int(meta.get("width") or 0),
+                    "height": int(meta.get("height") or 0),
+                    "updated_at": round(max(float(ep.get("updated_at") or 0.0), mtime), 1),
+                    "poster_url": f"/api/public/episodes/{eid}/poster?size=card&v={int(mtime)}",
+                    "hero_poster_url": f"/api/public/episodes/{eid}/poster?size=hero&v={int(mtime)}",
+                    "play_url": f"/api/public/episodes/{eid}/play",
+                    "hd_url": f"/api/public/episodes/{eid}/play?quality=hd",
+                    "hls_url": f"/api/public/episodes/{eid}/hls/master.m3u8",
+                })
+
+            if not ep_items:
+                continue
+
+            ep_items.sort(key=lambda x: (int(x["episode_num"]), str(x["slug"])))
+            total_episodes += len(ep_items)
+            category = _classify_category(proj)
+            lead_ep = ep_items[0]
+            total_dur = round(sum(float(e["duration_sec"] or 0.0) for e in ep_items), 1)
+            dramas.append({
+                "id": str(proj["id"]),
+                "slug": str(proj.get("slug") or proj["id"]),
+                "name": str(proj.get("name") or "未命名短剧").strip(),
+                "category": category,
+                "aspect": str(proj.get("aspect") or lead_ep["aspect"] or "vertical"),
+                "synopsis": _extract_synopsis(proj, [e["title"] for e in ep_items], first_story),
+                "episode_count": len(ep_items),
+                "total_duration_sec": total_dur,
+                "updated_at": round(latest_video_mtime, 1),
+                "featured_episode_id": lead_ep["id"],
+                "poster_url": lead_ep["poster_url"],
+                "hero_poster_url": lead_ep["hero_poster_url"],
+                "preview_posters": [e["poster_url"] for e in ep_items[:4]],
+                "episodes": ep_items,
+            })
+
+        # 主推排序：优先长篇连载旗舰剧集（如《悬泉置》多集连播），其次按最新更新倒序
+        dramas.sort(
+            key=lambda d: (
+                1 if int(d["episode_count"]) >= 3 else 0,
+                int(d["episode_count"]) if int(d["episode_count"]) >= 3 else 0,
+                float(d["updated_at"]),
+            ),
+            reverse=True,
+        )
+        categories_present = [c for c in _CATEGORY_ORDER if c == "全部" or any(d["category"] == c for d in dramas)]
+        return {
+            "brand": "原帧影院",
+            "total_dramas": len(dramas),
+            "total_episodes": total_episodes,
+            "categories": categories_present,
+            "featured_ids": [d["id"] for d in dramas[:5]],
+            "dramas": dramas,
+        }
+
+    @router.get("/catalog")
+    def public_catalog():
+        sig = _db_signature()
+        now = time.monotonic()
+        with cache_lock:
+            if catalog_cache["payload"] is not None and catalog_cache["sig"] == sig and (now - catalog_cache["ts"]) < 20.0:
+                return catalog_cache["payload"]
+        payload = _build_catalog()
+        with cache_lock:
+            catalog_cache["sig"] = sig
+            catalog_cache["ts"] = now
+            catalog_cache["payload"] = payload
+        return payload
+
+    @router.get("/dramas/{slug_or_id}")
+    def public_drama_detail(slug_or_id: str):
+        cat = public_catalog()
+        needle = str(slug_or_id or "").strip()
+        for d in cat["dramas"]:
+            if d["id"] == needle or d["slug"] == needle:
+                return {"drama": d}
+        raise HTTPException(status_code=404, detail="短剧不存在或未公开上映")
+
+    @router.get("/episodes/{eid}/poster")
+    def public_episode_poster(eid: str, size: str = Query("card")):
+        _proj, _ep, src = _public_episode_and_video(eid)
+        poster = _ensure_episode_poster(src, size=("hero" if size == "hero" else "card"))
+        if not poster or not poster.is_file():
+            raise HTTPException(status_code=404, detail="封面生成失败")
+        st = poster.stat()
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        return FileResponse(
+            str(poster),
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+                "ETag": etag,
+            },
+        )
+
+    @router.get("/episodes/{eid}/play")
+    def public_episode_play(request: Request, eid: str, quality: str = Query("auto")):
+        proj, ep, src = _public_episode_and_video(eid)
+        slug = f"{proj['slug']}_{ep['slug']}"
+        man_p = (srv.root / "films" / slug / "_cdn_manifest.json").resolve()
+        if quality != "hd" and man_p.is_file():
+            try:
+                man = json.loads(man_p.read_text(encoding="utf-8"))
+                mp4_u = str(man.get("mp4_url") or "").strip()
+                if mp4_u:
+                    return RedirectResponse(url=mp4_u, status_code=302)
+            except Exception:
+                pass
+        target = src
+        if quality != "hd":
+            ready = ensure_stream_copy(src)
+            if ready and ready.is_file():
+                target = ready
+        return stream_file_fn(request, target, "video/mp4")
+
+    @router.get("/episodes/{eid}/hls/{asset_name}")
+    def public_episode_hls(eid: str, asset_name: str):
+        if not _SAFE_HLS_NAME.match(asset_name):
+            raise HTTPException(status_code=400, detail="非法 HLS 文件名")
+        proj, ep, src = _public_episode_and_video(eid)
+        slug = f"{proj['slug']}_{ep['slug']}"
+        film_dir = (srv.root / "films" / slug).resolve()
+        cdn_manifest_p = film_dir / "_cdn_manifest.json"
+        if cdn_manifest_p.is_file():
+            try:
+                man = json.loads(cdn_manifest_p.read_text(encoding="utf-8"))
+                pub = str(man.get("public_base_url") or "").strip().rstrip("/")
+                if pub and man.get("prefix"):
+                    return RedirectResponse(url=f"{pub}/{man['prefix']}/{slug}/hls/{asset_name}", status_code=302)
+            except Exception:
+                pass
+        hls_dir = film_dir / "_hls"
+        ff = vid.find_ffmpeg(None)
+        media_cdn.ensure_hls_stream(ff, src, hls_dir)
+        target = hls_dir / asset_name
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="HLS 分片不存在")
+        ctype = "application/vnd.apple.mpegurl" if asset_name.endswith(".m3u8") else "video/mp2t"
+        cache_hdr = "public, max-age=31536000, immutable" if asset_name.endswith(".ts") else "public, max-age=15"
+        return FileResponse(str(target), media_type=ctype, headers={"Cache-Control": cache_hdr})
+
+    return router
