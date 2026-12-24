@@ -62,6 +62,6 @@ def test_compact_focused_beat_weight_preserves_breath_floor() -> None:
     takes = cine.plan_scene_takes([{"speaker": "lin", "line": line, "scale": "closeup"}], focused=True)
     length = takes[0]["length"]
     chars = cine.count_spoken_cn_chars(line)
-    # 满足 2.4 字/秒 + 0.65s 呼吸底线，同时不再因冗余停顿缓冲撑爆到 260f
-    assert length / 24.0 >= chars / 2.4 + 0.65
-    assert length <= 243, f"22 字单句不应超过 243f，实际 {length}f"
+    # 单镜聚焦回归 5.5~8.0 秒黄金短剧节奏（~3.2 字/秒 + 气口），不再拖成 10~11 秒导致后段漂移
+    assert length / 24.0 >= chars / 3.2 + 0.55
+    assert length <= 192, f"22 字单句应落在黄金短剧窗口 <=192f(8.0s)，实际 {length}f"

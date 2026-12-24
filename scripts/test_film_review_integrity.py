@@ -38,8 +38,8 @@ def test_prop_visual_guard_and_qc_veto():
 
 @pytest.mark.parametrize("camera,ratio", [
     ("locked-off tripod close-up", 2.67),
-    ("camera trucks smoothly left with small amplitude at steady speed", 1.89),
-    ("camera pushes in deliberately with small amplitude", 2.72),
+    ("static", 2.35),
+    ("固定机位中景", 2.45),
     ("locked_static", 4.0),
 ])
 def test_scale_guard_in_review_and_selection(camera, ratio):

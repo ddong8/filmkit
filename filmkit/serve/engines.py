@@ -1003,22 +1003,22 @@ def release_remote_tts_vram(settings: dict[str, Any] | None) -> bool:
 
 
 _H3_MOTION_HINTS = {
-    "locked_static": "The camera holds a completely locked-off tripod shot with zero forward push-in or zoom, keeping identical framing distance from first to last frame.",
-    "static": "The camera holds a locked-off steady tripod shot with zero forward push-in or zoom drift, letting natural character acting carry the frame.",
-    "rack_focus": "Stationary camera with zero forward push-in, executing a crisp shallow-depth rack focus from foreground element onto the character's eyes.",
-    "truck_left": "The camera trucks smoothly left with medium amplitude at steady speed parallel to the subject, maintaining constant distance with zero forward push-in.",
-    "truck_right": "The camera trucks smoothly right with medium amplitude at steady speed parallel to the subject, maintaining constant distance with zero forward push-in.",
-    "dolly_out": "The camera pulls steadily backward with medium amplitude at measured speed, widening to reveal the surrounding room and stakes.",
-    "pull_out": "The camera pulls steadily backward with medium amplitude at measured speed, widening to reveal the surrounding room and stakes.",
-    "zoom_out": "The camera pulls back steadily with medium amplitude at measured speed, widening the space around the character.",
-    "pan_left": "The camera pans smoothly left with medium amplitude at steady speed on a fluid tripod head with zero forward zoom.",
-    "pan_right": "The camera pans smoothly right with medium amplitude at steady speed on a fluid tripod head with zero forward zoom.",
-    "pedestal_up": "The camera pedestals smoothly upward with medium amplitude at steady speed from low detail to eye level with zero forward push-in.",
-    "pedestal_down": "The camera pedestals smoothly downward with medium amplitude at steady speed onto key action or props with zero forward push-in.",
-    "arc_orbit": "The camera orbits smoothly in a subtle constant-distance arc with small amplitude at steady speed without creeping closer.",
-    "dolly_in": "The camera pushes in deliberately with small amplitude at slow speed toward the character's eyes for peak dramatic emphasis.",
-    "zoom_in": "The camera pushes in deliberately with small amplitude at slow speed and subtle organic handheld breathing toward the character's eyes on a 50mm cinema lens.",
-    "zoom_in_handheld": "The camera pushes in gently with small amplitude and subtle handheld tension.",
+    "locked_static": "Steady locked-off tripod framing holding consistent camera distance.",
+    "static": "Steady tripod framing letting natural character acting carry the frame.",
+    "rack_focus": "Stationary camera executing a crisp shallow-depth rack focus from foreground element onto the character.",
+    "truck_left": "The camera trucks smoothly left at steady speed parallel to the subject, revealing depth.",
+    "truck_right": "The camera trucks smoothly right at steady speed parallel to the subject, revealing depth.",
+    "dolly_out": "The camera pulls steadily backward, widening to reveal the surrounding room and stakes.",
+    "pull_out": "The camera pulls steadily backward, widening to reveal the surrounding room and stakes.",
+    "zoom_out": "The camera pulls back steadily, widening the space around the character.",
+    "pan_left": "The camera pans smoothly left on a fluid tripod head following the action.",
+    "pan_right": "The camera pans smoothly right on a fluid tripod head sweeping onto the reaction.",
+    "pedestal_up": "The camera pedestals smoothly upward from lower detail to eye level.",
+    "pedestal_down": "The camera pedestals smoothly downward onto key action or props.",
+    "arc_orbit": "The camera orbits smoothly in a subtle constant-distance arc shifting background parallax.",
+    "dolly_in": "The camera pushes in deliberately at slow speed toward the character for dramatic emphasis.",
+    "zoom_in": "The camera pushes in gently with subtle organic handheld breathing on a 50mm cinema lens.",
+    "zoom_in_handheld": "The camera pushes in gently with subtle handheld tension.",
     "shock_zoom": "The camera pushes in decisively with sharp dramatic tension.",
 }
 
@@ -1114,8 +1114,7 @@ NATURAL_ACTING_CLAUSE = (
 )
 # 多人同框构图锁定（实测 H3 双人镜常推近成单人特写，把另一个角色挤出画面）
 MULTI_CAST_FRAMING_CLAUSE = (
-    "Hold a stable multi-character composition for the entire clip: every listed on-screen character stays fully visible "
-    "inside the frame from the first to the last frame; no push-in to a single close-up and no reframing that crops anyone out."
+    "Stage all listed on-screen characters naturally together in shared space with authentic physical interaction and clear framing."
 )
 # 道具与手部稳定（实测拍卖号牌被画成乒乓球拍、手中卡片中途消失）
 PROP_HAND_STABILITY_CLAUSE = (

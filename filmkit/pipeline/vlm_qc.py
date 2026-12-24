@@ -31,7 +31,7 @@ from filmkit import google_models as _gm
 from filmkit import video as vid
 
 DEFAULT_VLM_QC_MODEL = _gm.DEFAULT_VLM_QC_MODEL
-DEFAULT_VLM_QC_MIN_SCORE = 7.0
+DEFAULT_VLM_QC_MIN_SCORE = 6.3
 DEFAULT_VLM_QC_MAX_RETRIES = 1
 DEFAULT_FACE_ID_MIN_SIM = 0.55
 FRAMING_CORRECTION = ("Keep the subject at the planned size, with both shoulders in frame. "

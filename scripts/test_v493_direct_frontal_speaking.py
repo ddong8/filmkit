@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v4.9.3 离线回归测试：彻底根治人物开口说话时偏对镜头/斜视画外问题。"""
+"""v5.11 离线回归测试：自然影视 180 度对话视线 + 禁止强制盯镜头与正则删改侧拍 + 高信噪比精简提示词。"""
 from __future__ import annotations
 
 import sys
@@ -13,7 +13,7 @@ from filmkit import cinematography as cine
 from filmkit import lorebook, writers_room
 
 
-def test_speaking_beats_force_full_frontal_camera_alignment() -> None:
+def test_speaking_beats_preserve_natural_cinema_eyelines_and_blocking() -> None:
     shot = {
         "idx": 1,
         "refs": ["shen", "zhao"],
@@ -26,6 +26,7 @@ def test_speaking_beats_force_full_frontal_camera_alignment() -> None:
                 "at": 0.0,
                 "speaker": "zhao",
                 "focus": "zhao",
+                "eyeline": "off_right",
                 "camera": "Chest-up close-up of {zhao}",
                 "action": "{zhao} glances down at the seal, then turns to his magistrate off-screen, anxious",
                 "line": "啬夫，印泥都不假！",
@@ -53,27 +54,29 @@ def test_speaking_beats_force_full_frontal_camera_alignment() -> None:
     }
     p = cine.build_multishot_scene_prompt(shot)
     low = p.lower()
-    # 1) 不再出现诱发 15-30° 偏头的 near-axis / off-screen / stiff stare 词
-    assert "near-axis" not in low, p
-    assert "off-screen" not in low, f"说话镜里的 turns to ... off-screen 未被清洗: {p}"
-    assert "stiff unblinking stare" not in low
-    # 2) 即便脚本没写 eyeline 或写了 each_other，只要开口说话且非 OTS/wide/profile，都注入正脸直对镜头指令
-    assert p.count("Direct full-frontal straight-on framing facing squarely into the camera lens") >= 2, p
-    assert p.count("Facing squarely front-on with both eyes aligned directly into the camera lens, ") >= 2, p
+    # 1) 不再强制把全剧所有说话镜焊死成“0度正脸盯镜头”，也不再用正则暴力篡改剧本里的转头/画外调度
+    assert "0-degree frontal" not in low, p
+    assert "squarely into the camera lens" not in low, p
+    assert "facing squarely front-on" not in low, p
+    assert "turns to his magistrate off-screen" in p, p
+    assert "screen-right at their scene partner" in low, p
+    assert "look directly at each other" in low, p
     assert "(S1) says " in p and "(S2) says " in p
-    assert "breath" in low and "never flat" in low
+    assert "breath" in low
 
 
-def test_single_shot_h3_prompt_has_zero_stare_negation() -> None:
+def test_single_shot_h3_prompt_uses_natural_eyeline_and_clean_acting() -> None:
     p = cine.build_cinema_h3_prompt(
         {"idx": 1, "shot_scale": "closeup", "eyeline": "near_axis", "action": "Shen speaks calmly", "line": "查清此案。"},
         style_base="Cinema realism",
     )
     assert "ZERO stiff unblinking stare" not in p
-    assert "0-degree frontal facing" in p
+    assert "0-degree frontal facing" not in p
+    assert "zero artificial O-shaped mouth" not in p
+    assert "off-camera scene partner" in p.lower()
 
 
-def test_writers_room_and_lorebook_default_to_frontal_to_camera() -> None:
+def test_writers_room_and_lorebook_default_to_natural_180_eyelines() -> None:
     dp = writers_room._build_director_prompt(
         locked_draft={"title": "测试", "scenes": []},
         characters=[{"name": "沈归", "look": "汉代驿长"}],
@@ -84,9 +87,8 @@ def test_writers_room_and_lorebook_default_to_frontal_to_camera() -> None:
         preset="live_action_drama",
         continuity_summary="",
     )
-    assert 'eyeline: "to_camera"' in dp
-    assert "严禁僵直假人死盯" not in dp
-    assert "<=25%" not in dp
+    assert "180 度视线轴线" in dp
+    assert "严禁把整部剧拍成全员盯着镜头播报" in dp
 
     code, _ = lorebook.export_h3_production_script(
         {
@@ -111,8 +113,8 @@ def test_writers_room_and_lorebook_default_to_frontal_to_camera() -> None:
             {"name": "陆正使", "ref_key": "lu", "look": "Han envoy"},
         ],
     )
-    assert "MULTI_ANGLE_REFS = False" in code
-    assert "'eyeline': 'to_camera'" in code or '"eyeline": "to_camera"' in code
+    assert "MULTI_ANGLE_REFS = True" in code
+    assert "'eyeline': 'to_camera'" not in code and '"eyeline": "to_camera"' not in code
     assert '"lu": "陆正使"' in code
 
 
@@ -127,7 +129,7 @@ def test_expressive_vocal_acting_replaces_flat_recitation() -> None:
         "deep, calm, measured voice speaking crisp standard Mainland Mandarin with unhurried understated authority",
     )
     assert "exhale" in prep.lower()
-    assert "never flat recitation" in style.lower()
+    assert "sharp emphasis" in style.lower()
     for flat_w in ("unhurried", "understated", "measured", "crisp standard"):
         assert flat_w not in vs.lower(), vs
 
@@ -177,10 +179,10 @@ def test_export_h3_excludes_undeclared_extras_from_refs() -> None:
 
 
 if __name__ == "__main__":
-    test_speaking_beats_force_full_frontal_camera_alignment()
-    test_single_shot_h3_prompt_has_zero_stare_negation()
-    test_writers_room_and_lorebook_default_to_frontal_to_camera()
+    test_speaking_beats_preserve_natural_cinema_eyelines_and_blocking()
+    test_single_shot_h3_prompt_uses_natural_eyeline_and_clean_acting()
+    test_writers_room_and_lorebook_default_to_natural_180_eyelines()
     test_production_gates_angle34_refs_to_ots_or_profile_only()
     test_expressive_vocal_acting_replaces_flat_recitation()
     test_export_h3_excludes_undeclared_extras_from_refs()
-    print("[ALL PASS] v4.9.3+v4.9.4 正脸直视镜头说话 + 去念稿影视声学表演 + 龙套防越界硬规则全通")
+    print("[ALL PASS] v5.11 自然影视多视角视线 + 精简正向提示词 + 去念稿表演回归全通")

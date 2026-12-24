@@ -28,7 +28,7 @@ SHOT_SCALE_LENS: dict[str, tuple[str, str]] = {
     ),
     "two_shot": (
         "35mm cinema prime lens at f/2.2",
-        "dynamic vertical two-shot staging two characters together in the same frame with authentic physical interaction while angling the active speaker's face clearly toward the camera",
+        "dynamic vertical two-shot staging two characters together in shared space with natural eye contact and physical interaction",
     ),
     "medium": (
         "50mm cinema prime lens",
@@ -57,35 +57,35 @@ CAMERA_ANGLE_DIRECTIVES: dict[str, str] = {
 }
 
 CAMERA_MOVE_DIRECTIVES: dict[str, str] = {
-    "locked_static": "locked-off tripod shot with zero forward push-in or zoom, holding completely stationary camera distance from first to last frame while character blocking carries the tension",
-    "static": "locked-off steady tripod framing with zero forward push-in or zoom drift, keeping identical framing distance from start to finish",
-    "rack_focus": "stationary camera with zero forward push-in, executing a crisp shallow-depth rack focus shifting smoothly from foreground prop or silhouette onto the character's eyes",
-    "truck_left": "the camera trucks smoothly left with medium amplitude at steady speed parallel to the subject, revealing background depth while maintaining constant distance with zero push-in",
-    "truck_right": "the camera trucks smoothly right with medium amplitude at steady speed parallel to the subject, passing foreground elements to open the space while maintaining constant distance with zero push-in",
-    "dolly_out": "the camera pulls steadily backward with medium amplitude at measured speed, widening from the character to reveal the surrounding space and physical stakes",
-    "pull_out": "the camera pulls steadily backward with medium amplitude at measured speed, widening from the character to reveal the surrounding space and physical stakes",
-    "zoom_out": "the camera pulls steadily backward with medium amplitude at measured speed, widening the composition to reveal environmental context",
-    "pan_left": "the camera pans smoothly left with medium amplitude at steady speed on a fluid tripod head, following action across the frame with zero forward zoom",
-    "pan_right": "the camera pans smoothly right with medium amplitude at steady speed on a fluid tripod head, sweeping across the room to land on the reaction with zero forward zoom",
-    "pan": "the camera pans smoothly horizontally with medium amplitude at steady speed on a fluid head, connecting characters across the space with zero forward push-in",
-    "pedestal_up": "the camera pedestals smoothly upward with medium amplitude at steady speed, rising from low detail to eye-level framing with zero forward push-in",
-    "pedestal_down": "the camera pedestals smoothly downward with medium amplitude at steady speed, descending from the space onto decisive hand action or props without zooming forward",
-    "arc_orbit": "the camera orbits smoothly in a subtle constant-distance arc around the subject with small amplitude at steady speed, shifting background parallax without pushing closer",
-    "tracking": "fluid Steadicam lateral tracking shot matching the character's stride with constant framing distance and zero creeping zoom-in",
-    "handheld": "grounded eye-level handheld camera holding consistent distance with subtle organic breathing and zero creeping forward push-in",
-    "whip_pan": "crisp motivated horizontal whip-pan snapping cleanly across the room onto the decisive reaction without zooming in",
-    "dolly_in": "the camera pushes in deliberately with small amplitude at slow speed toward the character's eyes for peak dramatic emphasis",
+    "locked_static": "steady locked-off tripod framing holding consistent camera distance",
+    "static": "steady tripod framing holding consistent camera distance",
+    "rack_focus": "stationary camera executing a crisp shallow-depth rack focus from foreground element onto the character",
+    "truck_left": "smooth lateral dolly left at steady speed parallel to the subject, revealing depth",
+    "truck_right": "smooth lateral dolly right at steady speed parallel to the subject, revealing depth",
+    "dolly_out": "steady backward dolly pull widening from the character to reveal the surrounding space",
+    "pull_out": "steady backward dolly pull widening from the character to reveal the surrounding space",
+    "zoom_out": "steady backward dolly pull widening the composition to reveal environmental context",
+    "pan_left": "smooth pan left on a fluid tripod head following the action across the space",
+    "pan_right": "smooth pan right on a fluid tripod head sweeping across the room onto the reaction",
+    "pan": "smooth horizontal pan on a fluid head connecting characters across the space",
+    "pedestal_up": "smooth upward pedestal rise from lower detail to eye-level framing",
+    "pedestal_down": "smooth downward pedestal tilt from the space onto decisive hand action or props",
+    "arc_orbit": "subtle constant-distance arc around the subject shifting background parallax",
+    "tracking": "fluid Steadicam lateral tracking shot matching the character's stride",
+    "handheld": "grounded eye-level handheld camera with subtle organic breathing",
+    "whip_pan": "crisp motivated horizontal whip-pan snapping cleanly onto the decisive reaction",
+    "dolly_in": "deliberate slow push-in toward the character for peak dramatic emphasis",
 }
 
 EYELINE_DIRECTIVES: dict[str, str] = {
-    "near_axis": "direct front-facing camera alignment: character's full front face, nose bridge, shoulders and both eyes face squarely straight toward the camera lens (0-degree frontal facing while speaking), with bright eye catchlights, living micro-expressions and natural blinking",
-    "off_left": "character looks naturally toward screen-left at their scene partner along the 180-degree axis with clear 3/4-front facial readability, vivid eye catchlights and natural blinking",
-    "off_right": "character looks naturally toward screen-right at their scene partner along the 180-degree axis with clear 3/4-front facial readability, vivid eye catchlights and natural blinking",
+    "near_axis": "natural 3/4-front conversational eyeline aimed toward the off-camera scene partner just beside the lens, with clear facial readability and eye catchlights",
+    "off_left": "character looks naturally toward screen-left at their scene partner along the 180-degree axis with clear 3/4-front facial readability and eye catchlights",
+    "off_right": "character looks naturally toward screen-right at their scene partner along the 180-degree axis with clear 3/4-front facial readability and eye catchlights",
     "profile_left": "3/4 side-angle facing screen-left engaging their opponent in space with clear jawline and eye readability",
     "profile_right": "3/4 side-angle facing screen-right engaging their opponent in space with clear jawline and eye readability",
-    "at_prop": "eyes focused naturally downward on the physical prop/action before glancing squarely up toward the camera with a sharp reaction",
-    "to_camera": "direct confident front-facing eye contact looking squarely straight into the camera lens (0-degree straight-on full front face and both eyes aligned directly onto the camera lens), bright eye catchlights, vivid living micro-expressions and natural blinking",
-    "each_other": "characters engage in genuine dramatic confrontation while keeping clear frontal facial readability toward the camera lens",
+    "at_prop": "eyes focused naturally on the physical prop and hand action",
+    "to_camera": "deliberate direct eye contact into the camera lens (subjective POV), with natural blinking and authentic expression",
+    "each_other": "characters look directly at each other in authentic face-to-face dramatic interaction",
 }
 
 # 建议景别对应的 H3 推荐帧数（24fps）：打破全员死板 141 帧（5.8s）
@@ -155,13 +155,13 @@ def infer_eyeline(shot: dict[str, Any]) -> str:
     ang = infer_camera_angle(shot)
     if sc == "extreme_closeup":
         return "at_prop"
+    if sc == "two_shot":
+        return "each_other"
     if sc == "ots" or ang == "over_shoulder":
         return "off_right"
     if sc in ("wide", "medium_wide"):
         return "off_left"
-    if sc == "closeup":
-        return "near_axis"
-    return "to_camera"
+    return "near_axis"
 
 
 def infer_duration_sec(shot: dict[str, Any]) -> float:
@@ -461,7 +461,7 @@ def audit_storyboard_diversity(
     min_distinct_scales: int = 3,
     min_distinct_angles: int = 2,
     min_duration_spread_sec: float = 1.2,
-    max_to_camera_ratio: float = 1.0,
+    max_to_camera_ratio: float = 0.25,
 ) -> dict[str, Any]:
     """审计整集分镜是否陷入「站桩报幕模板」，返回 0-100 电影分镜多样性评分与具体缺陷列表。"""
     shots = _flatten_scene_beats_for_audit(list(shots or []))
@@ -605,11 +605,18 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
         out[0]["camera_angle"] = out[0].get("camera_angle") or "eye_level"
         out[0]["camera_move"] = out[0].get("camera_move") or "truck_right"
 
-    # 2) 中段打散连续相同景别并注入 OTS / 仰拍 / 俯拍 / 快切特写节奏；
-    # 尊重用户「眼神与正脸对准镜头」规则，不再把显式设定的 to_camera 强行改偏为斜侧视线
+    # 2) 全集限制直视镜头比例 <=25%，防止全员死盯镜头播报；中段打散连续相同景别并注入 OTS / 仰拍 / 俯拍 / 180度对话视线节奏
     cycle_scales = ["ots", "closeup", "medium_wide", "extreme_closeup", "ots", "closeup", "medium"]
     cycle_angles = ["over_shoulder", "low_angle", "eye_level", "high_angle", "over_shoulder", "low_angle"]
-    cycle_eyes = ["to_camera", "to_camera", "at_prop", "to_camera", "to_camera", "to_camera"]
+    cycle_eyes = ["off_right", "off_left", "at_prop", "each_other", "off_right", "near_axis"]
+    max_to_cam = max(1, int(n * 0.25))
+    kept_to_cam = 0
+    for idx_e, item_e in enumerate(out):
+        if str(item_e.get("eyeline") or "").strip().lower() == "to_camera":
+            if kept_to_cam < max_to_cam:
+                kept_to_cam += 1
+            else:
+                item_e["eyeline"] = cycle_eyes[idx_e % len(cycle_eyes)]
 
     for i in range(1, n - 1):
         prev_sc = infer_shot_scale(out[i - 1])
@@ -702,44 +709,44 @@ _PUSH_CLAUSE_STRIP_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 符合 MiniMax-H3 官方 2026「运动动词 + 幅度速度 + 终点揭示 + 防前推锚点」三段式运镜句库
+# 简洁正向的电影运镜句库（摒弃冗余否定词墙，保持自然影视动势）
 _H3_REPLACEMENT_MOVES_BY_SCALE: dict[str, tuple[tuple[str, str], ...]] = {
     "wide": (
-        ("truck_left", "the camera trucks smoothly left with medium amplitude at steady speed parallel to the scene, revealing spatial depth while maintaining constant distance with zero forward push-in"),
-        ("pull_out", "the camera pulls steadily backward with medium amplitude at measured speed, widening to reveal the full room architecture and surrounding stakes"),
-        ("pan_right", "the camera pans smoothly right with medium amplitude at steady speed on a fluid tripod head, sweeping across the environment with zero forward zoom"),
-        ("locked_static", "locked-off tripod shot with zero forward push-in or zoom, holding completely stationary framing while actors move through the space"),
+        ("truck_left", "the camera trucks smoothly left parallel to the scene, revealing spatial depth"),
+        ("pull_out", "the camera pulls steadily backward, widening to reveal the room and surrounding stakes"),
+        ("pan_right", "the camera pans smoothly right across the environment on a fluid head"),
+        ("locked_static", "steady locked-off tripod framing as actors move naturally through the space"),
     ),
     "medium_wide": (
-        ("truck_right", "the camera trucks smoothly right with medium amplitude at steady speed parallel to the characters, passing foreground elements at constant distance with zero push-in"),
-        ("pan_left", "the camera pans smoothly left with medium amplitude at steady speed on a fluid head, tracking movement across the space with zero forward zoom"),
-        ("pull_out", "the camera pulls steadily backward with small amplitude at measured speed, opening up the room around the characters"),
-        ("locked_static", "locked-off tripod shot with zero forward push-in or zoom, holding steady distance as staging unfolds cleanly within the frame"),
+        ("truck_right", "the camera trucks smoothly right parallel to the characters, passing foreground depth"),
+        ("pan_left", "the camera pans smoothly left following movement across the space"),
+        ("pull_out", "the camera pulls steadily backward, opening up the room around the characters"),
+        ("locked_static", "steady locked-off tripod framing holding natural staging cleanly in frame"),
     ),
     "extreme_closeup": (
-        ("locked_static", "locked-off macro tripod shot with zero forward push-in or zoom, holding rock-steady framing so every physical detail reads sharply"),
-        ("rack_focus", "stationary camera with zero forward push-in, executing a crisp shallow-depth rack focus across the key prop detail onto the reaction"),
-        ("pedestal_up", "the camera pedestals smoothly upward with small amplitude at steady speed from the prop detail without zooming forward"),
+        ("locked_static", "steady locked-off macro tripod shot keeping every physical detail sharp"),
+        ("rack_focus", "stationary camera executing a crisp shallow-depth rack focus across the prop onto the reaction"),
+        ("pedestal_up", "the camera pedestals smoothly upward from the prop detail"),
     ),
     "ots": (
-        ("locked_static", "locked-off over-the-shoulder tripod shot with zero forward push-in or zoom, letting the blurred foreground shoulder anchor depth while focus stays crisp on the speaker"),
-        ("rack_focus", "stationary camera with zero forward push-in, racking crisp focus from the foreground shoulder onto the speaker's eyes"),
-        ("truck_left", "the camera trucks subtly left with small amplitude at steady speed behind the foreground shoulder, shifting parallax at constant distance with zero push-in"),
+        ("locked_static", "steady locked-off over-the-shoulder tripod shot anchored by the foreground shoulder"),
+        ("rack_focus", "stationary camera racking crisp focus from the foreground shoulder onto the speaker"),
+        ("truck_left", "the camera trucks subtly left behind the foreground shoulder, shifting parallax"),
     ),
     "closeup": (
-        ("locked_static", "locked-off tripod close-up with zero forward push-in or zoom, holding completely stationary camera distance so subtle eye and facial micro-acting dominate"),
-        ("rack_focus", "stationary close-up camera with zero forward push-in, shifting crisp shallow-depth focus from foreground prop edge directly onto the character's eyes"),
-        ("arc_orbit", "the camera orbits smoothly in a subtle constant-distance arc with small amplitude at steady speed, shifting background light parallax without pushing closer"),
-        ("truck_left", "the camera trucks smoothly left with small amplitude at steady speed parallel to the speaker, keeping constant distance with zero forward push-in"),
-        ("pedestal_up", "the camera pedestals subtly upward with small amplitude at slow speed to eye level, keeping constant framing distance with zero push-in"),
+        ("locked_static", "steady locked-off tripod close-up letting subtle eye and facial micro-acting lead"),
+        ("rack_focus", "stationary close-up camera shifting crisp focus from foreground detail onto the character"),
+        ("arc_orbit", "the camera orbits smoothly in a gentle constant-distance arc shifting background light"),
+        ("truck_left", "the camera trucks smoothly left parallel to the speaker at steady speed"),
+        ("pedestal_up", "the camera pedestals gently upward to eye level"),
     ),
     "medium": (
-        ("locked_static", "locked-off tripod medium shot with zero forward push-in or zoom, holding identical camera distance while the character's posture and gesture carry the beat"),
-        ("truck_right", "the camera trucks smoothly right with medium amplitude at steady speed parallel to the subject, maintaining constant distance with zero forward push-in"),
-        ("rack_focus", "stationary camera with zero forward push-in, executing a crisp rack focus from foreground framing element onto the character's face"),
-        ("pull_out", "the camera pulls steadily backward with small amplitude at measured speed, subtly widening to reveal the surrounding tension"),
-        ("pan_right", "the camera pans smoothly right with small amplitude at steady speed on a fluid tripod head, landing cleanly on the character with zero forward zoom"),
-        ("arc_orbit", "the camera orbits smoothly in a gentle constant-distance arc with small amplitude at steady speed without creeping closer"),
+        ("locked_static", "steady locked-off tripod medium shot letting posture and gesture carry the beat"),
+        ("truck_right", "the camera trucks smoothly right parallel to the subject"),
+        ("rack_focus", "stationary camera executing a crisp rack focus onto the character"),
+        ("pull_out", "the camera pulls gently backward to widen the surrounding tension"),
+        ("pan_right", "the camera pans smoothly right on a fluid head landing cleanly on the character"),
+        ("arc_orbit", "the camera orbits smoothly in a gentle constant-distance arc"),
     ),
 }
 
@@ -981,8 +988,6 @@ def enforce_camera_choreography(
                         b[key] = "dolly_out" if picked_kind == "pull_out" else picked_kind
             prev_move_kind = picked_kind
         elif mv_cls == "locked_static":
-            if not _CAM_ANTI_PUSH_PHRASE_RE.search(cam_txt):
-                b["camera"] = f"{cam_txt.rstrip(' ,.;')}, holding locked-off stationary camera distance with zero forward push-in or zoom"
             prev_move_kind = "locked_static"
         else:
             prev_move_kind = mv_cls
@@ -1050,43 +1055,43 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
 
     if any(k in tl for k in ("angry", "roar", "furious", "bark", "savage", "rage", "fury", "snarl", "暴躁", "怒", "吼", "厉喝", "咆哮")):
         return (
-            "Jaw clenching with a sharp audible intake of breath, ",
-            "with raw surging volume, gravelly vocal grit, heavy dramatic weight on key words, deliberate half-beat pauses and explosive pitch spikes — never rushed gabbling",
+            "Taking a sharp audible intake of breath, ",
+            "with surging volume, gravelly vocal grit, dramatic weight on key words and explosive pitch spikes",
             clean_vs,
         )
     if any(k in tl for k in ("panic", "terrif", "frantic", "urgent", "breathless", "anxious", "trembl", "crack", "shriek", "squeak", "stutter", "慌", "急", "惊恐", "发颤", "破音", "喘")):
         return (
-            "Catching a tight audible breath with a half-beat pause, ",
-            "with trembling emotional pitch shifts, uneven live-action cadence, slight vocal crack and clear natural pauses between phrases — never rushed rapid-fire speech",
+            "Catching a tight breath with a brief pause, ",
+            "with trembling pitch shifts, uneven live-action cadence, slight vocal crack and natural pauses between phrases",
             clean_vs,
         )
     if any(k in tl for k in ("whisper", "hush", "eerie", "ominous", "venom", "低语", "气声", "耳语", "阴森", "压低")):
         return (
-            "Dropping breathily into a tight hushed register, ",
-            "with gravelly close-mic whisper dynamics, tense micro-pauses and sudden chilling vocal weight",
+            "Dropping into a tight hushed register, ",
+            "with close-mic whisper dynamics, tense micro-pauses and sudden chilling vocal weight",
             clean_vs,
         )
     if any(k in tl for k in ("mock", "sarcas", "scoff", "smug", "oily", "bait", "ironic", "sly", "冷笑", "嘲讽", "讥讽", "笑里藏刀", "戏谑")):
         return (
-            "Letting out a faint dry scoff under the breath, ",
-            "with sly fluctuating pitch, stretched biting irony on key words and sharp conversational pauses",
+            "Letting out a faint dry scoff, ",
+            "with sly fluctuating pitch, stretched irony on key words and crisp conversational pauses",
             clean_vs,
         )
     if any(k in tl for k in ("cold", "icy", "arctic", "razor", "cutting", "pierc", "chilling", "deadpan", "冷", "森冷", "锋利", "逼问", "质问")):
         return (
             "Taking a short tight exhale and pausing half a beat, ",
-            "with low steel-edged vocal tension, deliberate uneven pauses and sharp piercing emphasis on the decisive words — never flat recitation",
+            "with low steel-edged tension, deliberate pauses and sharp emphasis on decisive words",
             clean_vs,
         )
     if any(k in tl for k in ("command", "decisive", "stern", "authorit", "warning", "defiant", "威严", "果断", "厉声", "震慑")):
         return (
-            "Drawing a grounded breath with rising intensity, ",
-            "with resonant theatrical weight, crisp dramatic pauses and hammering vocal stress on the final words",
+            "Drawing a grounded breath, ",
+            "with resonant weight, crisp dramatic pauses and firm vocal stress on the final words",
             clean_vs,
         )
     return (
-        "Taking a natural subtle breath before speaking, ",
-        "with rich live-action conversational prosody, fluctuating pitch, organic micro-pauses and authentic emotional cadence — never flat news-anchor reading",
+        "Taking a natural subtle breath, ",
+        "with live-action conversational prosody, organic micro-pauses and authentic emotional cadence",
         clean_vs,
     )
 
@@ -1113,60 +1118,40 @@ def text_prop_direction(visual: str) -> str:
 
 
 _COMPLEX_ACTION_RE = re.compile(
-    r"(?:sword\s*fight|grappl|wrestl|brawl|punch(?:es|ing)?|kick(?:s|ing)?|slash(?:es|ing)?|stab(?:s|bing)?|"
-    r"draw(?:s|ing)?\s+(?:[a-z]+\s+){0,3}(?:sword|blade|dagger|knife|saber)|unsheath|blade\s+clash|"
-    r"grab(?:s|bing)?\s+[^,.;]{1,28}\b(?:wrist|collar|throat|arm|shoulder|sleeve)|"
-    r"chok(?:e|es|ing)|throw(?:s|ing)?\s+(?:[a-z]+\s+){0,3}(?:cup|chair|table|knife|him|her)|"
-    r"slam(?:s|ming)?\s+(?:down|against|onto)|kick(?:s|ing)?\s+open\s+(?:[a-z]+\s+){0,3}door|"
+    r"(?:\bsword\s*fight|\bgrappl|\bwrestl|\bbrawl|\bpunch(?:es|ing)?|\bkick(?:s|ing)?|\bslash(?:es|ing)?|\bstab(?:s|bing)?\b|"
+    r"\bdraw(?:s|ing)?\s+(?:[a-z]+\s+){0,3}(?:sword|blade|dagger|knife|saber)|\bunsheath|\bblade\s+clash|"
+    r"\bgrab(?:s|bing)?\s+[^,.;]{1,28}\b(?:wrist|collar|throat|arm|shoulder|sleeve)|"
+    r"\bchok(?:e|es|ing)|\bthrow(?:s|ing)?\s+(?:[a-z]+\s+){0,3}(?:cup|chair|table|knife|him|her)|"
+    r"\bslam(?:s|ming)?\s+(?:down|against|onto)|\bkick(?:s|ing)?\s+open\s+(?:[a-z]+\s+){0,3}door|"
     r"拔刀|拔剑|出鞘|挥刀|劈砍|格斗|搏斗|扭打|擒拿|夺刀|掐住|推搡|摔杯|掀桌|踹门|近身肉搏)",
     re.IGNORECASE,
 )
 
 
 def infer_lighting_geography(location: str = "", lighting: str = "", style_base: str = "") -> str:
-    """为同一场景内所有切镜生成 3D 主光/辅光方位地理锁，防止正反打/切镜时左右受光面胡乱翻转。"""
+    """为同一场景生成简洁一致的主光方向锚点。"""
     blob = f"{location or ''} {lighting or ''} {style_base or ''}".lower()
     if any(k in blob for k in (
         "oil lamp", "candle", "brazier", "torch", "firelight", "hearth", "lantern", "campfire",
         "油灯", "烛火", "蜡烛", "火盆", "炭火", "火把", "灯笼", "篝火",
     )):
-        return (
-            "3D lighting geography locked across every cut in this scene: warm amber practical lamp/firelight key "
-            "anchored consistently on camera-left 3/4 side with cool dim shadow fill on camera-right; "
-            "key-light direction and cast-shadow side never flip between cuts"
-        )
+        return "Consistent lighting: warm amber lamp/firelight key from camera-left with soft dim fill on camera-right"
     if any(k in blob for k in (
         "neon", "streetlamp", "street lamp", "rainy night", "night street", "alley", "cyber", "club", "bar",
         "霓虹", "路灯", "雨夜", "夜街", "夜市", "酒吧", "深夜街头",
     )):
-        return (
-            "3D lighting geography locked across every cut in this scene: primary practical street/neon key fixed "
-            "on camera-left with clean rim separation and controlled ambient fill on camera-right; "
-            "directional highlight side never flips between cuts"
-        )
+        return "Consistent lighting: practical street/neon key from camera-left with clean rim separation and soft right fill"
     if any(k in blob for k in (
         "desert", "gobi", "courtyard", "outdoor", "street", "road", "plaza", "wall", "gate", "rooftop", "sunlight", "daylight", "dawn", "dusk", "sunset",
         "戈壁", "沙漠", "大漠", "庭院", "院中", "户外", "室外", "城墙", "城门", "天台", "驿道", "阳光", "日景", "黄昏", "清晨",
     )):
-        return (
-            "3D lighting geography locked across every cut in this scene: primary directional sky/sunlight raking "
-            "consistently from camera-left 45-degree key side with soft natural environmental bounce fill on camera-right; "
-            "sun angle and shadow fall never flip between cuts"
-        )
+        return "Consistent lighting: natural directional daylight from camera-left with soft bounce fill on camera-right"
     if any(k in blob for k in (
         "window", "office", "apartment", "living room", "bedroom", "cafe", "studio", "conference", "hospital", "classroom",
         "窗", "办公室", "客厅", "卧室", "咖啡馆", "会议室", "教室", "医院", "书房",
     )):
-        return (
-            "3D lighting geography locked across every cut in this scene: soft diffused window/practical key light "
-            "entering consistently from camera-left with clean balanced bounce fill on camera-right; "
-            "facial key-to-fill side stays locked across every shot and reverse-shot"
-        )
-    return (
-        "3D lighting geography locked across every cut in this scene: primary cinema key light anchored consistently "
-        "on camera-left 3/4 side with gentle balanced fill on camera-right; "
-        "light direction and shadow fall never flip between cuts"
-    )
+        return "Consistent lighting: soft diffused window key light from camera-left with balanced bounce fill on camera-right"
+    return "Consistent lighting: primary cinema key light from camera-left with gentle balanced fill on camera-right"
 
 
 def detect_text_prop_beats(shot: dict[str, Any]) -> list[int]:
@@ -1304,11 +1289,13 @@ def _beat_weight(
 def plan_scene_takes(
     beats: list[dict[str, Any]], *, focused: bool = False, requested_frames: int = 0, allow_long: bool = True,
 ) -> list[dict[str, Any]]:
-    """按原有拍的边界分段。保留完整台词，只有单拍本身放不下时才启用长场节点。"""
+    """按原有拍的边界分段。单镜聚焦模式采用 5~7 秒黄金短剧节奏（~3.2 字/秒），避免拉长到 10 秒诱发模型后段漂移。"""
+    cps = 3.2 if focused else 2.4
+    min_sp = 2.8 if focused else 3.2
     groups: list[list[dict[str, Any]]] = []
     spent = 0.0
     for idx, beat in enumerate(beats, 1):
-        seconds = _beat_weight(beat, 2.4, 3.2, 2.0)
+        seconds = _beat_weight(beat, cps, min_sp, 2.0)
         if seconds * 24 > (719 if allow_long else 362):
             raise ValueError(f"第 {idx} 拍需要约 {seconds:.1f} 秒，超过可用的视频时长，请在完整句之间拆拍")
         if not groups or focused or (spent + seconds) * 24 > 362:
@@ -1320,9 +1307,11 @@ def plan_scene_takes(
     for group in groups:
         # 原场长只约束未拆分的整场。自动分段后不能把整场时长复制到每个小段。
         length = max(124, min(362, requested_frames)) if len(groups) == 1 and not focused else 124
-        long_take = len(group) == 1 and _beat_weight(group[0], 2.4, 3.2, 2.0) * 24 > 362
+        long_take = len(group) == 1 and _beat_weight(group[0], cps, min_sp, 2.0) * 24 > 362
         planned, _ = rebalance_scene_pacing(
-            [{"length": length, "beats": group}], min_silent_sec=2.0, max_clip_frames=719 if long_take else 362,
+            [{"length": length, "beats": group}],
+            target_cps=cps, min_spoken_sec=min_sp, min_silent_sec=2.0,
+            max_clip_frames=719 if long_take else 362,
         )
         if long_take:
             planned[0]["context_windows"] = True
@@ -1575,8 +1564,8 @@ def build_multishot_scene_prompt(
             f"<Picture {scene_pic}> is the exact location of this scene" + (f" ({location})" if location else "") + "; "
             f"ALL shots take place in this same place of <Picture {scene_pic}>" + (f" under the same {lighting}" if lighting else "") + "."
         )
-    elif location:
-        # 实测：场景母图当参考图会稀释人脸权重（特写 0.80 -> 0.46），默认改用文字锁定同一地点与光线
+    elif location and len(beats) > 1:
+        # 多拍整场戏显式锁同一地点，防止切镜跳房间；单拍镜头已在 Location 中交代，不重复注水
         head.append(
             f"ALL shots take place in the same location ({location})" + (f" under the same {lighting}" if lighting else "")
             + " — never cut to a different room, indoors elsewhere, or a different time of day."
@@ -1584,10 +1573,13 @@ def build_multishot_scene_prompt(
     if light_geo:
         head.append(light_geo.rstrip(".") + ".")
     if refs and not inserts_only:
-        head.append(
-            "Every character's face must match their reference picture exactly in every shot; "
-            "ignore any room wall, window, candle, oil lamp, or background behind the person inside the reference pictures and stage every character strictly in the scene location below."
-        )
+        if len(beats) > 1:
+            head.append(
+                "Every character's face must match their reference picture exactly in every shot; "
+                "ignore any room wall, window, candle, oil lamp, or background behind the person inside the reference pictures and stage every character strictly in the scene location below."
+            )
+        else:
+            head.append("Match each character's exact face and wardrobe from their reference picture.")
     windows = scene_beat_windows(shot)
     # 旧制片脚本已锁帧且可能有缓存，不能原地扩拍。只有窗口容纳得下时才指定慢语速。
     spoken = [(b, end - start) for b, (start, end) in zip(beats, windows) if b.get("line")]
@@ -1613,29 +1605,16 @@ def build_multishot_scene_prompt(
     style = (style_base or "").strip()
     if inserts_only:
         style = strip_human_skin_clauses(style)
-    eyeline_intro = "" if not spoken or inserts_only else (
-        "Direct full-frontal camera-aligned cinematography on every speaking close-up and medium shot: "
-        "place the lens at the scene partner's eye position for dialogue, with bright eye catchlights. "
-        "Preserve screen direction across reverse angles. "
-    )
     eff_look = str(shot.get("portrait_look") or portrait_look or "auto")
-    skin_clause = "" if inserts_only else video_skin_look_clause(eff_look, preset=preset, style_base=style)
+    skin_clause = "" if inserts_only else video_skin_look_clause(eff_look, preset=preset, style_base=style, commercial_native=True)
     intro = (
         f"{style + '. ' if style else ''}"
         + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
-        + ("" if inserts_only else "A gesture starts in response to what was just heard or seen, then settles. ")
-        + eyeline_intro
         + (f"{skin_clause}. " if skin_clause else "")
-        + "Execute only the specified camera move. NEVER add unprompted forward push-in or zoom drift. "
         + rhythm
-        + "Strictly no on-screen text, subtitles, captions, logos or watermark. "
+        + "No on-screen text, subtitles, logos or watermark. "
     )
-    _oblique_re = re.compile(
-        r"\b(?:turns?\s+to\s+[^,.;]{1,36}\s+off[- ]?(?:screen|camera)|looking\s+off[- ]?(?:screen|camera)|"
-        r"glances?\s+off[- ]?(?:screen|camera)|in\s+(?:a\s+)?(?:3/4|three[- ]quarter|side)[- ]?profile)\b",
-        re.IGNORECASE,
-    )
-    # 清洗容易被视频模型字面涂成亮色块的局部脸部发红描述（如 nose flushing pink -> 桃红鼻尖），不影响任何剧情与人物创作自由
+    # 清洗容易被视频模型字面涂成亮色块的局部脸部发红描述（如 nose flushing pink -> 桃红鼻尖）
     _face_stain_re = re.compile(
         r"\b(?:the\s+tip\s+of\s+(?:her|his|their)\s+nose\s+(?:flushing|turning)\s+(?:pink|red|crimson)|"
         r"(?:her|his|their)\s+nose\s+tip\s+(?:reddens?|flushes?\s+(?:pink|red)|turns?\s+(?:pink|red))|"
@@ -1666,74 +1645,31 @@ def build_multishot_scene_prompt(
         seg = f"[Shot {i + 1}] "
         if i > 0:
             seg += f"At {_fmt_ts(windows[i][0])}, hard cut to "
-        cam_cls = classify_camera_move(cam, str(b.get("camera_move") or b.get("motion") or ""))
-        if cam and cam_cls in ("unanchored", "locked_static") and not _CAM_ANTI_PUSH_PHRASE_RE.search(cam):
-            cam = f"{cam.rstrip(' ,.;')}, holding stationary camera distance with zero forward push-in or zoom"
         seg += (cam[0].lower() + cam[1:] if (i > 0 and cam) else cam)
         seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
         b_eye = str(b.get("eyeline") or "").strip().lower()
         b_scale = str(b.get("scale") or b.get("shot_scale") or "").strip().lower()
-        if len(beats) == 1:
-            seg += "Single continuous unbroken camera take from first frame to final frame with zero mid-shot jump cuts or sudden scale jumps. "
-        if cam_cls in ("locked_static", "unanchored", "rack_focus"):
-            seg += "Keep the same field of view, frame edges and background landmarks at the start, midpoint and end. "
-            if not b.get("no_face"):
-                seg += "Keep headroom and subject size stable; let the gesture carry the change. "
-        if not b.get("no_face") and b_scale in ("medium", "closeup", "two_shot"):
-            if cam_cls in ("locked_static", "unanchored", "rack_focus", "truck_lateral", "pan", "pedestal_tilt", "arc_orbit"):
-                frame = {"medium": "waist-up", "closeup": "head and shoulders", "two_shot": "both people waist-up"}[b_scale]
-                seg += f"Open already framed on {frame}. Retain this crop and apparent size through the final frame. "
-            elif cam_cls == "push_in":
-                seg += "Begin at the specified framing and move only slightly. Stop before cropping the chin or hairline. "
-        if b_scale == "two_shot" and not b.get("no_face"):
-            seg += (
-                "Two-character same-frame staging: keep both characters visibly together in the same 35mm vertical frame throughout the entire shot "
-                "interacting naturally in shared space while the speaking character's face and eyes face clearly toward the camera lens. "
-            )
         line = str(b.get("line") or "").strip()
         spk = str(b.get("speaker") or "").strip()
         cam_low = cam.lower()
-        is_explicit_non_frontal = (
-            bool(b.get("no_face"))
-            or b_eye in ("profile_left", "profile_right", "at_prop")
-            or b_scale in ("wide", "ots", "extreme_closeup", "two_shot")
-            or "over-the-shoulder" in cam_low
-            or "over the shoulder" in cam_low
-            or "profile" in cam_low
-        )
-        want_frontal_speak = bool(line and spk and not is_explicit_non_frontal)
         listener = str(b.get("listener") or "").strip()
         if b.get("no_face"):
-            seg += "Insert detail only: show the object and contact point, keeping faces outside the frame. "
+            seg += "Macro detail shot focused on the object and hand action, keeping faces outside the frame. "
         elif b_scale == "ots" or "over-the-shoulder" in cam_low or "over the shoulder" in cam_low:
-            partner = who(listener) if listener and listener != spk else "the listener"
-            seg += f"Frame over the shoulder of {partner}, using the near shoulder as a soft foreground edge. "
-            if spk and line:
-                seg += f"{who(spk)} speaks frontally with both eyes aligned directly into the camera lens. "
+            if "over-the-shoulder" not in cam_low and "over the shoulder" not in cam_low:
+                partner = who(listener) if listener and listener != spk else "the listener"
+                seg += f"Over-the-shoulder framing past {partner}'s softly defocused foreground shoulder, sharp focus on {who(spk) if spk else 'the subject'} engaging {partner} naturally across the 180-degree axis. "
+            elif b_eye in ("off_left", "off_right"):
+                seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
         elif b_scale == "two_shot":
-            if (b_eye == "to_camera" or (line and spk)) and not b.get("no_face"):
-                seg += (
-                    "Natural dual-character frontal clarity within the 35mm two-shot: active speaker's face and eyes face clearly toward the camera lens "
-                    "with bright catchlights and natural blinking while the co-star listens and reacts dynamically with natural breathing and living micro-expressions "
-                    "in the same frame without cropping to a solo close-up. "
-                )
-        elif not is_explicit_non_frontal and (b_eye == "to_camera" or want_frontal_speak):
-            seg += "Direct full-frontal straight-on framing facing squarely into the camera lens: full front face symmetrical to the lens and both eyes aligned directly straight at the camera while speaking, bright eye catchlights, vivid living micro-expressions and natural blinking. "
-            if act and want_frontal_speak:
-                act = _oblique_re.sub("faces squarely straight toward the camera", act)
-        elif b_eye == "at_prop":
-            seg += EYELINE_DIRECTIVES["at_prop"].rstrip(".") + ". "
-        elif b_eye == "near_axis" and not is_explicit_non_frontal:
-            seg += "Direct front-facing framing: full front face angled squarely toward the camera with both eyes aligned straight toward the lens, bright catchlights and vivid facial micro-expressions. "
-        elif b_eye in EYELINE_DIRECTIVES and b_eye not in ("each_other", "at_prop", "to_camera"):
+            seg += "Two-shot keeping both characters naturally framed together in shared space reacting to each other. "
+            if b_eye in EYELINE_DIRECTIVES:
+                seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
+        elif b_eye in EYELINE_DIRECTIVES:
             seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
-        elif b_scale == "closeup" and not b.get("no_face") and "profile" not in cam_low and "over-the-shoulder" not in cam_low:
-            seg += "Direct front-facing clarity with full front face and both eyes facing squarely toward the camera lens. "
         if listener and listener != spk and not b.get("no_face"):
             if reaction and reaction not in act:
                 seg += f"Silent reaction from {who(listener)}: {reaction.rstrip('.')}. "
-            elif not reaction and b_scale != "ots":
-                seg += f"{who(listener)} stays silent; let the speaker's last words interrupt the listener's gesture before the cut. "
         if act:
             seg += act.rstrip(".") + ". "
         if micro and not b.get("no_face"):
@@ -1743,27 +1679,21 @@ def build_multishot_scene_prompt(
                 seg += f"Show this action in this beat: {event}. "
         prop = str(b.get("prop_state") or (shot.get("prop_state") if len(beats) == 1 else "") or "").strip()
         if prop:
-            seg += f"Visible prop continuity: {prop}. Preserve its design, material and color through any handover. "
+            seg += f"Visible prop continuity: {prop}. "
         if b.get("sound") and len(beats) > 1:
             seg += f"Sync this sound only to the visible action in this beat: {b['sound']}. "
         beat_blob = f"{cam} {act} {micro} {prop}"
         if prop_guard := text_prop_direction(beat_blob):
             seg += prop_guard + " "
         if _COMPLEX_ACTION_RE.search(beat_blob):
-            seg += (
-                "Action cut-on-impact clarity: preserve crisp distinct hand silhouettes, natural five-finger anatomy, "
-                "and rigid straight weapon/prop geometry through the decisive impact pose — zero rubbery bending or fused limbs. "
-            )
+            seg += "Keep crisp distinct hands and rigid straight prop geometry through the decisive impact. "
         if line and spk:
             tone = _compact_tone_hint(str(b.get("tone") or "natural").strip())
             vspec = str(voices.get(spk) or "natural voice speaking standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
             vocal_prep, vocal_style, clean_vspec = _compile_expressive_vocal_direction(tone, vspec)
-            span = windows[i][1] - windows[i][0]
-            seg += f"Complete this line within {span:.2f}s. "
-            frontal_prefix = "Facing squarely front-on with both eyes aligned directly into the camera lens, " if want_frontal_speak else ""
-            seg += f"{frontal_prefix}{vocal_prep}(S{sid[spk]}) says {vocal_style} in a {clean_vspec}, {tone}: <d>[Chinese] {line} </d> "
+            seg += f"{vocal_prep}(S{sid[spk]}) says {vocal_style} in a {clean_vspec}, {tone}: <d>[Chinese] {line} </d> "
         else:
-            seg += "Silent visual breathing beat with zero spoken dialogue. Complete the visible action and let the resulting change register. "
+            seg += "Silent visual breathing beat with zero spoken dialogue. "
         parts.append(seg.strip())
     own_sound = beats[0].get("sound") if len(beats) == 1 else None
     sound = str(own_sound or shot.get("sound") or "Authentic realistic on-location ambience and natural foley.").strip()
@@ -1917,20 +1847,13 @@ def build_cinema_h3_prompt(
         )
 
     if no_face:
-        surface_guard = (
-            "Continuous locked-off single-take macro detail cinematography from frame 1 to final frame — "
-            "focus purely on tactile materials and authentic environmental physics matching the first frame, "
-            "strictly NO camera cuts, NO on-screen text, NO subtitles, NO captions, NO readable logos, NO watermark. "
-        )
+        surface_guard = "Continuous single-take macro detail shot; no on-screen text, subtitles or watermarks. "
     else:
-        skin_clause = video_skin_look_clause(eff_look, preset=preset, style_base=style_base)
+        skin_clause = video_skin_look_clause(eff_look, preset=preset, style_base=style_base, commercial_native=True)
         surface_guard = (
-            "Single continuous unbroken camera take seamlessly continuing from frame 1 to final frame with ZERO mid-shot jump cuts, "
-            "ZERO sudden zoom-in crop jumps, ZERO abrupt angle switches, ZERO posture teleporting, and ZERO invented background walls or paintings. "
-            "Restrained authentic prestige-cinema human acting: full front face and both eyes aligned squarely toward the camera lens while speaking, natural blinking, subtle living eye micro-movements, organic breathing pauses, relaxed realistic mouth articulation — "
-            "zero exaggerated theatrical mugging, zero locked sorrowful furrowed brows, zero artificial O-shaped mouth, and zero abrupt mask-like mood snaps. "
-            + (f"{skin_clause} " if skin_clause else "")
-            + "(strictly NO on-screen text, NO subtitles, NO captions, NO readable text or logos on props, NO watermark). "
+            "Natural prestige-cinema live-action acting with authentic eye movement and blinking. "
+            + (f"{skin_clause}. " if skin_clause else "")
+            + "No on-screen text, subtitles, logos or watermark. "
         )
 
     body = (

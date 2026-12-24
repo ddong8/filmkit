@@ -2473,7 +2473,7 @@ def _build_dialogue_prompt(
         '          "prop_state": "本拍关键物品的固定外观、朝向、持有人，无则空串",\n'
         '          "line": "12-24字信息清晰完整、带情绪锋芒的自然中文台词（纯动作/沉默破防拍留空）",\n'
         '          "tone": "具体声学表演指示（如：先停顿半拍压低气声冷笑再重字逼问 / 呼吸微顿带着克制颤音低声反问，节奏从容有气口）",\n'
-        '          "eyeline_hint": "to_camera（所有开口说话特写/中景默认正脸直视镜头）|at_prop|ots|wide",\n'
+        '          "eyeline_hint": "off_left|off_right|each_other|near_axis|ots|at_prop|wide（正常影视180度对话轴线，人物彼此对视，非打破第四面墙不用to_camera）",\n'
         '          "actor_ooc_check": "演员围读一句自检"\n'
         "        }\n"
         "      ]\n"
@@ -2568,8 +2568,8 @@ def _build_director_prompt(
             "2c) 同框优先选择 duel 中真正交锋的两个人。首句结束前把反应放到听者或证据上，主要反转前后保留无词动作。摄影机放在对手视点，让正脸对镜有动机。切镜后道具外观、持有人、手势和轴线相接。只写当前动作产生的声音。\n"
             "连续三句以上，先交代人物关系，再拍对方试图阻止或收回动作的瞬间，最后一句才揭底。每镜从第一帧就达到所写景别，拍反应时让手势和表情变化，保持人脸大小。\n"
             "同框写清听者在何时改变动作，过肩用肩背或手的反应。反应特写在约两秒内完成，避免空等。每次重现同一道具都复用其颜色、材质、形状和 prop_refs，交接后只改变持有者和位置。\n"
-            "2b) 运镜多样性与防「由远及近」推近泛滥铁律（2026 MiniMax-H3 电影规范）：每场戏最多只允许 1 拍使用 push-in/dolly-in（专留给情绪爆点或真相反转），全集 push-in 严格 <= 20% 且严禁连续两拍推近！其余拍必须积极轮换：① 锁定三脚架定机位（locked-off tripod shot, zero forward push-in or zoom，靠人物走位和微表演制造压迫）、② 前后景移焦（stationary camera racking crisp focus from foreground prop onto the eyes）、③ 横向滑轨横移（trucks left/right with medium amplitude at steady speed, constant distance with zero push-in）、④ 由近及远后拉揭示环境（pulls steadily backward revealing the room）、⑤ 水平摇镜（pans smoothly left/right）、⑥ 垂直升降（pedestals up/down）与⑦ 等距弧线绕拍（constant-distance arc）；每拍必须写清运镜向量或锁定锚点，杜绝留白让模型自动飘成前推！\n"
-            "3) 视线硬规范（必须遵守）：所有人物开口说话的特写和中景镜头默认必须使用 `eyeline: \"to_camera\"`（正脸 0 度对准镜头、双眼直视镜头自然说话，配合真实眨眼与微表情，严禁说话时把脸偏转 30~45° 看向画外）；仅纯远景入场(`wide`)、纯道具大特写(`at_prop`)或极少数背影过肩(`ots`)才使用非正对视线；\n"
+            "2b) 运镜多样性（自然影视语汇）：结合情绪交替使用过肩反打、横向滑轨、稳定三脚架、移焦、由近及远后拉、跟拍与关键爆点的温和推近（push-in 控制在 <= 28% 且不连续推近），杜绝所有镜头千篇一律；\n"
+            "3) 自然影视 180 度视线轴线（必须遵守）：人物在真实空间里彼此对话和互动，默认按机位使用 `off_left` / `off_right`（正反打看画外对手）、`each_other`（双人同框互看）、`near_axis`（近轴对话微偏镜头一侧）或 `at_prop`（低头看关键道具），严禁把整部剧拍成全员盯着镜头播报！`to_camera` 仅限极少数刻意打破第四面墙的主观镜头；\n"
             "3b) 3D 场景光源地理锁 + 动作遮丑快切 + 带字信物防乱码（2026 院线级短剧铁律）：每场戏必须输出 `light_geography` 锁死主光与阴影方位（例如主光恒定在镜头左侧 3/4、右侧柔和补光，同一场所有正反打/切镜绝不左右翻光）；遇到拔刀/擒拿/摔杯/近身格斗等复杂肢体交互时，严禁单拍连续扭打 >4 秒，必须按「起势 1s -> 撞击瞬切 -> 对手震惊反应」切镜遮丑；遇到证书、合同、密信、手机屏等道具时，拍清持握与交接，保留参考图案，没有原稿时展示无字背面或侧面，禁止编造字样。\n"
             "4) 英文 `sound` 写明具体物理拟音词（供 MMAudio v2 44k 帧级拟音使用）；\n"
             "5) 保留原台词和发言人，英文 tone 写重音与呼吸。对白按每秒约 2.4 字另留 0.65 秒气口；无声反应 1.8~3 秒。超预算时保留完整语句交由后续分段，不压缩口播。\n\n"
@@ -2623,7 +2623,7 @@ def _build_director_prompt(
         f"画幅：{ratio_hint}；目标引擎：{engine}；题材预设：{preset or 'live_action_drama'}。\n"
         "分镜硬规范：\n"
         "1) 景别与运镜交替：`wide` / `medium_wide` / `ots` / `medium` / `closeup` / `extreme_closeup` 错落推进，禁止连续 >2 镜同景别同角度；运镜积极轮换 `locked_static` / `rack_focus` / `truck_left` / `truck_right` / `dolly_out` / `pan_left` / `pan_right` / `pedestal_up` / `arc_orbit`，`zoom_in`/`dolly_in` 全集严格 <= 20% 且严禁连续推近；\n"
-        "2) 视线硬规范：所有人物开口说话的特写/中景镜头默认使用 `eyeline: \"to_camera\"`（正脸与双眼直接对准镜头自然说话，杜绝长期侧脸偏镜）；仅全景走位/纯道具特写才用非正对视线；\n"
+        "2) 自然影视 180 度视线轴线：人物在真实空间里彼此对视对话，默认按机位交替使用 `off_left` / `off_right` / `each_other` / `near_axis` / `at_prop`（正反打、过肩、双人同框、道具视角丰富交替），严禁让全剧所有角色一直直盯镜头说话；`to_camera` 仅用于极少数主观视角或打破第四面墙镜头；\n"
         "2b) 3D 场景光源地理锁 + 动作快切防穿帮：同场景连续镜头的 `prompt` 必须锁死同一主光方位（如主光固定镜头左侧、右侧补光，严禁正反打翻光）；复杂近身格斗/摔物用「起势 -> 撞击瞬切 -> 反应」短拍规避多手畸变；证书、合同、印章、手机屏等须稳定呈现交接动作和材质，保留参考图案，无原稿用无字背面或侧面，禁止编造字样。\n"
         "连续三句以上，第一条关键信息出现后就让听者介入，拍他被打断的动作。反应镜从第一帧即为目标景别，表演时保持人脸大小。\n"
         "3) `prompt` 必须写细致的英文电影画面描述，把文学剧本里的 `physical_tell` 具象化为镜头、光线、道具交互与自然微动作（按题材匹配清透柔光人像或对应时代电影质感，无文字水印）；\n"
@@ -2785,7 +2785,7 @@ def h3_scenes_to_studio(scenes: list[dict[str, Any]], original: list[dict[str, A
                 **{k: beat[k] for k in _BEAT_FIELDS if k in beat},
                 "hero": prev.get("hero", bi == 0 or bool(beat.get("reaction_cut")) or scene.get("emotion") in ("climax", "twist")),
                 "shot_scale": beat.get("scale") or "medium", "camera_angle": beat.get("camera_angle") or "eye_level",
-                "eyeline": beat.get("eyeline") or ("to_camera" if line else "near_axis"),
+                "eyeline": beat.get("eyeline") or ("each_other" if beat.get("scale") in ("two_shot", "ots") else "near_axis"),
                 "motion": beat.get("motion") or motion, "duration": beat.get("duration") or 2.0,
                 "dialogue": f"{spk}：{line}" if spk else line, "subtitle": line,
                 "lip_sync": bool(line and prev.get("lip_sync", True)),
@@ -2859,7 +2859,7 @@ def _listener_beat(partner: str, step: dict[str, Any], start: float) -> dict[str
         "at": round(start, 2), "duration": duration, "reaction_duration": duration, "line": "", "speaker": "",
         "focus": partner, "reaction_cut": True, "scale": "medium" if hands else "closeup", "eyeline": "near_axis",
         "action": f"{partner} listens silently. {reaction}",
-        "camera": f"Locked-off {framing} at the speaker's eye level from the first frame, constant distance.",
+        "camera": f"Natural {framing} at eye level.",
     }
 
 
@@ -2912,8 +2912,7 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
             listener = listener or partner
             if scale not in ("two_shot", "ots"):
                 scale = "two_shot"
-                camera = "Locked-off waist-up two-shot, both faces and hands stay in frame at constant size."
-                item["motion"] = item["camera_move"] = "locked_static"
+                camera = "Natural 35mm waist-up two-shot framing both characters in shared conversation."
             pair_seen = True
             if not directed_reaction:
                 item["reaction"] = listener_reaction({**item, "scale": scale})
@@ -2928,10 +2927,10 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
             scale, focus, listener = "extreme_closeup", "", ""
         else:
             focus = focus or spk
-        dur = max(2.0, _count_cn_units(line) / 2.4 + 0.65, float(item.get("duration") or 0))
+        dur = max(2.0, _count_cn_units(line) / 3.0 + 0.55, float(item.get("duration") or 0))
         eye = item.get("eyeline") or item.get("eyeline_hint")
         if eye not in cine.EYELINE_DIRECTIVES:
-            eye = "at_prop" if no_face else ("to_camera" if line else "near_axis")
+            eye = "at_prop" if no_face else ("each_other" if scale in ("two_shot", "ots") else ("off_right" if bi % 2 == 0 else "off_left"))
         if not camera:
             move = str(item.get("camera_move") or item.get("motion") or "")
             if cine.classify_camera_move("", move) == "push_in":
@@ -2941,7 +2940,7 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
             **item, "at": round(cur_t, 2), "duration": round(dur, 2),
             "speaker": spk, "line": line, "focus": focus, "listener": listener,
             "scale": scale, "eyeline": eye, "no_face": no_face,
-            "camera": camera or f"Locked-off {scale} from the other person's viewpoint, constant distance.",
+            "camera": camera or f"Natural {scale} framing along the 180-degree dialogue axis.",
             "action": action, "reaction_cut": not line and bool(item.get("reaction_cut", no_face or bi > 0)),
         }
         prepared.append(step)

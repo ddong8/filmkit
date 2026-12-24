@@ -159,9 +159,7 @@ def test_clean_micro_acting_and_two_shot_prompt() -> None:
             "tone": "smug, sugary-sarcastic, flaunting and dismissive with way too many extra words " * 3,
         }],
     })
-    assert "Two-character same-frame staging" in prompt
-    assert "Natural dual-character frontal clarity within the 35mm two-shot" in prompt
-    assert "without cropping to a solo close-up" in prompt
+    assert "Two-shot keeping both characters naturally framed together" in prompt
     assert "Baseline:" not in prompt
     assert "handheld walkie-talkie" in prompt.lower()
 
@@ -230,10 +228,10 @@ def test_focused_shots_export_granularity() -> None:
     assert raw_shots and len(raw_shots) == 3, raw_shots
     # 第 1 镜双人同框只传 lin + lu（绝不塞入未入画的 shen 稀释锁脸）
     assert raw_shots[0]["refs"] == ["lin", "lu"], raw_shots[0]
-    # 不能把完整对白强行压进 158/175 帧，按 2.4 字/秒保留首尾气口，对齐 17k+5。
+    # 单镜聚焦模式采用 5~8 秒黄金短剧节奏（~3.2 字/秒 + 气口），对齐 17k+5，既不抢拍也不拖到 10 秒漂移。
     for shot in raw_shots[:2]:
         n = cine.count_spoken_cn_chars(shot["beats"][0]["line"])
-        assert n / 2.4 + 0.65 <= shot["length"] / 24 < n / 2.4 + 1.9
+        assert n / 3.2 + 0.55 <= shot["length"] / 24 < n / 3.2 + 1.8
         assert (shot["length"] - 5) % 17 == 0
     # 第 2 镜女主单人反杀特写只传 shen 1 人，长句需要更长的发声时间。
     assert raw_shots[1]["refs"] == ["shen"], raw_shots[1]

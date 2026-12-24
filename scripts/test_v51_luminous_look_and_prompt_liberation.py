@@ -60,15 +60,15 @@ def test_portrait_look_auto_resolution_and_prompt_liberation() -> None:
     assert "fine wrinkles" not in p_omni.lower() and "dry matte" not in p_omni.lower()
 
 
-def test_enforce_storyboard_preserves_frontal_to_camera_eyeline() -> None:
+def test_enforce_storyboard_limits_excessive_to_camera_stare() -> None:
     shots = [
         {"idx": i, "speaker": "lead", "shot_scale": "medium", "camera_angle": "eye_level", "eyeline": "to_camera", "duration": 4.0, "line": f"第{i}句"}
         for i in range(1, 7)
     ]
     fixed = cine.enforce_storyboard_diversity(shots)
-    # 说话镜显式 to_camera 不再被强砍回 <=25%
+    # 防止全剧所有说话镜全变成死盯镜头，to_camera 自动限制在 <=25% 预算内
     to_cam_cnt = sum(1 for s in fixed if s.get("eyeline") == "to_camera")
-    assert to_cam_cnt >= 4, f"Expected explicit to_camera shots preserved, got {to_cam_cnt}: {fixed}"
+    assert to_cam_cnt <= 2, f"Expected excessive to_camera shots rebalanced to natural eyelines, got {to_cam_cnt}: {fixed}"
 
 
 def test_lorebook_export_dynamic_genre_mastering_and_bgm() -> None:
@@ -166,7 +166,7 @@ def test_studio_settings_portrait_look_persistence() -> None:
 
 if __name__ == "__main__":
     test_portrait_look_auto_resolution_and_prompt_liberation()
-    test_enforce_storyboard_preserves_frontal_to_camera_eyeline()
+    test_enforce_storyboard_limits_excessive_to_camera_stare()
     test_lorebook_export_dynamic_genre_mastering_and_bgm()
     test_luminous_porcelain_promist_ffmpeg_real_render_and_brightening()
     test_studio_settings_portrait_look_persistence()

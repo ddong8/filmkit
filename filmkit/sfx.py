@@ -1087,8 +1087,8 @@ _IMPACT_SFX_RULES: tuple[tuple[str, float, str], ...] = (
     (
         "glass_shatter",
         0.76,
-        r"(?:shatter|smash)(?:es|s|ing|ed)?\s+(?:[a-z]+\s+){0,3}(?:cup|teacup|glass|window|mirror|bowl|vase|goblet|porcelain|bottle)"
-        r"|(?:cup|teacup|glass|window|mirror|bowl|vase|goblet|porcelain|bottle)\s+shatter(?:s|ing|ed)?"
+        r"(?<!composure\s)(?<!calm\s)(?<!mask\s)(?<!silence\s)(?:shatter|smash)(?:es|s|ing|ed)?\s+(?:[a-z]+\s+){0,2}(?:cup|teacup|glass\b(?!es)|window|mirror|bowl|vase|goblet|porcelain|bottle)"
+        r"|(?:cup|teacup|glass\b(?!es)|window|mirror|bowl|vase|goblet|porcelain|bottle)\s+shatter(?:s|ing|ed)?"
         r"|摔杯|砸碎(?:茶杯|瓷杯|酒盏|玻璃|花瓶|碗)|瓷杯碎|酒盏落地|玻璃碎裂|杯盏碎裂",
     ),
     ("door_burst", 0.78, r"(?:kick|burst|slam|ram|barge)(?:s|ed|ing)?\s+(?:open\s+)?(?:[a-z]+\s+){0,3}door|踹门|撞门|破门|一脚踢开|撞开大门|砰地推开"),

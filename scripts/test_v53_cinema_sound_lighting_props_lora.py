@@ -184,8 +184,8 @@ def test_3_lighting_geography_lock_and_action_prop_guards() -> None:
     g_desert = cine.infer_lighting_geography("sunlit Gobi desert courtyard at dusk")
     g_office = cine.infer_lighting_geography("bright modern glass office by floor-to-ceiling window")
     g_neon = cine.infer_lighting_geography("rainy night alley with neon streetlamp")
-    assert "lamp" in g_lamp.lower() and "never flip" in g_lamp.lower(), g_lamp
-    assert "sunlight" in g_desert.lower() and "never flip" in g_desert.lower(), g_desert
+    assert "lamp" in g_lamp.lower() and "camera-left" in g_lamp.lower(), g_lamp
+    assert "daylight" in g_desert.lower() and "camera-left" in g_desert.lower(), g_desert
     assert "window" in g_office.lower() and "camera-left" in g_office.lower(), g_office
     assert "neon" in g_neon.lower() and "camera-left" in g_neon.lower(), g_neon
 
@@ -225,12 +225,12 @@ def test_3_lighting_geography_lock_and_action_prop_guards() -> None:
 
     # 3c) build_multishot_scene_prompt 与 build_cinema_h3_prompt 精准注入且不污染普通拍
     ms_prompt = cine.build_multishot_scene_prompt(scene_shot)
-    assert "3D lighting geography locked" in ms_prompt, ms_prompt
+    assert "Consistent lighting:" in ms_prompt, ms_prompt
     assert "Hero prop stability" in ms_prompt, ms_prompt
-    assert "Action cut-on-impact clarity" in ms_prompt, ms_prompt
+    assert "Keep crisp distinct hands and rigid straight prop geometry" in ms_prompt, ms_prompt
     # 普通第 3 拍（无带字信物也无打斗）不应冗余注入道具/打斗守卫
     shot3_part = ms_prompt.split("[Shot 3]")[1]
-    assert "Hero prop stability" not in shot3_part and "Action cut-on-impact clarity" not in shot3_part, shot3_part
+    assert "Hero prop stability" not in shot3_part and "Keep crisp distinct hands" not in shot3_part, shot3_part
 
     # 自定义 light_geography 优先采用
     custom_geo = "custom 3D key light strictly from camera-right high window, soft fill on camera-left"
@@ -327,27 +327,27 @@ def test_6_filmspec_v53_defaults_and_overrides() -> None:
         h3_prompt=lambda *_a, **_k: "prompt",
     )
     spec_def = prod.FilmSpec.from_module(mod)
-    assert spec_def.ending_style == "auto"
-    assert spec_def.auto_impact_sfx is True
-    assert spec_def.audio_vacuum is True
-    assert spec_def.acoustic_space_match is True
+    assert spec_def.ending_style == "fade"
+    assert spec_def.auto_impact_sfx is False
+    assert spec_def.audio_vacuum is False
+    assert spec_def.acoustic_space_match is False
 
     mod_ov = types.SimpleNamespace(
         FILM_SLUG="demo_v53_ov",
         FILM_TITLE="v5.3 覆盖测试",
-        SHOTS=[{"idx": 1, "line": "测试", "emotion": "warm"}],
+        SHOTS=[{"idx": 1, "line": "测试", "emotion": "twist"}],
         REF_FILES={},
         h3_prompt=lambda *_a, **_k: "prompt",
-        ENDING_STYLE="fade",
-        AUTO_IMPACT_SFX=False,
-        AUDIO_VACUUM=False,
-        ACOUSTIC_SPACE_MATCH=False,
+        ENDING_STYLE="smash_black",
+        AUTO_IMPACT_SFX=True,
+        AUDIO_VACUUM=True,
+        ACOUSTIC_SPACE_MATCH=True,
     )
     spec_ov = prod.FilmSpec.from_module(mod_ov)
-    assert spec_ov.ending_style == "fade"
-    assert spec_ov.auto_impact_sfx is False
-    assert spec_ov.audio_vacuum is False
-    assert spec_ov.acoustic_space_match is False
+    assert spec_ov.ending_style == "smash_black"
+    assert spec_ov.auto_impact_sfx is True
+    assert spec_ov.audio_vacuum is True
+    assert spec_ov.acoustic_space_match is True
     print("[PASS] 6) FilmSpec v5.3 四项默认开关与脚本覆写全通")
 
 

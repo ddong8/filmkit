@@ -140,8 +140,8 @@ def test_natural_acting_and_prop_guard_and_studio_endpoint() -> None:
     assert "zero unprompted fire" in prompt_drama.lower()
     assert "without blinking" not in prompt_drama.lower()
     assert "unblinking gaze" not in prompt_drama.lower()
-    assert "zero mid-shot jump cuts" in prompt_drama.lower()
-    assert "zero exaggerated theatrical mugging" in prompt_drama.lower()
+    assert "natural prestige-cinema live-action acting" in prompt_drama.lower()
+    assert "zero exaggerated theatrical mugging" not in prompt_drama.lower()
 
     # 明确 weapon_action=True 的枪战镜头仍保留武器后坐力与枪口焰物理
     prompt_weapon = cine.build_cinema_h3_prompt(

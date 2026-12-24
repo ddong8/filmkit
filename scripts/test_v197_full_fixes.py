@@ -173,7 +173,7 @@ def test_h3_prompt_natural_acting_and_multicast() -> None:
     )
     assert "natural blinking" in p_solo
     assert "five fingers" in p_solo
-    assert "Hold a stable multi-character composition" not in p_solo
+    assert "Stage all listed on-screen characters naturally together" not in p_solo
 
     p_duo = engines.build_h3_multimodal_prompt(
         "medium two-shot in auction hall",
@@ -182,7 +182,7 @@ def test_h3_prompt_natural_acting_and_multicast() -> None:
         preset="live_action_drama",
     )
     assert "natural blinking" in p_duo
-    assert "Hold a stable multi-character composition" in p_duo
+    assert "Stage all listed on-screen characters naturally together" in p_duo
     assert "five fingers" in p_duo
     print("[PASS] build_h3_multimodal_prompt injects natural acting, multi-cast framing lock & prop stability")
 

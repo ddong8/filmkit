@@ -65,7 +65,7 @@ def test_enforce_camera_choreography_on_push_heavy_h3_scenes() -> None:
             assert b_old["speaker"] == b_new["speaker"]
             assert b_old["at"] == b_new["at"]
 
-    # 验证 build_multishot_scene_prompt 对未锚定镜头自动加防前推锁 + 全局防推近纪律
+    # 验证 build_multishot_scene_prompt 保持精简正向提示词，不再堆砌冗余防推近否定词墙
     raw_unanchored = {
         "refs": ["shen"],
         "cast_names": {"shen": "沈归"},
@@ -73,8 +73,8 @@ def test_enforce_camera_choreography_on_push_heavy_h3_scenes() -> None:
         "beats": [{"at": 0.0, "scale": "closeup", "speaker": "shen", "line": "查清封泥。", "camera": "85mm closeup at eye level"}],
     }
     p = cine.build_multishot_scene_prompt(raw_unanchored)
-    assert "NEVER add unprompted forward push-in or zoom drift" in p
-    assert "zero forward push-in or zoom" in p
+    assert "85mm closeup at eye level" in p
+    assert "NEVER add unprompted forward push-in" not in p
 
 
 def test_enforce_camera_choreography_on_flat_studio_shots_and_writers_room() -> None:

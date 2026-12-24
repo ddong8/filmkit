@@ -358,8 +358,8 @@ SUBTITLE_PRESETS = {
         "primary": "&H00F4F6FA",
         "accent": "&H00CBE0FF",
         "outline": "&H00101010",
-        "shadow": "&HA0000000",
-        "outline_w": 3,
+        "shadow": "&HA8000000",
+        "outline_w": 4,
         "shadow_w": 2,
         "bold": 0,
         "anim": r"{\fad(160,160)}",
@@ -667,7 +667,7 @@ def write_ass(path, entries, *, width=1080, height=1920, preset="manga_gold",
     top_pill_size = int(round(font_size * 0.92))
     outro_size = int(round(font_size * 1.05))
     # 竖屏抬高到画面下 21% 黄金视觉区，避开抖音/小红书底部标题栏与进度条
-    margin_v = int(round((height * 0.21) if vertical else (height * 0.08)))
+    margin_v = int(round((height * 0.14) if vertical else (height * 0.08)))
     margin_lr = int(round(width * 0.07))
     kw_list = _DEFAULT_HIGHLIGHT_KEYWORDS if highlight_keywords is None else highlight_keywords
     # ASS \kf 卡拉 OK 规范：未读完时显示 SecondaryColour，读到对应词素平滑推进到 PrimaryColour

@@ -108,8 +108,7 @@ def test_core_pick_best_turbo_detection_two_shot_and_vlm_budget() -> None:
         }],
     }
     pr = cine.build_multishot_scene_prompt(shot_1b)
-    assert "Single continuous unbroken camera take" in pr
-    assert "without cropping to a solo close-up" in pr
+    assert "Two-shot keeping both characters naturally framed together" in pr
     assert "full front face symmetrical to the lens" not in pr, "two_shot 不得注入单人居中对称特写矛盾指令"
     assert "{zhou}" not in pr and "Zhou Heng" in pr, "第 3 角色花括号占位符必须被完整替换"
     assert "shrill panic later" not in pr, "跨场情绪弧线不得混入单句音色基底"

@@ -653,9 +653,11 @@ def export_h3_production_script(
             if (not listener and not remote and speaker in sc_refs and line and len(sc_refs) == 2
                     and scale in ("two_shot", "ots")):
                 listener = next(key for key in sc_refs if key != speaker)
-            eye = "at_prop" if no_face else ("each_other" if scale == "ots" else "near_axis")
-            if line and not no_face and scale not in ("wide", "ots", "extreme_closeup"):
-                eye = "to_camera"
+            eye = (
+                "at_prop" if no_face
+                else ("each_other" if scale in ("two_shot", "ots")
+                      else ("off_right" if bi % 2 == 1 else "off_left"))
+            )
             beat: dict[str, Any] = {
                 "source_beat_idx": bi, "scale": scale, "at": 0.0,
                 "eyeline": str(b.get("eyeline") or eye).strip(),
@@ -838,13 +840,13 @@ STAGE_DIR = FILM_DIR / "_upload_stage"
 SESSION_FILE = Path("/tmp/colab_g4_live_session.json")
 
 STRICT_CINEMATOGRAPHY = False
-AUTO_FIRST_FRAME = False
+AUTO_FIRST_FRAME = {bool(focused)!r}
 CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = {default_film_finish!r}
 PORTRAIT_LOOK = {eff_look!r}
 OUTPUT_FPS = 24
 TRIM_DEAD_AIR = True
-MULTI_ANGLE_REFS = False
+MULTI_ANGLE_REFS = True
 
 CAST_NAMES = {json.dumps(cast_names, ensure_ascii=False, indent=4)}
 CAST_DESC = {json.dumps(cast_desc, ensure_ascii=False, indent=4)}

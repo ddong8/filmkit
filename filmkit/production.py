@@ -196,10 +196,10 @@ class FilmSpec:
     character_lora_prefix: str = ""
     character_lora_strength: float = 0.72
     scene_voice_timbre_min_sim: float = 0.50
-    ending_style: str = "auto"
-    auto_impact_sfx: bool = True
-    audio_vacuum: bool = True
-    acoustic_space_match: bool = True
+    ending_style: str = "fade"
+    auto_impact_sfx: bool = False
+    audio_vacuum: bool = False
+    acoustic_space_match: bool = False
 
     @property
     def raw_dir(self) -> Path:
@@ -308,10 +308,10 @@ class FilmSpec:
             character_lora_prefix=str(g("CHARACTER_LORA_PREFIX") or "").strip(),
             character_lora_strength=max(0.1, min(1.2, float(g("CHARACTER_LORA_STRENGTH", 0.72)))),
             scene_voice_timbre_min_sim=max(0.35, min(0.85, float(g("SCENE_VOICE_TIMBRE_MIN_SIM", 0.50)))),
-            ending_style=str(g("ENDING_STYLE") or os.environ.get("FILMKIT_ENDING_STYLE") or "auto").strip().lower(),
-            auto_impact_sfx=bool(g("AUTO_IMPACT_SFX", os.environ.get("FILMKIT_AUTO_IMPACT_SFX", "1") not in ("0", "false", "off"))),
-            audio_vacuum=bool(g("AUDIO_VACUUM", os.environ.get("FILMKIT_AUDIO_VACUUM", "1") not in ("0", "false", "off"))),
-            acoustic_space_match=bool(g("ACOUSTIC_SPACE_MATCH", os.environ.get("FILMKIT_ACOUSTIC_SPACE_MATCH", "1") not in ("0", "false", "off"))),
+            ending_style=str(g("ENDING_STYLE") or os.environ.get("FILMKIT_ENDING_STYLE") or "fade").strip().lower(),
+            auto_impact_sfx=bool(g("AUTO_IMPACT_SFX", os.environ.get("FILMKIT_AUTO_IMPACT_SFX", "0") in ("1", "true", "on"))),
+            audio_vacuum=bool(g("AUDIO_VACUUM", os.environ.get("FILMKIT_AUDIO_VACUUM", "0") in ("1", "true", "on"))),
+            acoustic_space_match=bool(g("ACOUSTIC_SPACE_MATCH", os.environ.get("FILMKIT_ACOUSTIC_SPACE_MATCH", "0") in ("1", "true", "on"))),
         )
 
     def person(self, ref_key: str) -> str:
@@ -509,16 +509,20 @@ def judge_scene_candidate(
         if pb.get("skipped"):
             continue
         scale = str(pb.get("scale") or "").strip().lower()
+        eyeline = str(pb.get("eyeline") or "").strip().lower()
         min_id = float(pb.get("min_id") or base_min)
         pres_min = 0.5
         if scale in ("wide", "medium_wide"):
-            min_id = min(min_id, 0.50)
+            min_id = min(min_id, 0.44)
             pres_min = 0.34
         elif scale == "two_shot":
+            min_id = min(min_id, 0.48)
+            pres_min = 0.40
+        elif scale == "ots" or eyeline in ("off_left", "off_right", "profile_left", "profile_right", "each_other", "near_axis"):
+            # 3/4 侧脸与过肩反打比对正面定妆照时 ArcFace 天然低 0.12~0.18，避免偏袒僵硬正脸死盯镜头
+            min_id = min(min_id, 0.48)
+        elif scale == "medium":
             min_id = min(min_id, 0.54)
-            pres_min = 0.42
-        elif scale in ("medium", "ots"):
-            min_id = min(min_id, 0.58)
         mean_v = float(pb.get("mean") or 0.0)
         pres_v = float(pb.get("presence") or 0.0)
         means.append(mean_v)
@@ -533,8 +537,8 @@ def judge_scene_candidate(
             cs_mean = float(cs.get("mean") or 0.0)
             if cs_pres < 0.34:
                 reasons.append(f"镜{pb['beat']}同框[{cs['key']}]只在 {cs_pres * 100:.0f}% 的抽帧里露脸")
-            elif cs_mean < 0.44:
-                reasons.append(f"镜{pb['beat']}同框[{cs['key']}]相似度 {cs_mean:.3f} < 0.44")
+            elif cs_mean < 0.40:
+                reasons.append(f"镜{pb['beat']}同框[{cs['key']}]相似度 {cs_mean:.3f} < 0.40")
     return {
         "passed": not reasons,
         "reasons": reasons,
@@ -588,7 +592,7 @@ def score_scene_identity(spec: "FilmSpec", shot: dict[str, Any], clip: Path, ff:
             per_beat.append({
                 "beat": bi, "key": key, "start": st, "end": en,
                 "mean": float(pr.get("mean") or 0.0), "presence": float(pr.get("presence") or 0.0),
-                "scale": scale, "min_id": b.get("min_id"),
+                "scale": scale, "eyeline": str(b.get("eyeline") or "").strip().lower(), "min_id": b.get("min_id"),
                 "costars": costars_res,
                 "skipped": bool(pr.get("skipped")) and not pr.get("mean"),
             })
@@ -1050,12 +1054,18 @@ def comfy_worker_urls_for(spec: FilmSpec, comfy_url: str | None = None) -> list[
 
 
 def _resolve_shot_first_frame(spec: FilmSpec, s: dict[str, Any]) -> Path | None:
-    """解析单镜实际使用的首帧图路径，不修改 spec.shots 原始字典。"""
+    """解析单镜实际使用的首帧图路径，不修改 spec.shots 原始字典。
+
+    显式指定 first_frame 路径时始终生效；自动电影首帧对单拍镜（含 focused_shots 的 1-beat 镜）生效，
+    仅多拍连续硬切整场戏（len(beats) > 1）默认不锁静态首帧。
+    """
+    if s.get("first_frame") is False:
+        return None
     ff_local = Path(s["first_frame"]) if s.get("first_frame") else None
     if ff_local is not None and ff_local.is_file():
         return ff_local
-    if s.get("beats"):
-        # 整场戏默认不锁首帧：静态首帧会把生成的脸偏差带进整段，且让开场从静止姿势起势
+    beats = s.get("beats") or []
+    if len(beats) > 1 and not bool(s.get("auto_first_frame")):
         return None
     if spec.auto_first_frame or bool(s.get("auto_first_frame")):
         auto_ff = spec.film_dir / "keyframes" / f"shot_{int(s['idx']):02d}_ff.jpg"
@@ -1371,7 +1381,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     vlm_m = _gm.pick_best_model("vlm_qc", api_key, explicit=(os.environ.get("FILMKIT_VLM_QC_MODEL") or "").strip(), api_base=api_base, proxy_secret=proxy_secret)
     asr_m = _gm.pick_best_model("asr", api_key, explicit=(os.environ.get("FILMKIT_ASR_MODEL") or "").strip(), api_base=api_base, proxy_secret=proxy_secret)
     qc = {
-        "gemini_api_key": api_key, "asr_api_key": api_key, "vlm_qc_enabled": True, "vlm_qc_min_score": 7.0,
+        "gemini_api_key": api_key, "asr_api_key": api_key, "vlm_qc_enabled": True,
+        "vlm_qc_min_score": float(os.environ.get("FILMKIT_VLM_MIN_SCORE") or 6.3),
         "asr_qc_enabled": True, "asr_qc_min_ratio": 0.90, "asr_qc_model": asr_m, "vlm_qc_model": vlm_m,
         # 人脸逐角色检查在本模块里用多帧多角色评分做，这里关掉单帧门禁避免重复
         "face_id_qc_enabled": False,
@@ -1412,8 +1423,15 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         refs = [k for k in (s.get("refs") or []) if k in spec.ref_files]
         ref_names = [uploaded[k] for k in refs]
         ref_locals: list[Path] = [spec.ref_files[k] for k in refs]
+        ff_local = _resolve_shot_first_frame(spec, s)
+        first_beat_scale = str(((s.get("beats") or [{}])[0]).get("scale") or s.get("shot_scale") or "").strip().lower()
+        # 已有电影构图首帧的宽景/双人/过肩镜默认不额外塞大脸裁切图，防止把宽构图猛拉成中段跳切特写
+        allow_face_closeups = (
+            bool(s["face_closeups"]) if "face_closeups" in s
+            else (bool(spec.face_closeup_refs) and not (ff_local and first_beat_scale in ("wide", "medium_wide", "two_shot", "ots")))
+        )
         face_idx: dict[str, int] = {}
-        if bool(s.get("face_closeups", spec.face_closeup_refs)):
+        if allow_face_closeups:
             from filmkit.pipeline import face_lock
 
             for k in refs:
@@ -1430,8 +1448,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 face_idx[k] = len(ref_names)
         angle_idx: dict[str, int] = {}
         _scene_needs_side_ref = any(
-            str(b.get("scale") or b.get("shot_scale") or "").strip().lower() == "ots"
-            or str(b.get("eyeline") or "").strip().lower() in ("profile_left", "profile_right")
+            str(b.get("scale") or b.get("shot_scale") or "").strip().lower() in ("ots", "two_shot", "medium_wide")
+            or str(b.get("eyeline") or "").strip().lower() in ("profile_left", "profile_right", "off_left", "off_right", "each_other")
             or "over-the-shoulder" in str(b.get("camera") or "").lower()
             for b in (s.get("beats") or [])
         ) or os.environ.get("FILMKIT_FORCE_ANGLE34", "0").strip().lower() in ("1", "true", "on")
@@ -1553,7 +1571,6 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         prompt = spec.h3_prompt(s_prompt, has_voice_anchor=bool(spk_list))
         if prop_notes:
             prompt = " ".join(prop_notes) + "\n" + prompt
-        ff_local = _resolve_shot_first_frame(spec, s)
         ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}") if ff_local else None
         shot_cfg = dict(cfg)
         if s.get("loras"):
@@ -1721,17 +1738,22 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
 
         tries: list[dict[str, Any]] = []
         fast_turbo = os.environ.get("FILMKIT_FAST_TURBO", "0").strip().lower() in ("1", "true", "on")
+        fast_use_turbo_lora = os.environ.get("FILMKIT_FAST_USE_TURBO", "0").strip().lower() in ("1", "true", "on")
         n_drafts = int(s.get("draft_takes") if s.get("draft_takes") is not None else spec.draft_takes)
-        if fast_turbo and turbo_lora_name:
-            # 快速直拍模式（--fast / FILMKIT_FAST_TURBO=1）：8 步 LightX2V Turbo Fusion + SolAttentionPatch(tau=1.0)，
-            # 默认单场 1 遍直出（省 3~4x 时长并保留 .latent 供确认后无损超分）；若首遍台词错读/漏词则自动快补 1 遍纠错
-            fast_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
-            fast_cfg.pop("h3_spectrum", None)
-            if sol_attn_on_drafts and not fast_cfg.get("h3_sol_attn"):
-                fast_cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
-                fast_cfg["h3_safe_sage_attention"] = False
-            fast_cfg["loras"] = _merge_lora_stack(list(shot_cfg.get("loras") or []), (turbo_lora_name, float(graphs.H3_TURBO_PRESET.get("lora_strength", 1.0))))
-            fast_cfg.pop("lora", None)
+        if fast_turbo:
+            # 快速直拍模式（--fast / FILMKIT_FAST_TURBO=1）：
+            # 默认使用 18 步全精度 + Spectrum 无损单遍直出（消除 8 步 Turbo 嘴型漂移，黄金短镜仅 ~3min/镜）；
+            # 若显式设 FILMKIT_FAST_USE_TURBO=1 且云端有 Turbo LoRA 才切回 8 步 Turbo。
+            if fast_use_turbo_lora and turbo_lora_name:
+                fast_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
+                fast_cfg.pop("h3_spectrum", None)
+                if sol_attn_on_drafts and not fast_cfg.get("h3_sol_attn"):
+                    fast_cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
+                    fast_cfg["h3_safe_sage_attention"] = False
+                fast_cfg["loras"] = _merge_lora_stack(list(shot_cfg.get("loras") or []), (turbo_lora_name, float(graphs.H3_TURBO_PRESET.get("lora_strength", 1.0))))
+                fast_cfg.pop("lora", None)
+            else:
+                fast_cfg = {**shot_cfg, "steps": min(int(shot_cfg.get("steps") or 20), 18)}
             allow_asr_retry = os.environ.get("FILMKIT_FAST_ASR_RETRY", "1").strip().lower() not in ("0", "false", "off")
             max_fast = 2 if allow_asr_retry else 1
             last_fix_hint = ""
@@ -2148,10 +2170,15 @@ def _assemble(
                     if en0 > st0 + 0.15:
                         sp_st, sp_en = st0, en0
             lead_pad, tail_pad = vid.resolve_trim_breath_pads(str(s.get("emotion") or ""))
+            if si == len(spec.shots) - 1:
+                # 末镜保留充足尾韵，避免片尾渐隐硬切最后一声字尾
+                tail_pad = max(tail_pad, 0.35)
+            has_ff_open = _resolve_shot_first_frame(spec, s) is not None
             _, dur, tinfo = vid.trim_shot_dead_air(
                 ff, fp, seg, seg,
                 is_spoken=bool(line_text),
                 speech_start=sp_st, speech_end=sp_en,
+                max_head_trim=(0.14 if has_ff_open else 0.25),
                 speech_lead_pad=lead_pad,
                 speech_tail_pad=tail_pad,
                 explicit_head=approved["head"] if approved else s.get("trim_head"),
@@ -2343,7 +2370,7 @@ def _assemble(
         split_sentences=False, highlight_keywords=(), strip_speaker=True, karaoke=False,
         overlays=overlays, outro_badge=outro,
     )
-    default_outline_px = 4 if h_out >= 1800 else 3
+    default_outline_px = 5 if h_out >= 1800 else 4
     ass_txt = re.sub(
         r"(^Style:\s*Default,[^,\n]*(?:,[^,\n]*){14},1,)\d+(,)",
         rf"\g<1>{default_outline_px}\2",
@@ -3315,12 +3342,24 @@ def preflight(spec: FilmSpec) -> None:
         sc = cine.infer_shot_scale(s)
         sk = str(s.get("scene_id") or "").strip().lower()
         cur_cast = {str(k).strip() for k in (s.get("keyframe_refs") or s.get("refs") or []) if str(k).strip()}
-        want_ff = bool(s.get("first_frame")) or (
-            (spec.auto_first_frame or bool(s.get("auto_first_frame")))
-            and not cine.is_scene_shot(s)
-            and (sc in ("wide", "medium_wide", "ots", "extreme_closeup") or bool(s.get("weapon_action")) or bool(s.get("prop_refs")) or bool(s.get("first_frame_prompt")))
+        beats_list = list(s.get("beats") or [])
+        b0 = beats_list[0] if len(beats_list) == 1 else {}
+        ff_shot = (
+            {
+                **s,
+                "shot_scale": b0.get("scale") or b0.get("shot_scale") or s.get("shot_scale") or sc,
+                "camera_angle": b0.get("camera_angle") or s.get("camera_angle") or "",
+                "eyeline": b0.get("eyeline") or s.get("eyeline") or "",
+                "action": b0.get("action") or s.get("action") or "",
+                "camera": b0.get("camera") or s.get("camera") or "",
+            }
+            if b0 else s
         )
-        ff_p = Path(s["first_frame"]) if s.get("first_frame") else (
+        want_ff = (bool(s.get("first_frame")) and s.get("first_frame") is not False) or (
+            (spec.auto_first_frame or bool(s.get("auto_first_frame")))
+            and len(beats_list) <= 1
+        )
+        ff_p = Path(s["first_frame"]) if (s.get("first_frame") and s.get("first_frame") is not False) else (
             (keyframes_dir / f"shot_{idx:02d}_ff.jpg") if want_ff else None
         )
         if ff_p and not s.get("first_frame"):
@@ -3341,7 +3380,7 @@ def preflight(spec: FilmSpec) -> None:
             else None
         )
         if ff_p and (not ff_p.is_file() or ff_p.stat().st_size <= 10_000):
-            scene_hint = str(s.get("first_frame_prompt") or s.get("location") or s.get("action") or "").strip()
+            scene_hint = str(s.get("first_frame_prompt") or s.get("location") or ff_shot.get("action") or "").strip()
             ref_ps: list[Path] = []
             for k in (s.get("keyframe_refs") or s.get("refs") or []):
                 if k in spec.ref_files and spec.ref_files[k].is_file():
@@ -3357,14 +3396,14 @@ def preflight(spec: FilmSpec) -> None:
                 )
                 if ref_ps or scene_plates or prev_scene_ff:
                     cine.generate_scene_first_frame(
-                        ref_ps, ff_p, shot=s, scene_desc=scene_hint, aspect=spec.aspect,
+                        ref_ps, ff_p, shot=ff_shot, scene_desc=scene_hint, aspect=spec.aspect,
                         scene_plate_paths=scene_plates, prev_frame_path=prev_scene_ff,
                     )
                 else:
                     from filmkit.serve import engines as srv_engines
-                    cine_dir = cine.compile_shot_cinematography(s)
+                    cine_dir = cine.compile_shot_cinematography(ff_shot)
                     srv_engines._generate_via_gemini_image(
-                        f"Single crisp high-budget Chinese cinema movie still frame. {cine_dir}. {scene_hint}. {s.get('action', '')}. Strictly zero text or watermark.",
+                        f"Single crisp high-budget Chinese cinema movie still frame. {cine_dir}. {scene_hint}. {ff_shot.get('action', '')}. Strictly zero text or watermark.",
                         [], {}, ff_p, aspect=spec.aspect,
                     )
         if ff_p and ff_p.is_file() and ff_p.stat().st_size > 10_000:

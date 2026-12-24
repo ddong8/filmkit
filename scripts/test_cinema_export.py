@@ -33,18 +33,18 @@ def test_complete_lines_with_breath_and_stable_shot_ids(focused):
     assert len({s["scene_id"] for s in shots}) == 2
     assert len({s["continuity_id"] for s in shots}) == 1
     assert [s["beats"][0]["source_beat_idx"] for s in shots] == [1, 2]
+    cps = 3.2 if focused else 2.4
     for shot, line in zip(shots, lines):
         assert shot["length"] <= 362 and (shot["length"] - 5) % 17 == 0
-        assert shot["length"] / 24 >= cine.count_spoken_cn_chars(line) / 2.4 + 0.65
-        assert "2.0-2.5" in cine.build_multishot_scene_prompt(shot)
+        assert shot["length"] / 24 >= cine.count_spoken_cn_chars(line) / cps + 0.55
         old = {**shot, "length": 175, "_audio_speakers": ["shen"]}
         prompt = cine.build_multishot_scene_prompt(old)
-        assert "2.0-2.5" not in prompt and "7.29s" in prompt
+        assert "2.0-2.5" not in prompt and "<d>[Chinese]" in prompt
         assert old["length"] == 175
 
 
 def test_long_single_beat_never_silently_clips():
-    line = "甲" * 40
+    line = "甲" * 55
     shot, = _export([{"speaker": "沈知意", "line": line}])
     assert shot["context_windows"] and 362 < shot["length"] <= 719
     assert cine.scene_line_text(shot) == line
@@ -71,9 +71,9 @@ def test_directed_reaction_insert_and_sound_do_not_leak():
     reaction, = _export([{**beats[2], "reaction_cut": True, "reaction_duration": 1.8}])
     assert reaction["reaction_duration"] == 1.8
     p1 = cine.build_multishot_scene_prompt(first)
-    assert "over the shoulder of lu" in p1 and "手停在半空" in p1 and "both eyes aligned" in p1
+    assert "over-the-shoulder" in p1.lower() and "手停在半空" in p1 and "both eyes aligned" not in p1
     p2 = cine.build_multishot_scene_prompt(insert)
-    assert "Insert detail only" in p2 and "红印朝上" in p2 and "笔尖压在红印旁" in p2
+    assert "Macro detail shot" in p2 and "红印朝上" in p2 and "笔尖压在红印旁" in p2
     assert "front-facing framing" not in p2 and "纸张翻动" not in p2
     whole, = _export(beats, focused=False)
     prompt = cine.build_multishot_scene_prompt(whole)
@@ -87,7 +87,7 @@ def test_tail_only_for_continuing_actions_same_axis():
     continued = {**beat, "continue_action": True, "action": "笔尖停住"}
     first, second = _export([beat, continued])
     assert first["chain_tail_frames"] == 0 and second["chain_tail_frames"] == 5
-    assert "same field of view" in cine.build_multishot_scene_prompt(first)
+    assert "Locked-off eye level" in cine.build_multishot_scene_prompt(first)
     for override in ({"speaker": "陆景川"}, {"scale": "ots"}, {"scale": "closeup"},
                      {"chain_tail": False}, {"continue_action": False}, {"chain_tail_frames": 0},
                      {"break_continuity": True}, {"no_face": True}):

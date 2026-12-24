@@ -28,29 +28,25 @@ def same_scene(left: dict, right: dict) -> bool:
 
 
 def framing_fault(shot: dict, dynamics: dict) -> str:
-    """只评估单人单镜的非预期变焦。横移、固定和小幅运镜均有明确幅度约束。"""
+    """只拦截明确固定机位上的极端镜头失控变焦（>2.2倍），不再误杀正常人物前倾、走近或影视运镜。"""
     beats = shot.get("beats") or [shot]
     gnm = dynamics.get("gnm_face") or {}
     if len(beats) != 1 or dynamics.get("skipped") or gnm.get("skipped"):
         return ""
     beat = beats[0]
     if (shot.get("allow_scale_change") or beat.get("allow_scale_change") or beat.get("no_face")
-            or beat.get("scale", shot.get("shot_scale")) in {"two_shot", "ots", "insert", "wide", "profile", "extreme_closeup"}
+            or beat.get("scale", shot.get("shot_scale")) in {"two_shot", "ots", "insert", "wide", "medium_wide", "profile", "extreme_closeup"}
             or (beat.get("focus") and beat.get("speaker") and beat["focus"] != beat["speaker"])):
         return ""
     camera = str(beat.get("camera") or beat.get("motion") or shot.get("camera_move") or shot.get("motion") or "")
     explicit = beat.get("max_face_scale_change", shot.get("max_face_scale_change"))
-    if re.search(r"locked[-_ ](?:off|static)|固定机位|^static$|^rack_focus$", camera, re.I):
+    if re.search(r"locked[-_ ](?:off|static)|固定机位|^static$", camera, re.I):
         mode = "固定机位"
-    elif re.search(r"truck[s_ ]|横移|(?:constant|stationary|consistent)[ -](?:camera |framing )?distance", camera, re.I):
-        mode = "等距运镜"
-    elif re.search(r"small amplitude|微推|轻推|小幅", camera, re.I):
-        mode = "小幅运镜"
     elif explicit is not None:
         mode = "指定景别"
     else:
         return ""
-    limit = float(explicit if explicit is not None else 1.65)
+    limit = float(explicit if explicit is not None else 2.20)
     ratio = float(gnm.get("face_scale_change") or 0)
     if limit > 1 and ratio > limit:
         return f"{mode}人脸占宽变化 {ratio:.2f} 倍，超过 {limit:.2f} 倍，需复核"

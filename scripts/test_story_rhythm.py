@@ -90,6 +90,6 @@ def test_stable_frame_does_not_override_intentional_movement():
         {"speaker": "沈", "line": "我说的。", "scale": "closeup", "camera": "locked-off tripod"},
     ]}
     prompt = cine.build_multishot_scene_prompt(shot)
-    assert "Open already framed on head and shoulders" in prompt and "both eyes" in prompt
+    assert "locked-off tripod" in prompt and "both eyes aligned" not in prompt
     shot["beats"][0]["camera"] = "camera pulls steadily backward"
-    assert "Retain this crop" not in cine.build_multishot_scene_prompt(shot)
+    assert "camera pulls steadily backward" in cine.build_multishot_scene_prompt(shot)
