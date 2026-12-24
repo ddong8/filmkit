@@ -375,6 +375,9 @@ class RenderCache:
         if not (selected and self.force) and record.get("input") == key and self.ready(path):
             actual = file_digest(path)
             if actual == record.get("output"):
+                # 已经产出过质检结论的候选不能因旁路文件缺失而被当作「未启用检查」。
+                if record.get("qc") and file_digest(qc_report_path(path)) != record["qc"]:
+                    raise SystemExit(f"{path.name} 对应的质检报告缺失或变化，请恢复同版本报告后再复用")
                 with self._lock:
                     self.valid[path] = actual
                 return True
@@ -391,6 +394,10 @@ class RenderCache:
     def commit(self, path):
         if self.ready(path):
             signature = file_digest(path)
+            record = {"input": self.keys[path], "output": signature}
+            qc = file_digest(qc_report_path(path))
+            if qc:
+                record["qc"] = qc
             with self._lock:
-                write_record(self.record(path), {"input": self.keys[path], "output": signature})
+                write_record(self.record(path), record)
                 self.valid[path] = signature

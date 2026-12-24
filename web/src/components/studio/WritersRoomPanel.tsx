@@ -67,6 +67,7 @@ export function WritersRoomPanel({ projectId, episodeId = "", report, onUnauthor
   const [newLoreTitle, setNewLoreTitle] = useState("");
   const [newLoreContent, setNewLoreContent] = useState("");
   const [exportingScript, setExportingScript] = useState(false);
+  const [shotGranularity, setShotGranularity] = useState<"multishot_scenes" | "focused_shots">("multishot_scenes");
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
 
   async function loadLedger() {
@@ -165,7 +166,7 @@ export function WritersRoomPanel({ projectId, episodeId = "", report, onUnauthor
     setExportingScript(true);
     setNotice(null);
     try {
-      const res = await studioApi.exportWritersRoomScript(episodeId);
+      const res = await studioApi.exportWritersRoomScript(episodeId, { shot_granularity: shotGranularity });
       const blob = new Blob([res.script_code], { type: "text/x-python;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -323,15 +324,27 @@ export function WritersRoomPanel({ projectId, episodeId = "", report, onUnauthor
               </button>
             </div>
             {episodeId && (
-              <button
-                type="button"
-                disabled={exportingScript}
-                onClick={handleExportH3Script}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-700/80 bg-blue-950/50 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-900/50 disabled:opacity-50"
-              >
-                <Download className="h-3.5 w-3.5" />
-                {exportingScript ? "导出中…" : "导出 H3 制片脚本 (.py)"}
-              </button>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <select
+                  aria-label="H3 分镜导出方式"
+                  value={shotGranularity}
+                  disabled={exportingScript}
+                  onChange={(e) => setShotGranularity(e.target.value === "focused_shots" ? "focused_shots" : "multishot_scenes")}
+                  className="max-w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200 focus:border-blue-500"
+                >
+                  <option value="multishot_scenes">按场拍摄</option>
+                  <option value="focused_shots">逐镜拍摄</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={exportingScript}
+                  onClick={handleExportH3Script}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-700/80 bg-blue-950/50 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-900/50 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {exportingScript ? "导出中…" : "导出 H3 制片脚本 (.py)"}
+                </button>
+              </div>
             )}
           </div>
 
@@ -366,6 +379,18 @@ export function WritersRoomPanel({ projectId, episodeId = "", report, onUnauthor
                       </span>
                     ))}
                   </div>
+                  {report.director_spec?.direction_audit && (
+                    <p className="break-words text-xs leading-5 text-teal-200">
+                      分镜计划 · 对白 {report.director_spec.direction_audit.spoken_beats} 拍
+                      {" · "}对手同框 {report.director_spec.direction_audit.paired_beats} 拍
+                      {" · "}反应与物证 {report.director_spec.direction_audit.reaction_cuts} 拍
+                      {report.director_spec.direction_audit.restored_scenes.length > 0 && (
+                        <span className="block text-amber-200">
+                          第 {report.director_spec.direction_audit.restored_scenes.join("、")} 场按原剧本补充分镜，请复核。
+                        </span>
+                      )}
+                    </p>
+                  )}
                   {report.hook_3s && (
                     <p className="text-slate-300">
                       <span className="text-slate-400">黄金 3 秒钩子：</span>

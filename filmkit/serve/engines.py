@@ -600,6 +600,8 @@ def resolve_shot_video_engine(
 
 _SCALE_PROMPT_MAP = {
     "wide": "wide establishing shot, full environment visible",
+    "medium_wide": "knee-up framing with room for physical movement and gestures",
+    "two_shot": "two-shot of both scene partners interacting in shared space, hands visible, speaker frontal",
     "medium": "medium waist-up shot, clear body language",
     "closeup": "tight close-up portrait, expressive eyes and facial emotion",
     "extreme_closeup": "extreme macro close-up detail shot, intense dramatic focus",
@@ -607,6 +609,7 @@ _SCALE_PROMPT_MAP = {
 }
 
 _ANGLE_PROMPT_MAP = {
+    "over_shoulder": "over the listening partner's shoulder, on the established side of the axis",
     "eye_level": "eye-level camera angle",
     "low_angle": "dramatic low-angle camera looking up",
     "high_angle": "high-angle camera looking down",
@@ -659,7 +662,7 @@ def run_ai_breakdown(
         "  1) 0–10s Hook: Open IMMEDIATELY in the middle of an absurd/relatable Chinese everyday conflict or sharp one-liner — zero slow greetings.\n"
         "  2) 10–70s Escalation: Build logical comedic misunderstanding with a quick beat/laugh every 20–25s so viewers think they predicted the ending.\n"
         "  3) 70–110s Punchline Twist & Crisp Outro: Drop an unexpected-yet-logical reversal punchline (大爆梗反转) and cut cleanly on a funny deadpan reaction or comment-bait zinger — NEVER preach or lecture.\n"
-        "- Fast snappy cut rhythm: keep dialogue shots 3.0–5.5 seconds (8–18 sharp colloquial Chinese chars) and reaction/prop beats 2.0–3.5 seconds.\n"
+        "- Keep the punchline concise. Let dialogue length set the cut and allow 2.0–3.5 seconds for a reaction or prop beat.\n"
         if preset_key == "chinese_viral_skit"
         else (GENRE_DIRECTING_RULES.get(preset_key, {}).get("breakdown") or "")
     )
@@ -672,12 +675,13 @@ def run_ai_breakdown(
         "\n\n[Short-Video Multi-Camera Directing Rules]\n"
         f"Project genre preset: {preset_key}.\n"
         "For EVERY shot in the JSON `shots` array, ALSO include these directorial fields:\n"
-        "- `shot_scale`: one of `wide`, `medium`, `closeup`, `extreme_closeup`, `ots` (alternate wide establishing -> OTS shot/reverse-shot -> close-up reactions for real pacing)\n"
+        "- `shot_scale`: choose `wide`, `medium_wide`, `two_shot`, `medium`, `closeup`, `extreme_closeup`, `ots`. For physical exchanges put both actual opponents in cast, place the lens at the listener's point of view, and show the consequence on the listener or object before the next explanation.\n"
+        "- Show at least one wordless reaction where the power balance changes. Carry the previous voice over this reaction with an outgoing lcut. Track the same prop's color, orientation and holder in every prompt.\n"
         "- `camera_angle`: one of `eye_level`, `low_angle`, `high_angle`, `dutch`\n"
         "- `lip_sync`: boolean (`true` when a character speaks on-camera in `closeup`/`medium`/`ots`, `false` for voiceover/establishing shots)\n"
         "- `link_prev`: boolean (`true` when this shot continues directly in the exact same location & action from the previous shot)\n"
         "- `acting`: concise Chinese/English vocal acting direction for MiniMax-H3 / TTS (e.g. `一本正经憋笑，接地气口语` or `deadpan earnest yet ironic`)\n"
-        "- `duration`: vary shot pacing organically like real cinema — `2.0`–`3.2` seconds for sharp reaction cutaways, eye-contact beats, or tactile prop inserts; `3.2`–`5.5` seconds for punchy conversational exchanges (8–18 spoken Chinese chars); and `5.5`–`7.0` seconds ONLY for pivotal emotional monologues or uninterrupted two-shot beats (strictly FORBID robotic equal 5.0s durations across every shot)\n"
+        "- `duration`: 2–3 seconds for a reaction or insert. For dialogue allow 2.4 Chinese characters per second plus breathing room, varying duration by the actual line. Split at a complete thought, never rush the end of a sentence.\n"
         "- `voice_space`: one of `indoor_room`, `warm_living_room`, `car_interior`, `outdoor_street`, `hall_reverb`, `phone_call`, `close_whisper`, `behind_door_ghost`, `cemetery_outdoor`, `dry` (match the shot's real acoustic environment so modern dialogue, phone calls, cars, streets, halls, and living rooms sound authentically filmed on location)\n"
         "- `speaker_side`: optional (`left`, `right`, `center`, or empty string; fill `left` or `right` whenever TWO people appear in frame together and one is speaking, so lip-sync and face-lock isolate the exact speaker)\n"
         "- `transition`: one of `cut` (default within same scene), `dissolve` (gentle time/mood passage), `dip_black` (chapter beat), `flash` / `whip_flash` (shock twist), `fade` (major scene jump)\n"
@@ -726,7 +730,16 @@ def run_ai_breakdown(
         used_model, spec = gs.call_gemini_storyboard(key, models, prompt)
     if isinstance(spec, dict) and isinstance(spec.get("shots"), list) and spec["shots"]:
         from filmkit import cinematography as cine
-        spec["shots"] = cine.enforce_storyboard_diversity(spec["shots"])
+        original = spec["shots"]
+        spec["shots"] = cine.enforce_storyboard_diversity(original)
+        for planned, source in zip(spec["shots"], original):
+            if source.get("shot_scale") in ("two_shot", "ots") or source.get("no_face"):
+                for key in ("shot_scale", "camera_angle", "eyeline"):
+                    if source.get(key):
+                        planned[key] = source[key]
+            if source.get("dialogue") and source.get("duration"):
+                planned["duration"] = max(float(planned.get("duration") or 0), float(source["duration"]))
+        spec["shots"] = cine.enforce_camera_choreography(spec["shots"])
         spec["storyboard_audit"] = cine.audit_storyboard_diversity(spec["shots"])
     return used_model, spec
 
@@ -1034,9 +1047,18 @@ def _derive_h3_voice_anchor(speaker_name: str = "", speaker_info: dict[str, Any]
     return "natural realistic contemporary 29-year-old mainland Chinese male baritone voice, clean modern conversational Mandarin, zero theatrical or broadcast cadence"
 
 
-def estimate_h3_frame_length(duration: float = 4.0, dialogue: str = "", fps: int = 24) -> int:
-    """根据镜长与中文台词字数估算 MiniMax-H3 帧数并自动对齐至 17k + 5 网格（最高 192 帧 / 8.0 秒）。"""
+def estimate_h3_frame_length(
+    duration: float = 4.0, dialogue: str = "", fps: int = 24, *,
+    scene_mode: bool = False, allow_long: bool = False,
+) -> int:
+    """整场模式与制片脚本共用字速、标点和帧网格；旧短镜调用保留 8 秒上限。"""
     _, line = _split_dialogue_speaker(dialogue)
+    if scene_mode and fps == 24 and (line or duration > 8.0):
+        from filmkit import cinematography as cine
+        take = cine.plan_scene_takes(
+            [{"line": line}], requested_frames=round(duration * fps), allow_long=allow_long,
+        )[0]
+        return take["length"]
     cjk_chars = len(re.sub(r"\s+", "", line))
     est_sec = max(2.5, float(duration or 4.0))
     if cjk_chars > 0:
@@ -1094,7 +1116,7 @@ def build_h3_multimodal_prompt(
     audio_tag = f"<Audio {int(voice_ref_index)}>"
     ref_header = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
     voice_header = (
-        f"Voice identity reference: The primary on-camera speaker (S1) clones ONLY the vocal timbre and pitch of {audio_tag}, "
+        f"Voice identity reference: The primary on-camera speaker (S1) clones ONLY the vocal timbre of {audio_tag}, "
         f"speaking strictly in standard Mainland Mandarin Chinese with accurate four tones and zero regional dialect or accent.\n\n"
         if has_voice_ref else ""
     )
@@ -1123,7 +1145,8 @@ def build_h3_multimodal_prompt(
         act_clause = f", with {acting.strip()} tone and natural micro-expressions" if (acting or "").strip() else ", with natural realistic micro-expressions and conversational pacing"
         if has_voice_ref:
             desc_parts.append(
-                f"Speaking with the exact voice timbre and cadence of {audio_tag} ({voice_anchor}){act_clause}, {spk_label} says: <d>[{lang_tag}] {line} </d>"
+                f"From the exact voice timbre and cadence of {audio_tag}, retain the timbre alone. "
+                f"Use fresh phrasing driven by this exchange ({voice_anchor}){act_clause}. {spk_label} says: <d>[{lang_tag}] {line} </d>"
             )
         else:
             desc_parts.append(
@@ -1355,6 +1378,11 @@ def _animate_via_comfy_h3(
         if sol_vae:
             models["video_vae"] = sol_vae
 
+    fps = 24
+    snapped_len = estimate_h3_frame_length(
+        duration, dialogue=dialogue, fps=fps, scene_mode=bool(settings.get("h3_scene_mode", True)),
+        allow_long=bool(use_ref2va and client.has_node("MiniMaxH3ContextWindows")),
+    )
     up_res = client.upload(image_path)
     uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
     uploaded_last: str | None = None
@@ -1410,8 +1438,6 @@ def _animate_via_comfy_h3(
                 uploaded_control_video = cv_res["name"] if isinstance(cv_res, dict) else str(cv_res)
 
     dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
-    fps = 24
-    snapped_len = estimate_h3_frame_length(duration, dialogue=dialogue, fps=fps)
     has_char_refs = bool(use_ref2va and char_ref_items and uploaded_ref_imgs)
     h3_prompt = build_h3_multimodal_prompt(
         prompt,
@@ -1618,8 +1644,7 @@ def _animate_via_comfy_h3(
 
     raw_best = out_path.with_suffix(".h3_raw.mp4") if do_upscale else out_path
     cur_prompt = h3_prompt
-    best_score = -1.0
-    best_rank: tuple[int, float] = (-1, -1.0)
+    best_rank: tuple[bool, bool, float] | None = None
     best_tmp: Path | None = None
     best_issues: list[str] = []
     qc_suffix = ""
@@ -1665,57 +1690,26 @@ def _animate_via_comfy_h3(
                     if do_vlm_qc
                     else None
                 )
-                qc = f_qc.result() if f_qc is not None else {"passed": True, "skipped": True, "overall_score": 10.0}
+                qc = f_qc.result() if f_qc is not None else {"passed": True, "skipped": True, "reason": "disabled"}
                 asr = f_asr.result() if f_asr is not None else {"passed": True, "skipped": True, "match_ratio": 1.0}
                 dyn = f_dyn.result() if f_dyn is not None else {"ok": True, "skipped": True, "dynamics_score": 0.75}
-            gnm_info = (dyn.get("gnm_face") or {}) if not dyn.get("skipped") else {}
-            gnm_active = bool(gnm_info and not gnm_info.get("skipped"))
-            gnm_hard_fail = bool(
-                gnm_active and (
-                    gnm_info.get("lip_frozen_flag")
-                    or gnm_info.get("dead_stare_flag")
-                    or gnm_info.get("face_distortion_flag")
-                )
-            )
-            v_score = float(qc.get("overall_score") or (10.0 if qc.get("passed") else 0.0))
-            a_score = float(asr.get("match_ratio") or 1.0) * 10.0
-            score = v_score if asr.get("skipped") else (a_score if qc.get("skipped") else round(0.6 * v_score + 0.4 * a_score, 2))
-            if not dyn.get("skipped"):
-                dyn_delta = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 2.0
-                if dyn.get("stiff_flag"):
-                    dyn_delta -= 1.2
-                if gnm_hard_fail:
-                    dyn_delta -= 1.2
-                score = round(score + dyn_delta, 2)
-            all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True)) and (not gnm_hard_fail) and (not bool(dyn.get("stiff_flag")))
-            all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True)) and bool(dyn.get("skipped", True))
-            # 合格候选永远优先于不合格的，分数只在同一档里比；标签记录选中候选自己的结论
-            rank = (1 if all_passed else 0, score)
-            if best_tmp is None or rank >= best_rank:
-                best_rank = rank
-                best_score = score
+            decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt)
+            if best_rank is None or decision.rank > best_rank:
+                best_rank = decision.rank
                 if best_tmp and best_tmp != cand_file and best_tmp != raw_best:
                     best_tmp.unlink(missing_ok=True)
                 best_tmp = cand_file
-                tags: list[str] = []
-                if not qc.get("skipped"):
-                    tags.append(f"+qc{v_score:.1f}" + (f"r{attempt}" if attempt > 0 else ""))
-                if not asr.get("skipped"):
-                    tags.append(f"+asr{float(asr.get('match_ratio') or 0):.2f}")
-                if gnm_active:
-                    tags.append(f"+gnm{float(gnm_info.get('gnm_face_score') or 0):.2f}")
-                # 末尾 ! = 重抽用完仍未通过质检，演播台据此标红、成片前拦截
-                qc_suffix = "".join(tags) + ("" if (all_passed or all_skipped) else "!")
-                best_issues = list(qc.get("issues") or []) + list(asr.get("issues") or []) + (list(dyn.get("issues") or []) if not dyn.get("skipped") else [])
-            if all_passed or all_skipped or attempt >= max_qc_retries:
+                qc_suffix = decision.suffix
+                best_issues = decision.issues
+            if decision.passed or decision.pending or attempt >= max_qc_retries:
                 break
             next_prompt = h3_prompt
             if not qc.get("passed") and not qc.get("skipped"):
                 next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, str(qc.get("fix_hint") or ""))
             if not asr.get("passed") and not asr.get("skipped"):
                 next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
-            if gnm_hard_fail or bool(dyn.get("stiff_flag")):
-                gnm_hint = "Direct 0-degree frontal facing clarity with both eyes aligned straight into the camera lens (vivid natural blinking and eye micro-movements), clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
+            if decision.face_failed or bool(dyn.get("stiff_flag")):
+                gnm_hint = vlm_qc_mod.motion_reroll_hint(dyn, has_speech=bool(_spoken_chk))
                 next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
             cur_prompt = next_prompt
         if best_tmp and best_tmp != raw_best and best_tmp.is_file():
@@ -1723,17 +1717,21 @@ def _animate_via_comfy_h3(
             best_lat = best_tmp.with_suffix(".latent")
             if best_lat.is_file():
                 shutil.move(str(best_lat), str(raw_best.with_suffix(".latent")))
+            else:
+                raw_best.with_suffix(".latent").unlink(missing_ok=True)
         if qc_suffix.endswith("!") and str(settings.get("qc_fail_policy") or "warn").strip().lower() == "block":
             raw_best.unlink(missing_ok=True)
+            raw_best.with_suffix(".latent").unlink(missing_ok=True)
             raise RuntimeError(
-                f"该镜重抽 {max_qc_retries + 1} 次仍未通过质检（{'; '.join(map(str, best_issues))[:240]}），"
-                "已按「质检不合格不入片」策略丢弃，请调整描述后重拍"
+                f"该镜生成 {attempt + 1} 次，尚未通过质检（{'; '.join(map(str, best_issues))[:240]}），"
+                "已按「质检不合格不入片」策略丢弃，请检查质检服务或调整描述后重拍"
             )
     finally:
         for attempt in range(1, max_qc_retries + 1):
             leftover = out_path.with_suffix(f".qc_r{attempt}.mp4")
             if leftover != raw_best:
                 leftover.unlink(missing_ok=True)
+                leftover.with_suffix(".latent").unlink(missing_ok=True)
 
     fl_suffix = ""
     if char_ref_items and raw_best.is_file():
@@ -1744,6 +1742,9 @@ def _animate_via_comfy_h3(
             fl_suffix = "+fl"
 
     base_tag = "comfy_h3_ref2va" if use_ref2va else "comfy_h3"
+    if do_upscale and qc_suffix.endswith("!") and settings.get("qc_fail_policy") != "warn":
+        raw_best.replace(out_path)
+        return out_path, f"{base_tag}{qc_suffix}{fl_suffix}"
     if do_upscale:
         try:
             client.free()

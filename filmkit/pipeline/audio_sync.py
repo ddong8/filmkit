@@ -42,7 +42,7 @@ def char_coverage_ratio(spoken: str, expected: str) -> float:
         return 1.0 if not s else 0.0
     if not s:
         return 0.0
-    # LCS 长度 / 原定字数，能准确捕捉中间漏句或尾部截断
+    # 对较长的一侧归一化，同时捕捉漏句和擅自加词（包括把角色名读出来）。
     m, n = len(e), len(s)
     prev = [0] * (n + 1)
     for i in range(1, m + 1):
@@ -54,7 +54,7 @@ def char_coverage_ratio(spoken: str, expected: str) -> float:
             else:
                 cur[j] = prev[j] if prev[j] >= cur[j - 1] else cur[j - 1]
         prev = cur
-    return round(prev[n] / m, 3)
+    return round(prev[n] / max(m, n), 3)
 
 
 def detect_vocal_intervals(
@@ -284,6 +284,11 @@ def align_clauses_to_audio(
 
     # 1. 提取分句文本与先验时间
     segs: list[tuple[float, float, str]] = []
+    # 字幕以剧本为准。只有逐字匹配时才采纳听写分句，避免识别出的错别字和额外人名被烧进视频。
+    if asr_result and expected_line:
+        words = "".join(str(x.get("text") or "") for x in (asr_result.get("segments") or []) if isinstance(x, dict))
+        if _strip_punct(words or asr_result.get("spoken_text") or "") != _strip_punct(expected_line):
+            asr_result = None
     if asr_result and isinstance(asr_result.get("segments"), list):
         for item in asr_result["segments"]:
             if not isinstance(item, dict):
@@ -576,7 +581,7 @@ def evaluate_shot_audio(
 ) -> dict[str, Any]:
     """热卡单镜原生音轨 ASR 听写质检：校验标准普通话清晰度、吞字漏句与文字覆盖率。
 
-    - 无对白、关闭 `asr_qc_enabled`、无 Gemini Key 或接口瞬断时一律 fail-open 跳过，绝不阻塞出片。
+    - 无对白、主动关闭或无密钥可跳过。已启用但接口异常须记录待复核。
     - 可注入 `asr_caller(clip_path, expected_line)` 用于离线单测。
     """
     st = settings or {}
@@ -597,7 +602,7 @@ def evaluate_shot_audio(
             return {"passed": True, "skipped": True, "reason": "no_api_key", "match_ratio": 1.0}
         ffp = vid.find_ffprobe(ff)
         if not vid.has_audio(clip_path, ff, ffp):
-            return {"passed": True, "skipped": True, "reason": "no_audio_stream", "match_ratio": 1.0}
+            return {"passed": False, "skipped": False, "reason": "no_audio_stream", "match_ratio": 0.0, "issues": ["对白片段缺少音轨"]}
     try:
         if asr_caller is not None:
             raw = asr_caller(Path(clip_path), clean_line)
@@ -606,15 +611,20 @@ def evaluate_shot_audio(
             raw = asr_audit_clip(ff, clip_path, clean_line, api_key=key, model=model)
     except Exception as exc:
         if log:
-            log(f"  [asr-qc] 听写质检失败跳过 (fail-open): {exc}")
-        return {"passed": True, "skipped": True, "reason": f"error:{str(exc)[:120]}", "match_ratio": 1.0}
+            log(f"  [asr-qc] 听写异常，待复核 ({type(exc).__name__})")
+        return {"passed": False, "skipped": True, "degraded": True, "reason": f"error:{type(exc).__name__}", "match_ratio": 0.0}
 
-    if not isinstance(raw, dict):
-        return {"passed": True, "skipped": True, "reason": "invalid_payload", "match_ratio": 1.0}
+    if not isinstance(raw, dict) or not isinstance(raw.get("spoken_text"), str):
+        return {"passed": False, "skipped": True, "degraded": True, "reason": "invalid_payload", "match_ratio": 0.0}
 
     spoken = str(raw.get("spoken_text") or "").strip()
-    ratio = float(raw.get("match_ratio") if raw.get("match_ratio") is not None else char_coverage_ratio(spoken, clean_line))
-    complete = bool(raw.get("complete", ratio >= min_ratio)) and ratio >= min_ratio
+    ratio = char_coverage_ratio(spoken, clean_line)
+    if isinstance(raw.get("match_ratio"), (float, int)):
+        ratio = min(ratio, float(raw["match_ratio"]))
+    extra = len(_strip_punct(spoken)) - len(_strip_punct(clean_line))
+    # 对较长句，即使多读一个人名仍可能达到比例门槛。
+    extra_phrase = extra >= 2 and _strip_punct(clean_line) in _strip_punct(spoken)
+    complete = bool(raw.get("complete", ratio >= min_ratio)) and ratio >= min_ratio and not extra_phrase
     accent_txt = str(raw.get("accent_issues") or "无").strip()
     accent_bad = _accent_has_issue(accent_txt)
     missing = str(raw.get("missing") or "").strip()
@@ -622,7 +632,9 @@ def evaluate_shot_audio(
     issues: list[str] = []
     if ratio < min_ratio:
         issues.append(f"覆盖率偏低({ratio:.2f}<{min_ratio:.2f})")
-    if not complete:
+    if extra_phrase or (extra > 0 and ratio < min_ratio):
+        issues.append(f"疑似多读{extra}字，请核对额外人名或台词")
+    elif not complete:
         issues.append(f"台词截断或漏读({missing or '未说完'})")
     if accent_bad:
         issues.append(f"口音/发音异常({accent_txt[:40]})")
@@ -647,6 +659,8 @@ def evaluate_shot_audio(
             "Speak in crisp, natural standard Mainland Mandarin Chinese (普通话) with accurate four tones and zero regional/foreign accent.",
             "Start speaking within 0.4s at a steady, natural pace and finish every single word completely before the clip ends.",
         ]
+        if extra > 0:
+            hints.append("Speak only the quoted dialogue. Never read speaker labels or add introductions.")
         if missing:
             hints.append(f"Do not omit or clip: {missing}.")
         if voice_res and not voice_res.get("passed", True):

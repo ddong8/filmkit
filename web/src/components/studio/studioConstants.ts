@@ -1,16 +1,27 @@
 export const MOTION_OPTIONS = [
+  ["locked_static", "固定机位"],
+  ["rack_focus", "焦点转移"],
+  ["truck_left", "向左横移"],
+  ["truck_right", "向右横移"],
+  ["dolly_out", "向后移机"],
+  ["dolly_in", "向前移机"],
+  ["pedestal_up", "升高机位"],
+  ["pedestal_down", "降低机位"],
+  ["arc_orbit", "环绕运镜"],
   ["zoom_in", "缓慢推进"],
   ["zoom_in_handheld", "有机手持呼吸"],
   ["shock_zoom", "高潮震屏急推"],
   ["zoom_out", "缓慢拉远"],
-  ["pan_left", "向左平移"],
-  ["pan_right", "向右平移"],
+  ["pan_left", "向左摇镜"],
+  ["pan_right", "向右摇镜"],
   ["static", "静止画面"],
 ] as const;
 
 export const SHOT_SCALE_OPTIONS = [
   ["", "自动景别"],
   ["wide", "全景 (Wide)"],
+  ["medium_wide", "中远景 (Medium Wide)"],
+  ["two_shot", "双人同框 (Two-shot)"],
   ["medium", "中景 (Medium)"],
   ["ots", "过肩 (OTS)"],
   ["closeup", "近景 (Close-up)"],
@@ -86,18 +97,19 @@ export const AUDIO_BRIDGE_OPTIONS = [
   ["none", "干净硬切无桥接"],
 ] as const;
 
-export function parseQcBadge(source?: string): { score: number; retries: number; failed: boolean } | null {
+export function parseQcBadge(source?: string) {
   if (!source) return null;
   const m = source.match(/\+qc(\d+(?:\.\d+)?)(?:r(\d+))?/i);
-  if (!m) return null;
-  const score = Number(m[1]);
-  if (Number.isNaN(score)) return null;
-  const failed = /\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|asr\d+(?:\.\d+)?)!/i.test(source);
-  return { score, retries: m[2] ? Number(m[2]) : 0, failed };
+  const pending = /\+pending!/i.test(source);
+  const failed = /\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|(?:asr|gnm)\d+(?:\.\d+)?|pending|failed)!/i.test(source);
+  if (!m && !failed) return null;
+  const score = m ? Number(m[1]) : null;
+  const label = pending ? "待复核" : score === null ? "质检未过" : `${score.toFixed(1)}${failed ? " 未过" : ""}`;
+  return { score, retries: m?.[2] ? Number(m[2]) : 0, pending, failed, label };
 }
 
-export function qcBadgeTone(score: number, failed = false): string {
-  if (failed) return "border-red-700/80 bg-red-950/60 text-red-300";
+export function qcBadgeTone(score: number | null, failed = false): string {
+  if (failed || score === null) return "border-red-700/80 bg-red-950/60 text-red-300";
   if (score >= 8.0) return "border-emerald-700/80 bg-emerald-950/60 text-emerald-300";
   if (score >= 7.0) return "border-amber-700/80 bg-amber-950/50 text-amber-300";
   return "border-red-700/80 bg-red-950/60 text-red-300";

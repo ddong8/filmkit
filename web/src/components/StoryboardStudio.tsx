@@ -1953,9 +1953,9 @@ export function StoryboardStudio({
                   <input
                     key={`dur-${shot.id}-${shot.duration}`}
                     type="number"
-                    step="0.5"
+                    step="0.01"
                     min="1"
-                    max="20"
+                    max="30"
                     defaultValue={shot.duration}
                     onBlur={(e) => {
                       const v = Number(e.target.value);
@@ -1973,9 +1973,9 @@ export function StoryboardStudio({
                       activeQc.failed
                     )}`}
                   >
-                    QC {activeQc.score.toFixed(1)}
+                    QC {activeQc.label}
                     {activeQc.retries > 0 ? ` · 重抽${activeQc.retries}次` : ""}
-                    {activeQc.failed ? " · 质检未过，成片前需重拍" : activeQc.score < 7.0 ? " · 建议重抽" : ""}
+                    {activeQc.pending ? " · 在线检查未完成" : activeQc.failed ? " · 请检查素材或改选" : ""}
                   </span>
                 )}
 
@@ -2068,9 +2068,8 @@ export function StoryboardStudio({
                                 {(() => {
                                   const cq = parseQcBadge(cand.source);
                                   return cq ? (
-                                    <span className={cq.failed ? "text-red-300" : cq.score >= 8 ? "text-emerald-300" : cq.score >= 7 ? "text-amber-300" : "text-red-300"}>
-                                      {cq.score.toFixed(1)}
-                                      {cq.failed ? " 未过" : ""}
+                                    <span className={cq.failed ? "text-red-300" : (cq.score ?? 0) >= 8 ? "text-emerald-300" : "text-amber-300"}>
+                                      {cq.label}
                                     </span>
                                   ) : null;
                                 })()}

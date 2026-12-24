@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from filmkit.pipeline.budget import queued_peak_gb
 from filmkit.serve import engines
-from filmkit.serve.studio_store import StudioStore, make_slug, normalize_qc_fail_policy, qc_failed_shot_numbers
+from filmkit.serve.studio_store import StudioStore, is_qc_failed_source, make_slug, normalize_qc_fail_policy, qc_failed_shot_numbers
 
 _MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 _SAFE_EXT = re.compile(r"^\.[a-z0-9]{1,6}$")
@@ -989,6 +989,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     "models_used": wr_res["models_used"],
                     "elapsed_sec": wr_res["elapsed_sec"],
                     "literary_script": wr_res["literary_script"],
+                    "director_spec": spec,
+                    "output_format": "studio_shots",
                 }
                 studio.update_story_ledger(proj["id"], wr_res["updated_story_ledger"], merge=False)
             else:
@@ -1019,9 +1021,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             studio.upsert_character_by_name(proj["id"], cname, voice=str(voice or ""))
 
         shots_payload = []
-        motions = ("zoom_in", "zoom_in_handheld", "shock_zoom", "zoom_out", "pan_left", "pan_right", "static")
-        scales = ("wide", "medium", "closeup", "extreme_closeup", "ots")
-        angles = ("eye_level", "low_angle", "high_angle", "dutch")
+        motions = ("zoom_in", "zoom_in_handheld", "shock_zoom", "zoom_out", "pan_left", "pan_right", "static",
+                   "locked_static", "rack_focus", "truck_left", "truck_right", "dolly_out", "dolly_in",
+                   "pedestal_up", "pedestal_down", "arc_orbit")
+        scales = ("wide", "medium_wide", "two_shot", "medium", "closeup", "extreme_closeup", "ots")
+        angles = ("eye_level", "low_angle", "high_angle", "dutch", "over_shoulder")
         default_scales = ("wide", "medium", "ots", "closeup", "ots", "closeup", "medium", "extreme_closeup")
         for idx, raw in enumerate(spec.get("shots") or [], 1):
             hero = bool(raw.get("hero"))
@@ -1031,17 +1035,23 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             scale = raw.get("shot_scale") if raw.get("shot_scale") in scales else default_scales[(idx - 1) % len(default_scales)]
             angle = raw.get("camera_angle") if raw.get("camera_angle") in angles else "eye_level"
             dial = str(raw.get("dialogue") or "").strip()
-            lip_sync = bool(raw.get("lip_sync")) if "lip_sync" in raw else bool(dial and scale in ("closeup", "medium", "ots"))
+            lip_sync = bool(raw.get("lip_sync")) if "lip_sync" in raw else bool(dial and scale in ("closeup", "medium", "two_shot", "ots"))
             raw_dur = float(raw.get("duration") or 4.0)
             if dial:
-                est_frames = engines.estimate_h3_frame_length(raw_dur, dialogue=dial, fps=24)
+                try:
+                    est_frames = engines.estimate_h3_frame_length(
+                        raw_dur, dialogue=dial, fps=24, allow_long=True,
+                        scene_mode=ep.get("engine") == "h3" and bool(st.get("h3_scene_mode", True)),
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"第 {idx} 镜：{exc}") from exc
                 cal_dur = round(est_frames / 24.0, 2)
             else:
                 cal_dur = round(max(2.5, min(8.0, raw_dur)), 2)
             shots_payload.append({
                 "shot_type": "clip" if hero else "image",
                 "duration": cal_dur,
-                "motion": raw.get("motion") if raw.get("motion") in motions else motions[(idx - 1) % 4],
+                "motion": raw.get("motion") if raw.get("motion") in motions else "locked_static",
                 "shot_scale": scale,
                 "camera_angle": angle,
                 "eyeline": str(raw.get("eyeline") or "").strip().lower(),
@@ -1385,7 +1395,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         st_cfg: dict[str, Any],
     ) -> str:
         """若启用自动声纹锚点提取且该说话角色尚无参考音色，从首个干净 H3 说话片截出 3~4.5s WAV 回写角色库。"""
-        if not st_cfg.get("auto_voice_anchor", True):
+        if not st_cfg.get("auto_voice_anchor", True) or is_qc_failed_source(source):
             return ""
         src_low = (source or "").lower()
         if not any(k in src_low for k in ("h3", "gemini_omni", "omni", "volc_ark_audio")):
@@ -1602,8 +1612,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"第 {nums} 镜当前选用的画面未通过质检（卡片上标红「质检未过」），已拦截{action}。"
-                    "请重拍或换一个合格候选；确需使用可在「设置 → 质检不合格处理」改为「只提示」。"
+                    f"第 {nums} 镜当前选用的素材未通过质检或待复核，已拦截{action}。"
+                    "请检查素材或改选合格候选。人工复核后确需使用，可在「设置 → 未通过或待复核的素材」改为「只提示」。"
                 ),
             )
 
@@ -1846,6 +1856,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         prev_cand = prev_shot.get("active_candidate")
         if not prev_cand or not prev_cand.get("path"):
             raise HTTPException(status_code=400, detail=f"第 {prev_shot['sort_order']} 镜尚无素材，请先生成上一镜")
+        if is_qc_failed_source(prev_cand.get("source")) and normalize_qc_fail_policy(studio.get_settings().get("qc_fail_policy")) != "warn":
+            raise HTTPException(status_code=400, detail="上一镜未通过质检或待复核，请先改选素材再提取尾帧")
         src = (srv.root / prev_cand["path"].lstrip("/")).resolve()
         if not src.is_file():
             raise HTTPException(status_code=404, detail="上一镜素材文件不存在")
@@ -1940,6 +1952,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             )
             raise HTTPException(status_code=400, detail=str(e))
 
+        if is_qc_failed_source(active.get("source")):
+            source += "+pending!"
         studio.record_usage(
             action="shot_lipsync", engine="infinitetalk", model=source, target_id=sid,
             duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.12,

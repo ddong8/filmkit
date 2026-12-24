@@ -23,7 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from filmkit import graphs, video as vid, characters          # noqa: E402
 from filmkit.comfy import ComfyClient, ComfyError  # noqa: E402
 from filmkit.pipeline.render_cache import (
-    RenderCache, SourceDigests, dialogue_tracks, digest, file_digest, lock_output, review_cli, story_version, write_record,
+    RenderCache, SourceDigests, dialogue_tracks, digest, file_digest, lock_output, read_record, review_cli,
+    story_version, write_record,
 )
 
 DEFAULTS = {
@@ -41,8 +42,7 @@ DEFAULTS = {
     # 按阶段跑:先把所有镜生成完,再统一口型/超分,而不是每镜三个阶段来回切。
     # 单卡上换阶段要卸一个模型再从盘读另一个,实测生成耗时逐镜递增 74->112->137s。
     "stage_major": True,
-    # 一镜出几个候选。生成很便宜(LTX 74 秒/镜)而"哪个好看"只能人判断,所以自动出
-    # N 个、人挑一个:每镜写 pick: k 指定用第几个(默认 1),改 pick 不用重跑生成。
+    # 多候选开启质检时自动择优，同分或无质检沿用原顺序。每镜写 pick: k 可手动选片，复用已有候选。
     "candidates": 1,
     "color_correction": "lab", "keep_native_audio": True,
     "audio_mode": "mix", "bgm_volume": 0.35, "native_volume": 0.6, "fade_out": 2.5,
@@ -153,10 +153,11 @@ def load_reference_images(cfg, config_path):
 
 # ---- 各阶段已拆到 filmkit/pipeline/,这里 re-import 保持 main 编排不变 ----
 from filmkit.pipeline.preflight import banner, preflight, preflight_external  # noqa: E402
-from filmkit.pipeline.shots import (run_graph, generate_shot, collect_qc_failures,             # noqa: E402
-                                    upscale_shot, refresh_link_frame,
+from filmkit.pipeline.shots import (run_graph, generate_shot, collect_qc_failures, write_qc_report,  # noqa: E402
+                                    qc_report_path, ShotQCFailed, upscale_shot, refresh_link_frame,
                                     is_external_shot, prepare_external_shot,
                                     resolve_shot_asset)
+from filmkit.pipeline.vlm_qc import is_qc_failed_source, review_candidate  # noqa: E402
 from filmkit.pipeline.lips import lips_shot, _mux_video_audio             # noqa: E402
 from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa: E402
                                        shot_dialogue_audio, prepare_lipsync_shot_audio,
@@ -166,6 +167,38 @@ from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa
                                        _dialogue_subtitle_text)
 from filmkit.pipeline.assemble import assemble                            # noqa: E402
 from filmkit.pipeline.budget import needs_generation, needs_lips, render_route, report as budget_report  # noqa: E402
+
+
+def _candidate_request(cfg, shot, base_key, gen, *, preserve_selection=False):
+    """自动与显式选第 1 个分开缓存，保留已确认的旧版默认选片。候选自身的缓存键不变。"""
+    count = cfg.get("candidates", 1)
+    pick = shot.get("pick", 1)
+    key = digest((base_key, pick, count))
+    enabled = cfg.get("vlm_qc_enabled") or (cfg.get("asr_qc_enabled") and str(shot.get("dialogue") or "").strip())
+    if int(count) > 1 and "pick" not in shot and enabled and not is_external_shot(shot):
+        if not (preserve_selection and read_record(RenderCache.record(gen)).get("input") == key):
+            return None, digest((base_key, "auto-qc", count))
+    return max(1, min(int(count), int(pick))), key
+
+
+def _best_qc_candidate(candidates):
+    """按生成顺序稳定择优。旧超时满分不算实测，缺失报告不覆盖已有质检结果。"""
+    skipped = {"passed": True, "skipped": True, "reason": "disabled"}
+    ranked = {}
+    for k, clip in candidates.items():
+        path = qc_report_path(clip)
+        if not path.is_file():
+            continue
+        failures = collect_qc_failures([clip])
+        report = failures[0] if failures else read_record(path)
+        if "vlm" in report or "asr" in report:
+            decision = review_candidate(report.get("vlm") or skipped, report.get("asr") or skipped)
+            rank = decision.rank
+        else:
+            rank = (True, True, float(report.get("score") or 0.0))
+        ranked[k] = (not failures and rank[0], not report.get("review_pending") and rank[1], rank[2])
+    return max(ranked, key=ranked.get) if ranked else next(iter(candidates))
+
 
 def _studio_sync_cli(argv: list[str]) -> None:
     ap = argparse.ArgumentParser(prog="make_film.py studio-sync", description="把成片推到线上演播台并登记成剧集")
@@ -195,6 +228,8 @@ def _resolve_cli_shot_engine(
                                   comfy_ready=comfy_ready)
     if not cli_st:
         return chosen, cli_st
+    cli_st.update({k: v for k, v in cfg.items() if k.startswith(("vlm_qc_", "asr_qc_", "face_id_"))})
+    cli_st["qc_fail_policy"] = cfg.get("qc_fail_policy", "block_render")
     cli_st.update({
         "video_api_model": str(cfg.get("video_api_model") or "doubao-seedance-2-5-flash-261115").strip(),
         "volc_seedance_resolution": str(cfg.get("volc_seedance_resolution") or "720p").strip(),
@@ -229,6 +264,7 @@ def main():
     parser.add_argument("--workdir", help="产物目录,默认 films/<title>")
     parser.add_argument("--shots", help="只跑指定镜号,如 1,3-5")
     parser.add_argument("--confirm-story", action="store_true", help="审看完整剧情版后记录确认，不生成或超分")
+    parser.add_argument("--allow-qc-fail", action="store_true", help="人工复核后本次允许使用质检未通过或待复核的素材，保留原记录")
     parser.add_argument("--upscale", action="store_true", help="开启 1080P 超分(确认剧情无误后再跑)")
     parser.add_argument("--no-upscale", action="store_true", help="跳过超分,直接拿生成片拼")
     parser.add_argument("--force", action="store_true", help="已有产物也重跑")
@@ -326,7 +362,33 @@ def main():
         workdir.mkdir(parents=True, exist_ok=True)
         _output_guard = lock_output(workdir)  # 保持到 main 返回
     sources = SourceDigests()
+    qc_policy = str(cfg.get("qc_fail_policy") or "block_render").strip().lower()
+    require_qc = qc_policy != "warn" and not args.allow_qc_fail
+    blocked_shots = []
+
+    def guard_qc(index, clip):
+        failures = collect_qc_failures([clip])
+        if not failures:
+            return True
+        report = failures[0]
+        status = "质检待复核" if report.get("review_pending") else "未通过质检"
+        issues = list((report.get("vlm") or {}).get("issues") or []) + list((report.get("asr") or {}).get("issues") or [])
+        detail = f"shot{index:02d} {status} {'；'.join(map(str, issues))[:180]}"
+        if require_qc:
+            blocked_shots.append(detail)
+            return False
+        log(f"  [qc] ⚠ {detail}，按指定策略保留")
+        return True
+
+    def require_review():
+        if blocked_shots:
+            raise SystemExit("\n".join(blocked_shots) + "\n已拦截合成，复核现有素材后可指定 --allow-qc-fail")
+
     version = story_version(cfg, args.config, sources=sources)
+    if args.confirm_story:
+        for index in range(1, len(cfg["shots"]) + 1):
+            guard_qc(index, workdir / "video" / f"{cfg['title']}_shot{index:02d}_gen.mp4")
+        require_review()
     review_cli(cfg, args, workdir, version, do_upscale)
     if args.confirm_story:
         log("已确认当前剧情版，可使用 --upscale")
@@ -443,6 +505,10 @@ def main():
     # 对白音频先合成(口型阶段要用它驱动嘴型;合成完也知道每句时长)。整片混音放在拼接前。
     cache = RenderCache(cfg, args.config, workdir, ready, args.force, sources=sources)
     reviewed_cli = do_upscale and not (cfg.get("story_confirmed") is True and cfg.get("studio_review") == version)
+    preserve_selection = do_upscale or (cfg.get("story_confirmed") is True and cfg.get("studio_review") == version)
+    if not preserve_selection and int(cfg.get("candidates", 1)) > 1 and not args.force:
+        approved = read_record(workdir / f".{cfg['title']}.approved.json")
+        preserve_selection = approved.get("version") == version and approved == read_record(workdir / f".{cfg['title']}.draft.json")
     dial_lines, dial_files = dialogue_tracks(
         workdir, cfg, args.config, reviewed_cli,
         sources=sources,
@@ -599,12 +665,16 @@ def main():
                     cache.valid.get(prev_gen) if link_frames and not shot.get("first_frame") else None,
                     runtime_voice_refs.get(speaker),
                 )
-                key = digest((base_key, shot.get("pick", 1), cfg.get("candidates", 1)))
+                pick, key = _candidate_request(cfg, shot, base_key, gen, preserve_selection=preserve_selection or not selected)
                 hit = cache.check(gen, key, selected=selected, required=reviewed_cli)
                 if hit:
+                    if not guard_qc(index, gen):
+                        prev_first = None
+                        continue
                     log(f"shot{index:02d}: 输入与产物一致，复用生成片")
                     if (has_ref2va_backend and cfg.get("auto_voice_anchor", True) and speaker
-                            and speaker not in runtime_voice_refs and not is_external_shot(shot)):
+                            and speaker not in runtime_voice_refs and not is_external_shot(shot)
+                            and not collect_qc_failures([gen])):
                         anchor = workdir / "voice_refs" / f"{speaker}.wav"
                         if vid.extract_voice_anchor(ffmpeg, gen, anchor, ffprobe=ffprobe):
                             runtime_voice_refs[speaker] = anchor
@@ -673,12 +743,16 @@ def main():
                                 shot_scale=str(shot.get("shot_scale") or ""),
                             )
                             log(f"shot{index:02d}: 云端路由生成完成 ({cli_src})")
+                            if is_qc_failed_source(cli_src):
+                                write_qc_report(gen, {
+                                    "shot": index, "passed": False, "source": cli_src,
+                                    "review_pending": "+pending!" in cli_src,
+                                })
                         else:
                             if stage and stage != "generate" and cfg.get("free_vram_between_stages"):
                                 client.free()
                             stage = "generate"
                             n_cand = max(1, int(cfg.get("candidates", 1)))
-                            pick = max(1, min(n_cand, int(shot.get("pick", 1))))
                             shot_first_frame = prev_first
                             shot_first_local = None
                             if shot.get("first_frame"):
@@ -736,22 +810,36 @@ def main():
                                 # 候选之间只换 seed(基准 + k*7919,质数避免撞上别的镜的种子),
                                 # 所以重跑能复现同一批候选,改 pick 不需要重新生成。
                                 base_seed = shot_run.get("seed", 1000 + index)
+                                candidates = {}
                                 for k in range(1, n_cand + 1):
                                     cand = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{k}.mp4")
+                                    candidates[k] = cand
                                     if cache.check(cand, digest((base_key, k))):
                                         continue
                                     variant = dict(shot_run, seed=base_seed + (k - 1) * 7919)
-                                    generate_shot(client, cfg, use_models, index, variant,
-                                                  lengths[index - 1], cand,
-                                                  ref_names=per_shot_refs[index - 1],
-                                                  first_frame=shot_first_frame, ffmpeg=ffmpeg,
-                                                  ref_audio_names=shot_voice_refs,
-                                                  last_frame=shot_last_frame,
-                                                  first_frame_local=shot_first_local,
-                                                  ref_local_items=per_shot_local_refs[index - 1],
-                                                  voice_ref_local=shot_voice_local)
+                                    try:
+                                        generate_shot(client, cfg, use_models, index, variant,
+                                                      lengths[index - 1], cand,
+                                                      ref_names=per_shot_refs[index - 1],
+                                                      first_frame=shot_first_frame, ffmpeg=ffmpeg,
+                                                      ref_audio_names=shot_voice_refs,
+                                                      last_frame=shot_last_frame,
+                                                      first_frame_local=shot_first_local,
+                                                      ref_local_items=per_shot_local_refs[index - 1],
+                                                      voice_ref_local=shot_voice_local)
+                                    except ShotQCFailed as exc:
+                                        log(f"  [qc] 候选 {k} 未入选：{exc}")
+                                        continue
                                     cache.commit(cand)
-                                chosen = gen.with_name(f"{cfg['title']}_shot{index:02d}_c{pick}.mp4")
+                                valid = {k: c for k, c in candidates.items() if c in cache.valid}
+                                if not valid or (pick is not None and pick not in valid):
+                                    blocked_shots.append(f"shot{index:02d} 没有可用的指定候选或通过质检的素材")
+                                    prev_first = None
+                                    continue
+                                if pick is None:
+                                    pick = _best_qc_candidate(valid)
+                                    log(f"  [qc] shot{index:02d} 按质检结果自动选用第 {pick} 个候选")
+                                chosen = valid[pick]
                                 if chosen in cache.valid:
                                     shutil.copyfile(chosen, gen)
                                     if chosen.with_suffix(".qc.json").is_file():
@@ -765,12 +853,16 @@ def main():
                                 and spk_nm
                                 and spk_nm not in runtime_voice_refs
                                 and ready(gen)
+                                and not collect_qc_failures([gen])
                             ):
                                 anchor_wav = workdir / "voice_refs" / f"{spk_nm}.wav"
                                 if vid.extract_voice_anchor(ffmpeg, gen, anchor_wav, ffprobe=ffprobe):
                                     runtime_voice_refs[spk_nm] = anchor_wav
                                     log(f"  [声纹锚点] 已自动锁定角色「{spk_nm}」原声 -> {anchor_wav.name}（后续镜头自动 ref2va 锁声线）")
                     cache.commit(gen)
+                    if not guard_qc(index, gen):
+                        prev_first = None
+                        continue
                 if gen not in cache.valid:
                     continue
                 if lip and want("lips") and not cache.check(
@@ -848,22 +940,10 @@ def main():
             log(f"=== 阶段:{ph} ===")
             prev_first = None       # 每趟重新累积首尾帧衔接
             _run_phase(ph)
+            require_review()
     else:
         _run_phase(None)
-
-    # 成片前汇总：重抽用完仍没过质检的镜头点名列出（block：生成时已按失败跳过；block_render：保留素材但不进成片；warn：只提示）
-    qc_failed = collect_qc_failures(
-        [workdir / "video" / f"{cfg['title']}_shot{i:02d}_gen.mp4" for i in range(1, len(shots) + 1)]
-    )
-    if qc_failed:
-        log("⚠ 以下镜头重抽后仍未通过质检，建议单独重拍后再出成片：")
-        for it in qc_failed:
-            iss = list((it.get("vlm") or {}).get("issues") or []) + list((it.get("asr") or {}).get("issues") or [])
-            log(f"   - shot{int(it.get('shot') or 0):02d} 得分 {float(it.get('score') or 0):.1f}：{'; '.join(map(str, iss))[:160]}")
-    qc_policy = str(cfg.get("qc_fail_policy") or "warn").strip().lower()
-    qc_excluded = {int(it.get("shot") or 0) for it in qc_failed} if qc_policy == "block_render" else set()
-    if qc_excluded:
-        log(f"  qc_fail_policy=block_render：以上 {len(qc_excluded)} 镜不进成片")
+        require_review()
 
     segments, kept_durations, kept_shot_indices, subtitles, subtitle_shot_indices, clock = [], [], [], [], [], 0.0
     shot_starts = {}
@@ -875,8 +955,8 @@ def main():
         up = workdir / "up" / f"{cfg['title']}_shot{index:02d}_up.mp4"
         lip = is_lip(shot)
         path = up if do_upscale else (lips if lip and index not in no_lip_audio else gen)
-        if path not in cache.valid or index in qc_excluded:
-            if index in wanted and index not in qc_excluded:
+        if path not in cache.valid:
+            if index in wanted:
                 sys.exit(f"shot{index:02d}: 当前版本缺少有效产物，拒绝拼接旧片或残片")
             continue
         ts_cut = max(0.0, float(shot.get("trim_start") or 0.0))
@@ -908,9 +988,9 @@ def main():
                     log(f"  [产品叠加] shot{index:02d} 已像素级合成 {ov_p.name} ({shot.get('product_overlay_pos') or 'bottom_right'})")
                     path = ov_done
         ep_bpm = max(0.0, float(cfg.get("bpm") or 0.0))
-        if ep_bpm > 0.0:
+        if ep_bpm > 0.0 and not str(shot.get("dialogue") or "").strip():
             cur_d = float(actual_dur[index - 1] or vid.probe_duration(path, ffmpeg, ffprobe) or 0.0)
-            snap_d = vid.snap_duration_to_bpm(cur_d, ep_bpm, trim_only=True)
+            snap_d = vid.snap_duration_to_bpm(cur_d, ep_bpm, max_sec=cur_d, trim_only=True)
             if cur_d > 0.5 and snap_d < cur_d - 0.08:
                 bpm_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_bpm.mp4"
                 bpm_p, bpm_dur, did_bpm = vid.trim_clip_bounds(

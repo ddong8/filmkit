@@ -577,6 +577,8 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             "models_used": res["models_used"],
             "elapsed_sec": res["elapsed_sec"],
             "literary_script": res["literary_script"],
+            "director_spec": res.get("director_spec") or {},
+            "output_format": out_fmt,
         }
 
         updated_ledger = ledger
@@ -592,7 +594,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             dir_spec = res.get("director_spec") or {}
             raw_shots = list(dir_spec.get("shots") or [])
             if not raw_shots and dir_spec.get("h3_scenes"):
-                raw_shots = wr_mod._draft_to_fallback_shots(res["literary_script"], output_format="studio_shots").get("shots") or []
+                raw_shots = wr_mod.h3_scenes_to_studio(dir_spec["h3_scenes"])
             if old_shots and raw_shots:
                 studio.save_script_revision(
                     eid,
@@ -608,7 +610,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             for cname, voice in voices_spec.items():
                 studio.upsert_character_by_name(proj["id"], cname, voice=str(voice or ""))
             shots_payload = []
-            scales = ("wide", "medium_wide", "medium", "closeup", "extreme_closeup", "ots")
+            scales = ("wide", "medium_wide", "two_shot", "medium", "closeup", "extreme_closeup", "ots")
             angles = ("eye_level", "low_angle", "high_angle", "dutch", "over_shoulder")
             for idx, raw in enumerate(raw_shots, 1):
                 cast = list(raw.get("cast") or [])
@@ -619,14 +621,20 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                 an_v = raw.get("camera_angle") if raw.get("camera_angle") in angles else "eye_level"
                 raw_dur = float(raw.get("duration") or 4.0)
                 if dial:
-                    est_f = engines.estimate_h3_frame_length(raw_dur, dialogue=dial, fps=24)
+                    try:
+                        est_f = engines.estimate_h3_frame_length(
+                            raw_dur, dialogue=dial, fps=24, allow_long=True,
+                            scene_mode=ep.get("engine") == "h3" and bool(st_cfg.get("h3_scene_mode", True)),
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=f"第 {idx} 镜：{exc}") from exc
                     cal_dur = round(est_f / 24.0, 2)
                 else:
                     cal_dur = round(max(2.0, min(7.0, raw_dur)), 2)
                 shots_payload.append({
                     "shot_type": "clip" if bool(raw.get("hero")) else "image",
                     "duration": cal_dur,
-                    "motion": str(raw.get("motion") or "zoom_in"),
+                    "motion": str(raw.get("motion") or "locked_static"),
                     "shot_scale": sc_v,
                     "camera_angle": an_v,
                     "eyeline": str(raw.get("eyeline") or "").strip().lower(),
@@ -637,6 +645,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                     "transition": str(raw.get("transition") or ("cut" if idx > 1 else "")).strip(),
                     "emotion": str(raw.get("emotion") or "").strip(),
                     "audio_bridge": str(raw.get("audio_bridge") or "").strip(),
+                    "speaker_side": str(raw.get("speaker_side") or "").strip(),
                     "sfx": str(raw.get("sfx") or "").strip(),
                     "cast": cast,
                     "dialogue": dial,
@@ -736,7 +745,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         wr_doc = ep.get("writers_room_report") if isinstance(ep.get("writers_room_report"), dict) else {}
 
         # 若本集尚未运行编剧室，按当前演播台分镜自动归组构造标准文学场次，保证任意剧集均可一键导出
-        if not (wr_doc.get("literary_script") or {}).get("scenes"):
+        if not (wr_doc.get("literary_script") or {}).get("scenes") and not (wr_doc.get("director_spec") or {}).get("h3_scenes"):
             shots = studio.list_shots(eid)
             if not shots:
                 raise HTTPException(status_code=400, detail="本集既无编剧室定稿也无分镜，无法导出制片脚本")
@@ -782,6 +791,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                 "cliffhanger": "",
                 "overall_score": 0,
                 "literary_script": {"scenes": synth_scenes},
+                "director_spec": {"shots": shots, "style": proj.get("style") or ""},
             }
 
         # 自动查找同项目最新一集模板脚本复用角色定妆照与声纹
@@ -803,6 +813,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                 out_path=out_path,
                 template_script_path=tpl_path,
                 aspect=(req_b.aspect or ep.get("aspect") or proj.get("aspect") or "vertical"),
+                shot_granularity=req_b.shot_granularity,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"导出 H3 制片脚本失败: {exc}") from exc

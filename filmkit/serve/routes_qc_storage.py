@@ -176,7 +176,9 @@ def register_qc_storage_routes(
         adjusted: list[dict[str, Any]] = []
         for s in shots:
             old_dur = float(s.get("duration") or 3.5)
-            new_dur = round(vid.snap_duration_to_bpm(old_dur, bpm, min_sec=1.5, max_sec=8.0, trim_only=False), 2)
+            # 已规划对白的镜头不得因吸附节拍缩短，尤其是超过 8 秒的整场戏。
+            min_dur = old_dur if str(s.get("dialogue") or "").strip() else 1.5
+            new_dur = round(vid.snap_duration_to_bpm(old_dur, bpm, min_sec=min_dur, max_sec=max(8.0, old_dur), trim_only=False), 2)
             if abs(new_dur - old_dur) >= 0.02:
                 studio.update_shot(s["id"], duration=new_dur)
             adjusted.append({
@@ -276,16 +278,20 @@ def register_qc_storage_routes(
                 ov_st = ov_abs.stat()
                 ov_sig = f":{ov_abs}:{ov_st.st_size}:{int(ov_st.st_mtime)}:{ov_pos}"
             kf_sig = f":kf={json.dumps(shot_kfs, separators=(',', ':'))}:g={shot_gain:.2f}" if (has_kf or has_gain) else ""
+            has_dialogue = bool(str(s.get("dialogue") or "").strip() or s.get("dialogue_lines"))
+            # 启用踩点的旧缓存可能已把超过 8 秒的镜头或对白尾音裁掉。
+            bpm_sig = f"bpm-v2:{ep_bpm:.3f}:dialogue={int(has_dialogue)}" if ep_bpm else "bpm0.0"
             stat = ap.stat()
             sig = hashlib.sha256(
-                f"{ap}:{stat.st_size}:{int(stat.st_mtime)}:{w_out}x{h_out}:{ts_cut:.2f}:{te_cut:.2f}:bpm{ep_bpm:.1f}{ov_sig}{kf_sig}".encode("utf-8")
+                f"{ap}:{stat.st_size}:{int(stat.st_mtime)}:{w_out}x{h_out}:{ts_cut:.2f}:{te_cut:.2f}:{bpm_sig}{ov_sig}{kf_sig}".encode("utf-8")
             ).hexdigest()[:16]
             seg = cache_dir / f"seg_{idx:02d}_{sig}.mp4"
+            bpm_tmp = cache_dir / f"bpm_{idx:02d}_{sig}.mp4"
             if seg.is_file() and seg.stat().st_size > 8192:
                 reused_segs += 1
                 if has_ov:
                     overlays_applied += 1
-                if ep_bpm > 0.0:
+                if ep_bpm > 0.0 and bpm_tmp.is_file():
                     bpm_snapped += 1
                 if has_kf:
                     keyframes_applied += 1
@@ -300,9 +306,13 @@ def register_qc_storage_routes(
                         src_for_norm = cut_p
                 if ep_bpm > 0.0:
                     cur_d = float(vid.probe_duration(src_for_norm, ff, fp) or 0.0)
-                    snap_d = vid.snap_duration_to_bpm(cur_d, ep_bpm, trim_only=True)
+                    snap_d = vid.snap_duration_to_bpm(cur_d, ep_bpm, max_sec=cur_d, trim_only=True)
+                    if has_dialogue and snap_d < cur_d - 0.08:
+                        # 用已裁首尾的实际音轨判断余量。无可用波形时保留完整对白镜。
+                        _, voice_end, _ = audio_sync.detect_speech_window(ff, src_for_norm, cur_d, fallback_tail=0.0)
+                        if snap_d < voice_end:
+                            snap_d = cur_d
                     if cur_d > 0.5 and snap_d < cur_d - 0.08:
-                        bpm_tmp = cache_dir / f"bpm_{idx:02d}_{sig}.mp4"
                         bpm_p, _, did_bpm = vid.trim_clip_bounds(
                             ff, src_for_norm, bpm_tmp, trim_start=0.0, trim_end=max(0.0, cur_d - snap_d),
                             ffprobe=fp, crf=16, preset="fast", threads=4,

@@ -417,8 +417,7 @@ def animate_via_gemini_omni(
         qc_ref_img = input_images[0] if input_images else None
 
         cur_prompt = base_prompt
-        best_score = -1.0
-        best_rank: tuple[int, float] = (-1, -1.0)
+        best_rank: tuple[bool, bool, float] | None = None
         best_tmp: Path | None = None
         best_issues: list[str] = []
         qc_suffix = ""
@@ -439,7 +438,7 @@ def animate_via_gemini_omni(
                         settings=settings,
                     )
                     if do_vlm_qc
-                    else {"passed": True, "skipped": True, "overall_score": 10.0}
+                    else {"passed": True, "skipped": True, "reason": "disabled"}
                 )
                 asr = (
                     audio_sync_mod.evaluate_shot_audio(cand_file, spoken_line, settings=settings)
@@ -453,52 +452,23 @@ def animate_via_gemini_omni(
                     if do_vlm_qc
                     else {"ok": True, "skipped": True, "dynamics_score": 0.75}
                 )
-                gnm_info = (dyn.get("gnm_face") or {}) if not dyn.get("skipped") else {}
-                gnm_active = bool(gnm_info and not gnm_info.get("skipped"))
-                gnm_hard_fail = bool(
-                    gnm_active and (
-                        gnm_info.get("lip_frozen_flag")
-                        or gnm_info.get("dead_stare_flag")
-                        or gnm_info.get("face_distortion_flag")
-                    )
-                )
-                v_score = float(qc.get("overall_score") or (10.0 if qc.get("passed") else 0.0))
-                a_score = float(asr.get("match_ratio") or 1.0) * 10.0
-                score = v_score if asr.get("skipped") else (a_score if qc.get("skipped") else round(0.6 * v_score + 0.4 * a_score, 2))
-                if not dyn.get("skipped"):
-                    dyn_delta = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 2.0
-                    if dyn.get("stiff_flag"):
-                        dyn_delta -= 1.2
-                    if gnm_hard_fail:
-                        dyn_delta -= 1.2
-                    score = round(score + dyn_delta, 2)
-                all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True)) and (not gnm_hard_fail) and (not bool(dyn.get("stiff_flag")))
-                all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True)) and bool(dyn.get("skipped", True))
-                rank = (1 if all_passed else 0, score)
-                if best_tmp is None or rank >= best_rank:
-                    best_rank = rank
-                    best_score = score
+                decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt)
+                if best_rank is None or decision.rank > best_rank:
+                    best_rank = decision.rank
                     if best_tmp and best_tmp != cand_file and best_tmp != raw_best:
                         best_tmp.unlink(missing_ok=True)
                     best_tmp = cand_file
-                    tags: list[str] = []
-                    if not qc.get("skipped"):
-                        tags.append(f"+qc{v_score:.1f}" + (f"r{attempt}" if attempt > 0 else ""))
-                    if not asr.get("skipped"):
-                        tags.append(f"+asr{float(asr.get('match_ratio') or 0):.2f}")
-                    if gnm_active:
-                        tags.append(f"+gnm{float(gnm_info.get('gnm_face_score') or 0):.2f}")
-                    qc_suffix = "".join(tags) + ("" if (all_passed or all_skipped) else "!")
-                    best_issues = list(qc.get("issues") or []) + list(asr.get("issues") or []) + (list(dyn.get("issues") or []) if not dyn.get("skipped") else [])
-                if all_passed or all_skipped or attempt >= max_qc_retries:
+                    qc_suffix = decision.suffix
+                    best_issues = decision.issues
+                if decision.passed or decision.pending or attempt >= max_qc_retries:
                     break
                 next_prompt = base_prompt
                 if not qc.get("passed") and not qc.get("skipped"):
                     next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, str(qc.get("fix_hint") or ""))
                 if not asr.get("passed") and not asr.get("skipped"):
                     next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
-                if gnm_hard_fail or bool(dyn.get("stiff_flag")):
-                    gnm_hint = "Confident expressive eye gaze with near-axis front-facing clarity, bright eye catchlights, vivid facial micro-expressions, natural blinking, clear mouth articulation synced to spoken Chinese dialogue, organic head and body motion."
+                if decision.face_failed or bool(dyn.get("stiff_flag")):
+                    gnm_hint = vlm_qc_mod.motion_reroll_hint(dyn, has_speech=bool(spoken_line))
                     next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
                 cur_prompt = next_prompt
             if best_tmp and best_tmp != raw_best and best_tmp.is_file():
@@ -506,8 +476,8 @@ def animate_via_gemini_omni(
             if qc_suffix.endswith("!") and str(settings.get("qc_fail_policy") or "warn").strip().lower() == "block":
                 raw_best.unlink(missing_ok=True)
                 raise RuntimeError(
-                    f"该镜重抽 {max_qc_retries + 1} 次仍未通过质检（{'; '.join(map(str, best_issues))[:240]}），"
-                    "已按「质检不合格不入片」策略丢弃，请调整描述后重拍"
+                    f"该镜生成 {attempt + 1} 次，尚未通过质检（{'; '.join(map(str, best_issues))[:240]}），"
+                    "已按「质检不合格不入片」策略丢弃，请检查质检服务或调整描述后重拍"
                 )
         finally:
             for attempt in range(1, max_qc_retries + 1):
@@ -525,6 +495,9 @@ def animate_via_gemini_omni(
 
         mode_short = "r2v" if effective_task == "reference_to_video" else "i2v"
         base_tag = f"gemini_omni:{model}:{mode_short}{qc_suffix}{fl_suffix}"
+        if can_upscale and qc_suffix.endswith("!") and settings.get("qc_fail_policy") != "warn":
+            raw_best.replace(out_path)
+            return out_path, base_tag
         if can_upscale:
             try:
                 _, sr_tag = upscale_fn(raw_best, settings, out_path)

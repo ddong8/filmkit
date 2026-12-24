@@ -260,7 +260,7 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
           updateClipField(clip.shot_id, { trim_end: nextTe });
         }
       } else if (edge === "right") {
-        const nextDur = Math.round(Math.max(0.8, Math.min(12, initDur + dt)) * 20) / 20;
+        const nextDur = Math.round(Math.max(0.8, Math.min(30, initDur + dt)) * 100) / 100;
         updateClipField(clip.shot_id, { duration: nextDur });
       }
     };

@@ -1,17 +1,11 @@
 import { Check, Columns2, X } from "lucide-react";
 import { candidateUrl, type Shot, type ShotCandidate } from "../../api/studio";
+import { parseQcBadge, qcBadgeTone } from "./studioConstants";
 
 interface Props {
   shot: Shot | null;
   onClose: () => void;
   onPick: (shotId: string, candidateId: string) => Promise<void> | void;
-}
-
-function parseTag(source?: string): { score: number | null; failed: boolean } {
-  if (!source) return { score: null, failed: false };
-  const m = source.match(/\+qc(\d+(?:\.\d+)?)/i);
-  const failed = /\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|asr\d+(?:\.\d+)?)!/i.test(source);
-  return { score: m ? Number(m[1]) : null, failed };
 }
 
 export function CandidateCompareModal({ shot, onClose, onPick }: Props) {
@@ -47,14 +41,14 @@ export function CandidateCompareModal({ shot, onClose, onPick }: Props) {
           {cands.map((cand, idx) => {
             const url = candidateUrl(cand);
             const active = shot.active_candidate?.id === cand.id;
-            const tag = parseTag(cand.source);
+            const tag = parseQcBadge(cand.source);
             return (
               <div
                 key={cand.id}
                 className={`flex min-w-0 flex-col rounded-xl border p-2.5 ${
                   active
                     ? "border-blue-500 bg-slate-900"
-                    : tag.failed
+                    : tag?.failed
                     ? "border-red-900/70 bg-slate-900/70"
                     : "border-slate-800 bg-slate-900/70"
                 }`}
@@ -64,18 +58,11 @@ export function CandidateCompareModal({ shot, onClose, onPick }: Props) {
                     候选 #{idx + 1} {cand.kind === "clip" ? "视频" : "图片"}
                   </span>
                   <div className="flex items-center gap-1.5">
-                    {tag.score !== null && (
+                    {tag && (
                       <span
-                        className={`rounded-full border px-2 py-0.5 text-[10px] tabular-nums ${
-                          tag.failed
-                            ? "border-red-700 bg-red-950/70 text-red-300"
-                            : tag.score >= 8
-                            ? "border-emerald-700 bg-emerald-950/60 text-emerald-300"
-                            : "border-amber-700 bg-amber-950/50 text-amber-300"
-                        }`}
+                        className={`rounded-full border px-2 py-0.5 text-[10px] tabular-nums ${qcBadgeTone(tag.score, tag.failed)}`}
                       >
-                        QC {tag.score.toFixed(1)}
-                        {tag.failed ? " 未过" : ""}
+                        QC {tag.label}
                       </span>
                     )}
                     {active && (

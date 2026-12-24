@@ -183,13 +183,17 @@ def write_qc_report(clip: Path, report: dict, *, attempts: int = 1) -> Path:
     out = qc_report_path(clip)
     data = dict(report)
     data["attempts"] = int(attempts)
-    data["qc_failed"] = not bool(report.get("passed", True))
-    out.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    data["qc_failed"] = not bool(report.get("passed", True)) or bool(data.get("review_pending"))
+    temp = out.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    temp.replace(out)
     return out
 
 
 def collect_qc_failures(clips) -> list[dict]:
     """汇总一批镜头里质检未通过的那些（读 .qc.json）；没有报告的镜头视为未做质检，不计入。"""
+    from .vlm_qc import review_pending
+
     failed: list[dict] = []
     for c in clips:
         rp = qc_report_path(Path(c))
@@ -197,10 +201,17 @@ def collect_qc_failures(clips) -> list[dict]:
             continue
         try:
             data = json.loads(rp.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if data.get("qc_failed"):
-            failed.append({"clip": str(c), **data})
+            if not isinstance(data, dict) or not ({"qc_failed", "passed"} & data.keys()):
+                raise ValueError("missing review status")
+            checks = [data[k] for k in ("vlm", "asr") if k in data]
+            if not all(isinstance(check, dict) for check in checks):
+                raise ValueError("malformed review")
+        except (OSError, ValueError):
+            data = {"review_pending": True, "vlm": {"issues": ["质检报告损坏，待复核"]}}
+            checks = []
+        pending = review_pending(data) or any(review_pending(check) for check in checks)
+        if pending or data.get("qc_failed") or data.get("passed") is False or any(check.get("passed") is False for check in checks):
+            failed.append({**data, "clip": str(c), "qc_failed": True, "review_pending": pending, "passed": False})
     return failed
 
 
@@ -278,7 +289,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
     base_seed = int(shot.get("seed", 1000 + index))
     dest_path = Path(dest)
     cur_text = base_text
-    best_score = -1.0
+    best_rank = None
     best_file: Path | None = None
     best_report: dict | None = None
     try:
@@ -304,7 +315,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                     log=log,
                 )
                 if do_vlm_qc
-                else {"passed": True, "skipped": True, "overall_score": 10.0}
+                else {"passed": True, "skipped": True, "reason": "disabled"}
             )
             asr = (
                 audio_sync_mod.evaluate_shot_audio(
@@ -319,24 +330,18 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                 if do_asr_qc
                 else {"passed": True, "skipped": True, "match_ratio": 1.0}
             )
-            v_score = float(qc.get("overall_score") or (10.0 if qc.get("passed") else 0.0))
-            a_score = float(asr.get("match_ratio") or 1.0) * 10.0
-            score = v_score if asr.get("skipped") else (a_score if qc.get("skipped") else round(0.6 * v_score + 0.4 * a_score, 2))
-            all_passed = bool(qc.get("passed", True)) and bool(asr.get("passed", True))
-            all_skipped = bool(qc.get("skipped", True)) and bool(asr.get("skipped", True))
-            # 合格的候选永远优先于不合格的，分数只在同一档里比
-            rank = (1 if all_passed else 0, score)
-            best_rank = (1 if (best_report or {}).get("passed") else 0, best_score)
-            if best_file is None or rank >= best_rank:
-                best_score = score
+            v_score = vlm_qc_mod.review_score(qc)
+            decision = vlm_qc_mod.review_candidate(qc, asr, attempt=attempt)
+            if best_rank is None or decision.rank > best_rank:
+                best_rank = decision.rank
                 if best_file and best_file != cand_dest and best_file != dest_path:
                     best_file.unlink(missing_ok=True)
                 best_file = cand_dest
                 best_report = {
-                    "shot": index, "attempt": attempt, "seed": cur_seed, "passed": all_passed,
-                    "score": score, "vlm": qc, "asr": asr,
+                    "shot": index, "attempt": attempt, "seed": cur_seed, "passed": decision.passed,
+                    "review_pending": decision.pending, "score": decision.score, "vlm": qc, "asr": asr,
                 }
-            if all_skipped or all_passed or attempt >= max_qc_retries:
+            if decision.passed or decision.pending or attempt >= max_qc_retries:
                 if not qc.get("skipped"):
                     log(f"  [vlm-qc] shot{index:02d} 打分 {v_score:.1f}/10 ({'PASS' if qc.get('passed') else 'KEEP_BEST'})"
                         + (f" issues={qc.get('issues')}" if qc.get("issues") else ""))

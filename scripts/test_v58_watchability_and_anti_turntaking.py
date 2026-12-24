@@ -230,10 +230,14 @@ def test_focused_shots_export_granularity() -> None:
     assert raw_shots and len(raw_shots) == 3, raw_shots
     # 第 1 镜双人同框只传 lin + lu（绝不塞入未入画的 shen 稀释锁脸）
     assert raw_shots[0]["refs"] == ["lin", "lu"], raw_shots[0]
-    assert raw_shots[0]["length"] == 158
-    # 第 2 镜女主单人反杀特写只传 shen 1 人，长度 175f (7.29s)
+    # 不能把完整对白强行压进 158/175 帧，按 2.4 字/秒保留首尾气口，对齐 17k+5。
+    for shot in raw_shots[:2]:
+        n = cine.count_spoken_cn_chars(shot["beats"][0]["line"])
+        assert n / 2.4 + 0.65 <= shot["length"] / 24 < n / 2.4 + 1.9
+        assert (shot["length"] - 5) % 17 == 0
+    # 第 2 镜女主单人反杀特写只传 shen 1 人，长句需要更长的发声时间。
     assert raw_shots[1]["refs"] == ["shen"], raw_shots[1]
-    assert raw_shots[1]["length"] == 175
+    assert raw_shots[1]["length"] > raw_shots[0]["length"]
     # 第 3 镜无声破防反应镜只传 lu 1 人，长度 124f (5.17s = 17*7+5)
     assert raw_shots[2]["refs"] == ["lu"], raw_shots[2]
     assert raw_shots[2]["length"] == 124

@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from filmkit import video as vid
 from filmkit.pipeline import inpaint as inpaint_mod
 from filmkit.serve import gpu_pool, lora_trainer
-from filmkit.serve.studio_store import make_slug
+from filmkit.serve.studio_store import is_qc_failed_source, make_slug
 
 
 class LoraTrainReq(BaseModel):
@@ -481,6 +481,8 @@ def register_v3_frontier_routes(
                     )
                 raise HTTPException(status_code=400, detail=f"Wan VACE 局部重绘失败: {e}")
 
+        if is_qc_failed_source(act.get("source")):
+            src_tag += "+pending!"
         studio.record_usage(
             action="shot_inpaint", engine=src_tag.split(":")[0], model=src_tag,
             target_id=sid, project_id=proj["id"], episode_id=ep["id"],

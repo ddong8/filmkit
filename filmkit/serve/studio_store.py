@@ -14,6 +14,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from filmkit.pipeline.vlm_qc import is_qc_failed_source
+
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 
 _SCHEMA = """
@@ -277,7 +279,6 @@ H3_SPEED_TIERS: dict[str, dict[str, Any]] = {
     "balanced": {"steps": 20, "teacache": True, "teacache_thresh": 0.08, "label": "均衡提速（20步 + 保守TeaCache 0.08，提速约35%）"},
     "fast": {"steps": 18, "teacache": True, "teacache_thresh": 0.11, "label": "极速出片（18步 + TeaCache 0.11，提速约45%）"},
 }
-_QC_FAILED_TAG = re.compile(r"\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|asr\d+(?:\.\d+)?)!")
 
 
 def resolve_h3_speed_tier(settings: dict[str, Any]) -> tuple[int, bool, float]:
@@ -295,11 +296,6 @@ def resolve_h3_speed_tier(settings: dict[str, Any]) -> tuple[int, bool, float]:
 def normalize_qc_fail_policy(value: Any) -> str:
     v = str(value or "").strip().lower()
     return v if v in QC_FAIL_POLICIES else "block_render"
-
-
-def is_qc_failed_source(source: Any) -> bool:
-    """候选来源标签里带 `+qc6.4r1!` / `+asr0.70!` 表示重抽用完仍未通过质检。"""
-    return bool(_QC_FAILED_TAG.search(str(source or "")))
 
 
 def qc_failed_shot_numbers(shots: list[dict[str, Any]]) -> list[int]:
@@ -367,7 +363,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_ssh_remote_ctrl_port": 8199,    # 远端控制通道端口（可选，0=不转发）
     "h3_speed_tier": "custom",               # H3 推理档位：custom（按下方手动步数/TeaCache）| quality | balanced | fast
     "vlm_qc_enabled": True,                  # 热卡在线 VLM 视觉质检：每镜生成完自动抽帧打分，画风漂移/假表情/镜内硬切时趁热卡当场重抽
-    "vlm_qc_model": "gemini-4-helium",       # 在线视觉质检模型（支持 auto 动态升级，无 Key 时自动安全跳过，绝不阻塞渲染）
+    "vlm_qc_model": "auto",
+    "vlm_qc_network_retries": 1,             # 仅重试现有素材评分，不生成新视频
     "vlm_qc_min_score": 7.0,                 # 在线质检最低及格分（0~10）
     "vlm_qc_max_retries": 1,                 # 单镜热卡自动重抽上限（0~2）
     "qc_fail_policy": "block_render",        # 重抽用完仍未过质检：block_render（保留素材标红，合成成片/批量超分前拦截，默认）| warn（只提示）| block（生成时直接丢弃）
@@ -2684,6 +2681,9 @@ class StudioStore:
             raise ValueError("剧集还没有分镜")
 
         st = self.get_settings()
+        bad = qc_failed_shot_numbers(shots)
+        if bad and normalize_qc_fail_policy(st.get("qc_fail_policy")) != "warn":
+            raise ValueError(f"第 {'、'.join(map(str, bad))} 镜未通过质检或待复核，请先检查选用素材")
         aspect = ep.get("aspect") or proj.get("aspect") or "vertical"
         engine = ep.get("engine") or proj.get("default_engine") or "external"
         from filmkit.serve import engines as eng
@@ -2767,7 +2767,8 @@ class StudioStore:
                     item["first_frame"] = rel
                     item["seed"] = 1000 + idx
                     item["length"] = eng.estimate_h3_frame_length(
-                        float(s.get("duration") or 4.0), dialogue=dial_str, fps=24
+                        float(s.get("duration") or 4.0), dialogue=dial_str, fps=24,
+                        scene_mode=bool(st.get("h3_scene_mode", True)),
                     )
                 else:
                     item["image"] = rel
@@ -2779,7 +2780,8 @@ class StudioStore:
                 item["seed"] = 1000 + idx
                 if engine == "h3":
                     item["length"] = eng.estimate_h3_frame_length(
-                        float(s.get("duration") or 4.0), dialogue=dial_str, fps=24
+                        float(s.get("duration") or 4.0), dialogue=dial_str, fps=24,
+                        scene_mode=bool(st.get("h3_scene_mode", True)),
                     )
                 else:
                     item["length"] = max(61, int(round(float(s.get("duration") or 3.5) * 24)))
@@ -2937,7 +2939,8 @@ class StudioStore:
             "h3_teacache": eff_teacache,
             "h3_teacache_thresh": eff_teacache_th,
             "vlm_qc_enabled": bool(st.get("vlm_qc_enabled", True)),
-            "vlm_qc_model": str(st.get("vlm_qc_model") or "gemini-4-helium").strip(),
+            "vlm_qc_model": str(st.get("vlm_qc_model") or "auto").strip(),
+            "vlm_qc_network_retries": max(0, min(2, int(st.get("vlm_qc_network_retries", 1)))),
             "vlm_qc_min_score": float(st.get("vlm_qc_min_score") or 7.0),
             "vlm_qc_max_retries": max(0, min(2, int(st.get("vlm_qc_max_retries", 1)))),
             "qc_fail_policy": normalize_qc_fail_policy(st.get("qc_fail_policy")),

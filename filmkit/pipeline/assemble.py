@@ -1,6 +1,7 @@
 """filmkit pipeline: assemble 段(从 make_film.py 拆出,行为不变)。
 """
 from .. import video as vid
+from .direction import reaction_shift
 from pathlib import Path
 from .common import log, MIN_BYTES
 
@@ -64,11 +65,12 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             sh_nxt = raw_shots[i + 1] if (i + 1 < len(raw_shots) and isinstance(raw_shots[i + 1], dict)) else {}
             cur_spoken = bool((sh_cur.get("dialogue") or "").strip()) or bool(sh_cur.get("lip_sync"))
             nxt_silent_reaction = (not (sh_nxt.get("dialogue") or "").strip()) and (sh_nxt.get("lip_sync") is False)
-            bridge_cur = str(sh_cur.get("audio_bridge") or "").strip().lower()
-            if bridge_cur in ("none", "hard"):
-                continue
+            if kept_shot_indices and len(kept_shot_indices) == len(segments) and int(kept_shot_indices[i+1]) != int(kept_shot_indices[i]) + 1:
+                continue  # 跳镜前后并非原定对手戏
             if cur_spoken and nxt_silent_reaction and durations[i] >= 2.4 and durations[i + 1] >= 1.8:
-                shift = min(0.55, durations[i] * 0.16, durations[i + 1] * 0.25)
+                start = sum(audio_durations[:i])
+                end = max((b - start for a, b, _ in subtitles or [] if start <= a < start + durations[i]), default=None)
+                shift = reaction_shift(sh_cur, sh_nxt, durations[i], durations[i + 1], end, float(cfg.get("fps") or 24))
                 if shift >= 0.22 and vid.has_audio(workdir / audio_segments[i], ffmpeg, ffprobe):
                     lc_name = f"_lcutv_{i:02d}.mp4"
                     new_v_dur = durations[i] - shift
@@ -78,9 +80,9 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                         threads=int(cfg.get("encode_threads", 1)),
                     )
                     segments[i] = lc_name
-                    durations[i] = new_v_dur
+                    durations[i] = float(vid.probe_duration(workdir / lc_name, ffmpeg, ffprobe) or new_v_dur)
                     cleanup_extra.append(lc_name)
-                    lcut_shifts[i + 1] = shift
+                    lcut_shifts[i + 1] = audio_durations[i] - durations[i]
                     lcut_applied += 1
         if lcut_applied and subtitles:
             # 后续分镜的字幕起止时间同步前移累计 shift，说话镜自身字幕留在原语音时刻

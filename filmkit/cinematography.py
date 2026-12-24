@@ -1279,6 +1279,82 @@ def count_spoken_cn_chars(text: str) -> int:
     return len(_CN_SPOKEN_STRIP_RE.sub("", str(text or "")))
 
 
+def _beat_weight(
+    beat: dict[str, Any], target_cps: float, min_spoken_sec: float, min_silent_sec: float,
+) -> float:
+    line = str(beat.get("line") or beat.get("dialogue") or "").strip()
+    chars = count_spoken_cn_chars(line)
+    if not chars:
+        return min_silent_sec
+    # 首尾起落与句内停顿占用真实时间，不能在已经填满的发声窗口外另许气口。
+    pauses = len(re.findall(r"[，、；。！？,;!?…—]+(?=.+)", line))
+    return max(min_spoken_sec, chars / max(1.6, target_cps) + 0.65 + min(0.5, pauses * 0.18))
+
+
+def plan_scene_takes(
+    beats: list[dict[str, Any]], *, focused: bool = False, requested_frames: int = 0, allow_long: bool = True,
+) -> list[dict[str, Any]]:
+    """按原有拍的边界分段。保留完整台词，只有单拍本身放不下时才启用长场节点。"""
+    groups: list[list[dict[str, Any]]] = []
+    spent = 0.0
+    for idx, beat in enumerate(beats, 1):
+        seconds = _beat_weight(beat, 2.4, 3.2, 2.0)
+        if seconds * 24 > (719 if allow_long else 362):
+            raise ValueError(f"第 {idx} 拍需要约 {seconds:.1f} 秒，超过可用的视频时长，请在完整句之间拆拍")
+        if not groups or focused or (spent + seconds) * 24 > 362:
+            groups.append([])
+            spent = 0.0
+        groups[-1].append(beat)
+        spent += seconds
+    takes = []
+    for group in groups:
+        # 原场长只约束未拆分的整场。自动分段后不能把整场时长复制到每个小段。
+        length = max(124, min(362, requested_frames)) if len(groups) == 1 and not focused else 124
+        long_take = len(group) == 1 and _beat_weight(group[0], 2.4, 3.2, 2.0) * 24 > 362
+        planned, _ = rebalance_scene_pacing(
+            [{"length": length, "beats": group}], min_silent_sec=2.0, max_clip_frames=719 if long_take else 362,
+        )
+        if long_take:
+            planned[0]["context_windows"] = True
+        takes.append(planned[0])
+    return takes
+
+
+def can_chain_scene_tail(previous: dict[str, Any] | None, current: dict[str, Any]) -> bool:
+    """只让同一段表演的连续动作复用尾帧，反打、换人和证物插镜不能借前一镜构图。"""
+    if not previous or not previous.get("beats") or not current.get("beats"):
+        return False
+    key = current.get("continuity_id") or current.get("scene_id")
+    if not key or key != (previous.get("continuity_id") or previous.get("scene_id")):
+        return False
+    if not current.get("location") or current.get("location") != previous.get("location"):
+        return False
+    if not previous.get("refs") or previous.get("refs") != current.get("refs"):
+        return False
+    before, after = previous["beats"][-1], current["beats"][0]
+    for item in (current, after):
+        if item.get("break_continuity") or item.get("chain_tail") is False or item.get("chain_tail_frames") == 0:
+            return False
+    for beat in (before, after):
+        if beat.get("no_face") or beat.get("eyeline") in ("at_prop", "profile_left", "profile_right"):
+            return False
+        if beat.get("scale") not in ("medium", "medium_wide", "closeup", "two_shot"):
+            return False
+        if re.search(r"over[- ]the[- ]shoulder|\bots\b|reverse shot|过肩|反打", str(beat.get("camera") or ""), re.I):
+            return False
+    focus = after.get("focus") or after.get("speaker")
+    if not focus or focus != (before.get("focus") or before.get("speaker")):
+        return False
+    if before.get("scale") != after.get("scale") or before.get("speaker") != after.get("speaker"):
+        return False
+    if "continue_action" in after:
+        return bool(after["continue_action"])
+    return bool(current.get("chain_tail") or after.get("chain_tail") or re.search(
+        r"\b(?:continues?|resumes?|still holding|picks up where)\b|接上|继续|延续|接着|紧接|仍握",
+        str(after.get("action") or ""), re.I,
+    ))
+
+
 def audit_dialogue_pacing(
     shots: list[dict[str, Any]],
     *,
@@ -1380,7 +1456,7 @@ def rebalance_scene_pacing(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """确定性电影节奏呼吸重排器：
     1) 当某场对白需要更多气口时，自动将单场帧长沿 MiniMax-H3 17k+5 网格扩足至 362 帧（15.08s），不白白浪费 1~2 秒留白；
-    2) 按每拍真实发声字数 + 句间呼吸气口（1.15s）与无声反应拍权重按比例重分配 `beats[i].at`，
+    2) 按每拍真实发声字数 + 句间呼吸气口与无声反应拍权重按比例重分配 `beats[i].at`，
        彻底消除「17 字塞进 2.8 秒抢拍、9 字却占 4.5 秒」的时间窗失衡。
     """
     out: list[dict[str, Any]] = []
@@ -1395,24 +1471,14 @@ def rebalance_scene_pacing(
             out.append(sc)
             continue
 
-        weights: list[float] = []
-        spoken_total = 0
-        for b in beats:
-            c = count_spoken_cn_chars(str(b.get("line") or b.get("dialogue") or ""))
-            spoken_total += c
-            if c > 0:
-                weights.append(max(min_spoken_sec, c / max(1.6, target_cps) + 1.15))
-            else:
-                weights.append(min_silent_sec)
+        weights = [_beat_weight(b, target_cps, min_spoken_sec, min_silent_sec) for b in beats]
 
         ideal_sec = sum(weights)
         old_len = int(sc.get("length") or 328)
         # 若有台词或理想节奏超过当前帧长，主动拉满到 17k+5 网格（最高 362f = 15.08s）换取真实呼吸留白
-        want_frames = max(old_len, int(round(ideal_sec * 24.0)))
-        if spoken_total >= 26:
-            want_frames = max(want_frames, max_clip_frames)
-        max_k = max(14, (int(max_clip_frames) - 5) // 17)
-        k_grid = max(14, min(max_k, int((want_frames - 5 + 16) // 17)))
+        want_frames = max(old_len, math.ceil(ideal_sec * 24.0))
+        max_k = max(7, (int(max_clip_frames) - 5) // 17)
+        k_grid = max(7, min(max_k, int((want_frames - 5 + 16) // 17)))
         new_len = 17 * k_grid + 5
         if new_len > old_len:
             expanded_scenes += 1
@@ -1511,11 +1577,22 @@ def build_multishot_scene_prompt(
             "Every character's face must match their reference picture exactly in every shot; "
             "ignore any room wall, window, candle, oil lamp, or background behind the person inside the reference pictures and stage every character strictly in the scene location below."
         )
+    windows = scene_beat_windows(shot)
+    # 旧制片脚本已锁帧且可能有缓存，不能原地扩拍。只有窗口容纳得下时才指定慢语速。
+    spoken = [(b, end - start) for b, (start, end) in zip(beats, windows) if b.get("line")]
+    relaxed = all(_beat_weight(b, 2.5, 0.0, 0.0) <= span for b, span in spoken)
+    rhythm = ""
+    if spoken:
+        rhythm = (
+            "Use conversational Mandarin (~2.0-2.5 Chinese characters per second), breathing at punctuation. "
+            if relaxed else
+            "Match each line to its allotted time. Begin speaking promptly and preserve every syllable. "
+        ) + "Use natural emphasis, never rushed or monotone. "
     for j, k in enumerate(audio_spk):
         if k in sid:
             head.append(
                 f"The exact standard Mainland Mandarin voice timbre of <Audio {j + 1}> is strictly matched for (S{sid[k]}) {names.get(k) or k}, "
-                "performing ONLY the vocal timbre while acting with grounded live-action cinema prosody — natural unhurried conversational cadence (~2.0-2.5 spoken characters per second), rich pitch variation, audible natural breaths and deliberate 0.5-1.0s emotional pauses between lines (never rushed rapid-fire delivery or flat news-anchor reading)."
+                "matching ONLY the vocal timbre, with natural breath and pitch variation."
             )
 
     same_place = ""
@@ -1523,23 +1600,23 @@ def build_multishot_scene_prompt(
         same_place = " in the same location" + (f" of <Picture {scene_pic}>" if scene_pic else "") + (f" ({lighting})" if lighting else "")
     parts: list[str] = []
     style = (style_base or "").strip()
-    eyeline_intro = (
+    inserts_only = bool(beats) and all(b.get("no_face") for b in beats)
+    eyeline_intro = "" if not spoken or inserts_only else (
         "Direct full-frontal camera-aligned cinematography on every speaking close-up and medium shot: "
-        "whenever a character speaks, position the camera squarely straight in front of them so their full front face, symmetrical nose bridge, and both eyes face directly straight into the camera lens (0-degree frontal facing while speaking, bright eye catchlights, vivid living micro-expressions and natural blinking); "
+        "place the lens at the scene partner's eye position for dialogue, with bright eye catchlights. "
+        "Preserve screen direction across reverse angles. "
     )
     eff_look = str(shot.get("portrait_look") or portrait_look or "auto")
-    skin_clause = video_skin_look_clause(eff_look, preset=preset, style_base=style)
+    skin_clause = "" if inserts_only else video_skin_look_clause(eff_look, preset=preset, style_base=style)
     intro = (
         f"{style + '. ' if style else ''}"
         + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
-        + "Observable lived-in human micro-acting with realistic baseline stillness, natural blinking, subtle breathing, and authentic weight shifts; "
+        + ("" if inserts_only else "A gesture starts in response to what was just heard or seen, then settles. ")
         + eyeline_intro
         + (f"{skin_clause}. " if skin_clause else "")
-        + "Disciplined cinema camera choreography: strictly execute each shot's specified movement "
-        "(locked-off static tripod, shallow-depth rack focus, lateral truck, pull-back, pan, pedestal, or constant-distance arc) "
-        "and NEVER add unprompted forward push-in or zoom drift. "
-        "Unhurried prestige film dialogue rhythm: deliver every spoken line at a natural conversational cinema pace (~2.0-2.5 Chinese characters per second) with crisp 0.5-1.0s silent breathing pauses and reactive stillness between speakers — never rushed or breathless gabbling. "
-        "Strictly no on-screen text, subtitles, captions, logos or watermark. "
+        + "Execute only the specified camera move. NEVER add unprompted forward push-in or zoom drift. "
+        + rhythm
+        + "Strictly no on-screen text, subtitles, captions, logos or watermark. "
     )
     _oblique_re = re.compile(
         r"\b(?:turns?\s+to\s+[^,.;]{1,36}\s+off[- ]?(?:screen|camera)|looking\s+off[- ]?(?:screen|camera)|"
@@ -1553,12 +1630,15 @@ def build_multishot_scene_prompt(
         r"nose\s+(?:flushing|turning)\s+(?:bright\s+)?(?:pink|red|crimson))\b",
         re.IGNORECASE,
     )
-    windows = scene_beat_windows(shot)
     allow_tac = bool(shot.get("weapon_action") or shot.get("allow_tactical_gadgets"))
+    previous_prop = str(shot.get("previous_prop_state") or "").strip()
+    if previous_prop and not shot.get("break_continuity"):
+        head.append(f"At the cut, preserve this prior prop state if visible: {previous_prop}.")
     for i, b in enumerate(beats):
         cam = clean_micro_acting_and_gadgets(str(b.get("camera") or "").strip(), allow_tactical=allow_tac)
         raw_act = clean_micro_acting_and_gadgets(str(b.get("action") or "").strip(), allow_tactical=allow_tac)
         raw_micro = clean_micro_acting_and_gadgets(str(b.get("micro_acting") or "").strip(), allow_tactical=allow_tac)
+        reaction = clean_micro_acting_and_gadgets(str(b.get("reaction") or "").strip(), allow_tactical=allow_tac)
         act = _face_stain_re.sub("eyes glistening softly with natural even skin tone", raw_act)
         micro = _face_stain_re.sub("eyes glisten softly with natural even skin tone", raw_micro)
         all_char_keys = list(dict.fromkeys([*refs, *spk_order, *list(names.keys())]))
@@ -1566,10 +1646,11 @@ def build_multishot_scene_prompt(
             act = act.replace("{" + k + "}", who(k))
             cam = cam.replace("{" + k + "}", who(k))
             micro = micro.replace("{" + k + "}", who(k))
+            reaction = reaction.replace("{" + k + "}", who(k))
         seg = f"[Shot {i + 1}] "
         if i > 0:
             seg += f"At {_fmt_ts(windows[i][0])}, hard cut to "
-        cam_cls = classify_camera_move(cam)
+        cam_cls = classify_camera_move(cam, str(b.get("camera_move") or ""))
         if cam and cam_cls in ("unanchored", "locked_static") and not _CAM_ANTI_PUSH_PHRASE_RE.search(cam):
             cam = f"{cam.rstrip(' ,.;')}, holding stationary camera distance with zero forward push-in or zoom"
         seg += (cam[0].lower() + cam[1:] if (i > 0 and cam) else cam)
@@ -1578,7 +1659,11 @@ def build_multishot_scene_prompt(
         b_scale = str(b.get("scale") or b.get("shot_scale") or "").strip().lower()
         if len(beats) == 1:
             seg += "Single continuous unbroken camera take from first frame to final frame with zero mid-shot jump cuts or sudden scale jumps. "
-        if b_scale == "two_shot":
+        if cam_cls in ("locked_static", "unanchored", "rack_focus"):
+            seg += "Keep the same field of view, frame edges and background landmarks at the start, midpoint and end. "
+            if not b.get("no_face"):
+                seg += "Keep headroom and subject size stable; let the gesture carry the change. "
+        if b_scale == "two_shot" and not b.get("no_face"):
             seg += (
                 "Two-character same-frame staging: keep both characters visibly together in the same 35mm vertical frame throughout the entire shot "
                 "interacting naturally in shared space while the speaking character's face and eyes face clearly toward the camera lens. "
@@ -1595,7 +1680,15 @@ def build_multishot_scene_prompt(
             or "profile" in cam_low
         )
         want_frontal_speak = bool(line and spk and not is_explicit_non_frontal)
-        if b_scale == "two_shot":
+        listener = str(b.get("listener") or "").strip()
+        if b.get("no_face"):
+            seg += "Insert detail only: show the object and contact point, keeping faces outside the frame. "
+        elif b_scale == "ots" or "over-the-shoulder" in cam_low or "over the shoulder" in cam_low:
+            partner = who(listener) if listener and listener != spk else "the listener"
+            seg += f"Frame over the shoulder of {partner}, using the near shoulder as a soft foreground edge. "
+            if spk and line:
+                seg += f"{who(spk)} speaks frontally with both eyes aligned directly into the camera lens. "
+        elif b_scale == "two_shot":
             if (b_eye == "to_camera" or (line and spk)) and not b.get("no_face"):
                 seg += (
                     "Natural dual-character frontal clarity within the 35mm two-shot: active speaker's face and eyes face clearly toward the camera lens "
@@ -1606,17 +1699,29 @@ def build_multishot_scene_prompt(
             seg += "Direct full-frontal straight-on framing facing squarely into the camera lens: full front face symmetrical to the lens and both eyes aligned directly straight at the camera while speaking, bright eye catchlights, vivid living micro-expressions and natural blinking. "
             if act and want_frontal_speak:
                 act = _oblique_re.sub("faces squarely straight toward the camera", act)
+        elif b_eye == "at_prop":
+            seg += EYELINE_DIRECTIVES["at_prop"].rstrip(".") + ". "
         elif b_eye == "near_axis" and not is_explicit_non_frontal:
             seg += "Direct front-facing framing: full front face angled squarely toward the camera with both eyes aligned straight toward the lens, bright catchlights and vivid facial micro-expressions. "
         elif b_eye in EYELINE_DIRECTIVES and b_eye not in ("each_other", "at_prop", "to_camera"):
             seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
         elif b_scale == "closeup" and not b.get("no_face") and "profile" not in cam_low and "over-the-shoulder" not in cam_low:
             seg += "Direct front-facing clarity with full front face and both eyes facing squarely toward the camera lens. "
+        if listener and listener != spk and not b.get("no_face"):
+            if reaction and reaction not in act:
+                seg += f"Silent reaction from {who(listener)}: {reaction.rstrip('.')}. "
+            elif not reaction and b_scale != "ots":
+                seg += f"{who(listener)} stays silent; let the speaker's last words interrupt the listener's gesture before the cut. "
         if act:
             seg += act.rstrip(".") + ". "
         if micro:
             seg += micro.rstrip(".") + ". "
-        beat_blob = f"{cam} {act} {micro}"
+        prop = str(b.get("prop_state") or (shot.get("prop_state") if len(beats) == 1 else "") or "").strip()
+        if prop:
+            seg += f"Visible prop continuity: {prop}. Preserve its design, material and color through any handover. "
+        if b.get("sound") and len(beats) > 1:
+            seg += f"Sync this sound only to the visible action in this beat: {b['sound']}. "
+        beat_blob = f"{cam} {act} {micro} {prop}"
         if _TEXT_PROP_RE.search(beat_blob):
             seg += (
                 "Hero prop stability: hold the inscribed prop steady in crisp focus with clean authentic proportions — "
@@ -1631,12 +1736,19 @@ def build_multishot_scene_prompt(
             tone = _compact_tone_hint(str(b.get("tone") or "natural").strip())
             vspec = str(voices.get(spk) or "natural voice speaking standard Mainland Mandarin with accurate four tones, zero regional accent").strip()
             vocal_prep, vocal_style, clean_vspec = _compile_expressive_vocal_direction(tone, vspec)
+            span = windows[i][1] - windows[i][0]
+            seg += f"Complete this line within {span:.2f}s. "
             frontal_prefix = "Facing squarely front-on with both eyes aligned directly into the camera lens, " if want_frontal_speak else ""
             seg += f"{frontal_prefix}{vocal_prep}(S{sid[spk]}) says {vocal_style} in a {clean_vspec}, {tone}: <d>[Chinese] {line} </d> "
         else:
-            seg += "Silent visual breathing beat with zero spoken dialogue: hold natural lived-in stillness, eye reaction, and environmental foley so the surrounding dialogue lands with cinematic weight. "
+            seg += "Silent visual breathing beat with zero spoken dialogue. Complete the visible action and let the resulting change register. "
         parts.append(seg.strip())
-    sound = str(shot.get("sound") or "Authentic realistic on-location ambience and natural foley.").strip()
+    own_sound = beats[0].get("sound") if len(beats) == 1 else None
+    sound = str(own_sound or shot.get("sound") or "Authentic realistic on-location ambience and natural foley.").strip()
+    if (len(beats) == 1 and not own_sound and not shot.get("continuity_id")
+            and re.search(r"_s\d+_b\d+$", str(shot.get("scene_id") or ""))):
+        # 早期聚焦脚本每拍都带着同一段整场拟音，不能让夹在中间的听者镜也响起摔包、脚步等冲击声。
+        sound = str(shot.get("ambience") or "Natural location ambience; synchronize foley only to visible movement in this take.")
     music = str(shot.get("music") or "None.").strip()
     head_txt = " ".join(head)
     return (

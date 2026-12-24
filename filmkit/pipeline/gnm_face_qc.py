@@ -320,6 +320,7 @@ def extract_frame_face_metrics(
 
     return {
         "face_visible": True,
+        "face_width_ratio": round((fx1 - fx0) / max(iw, 1), 4),
         "core_sigma_px": round(core_sig, 3),
         "median_sigma_px": round(all_sig, 3),
         "iod_roi": round(iod, 2),
@@ -551,6 +552,14 @@ def aggregate_gnm_face_sequence(
         + 0.14 * max(0.0, 1.0 - stare_penalty),
         4,
     )
+    # 对单个连续跟踪段求稳健幅度，不跨硬切或失跟比较不同人的脸。
+    size_ratios = []
+    for track in segments:
+        widths = [frame_metrics[i].get("face_width_ratio") for i in track]
+        widths = [w for w in widths if w and 0.08 <= w <= 1.25]
+        if len(widths) >= max(6, eff_fps):
+            lo, hi = np.percentile(widths, [10, 90])
+            size_ratios.append(float(hi / lo))
     return {
         "ok": True,
         "enabled": True,
@@ -559,6 +568,7 @@ def aggregate_gnm_face_sequence(
         "preset": preset,
         "total_frames": n_total,
         "face_frames": len(visible_idx),
+        "face_scale_change": round(max(size_ratios), 3) if size_ratios else None,
         "face_coverage": round(len(visible_idx) / max(1, n_total), 4),
         "segments": len(segments),
         "lip_sync_score": round(lip_sync_score, 4),

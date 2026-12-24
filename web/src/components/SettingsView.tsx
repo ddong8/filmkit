@@ -893,16 +893,16 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                 onChange={(e) => setForm({ ...form, vlm_qc_enabled: e.target.checked })}
                 className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
               />
-              <span className="min-w-0">热卡在线 VLM 视觉质检与自动重抽（每镜出片后 2 秒内抽帧打分，画风突变/人物出画时趁热卡当场重抽）</span>
+              <span className="min-w-0">在线画面质检与自动重拍。连接超时只重试评分，仍无结果时标记为待复核。</span>
             </label>
             <div className="grid grid-cols-1 gap-2 [&>*]:min-w-0 sm:grid-cols-3">
               <div>
                 <label className="mb-1 block text-[11px] text-slate-400">质检模型（支持 auto 动态优选）</label>
                 <input
-                  value={form.vlm_qc_model || "gemini-4-helium"}
+                  value={form.vlm_qc_model ?? "auto"}
                   disabled={!(form.vlm_qc_enabled ?? true)}
                   onChange={(e) => setForm({ ...form, vlm_qc_model: e.target.value })}
-                  placeholder="gemini-4-helium"
+                  placeholder="auto"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
                 />
               </div>
@@ -941,8 +941,21 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
                 />
               </div>
-              <div className="sm:col-span-3">
-                <label className="mb-1 block text-[11px] text-slate-400">质检不合格处理（重抽用完仍未通过时）</label>
+              <div>
+                <label htmlFor="vlm-network-retries" className="mb-1 block text-[11px] text-slate-400">画面评分连接重试次数（0～2）</label>
+                <input
+                  id="vlm-network-retries"
+                  type="number"
+                  min={0}
+                  max={2}
+                  disabled={!(form.vlm_qc_enabled ?? true)}
+                  value={form.vlm_qc_network_retries ?? 1}
+                  onChange={(e) => setForm({ ...form, vlm_qc_network_retries: Math.max(0, Math.min(2, Math.trunc(Number(e.target.value) || 0))) })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-[11px] text-slate-400">未通过或待复核的素材</label>
                 <select
                   value={form.qc_fail_policy ?? "block_render"}
                   onChange={(e) => setForm({ ...form, qc_fail_policy: e.target.value })}

@@ -9,7 +9,7 @@
   - performance_score: 表演是否像真人（眨眼、眼神流转、眉眼与头肩随台词变化），呆滞/只动嘴/全程同一僵硬头位重罚
 
 设计原则：
-  1) 严格 fail-open：无 Key / 网络波动 / 限流时自动降级跳过并返回 passed=True，绝不拖垮昂贵的 GPU 渲染；
+  1) 区分未启用与异常：未配置时跳过，在线检查失败则保留素材待复核，不因网络异常重拍；
   2) 可配置：开关、模型、最低及格分、最大重抽次数均由设置或配置驱动；
   3) 返回可注入的英文 fix_hint，重抽时自动加强固定机位/背景锁定提示词并扰动 seed。
 """
@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,6 +34,87 @@ DEFAULT_VLM_QC_MODEL = _gm.DEFAULT_VLM_QC_MODEL
 DEFAULT_VLM_QC_MIN_SCORE = 7.0
 DEFAULT_VLM_QC_MAX_RETRIES = 1
 DEFAULT_FACE_ID_MIN_SIM = 0.55
+
+
+def review_pending(result: dict[str, Any] | None) -> bool:
+    """兼容旧的超时满分记录和语音检查的异常记录。未配置与主动关闭单独处理。"""
+    if not result:
+        return False
+    reason = str(result.get("reason") or "").strip().lower()
+    if reason in {"disabled", "disabled_or_silent", "no_api_key"}:
+        return False
+    return bool(result.get("degraded") or result.get("review_pending")
+                or reason.startswith("error:") or reason == "invalid_payload")
+
+
+def review_passed(result: dict[str, Any] | None) -> bool:
+    """质检门禁结果。显式跳过与无配置可通行，但不计入实测分。"""
+    return bool(result and result.get("passed") and not review_pending(result))
+
+
+def review_score(result: dict[str, Any] | None) -> float:
+    if not result or result.get("skipped") or review_pending(result):
+        return 0.0
+    return float(result.get("overall_score") or 0.0)
+
+
+@dataclass(frozen=True)
+class ReviewDecision:
+    passed: bool
+    pending: bool
+    score: float
+    face_failed: bool
+    suffix: str
+    issues: list[str]
+
+    @property
+    def rank(self) -> tuple[bool, bool, float]:
+        return self.passed, not self.pending, self.score
+
+
+def review_candidate(
+    qc: dict[str, Any], asr: dict[str, Any], dyn: dict[str, Any] | None = None, *, attempt: int = 0,
+) -> ReviewDecision:
+    """CLI、Studio H3 与 Omni 共享同一选片顺序和可追溯的来源标签。"""
+    dyn = dyn or {}
+    gnm = dyn.get("gnm_face") or {}
+    if dyn.get("skipped") or gnm.get("skipped"):
+        gnm = {}
+    face_failed = any(gnm.get(k) for k in ("lip_frozen_flag", "dead_stare_flag", "face_distortion_flag"))
+    pending = review_pending(qc) or review_pending(asr)
+    passed = review_passed(qc) and review_passed(asr) and not face_failed and not dyn.get("stiff_flag")
+    tags = []
+    v_score = review_score(qc)
+    a_ratio = float(asr.get("match_ratio") or 0.0)
+    visual = not qc.get("skipped") and not review_pending(qc)
+    spoken = not asr.get("skipped") and not review_pending(asr)
+    if visual:
+        tags.append(f"+qc{v_score:.1f}" + (f"r{attempt}" if attempt else ""))
+    if spoken:
+        tags.append(f"+asr{a_ratio:.2f}")
+    if gnm:
+        tags.append(f"+gnm{float(gnm.get('gnm_face_score') or 0):.2f}")
+    if pending:
+        tags.append("+pending")
+    elif not passed and not tags:
+        tags.append("+failed")
+    score = (0.6 * v_score + 4 * a_ratio) if visual and spoken else (10 * a_ratio if spoken else v_score)
+    if dyn and not dyn.get("skipped"):
+        if dyn.get("dynamics_score") is not None:
+            score += (float(dyn["dynamics_score"]) - 0.72) * 2.0
+        score -= 1.2 * (int(bool(dyn.get("stiff_flag"))) + int(face_failed))
+    issues = [str(msg) for report in (qc, asr, dyn) for msg in report.get("issues") or []]
+    if pending and not issues:
+        issues.append("在线质检未完成，请复核现有素材")
+    return ReviewDecision(passed, pending, round(score, 2), face_failed, "".join(tags) + ("" if passed else "!"), issues)
+
+
+_QC_FAILED_TAG = re.compile(r"\+(?:qc\d+(?:\.\d+)?(?:r\d+)?|(?:asr|gnm)\d+(?:\.\d+)?|pending|failed)!", re.I)
+
+
+def is_qc_failed_source(source: Any) -> bool:
+    """兼容旧标签及新标签。! 可能附在 GNM、ASR 或待复核标记后面。"""
+    return bool(_QC_FAILED_TAG.search(str(source or "")))
 
 
 def _extract_gray_patch_64(ffmpeg: str, img_path: Path) -> list[float] | None:
@@ -654,6 +736,10 @@ def resolve_vlm_credentials(settings: dict[str, Any] | None = None) -> tuple[str
         base_url = str(st.get("vlm_qc_base_url") or st.get("llm_base_url") or "").strip().rstrip("/")
         api_key = str(st.get("vlm_qc_api_key") or st.get("llm_api_key") or "").strip()
         if base_url and api_key:
+            if raw_model.lower() in ("", "auto", "default"):
+                from filmkit.writers_room import discover_openai_compat_model
+
+                model = discover_openai_compat_model(base_url, api_key, family="claude") or DEFAULT_VLM_QC_MODEL
             return "openai_compat", api_key, base_url, model
 
     # Gemini Key 解析顺序：显式设置 -> 环境变量 -> 本机/PVC 密钥文件
@@ -917,10 +1003,12 @@ def _score_dict_to_result(
     must_show_events: list[str] | None = None,
 ) -> dict[str, Any]:
     def _num(k: str) -> float:
-        try:
-            return max(0.0, min(10.0, float(data.get(k, 8.0))))
-        except (TypeError, ValueError):
+        if k == "performance_score" and k not in data:
             return 8.0
+        value = data.get(k)
+        if isinstance(value, bool) or value is None or not (0.0 <= float(value) <= 10.0):
+            raise ValueError(f"视觉质检缺少有效的 {k}")
+        return float(value)
 
     id_s = _num("identity_score")
     st_s = _num("style_score")
@@ -1008,7 +1096,7 @@ def evaluate_shot_clip(
     sample_frames: int | None = None,
     sample_times: list[float] | None = None,
 ) -> dict[str, Any]:
-    """对刚生成的单镜 mp4 做热卡在线 VLM 视觉一致性打分 + 可选生物特征人脸余弦相似度门禁。异常时安全降级为 skipped+passed。
+    """对刚生成的单镜 mp4 做在线视觉一致性打分及可选人脸检查。异常时标记为待复核。
 
     ref_face_paths 传入同框的全部角色参考照时，每个角色都要单独达标（任一角色不像或被挤出画面即不通过）。
     """
@@ -1032,7 +1120,7 @@ def evaluate_shot_clip(
 
     if not st.get("vlm_qc_enabled", True):
         passed_flag = True if (not face_id_res or face_id_res.get("passed", True)) else False
-        out = {"passed": passed_flag, "skipped": True, "overall_score": 10.0, "issues": [], "fix_hint": "", "reason": "disabled"}
+        out = {"passed": passed_flag, "skipped": True, "overall_score": 0.0, "issues": [], "fix_hint": "", "reason": "disabled"}
         if face_id_res:
             out["face_id"] = face_id_res
             if not passed_flag:
@@ -1041,12 +1129,15 @@ def evaluate_shot_clip(
                 out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
         return out
     threshold = float(min_score if min_score is not None else st.get("vlm_qc_min_score", DEFAULT_VLM_QC_MIN_SCORE))
-    provider, api_key, base_url, model = resolve_vlm_credentials(st)
+    # 已注入调用方时不读取宿主机密钥，也不向在线模型列表发起探测。
+    provider, api_key, base_url, model = (
+        ("", "", "", "injected") if vision_caller is not None else resolve_vlm_credentials(st)
+    )
     if vision_caller is None and not provider:
         if log:
             log("  [vlm-qc] 未检测到 Gemini / VLM API Key，跳过在线视觉质检")
         passed_flag = True if (not face_id_res or face_id_res.get("passed", True)) else False
-        out = {"passed": passed_flag, "skipped": passed_flag, "overall_score": 10.0, "issues": [], "fix_hint": "", "reason": "no_api_key"}
+        out = {"passed": passed_flag, "skipped": passed_flag, "overall_score": 0.0, "issues": [], "fix_hint": "", "reason": "no_api_key"}
         if face_id_res:
             out["face_id"] = face_id_res
             if not passed_flag:
@@ -1066,12 +1157,23 @@ def evaluate_shot_clip(
             )
             eff_preset = (preset or str(st.get("preset_key") or "")).strip()
             effective_ctx = build_qc_prompt_context(prompt_context, eff_preset, must_show_events=req_events)
-            if vision_caller is not None:
-                raw = vision_caller(strip_jpg, effective_ctx)
-            elif provider == "openai_compat":
-                raw = _call_openai_compat_vision(base_url, api_key, model, strip_jpg, effective_ctx)
-            else:
-                raw = _call_gemini_vision(api_key, model, strip_jpg, effective_ctx)
+            # 同一拼图重试，不因评分服务超时而重新生成视频。
+            retries = min(2, max(0, int(st.get("vlm_qc_network_retries", 1))))
+            for attempt in range(retries + 1):
+                try:
+                    if vision_caller is not None:
+                        raw = vision_caller(strip_jpg, effective_ctx)
+                    elif provider == "openai_compat":
+                        raw = _call_openai_compat_vision(base_url, api_key, model, strip_jpg, effective_ctx)
+                    else:
+                        raw = _call_gemini_vision(api_key, model, strip_jpg, effective_ctx)
+                    break
+                except (TimeoutError, ConnectionError, urllib.error.URLError) as exc:
+                    if attempt >= retries or (isinstance(exc, urllib.error.HTTPError)
+                                              and exc.code not in {408, 500, 502, 503, 504}):
+                        raise
+                    if log:
+                        log(f"  [vlm-qc] 评分连接异常，重试同一素材 {attempt + 1}/{retries}")
             parsed = _parse_qc_json(raw)
             res = _score_dict_to_result(parsed, threshold, must_show_events=req_events)
             res["model"] = model
@@ -1085,35 +1187,56 @@ def evaluate_shot_clip(
             return res
         except Exception as exc:
             if log:
-                log(f"  [vlm-qc] 在线质检异常已安全跳过: {str(exc)[:180]}")
+                log(f"  [vlm-qc] 在线质检未完成，保留素材待复核: {type(exc).__name__}")
             # VLM 异常降级时不得吞掉前面已失败的生物特征人脸硬门禁
             face_ok = True if (not face_id_res or face_id_res.get("passed", True)) else False
             out_err = {
-                "passed": face_ok,
+                "passed": False,
                 "skipped": face_ok,
+                "review_pending": True,
                 "degraded": True,
-                "degraded_reason": f"vlm_error: {str(exc)[:120]}",
-                "overall_score": 10.0 if face_ok else 0.0,
-                "issues": [] if face_ok else [_face_issue_text(face_id_res)],
+                "degraded_reason": f"vlm_error: {type(exc).__name__}",
+                "overall_score": 0.0,
+                "issues": ([] if face_ok else [_face_issue_text(face_id_res)]) + ["画面质检异常，待复核"],
                 "fix_hint": "" if face_ok else "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait.",
-                "reason": f"error: {str(exc)[:160]}",
+                "reason": f"error: {type(exc).__name__}",
             }
             if face_id_res:
                 out_err["face_id"] = face_id_res
             return out_err
 
 
+def motion_reroll_hint(dyn: dict[str, Any], *, has_speech: bool) -> str:
+    """只修正检测到的问题。无对白镜头不向模型暗示说话动作。"""
+    face = dyn.get("gnm_face") or {}
+    hints = []
+    if face.get("face_distortion_flag"):
+        hints.append("Keep facial proportions and landmarks stable through the action.")
+    if face.get("dead_stare_flag"):
+        hints.append("Preserve the intended eyeline with relaxed eyelids, subtle refocusing and natural blinking.")
+    if has_speech and face.get("lip_frozen_flag"):
+        hints.append("Only the current speaker articulates the written line with a relaxed jaw and natural timing.")
+    if dyn.get("stiff_flag"):
+        hints.append("Let the scripted action unfold with a clear onset and a natural settling pause.")
+    return " ".join(hints)
+
+
 def build_reroll_prompt(original_prompt: str, fix_hint: str = "") -> str:
     """为热卡自动重抽拼装防漂移锁定约束，不破坏原有 H3 多模态标签结构。"""
-    lock_parts = [
-        "Strictly lock camera framing, background set design, color palette, and character identity to the first frame throughout the entire clip.",
-        "Never cut away to an empty background and never let the main subject drift out of frame.",
-    ]
-    hint = (fix_hint or "").strip()
-    if hint:
-        lock_parts.append(f"QC correction: {hint}.")
-    suffix = " " + " ".join(lock_parts)
     base = (original_prompt or "").rstrip()
-    if "Strictly lock camera framing" in base:
+    lock_parts = []
+    if "Strictly lock camera framing" not in base:
+        lock_parts.append(
+            "Strictly lock camera framing at the opening frame, then follow the planned camera movement. "
+            "Preserve set design, color palette and character identity without unplanned cuts or drift. "
+            "Never cut away to an empty background during a performance."
+        )
+    hint = (fix_hint or "").strip()
+    if hint and f"QC correction: {hint}" not in base:
+        lock_parts.append(f"QC correction: {hint.rstrip('.')}.")
+    if not lock_parts:
         return base
-    return base + suffix
+    # 保留 H3 的声音段落，避免把镜头修正嵌进音效或对白。
+    head, marker, tail = base.partition("overall_soundscape:")
+    visual = (head.rstrip() + " " + " ".join(lock_parts)).strip()
+    return visual + ("\n" + marker + tail if marker else "")

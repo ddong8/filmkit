@@ -155,9 +155,11 @@ def test_lorebook_export_applies_pacing_rebalance() -> None:
             tgt = node.targets[0] if isinstance(node, ast.Assign) else node.target
             if getattr(tgt, "id", "") == "_RAW_SHOTS":
                 raw = ast.literal_eval(node.value)
-    assert raw and raw[0]["length"] == 362, f"导出剧本应自动拉满 362 帧换取呼吸留白，实际: {raw}"
+    assert raw and len(raw) == 2, f"15秒内放不下完整对白和停顿，应按原拍拆段，实际: {raw}"
+    assert all(124 <= s["length"] <= 362 and (s["length"] - 5) % 17 == 0 for s in raw)
+    assert [b["source_beat_idx"] for s in raw for b in s["beats"]] == [1, 2, 3, 4]
     pacing = cine.audit_dialogue_pacing(raw)
-    assert pacing["max_beat_cps"] <= 3.1, pacing
+    assert pacing["max_beat_cps"] <= 2.4, pacing
 
 
 if __name__ == "__main__":

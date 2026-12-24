@@ -18,6 +18,20 @@ function walkTsFiles(dir) {
 
 const ALL_FILES = walkTsFiles(SRC_ROOT);
 
+test("质检标记区分待复核、动态检查失败和通过", async () => {
+  const { default: ts } = await import("typescript");
+  const source = fs.readFileSync(path.join(SRC_ROOT, "components/studio/studioConstants.ts"), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  });
+  const { parseQcBadge } = await import("data:text/javascript;base64," + Buffer.from(outputText).toString("base64"));
+  assert.equal(parseQcBadge("comfy_h3+gnm0.82+pending!+fl:model").label, "待复核");
+  assert.equal(parseQcBadge("gemini_omni:model:r2v+qc9.0+gnm0.42!").failed, true);
+  assert.equal(parseQcBadge("comfy_h3+asr0.00!").label, "质检未过");
+  assert.equal(parseQcBadge("comfy_h3+qc8.0r1+gnm0.82").failed, false);
+  assert.equal(parseQcBadge("comfy_h3:model"), null);
+});
+
 test("系统字体栈（system-ui-fonts）：同时定义中英文 sans 与 mono，防止等宽中文落宋体", () => {
   const css = fs.readFileSync(path.join(SRC_ROOT, "index.css"), "utf8");
   assert.match(css, /--font-sans:.*PingFang SC.*Microsoft YaHei UI.*Noto Sans CJK SC/);

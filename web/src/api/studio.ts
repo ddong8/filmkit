@@ -174,6 +174,14 @@ export interface WritersRoomRound {
 }
 
 export interface WritersRoomReport {
+  director_spec?: {
+    direction_audit?: {
+      restored_scenes: number[];
+      paired_beats: number;
+      reaction_cuts: number;
+      spoken_beats: number;
+    };
+  };
   episode_title: string;
   logline: string;
   hook_3s: string;
@@ -461,6 +469,7 @@ export interface StudioSettings {
   vlm_qc_model?: string;
   vlm_qc_min_score?: number;
   vlm_qc_max_retries?: number;
+  vlm_qc_network_retries?: number;
   qc_fail_policy?: "block_render" | "warn" | "block" | string;
   asr_qc_enabled?: boolean;
   asr_qc_min_ratio?: number;
@@ -1422,7 +1431,12 @@ export const studioApi = {
       { method: "POST" }
     ),
 
-  exportWritersRoomScript: (eid: string, payload?: { episode_num?: number; aspect?: string; save_to_disk?: boolean }) =>
+  exportWritersRoomScript: (eid: string, payload?: {
+    episode_num?: number;
+    aspect?: string;
+    save_to_disk?: boolean;
+    shot_granularity?: "multishot_scenes" | "focused_shots";
+  }) =>
     req<{ filename: string; episode_num: number; scene_count: number; saved_path: string; script_code: string }>(
       `/api/studio/episodes/${eid}/writers-room/export-script`,
       jsonInit("POST", payload || {})

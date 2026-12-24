@@ -283,6 +283,7 @@ def test_studio_api_and_compile_integration(tmp: Path, ff: str, mp4_bytes: bytes
                 "gemini_omni_resolution": "720p",
                 "gemini_omni_concurrency": 2,
                 "vlm_qc_enabled": False,
+                "asr_qc_enabled": False,  # 本地 Omni 代理只模拟视频生成，夹具音轨为测试音。
                 "comfy_host": "",
             })
             assert code == 200, res_set

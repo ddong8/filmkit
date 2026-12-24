@@ -87,7 +87,9 @@ def test_engines_h3_uses_20_steps_safe_sage_and_comfy_host_override():
                 "close-up scene",
                 "vertical",
                 5.0,
-                {"comfy_host": "http://w1:8188", "h3_steps": 20, "compute_h3_safe_sage_attention": True},
+                {"comfy_host": "http://w1:8188", "h3_steps": 20, "compute_h3_safe_sage_attention": True,
+                 # FakeClient 返回占位字节，不对它抽帧、听写或读取宿主评分凭据。
+                 "vlm_qc_enabled": False, "asr_qc_enabled": False},
                 out,
                 dialogue="周建国：把字签了吧。",
                 upscale=False,

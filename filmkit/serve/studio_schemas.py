@@ -1,7 +1,7 @@
 """Studio FastAPI 请求模型定义（抽离自 studio_api.py，保持向后兼容 re-export）。"""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -160,6 +160,7 @@ class LorebookEntryReq(BaseModel):
 
 
 class ExportScriptReq(BaseModel):
+    shot_granularity: Literal["multishot_scenes", "focused_shots"] = "multishot_scenes"
     episode_num: int | None = None
     aspect: str = ""
     save_to_disk: bool = False
@@ -319,6 +320,7 @@ class SettingsPatchReq(BaseModel):
     vlm_qc_model: str | None = None
     vlm_qc_min_score: float | None = None
     vlm_qc_max_retries: int | None = None
+    vlm_qc_network_retries: int | None = Field(default=None, ge=0, le=2)
     qc_fail_policy: str | None = None
     asr_qc_enabled: bool | None = None
     asr_qc_min_ratio: float | None = None
