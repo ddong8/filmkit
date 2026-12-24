@@ -39,13 +39,13 @@ def test_fast_take_acceptable_sweetspot_and_hard_guards() -> None:
     }
     assert prod._fast_take_acceptable(shot, zoom_fault) is False
 
-    # 4) 双人同框副角色相似度 < 0.44 必须重抽
+    # 4) 双人同框副角色相似度严重跌破侧脸底线（< 0.32）必须重抽
     two_shot_bad_costar = {
         **clean_65,
         "identity": {
             "per_beat": [{
                 "beat": 1, "key": "chen", "scale": "two_shot", "mean": 0.81, "presence": 1.0,
-                "costars": [{"key": "lin", "mean": 0.407, "presence": 1.0}],
+                "costars": [{"key": "lin", "mean": 0.28, "presence": 1.0}],
             }]
         },
     }

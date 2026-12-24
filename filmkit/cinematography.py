@@ -258,14 +258,14 @@ def video_skin_look_clause(
     if eff == "luminous_fair":
         if commercial_native:
             return (
-                "Clean soft diffused frontal beauty key light with gentle fill bounce, "
+                "Soft motivated natural cinema key light with gentle fill bounce, "
                 "fair clear translucent luminous skin glow, bright sparkling eye catchlights, "
                 "refined commercial live-action cinematography"
             )
         return (
-            "Clean soft diffused frontal beauty key light with gentle bounce fill removing harsh facial shadows, "
-            "fair clear translucent luminous East Asian complexion with delicate natural subsurface glow and smooth even healthy skin "
-            "(never muddy, chalky, blotchy or overly dry), bright sparkling eye catchlights, refined high-clarity commercial cinema lens depth"
+            "Soft motivated natural cinema key light with gentle bounce fill, "
+            "fair clear translucent luminous East Asian complexion with delicate natural subsurface glow and smooth even healthy skin, "
+            "bright sparkling eye catchlights, refined high-clarity commercial cinema lens depth"
         )
     if eff == "gritty_cinema":
         return (

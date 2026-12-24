@@ -732,10 +732,10 @@ def run_ai_breakdown(
         "- `emotion`: one of `setup`, `tension`, `pause` (brief dramatic music drop right before a revelation or punchline), `twist`, `climax`, `heal` (drives dynamic BGM emotion envelope)\n"
         "- `audio_bridge`: one of `jcut` (incoming room tone/voice leads slightly before cut), `lcut` (outgoing tone/voice carries over next shot's reaction), `jlcut`, or `none`\n"
         "- `sfx`: optional sound cue (`soft_whoosh`, `sub_impact`, `warm_chime`, `paper_rustle`, `door_open`, `camera_shutter`, `page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
-        "For live-action Chinese videos, describe characters with flattering commercial prestige-drama lighting (bright soft diffused frontal beauty key light illuminating fair, clear, translucent luminous skin with sparkling eye catchlights against richly defocused backgrounds — NEVER muddy gray shadows, NEVER harsh blotchy textures, NEVER exaggerated cartoon expressions).\n"
-        "[Two-Person Shot-Reverse-Shot & Direct Frontal Eye-Line Clarity]\n"
-        "- In dialogue scenes, alternate varied scales (establishing `wide`, Over-The-Shoulder `ots`, tight speaker `closeup`, reaction cutaways) while keeping speaking characters clearly front-facing (`eyeline: \"to_camera\"` on speaking close-ups and mediums so their full face and both eyes read directly and vividly into the camera lens).\n"
-        "- Mark consecutive same-scene coverage shots with `link_prev: true` and use `audio_bridge: \"jcut\"` or `\"lcut\"` so adjacent cuts flow like one continuous take rather than isolated 5-second clips.\n"
+        "For live-action Chinese videos, describe characters with flattering natural motivated cinema lighting (soft diffused key light matching the scene's real light source, illuminating fair, clear, translucent luminous skin with sparkling eye catchlights against richly defocused backgrounds — natural lived-in film tone).\n"
+        "[Two-Person Shot-Reverse-Shot & Natural 180-Degree Eye-Line Continuity]\n"
+        "- In dialogue scenes, alternate varied cinematic coverage (establishing `wide`, two-shot `two_shot`, Over-The-Shoulder `ots`, tight speaker `closeup`, reaction cutaways) using natural 180-degree inter-character eyelines (`off_left`, `off_right`, `each_other`, `near_axis`, `at_prop`) so actors look at each other rather than staring at the lens; reserve `to_camera` strictly for rare deliberate POV or fourth-wall beats.\n"
+        "- Mark consecutive same-scene coverage shots with `link_prev: true` and use `audio_bridge: \"jcut\"` or `\"lcut\"` only when motivated by a reaction cutaway.\n"
         "[Chinese Character & Environment Authenticity]\n"
         "- Match character `look`, wardrobe, makeup, and locations authentically to the story's specific genre, era, and aesthetic (whether modern luxury, warm urban romance, office comedy, historical palace, or frontier drama) — keep East Asian facial harmony natural, photogenic, and clear without forcing a single dull stereotype.\n"
         + skit_addon
@@ -747,7 +747,7 @@ def run_ai_breakdown(
         "- 3D Scene Lighting Geography Lock: within every continuous scene (`link_prev: true`), lock the primary key-light side (e.g., camera-left 3/4 key with camera-right fill) across every cut and reverse-shot so shadows and highlights never flip left-to-right between shots.\n"
         "[Cinema Blocking & Scale Variety]\n"
         "- Use real television drama blocking with foreground/midground depth and dynamic movement instead of static frozen standing.\n"
-        "- Use eyeline to_camera for speaking close-ups and medium shots. Use at_prop when a visible actor looks at a prop. For pure object inserts use no_face: true, empty cast and empty eyeline. Never add an actor looking up from an insert.\n"
+        "- Use natural 180-degree dialogue eyelines (`off_left`, `off_right`, `each_other`, `near_axis`) for speaking close-ups and medium shots (reserve `to_camera` only for rare deliberate POV beats). Use `at_prop` when a visible actor looks at a prop. For pure object inserts use `no_face: true`, empty cast and empty eyeline. Never add an actor looking up from an insert.\n"
         "- List plot-critical visible actions in must_show_events as an array of observable changes specific to this shot. Keep the original prop, actor and outcome. Leave the array empty when no action is essential.\n"
         "- Action Cut-on-Impact & Hero Prop Discipline: split intense physical actions (combat, grabbing, slamming, shattering) into punchy cut-on-impact beats (windup -> impact cutaway -> reaction). Hold contracts, certificates and screens steady, showing the plain reverse or supplied artwork. Never invent text.\n"
         "[Natural Live-Action Directing Rules]\n"
@@ -1398,7 +1398,25 @@ def _animate_via_comfy_h3(
     ref2va_unet = None
     has_voice_ref = bool(voice_ref_path and Path(voice_ref_path).is_file())
     valid_ref_videos = [Path(p) for p in (ref_video_paths or []) if p and Path(p).is_file()][:3]
-    if has_voice_ref or extra_ref_paths or valid_ref_videos:
+    has_bespoke_ff = bool(
+        image_path and Path(image_path).is_file()
+        and not beats
+        and not valid_ref_videos
+        and not (scene_ref_path and Path(scene_ref_path).is_file())
+        and not (guide_video_path and Path(guide_video_path).is_file())
+        and not (control_video_path and Path(control_video_path).is_file())
+        and not bool(settings.get("keep_ref_images_with_first_frame", False))
+    )
+    # 单拍专属首帧镜：无外挂声纹且云端装有 fl2va 时直走原生 fl2va 首帧生视频（与原版《离婚冷静期》一致，杜绝正面照抢首帧）
+    fl2va_ready = False
+    if has_bespoke_ff and not has_voice_ref:
+        try:
+            _fl_check, _ = graphs.resolve_all(client, {"engine": "h3", "diffusion": fl2va_alias, "encoder": enc_alias}, with_upscale=False)
+            fl2va_ready = bool(_fl_check and "fl2va" in str(_fl_check.get("diffusion") or "").lower())
+        except Exception:
+            fl2va_ready = False
+    first_frame_only_studio = bool(has_bespoke_ff and (fl2va_ready or has_voice_ref))
+    if (has_voice_ref or valid_ref_videos or (extra_ref_paths and not first_frame_only_studio)):
         wanted_ref2va = str(settings.get("h3_ref2va_model") or ref2va_alias).strip() or ref2va_alias
         ref2va_unet = graphs.resolve_ref2va_model(client, wanted=wanted_ref2va)
         if ref2va_unet and client.has_node("MiniMaxH3ReferenceToVideo") and client.has_node("MiniMaxH3AddGuide"):
@@ -1443,30 +1461,34 @@ def _animate_via_comfy_h3(
         if has_voice_ref and voice_ref_path:
             au_res = client.upload(Path(voice_ref_path))
             uploaded_audios.append(au_res["name"] if isinstance(au_res, dict) else str(au_res))
-        for rp in extra_ref_paths[:9]:
-            ri_res = client.upload(rp)
-            uploaded_ref_imgs.append(ri_res["name"] if isinstance(ri_res, dict) else str(ri_res))
-        # 自动从角色定妆照裁出 1024x1024 头肩大脸特写一并传入，实测可显著提升锁脸一致性（零重绘零漂移）
-        if bool(settings.get("h3_face_closeup_refs", True)) and char_ref_items:
-            for ci, (cp, lbl) in enumerate(char_ref_items, 1):
-                if len(uploaded_ref_imgs) >= 9:
-                    break
-                fr_dst = cp.parent / f"{cp.stem}_faceref.jpg"
-                fr_p = face_lock_mod.make_face_closeup_ref(cp, fr_dst)
-                if fr_p and fr_p.is_file():
-                    fr_res = client.upload(fr_p)
-                    uploaded_ref_imgs.append(fr_res["name"] if isinstance(fr_res, dict) else str(fr_res))
-                    face_closeup_indices.append((len(uploaded_ref_imgs), ci, lbl))
-        # 若同目录存在 3/4 侧脸参考照（{stem}_angle34.jpg），自动挂载防止转头与 OTS 侧脸漂移
-        if bool(settings.get("h3_multi_angle_refs", True)) and char_ref_items:
-            for ci, (cp, lbl) in enumerate(char_ref_items, 1):
-                if len(uploaded_ref_imgs) >= 9:
-                    break
-                ang_p = cp.parent / f"{cp.stem}_angle34.jpg"
-                if ang_p.is_file() and ang_p.stat().st_size > 10_000:
-                    ang_res = client.upload(ang_p)
-                    uploaded_ref_imgs.append(ang_res["name"] if isinstance(ang_res, dict) else str(ang_res))
-                    angle34_indices.append((len(uploaded_ref_imgs), ci, lbl))
+        if first_frame_only_studio:
+            # 单拍首帧+声纹锁：直接将专属多视角首帧绑进 ref_images=[uploaded]（不额外叠加冲突的正面定妆照/大脸裁切）
+            uploaded_ref_imgs.append(uploaded)
+        else:
+            for rp in extra_ref_paths[:9]:
+                ri_res = client.upload(rp)
+                uploaded_ref_imgs.append(ri_res["name"] if isinstance(ri_res, dict) else str(ri_res))
+            # 自动从角色定妆照裁出 1024x1024 头肩大脸特写一并传入，实测可显著提升锁脸一致性（零重绘零漂移）
+            if bool(settings.get("h3_face_closeup_refs", True)) and char_ref_items:
+                for ci, (cp, lbl) in enumerate(char_ref_items, 1):
+                    if len(uploaded_ref_imgs) >= 9:
+                        break
+                    fr_dst = cp.parent / f"{cp.stem}_faceref.jpg"
+                    fr_p = face_lock_mod.make_face_closeup_ref(cp, fr_dst)
+                    if fr_p and fr_p.is_file():
+                        fr_res = client.upload(fr_p)
+                        uploaded_ref_imgs.append(fr_res["name"] if isinstance(fr_res, dict) else str(fr_res))
+                        face_closeup_indices.append((len(uploaded_ref_imgs), ci, lbl))
+            # 若同目录存在 3/4 侧脸参考照（{stem}_angle34.jpg），自动挂载防止转头与 OTS 侧脸漂移
+            if bool(settings.get("h3_multi_angle_refs", True)) and char_ref_items:
+                for ci, (cp, lbl) in enumerate(char_ref_items, 1):
+                    if len(uploaded_ref_imgs) >= 9:
+                        break
+                    ang_p = cp.parent / f"{cp.stem}_angle34.jpg"
+                    if ang_p.is_file() and ang_p.stat().st_size > 10_000:
+                        ang_res = client.upload(ang_p)
+                        uploaded_ref_imgs.append(ang_res["name"] if isinstance(ang_res, dict) else str(ang_res))
+                        angle34_indices.append((len(uploaded_ref_imgs), ci, lbl))
         for vp in valid_ref_videos:
             rv_res = client.upload(vp)
             uploaded_ref_videos.append(rv_res["name"] if isinstance(rv_res, dict) else str(rv_res))
@@ -1480,7 +1502,7 @@ def _animate_via_comfy_h3(
                 uploaded_control_video = cv_res["name"] if isinstance(cv_res, dict) else str(cv_res)
 
     dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
-    has_char_refs = bool(use_ref2va and char_ref_items and uploaded_ref_imgs)
+    has_char_refs = bool(use_ref2va and not first_frame_only_studio and char_ref_items and uploaded_ref_imgs)
     h3_prompt = build_h3_multimodal_prompt(
         prompt,
         motion=motion,
@@ -1495,7 +1517,7 @@ def _animate_via_comfy_h3(
         has_bgm=has_bgm,
         has_voice_ref=bool(uploaded_audios),
     )
-    if use_ref2va and uploaded_ref_imgs:
+    if use_ref2va and not first_frame_only_studio and uploaded_ref_imgs:
         ref_clauses: list[str] = []
         for idx_c, (_, lbl) in enumerate(char_ref_items[: len(uploaded_ref_imgs)], 1):
             ref_clauses.append(
@@ -1596,8 +1618,7 @@ def _animate_via_comfy_h3(
             if added_trigs:
                 h3_prompt = ", ".join(added_trigs) + ", " + h3_prompt
     can_save_latent = bool(
-        use_ref2va
-        and settings.get("h3_save_video_latent", True)
+        settings.get("h3_save_video_latent", True)
         and client.has_node("LTXVSeparateAVLatent")
         and client.has_node("SaveLatent")
     )
@@ -1641,6 +1662,7 @@ def _animate_via_comfy_h3(
             return graphs.h3_graph(
                 c_cfg, models, cur_prompt, cur_seed, snapped_len, prefix,
                 first_frame=uploaded, last_frame=uploaded_last,
+                save_video_latent=can_save_latent,
             )
 
         if hasattr(client, "ensure_model_clean"):

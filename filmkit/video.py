@@ -3109,7 +3109,15 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
 
     if labels:
         mix_tail = f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,{stereo_fmt}"
-        if loudnorm:
+        use_loudnorm = bool(loudnorm)
+        # 纯零静音轨（如无 BGM/无配音的纯默片或 anullsrc 合成占位音）进 FFmpeg loudnorm 会触发除以零 NaN 导致 AAC 编码失败
+        if use_loudnorm and len(audio_inputs) == 1 and audio_inputs[0][0] == "native" and native_audio:
+            na_p = Path(native_audio)
+            na_abs = na_p if na_p.is_absolute() else (Path(workdir) / na_p)
+            mv_db = probe_mean_volume_db(ffmpeg, na_abs) if na_abs.is_file() else None
+            if mv_db is not None and mv_db <= -80.0:
+                use_loudnorm = False
+        if use_loudnorm:
             # 先按总时长截断再做 loudnorm，防止 apad 无限流拖死单遍响度分析
             if total:
                 mix_tail += f",atrim=duration={float(total):.3f},asetpts=PTS-STARTPTS"

@@ -173,7 +173,7 @@ class FilmSpec:
     refine_takes: int = 1
     turbo_lora: str = ""
     turbo_direct: bool = False
-    selective_face_refine: bool = True
+    selective_face_refine: bool = False
     face_refine_min_sim: float = 0.72
     chain_scene_tail_frames: int = 0
     extra_loras: list[Any] = field(default_factory=list)
@@ -285,7 +285,7 @@ class FilmSpec:
             refine_takes=max(1, int(g("REFINE_TAKES", 1))),
             turbo_lora=str(g("TURBO_LORA") or os.environ.get("FILMKIT_TURBO_LORA") or "").strip(),
             turbo_direct=bool(g("TURBO_DIRECT", False)),
-            selective_face_refine=bool(g("SELECTIVE_FACE_REFINE", True)),
+            selective_face_refine=bool(g("SELECTIVE_FACE_REFINE", os.environ.get("FILMKIT_SELECTIVE_FACE_REFINE", "0") in ("1", "true", "on"))),
             face_refine_min_sim=float(g("FACE_REFINE_MIN_SIM", 0.72)),
             chain_scene_tail_frames=int(g("CHAIN_SCENE_TAIL_FRAMES", int(os.environ.get("FILMKIT_CHAIN_TAIL_FRAMES") or 0))),
             extra_loras=list(g("EXTRA_LORAS") or []),
@@ -510,26 +510,28 @@ def judge_scene_candidate(
             continue
         scale = str(pb.get("scale") or "").strip().lower()
         eyeline = str(pb.get("eyeline") or "").strip().lower()
+        mean_v = float(pb.get("mean") or 0.0)
+        pres_v = float(pb.get("presence") or 0.0)
+        if mean_v > 0.0:
+            means.append(mean_v)
+        # 28mm/35mm 远景/中远景人物在画面里占比较小且多为侧身对戏，正脸 ArcFace 天然失真，交由首帧锚定与 VLM 把关，不做硬否决
+        if scale in ("wide", "medium_wide"):
+            continue
         min_id = float(pb.get("min_id") or base_min)
         pres_min = 0.5
-        if scale in ("wide", "medium_wide"):
-            min_id = min(min_id, 0.44)
+        if scale == "two_shot":
+            min_id = min(min_id, 0.38)
             pres_min = 0.34
-        elif scale == "two_shot":
-            min_id = min(min_id, 0.48)
-            pres_min = 0.40
         elif scale == "ots" or eyeline in ("off_left", "off_right", "profile_left", "profile_right", "each_other", "near_axis"):
             # 3/4 侧脸与过肩反打比对正面定妆照时 ArcFace 天然低 0.12~0.18，避免偏袒僵硬正脸死盯镜头
             min_id = min(min_id, 0.48)
         elif scale == "medium":
             min_id = min(min_id, 0.54)
-        mean_v = float(pb.get("mean") or 0.0)
-        pres_v = float(pb.get("presence") or 0.0)
-        means.append(mean_v)
         if pres_v < pres_min:
             reasons.append(f"镜{pb['beat']}[{pb['key']}]只在 {pres_v * 100:.0f}% 的抽帧里露脸")
         elif mean_v < min_id:
             reasons.append(f"镜{pb['beat']}[{pb['key']}]相似度 {mean_v:.3f} < {min_id:.2f}")
+        cs_id_floor = 0.32 if scale == "two_shot" else 0.40
         for cs in pb.get("costars") or []:
             if cs.get("skipped"):
                 continue
@@ -537,8 +539,8 @@ def judge_scene_candidate(
             cs_mean = float(cs.get("mean") or 0.0)
             if cs_pres < 0.34:
                 reasons.append(f"镜{pb['beat']}同框[{cs['key']}]只在 {cs_pres * 100:.0f}% 的抽帧里露脸")
-            elif cs_mean < 0.40:
-                reasons.append(f"镜{pb['beat']}同框[{cs['key']}]相似度 {cs_mean:.3f} < 0.40")
+            elif cs_mean < cs_id_floor:
+                reasons.append(f"镜{pb['beat']}同框[{cs['key']}]相似度 {cs_mean:.3f} < {cs_id_floor:.2f}")
     return {
         "passed": not reasons,
         "reasons": reasons,
@@ -847,14 +849,17 @@ def _fast_take_acceptable(shot: dict[str, Any], rec: dict[str, Any]) -> bool:
         if pb.get("skipped"):
             continue
         sc = str(pb.get("scale") or "").strip().lower()
-        id_floor = 0.50 if sc in ("wide", "medium_wide") else (0.54 if sc in ("two_shot", "ots") else 0.60)
-        pres_floor = 0.34 if sc in ("wide", "medium_wide") else (0.42 if sc == "two_shot" else 0.50)
+        if sc in ("wide", "medium_wide"):
+            continue
+        id_floor = 0.38 if sc == "two_shot" else (0.48 if sc == "ots" else 0.54)
+        pres_floor = 0.34 if sc == "two_shot" else 0.50
         if float(pb.get("mean") or 0.0) < id_floor or float(pb.get("presence") or 0.0) < pres_floor:
             return False
+        cs_floor = 0.32 if sc == "two_shot" else 0.40
         for cs in pb.get("costars") or []:
             if cs.get("skipped"):
                 continue
-            if float(cs.get("mean") or 0.0) < 0.44 or float(cs.get("presence") or 0.0) < 0.34:
+            if float(cs.get("mean") or 0.0) < cs_floor or float(cs.get("presence") or 0.0) < 0.34:
                 return False
     return True
 
@@ -2958,7 +2963,17 @@ def upscale(
         else:
             pending_sr.append((idx, src, sr, mt))
 
+    skip_h3_latent_matte = (
+        req_engine == "h3_latent"
+        and os.environ.get("FILMKIT_H3_LATENT_MATTE", "0").strip().lower() not in ("1", "true", "on")
+    )
+
     def _run_matte(src: Path, sr: Path, mt: Path, *, threads: int = 6) -> None:
+        if skip_h3_latent_matte:
+            if not cache.check(mt, digest((cache.keys[sr], cache.valid[sr], "h3_latent_direct"))):
+                copy_verified(sr, mt)
+                cache.commit(mt)
+            return
         if not cache.check(mt, digest((cache.keys[sr], cache.valid[sr], face_adaptive))):
             vid.blend_upscale_matte(
                 ff, src, sr, mt, ffprobe=fp, detail_strength=0.88, highlight_threshold=155, highlight_floor=0.25,

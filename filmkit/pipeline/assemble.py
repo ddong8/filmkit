@@ -29,8 +29,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             segments[i] = edited.name
             cleanup_extra.append(edited.name)
 
-    # 1) 同场景跨镜统一光色调色（消除相邻镜头白平衡一冷一暖、曝光一明一暗的拼盘感）
-    scene_cm_mode = cfg.get("scene_color_match", True)
+    # 1) 同场景跨镜统一光色调色（默认关闭，避免按第 1 镜把后续特写肤色拉灰；显式 scene_color_match=True 时启用）
+    scene_cm_mode = cfg.get("scene_color_match", False)
     if scene_cm_mode and len(segments) >= 2:
         cm_count = 0
         anchor_seg = segments[0]
@@ -172,9 +172,9 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         if (outro_badge_text and total >= 3.0)
         else None
     )
-    # 词级卡点高亮：非纯净电影模式默认开启（可通过 subtitle_karaoke 显式开关覆盖）
+    # 词级卡点高亮：仅爆梗轻综艺模式默认开启，影视剧默认关闭（可通过 subtitle_karaoke 显式覆盖）
     raw_karaoke = cfg.get("subtitle_karaoke")
-    use_karaoke = (bool(raw_karaoke) if raw_karaoke is not None else (not is_clean_film))
+    use_karaoke = (bool(raw_karaoke) if raw_karaoke is not None else is_viral_skit)
     if subtitles or title_banner or overlays or top_badge or outro_badge:
         if subtitles:
             srt_name = f"{subtitle_stem}.srt"
@@ -271,8 +271,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         shot_emotions.append(sh.get("emotion") or "")
 
     mode = cfg.get("audio_mode", "mix")
-    # 先决定是否生成独立连续 Room Tone 轨，避免 concat_audio 与 finalize 双层叠加底噪
-    room_tone_setting = str(cfg.get("room_tone", "auto") or "none").strip()
+    # 先决定是否生成独立连续 Room Tone 轨，避免 concat_audio 与 finalize 双层叠加底噪（默认 none 保留原生现场声）
+    room_tone_setting = str(cfg.get("room_tone", "none") or "none").strip()
     will_build_room_tone = mode in ("mix", "native") and room_tone_setting.lower() not in ("none", "off", "false", "0", "")
     native = None
     if mode in ("mix", "native"):
@@ -299,7 +299,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             # 电影级对白母带精修（与 CLI 对齐：远端 GPU ClearerVoice+NovaSR 48K > 本机 ClearerVoice > Demucs > 零依赖 FFmpeg ADR）
             import os
             from . import audio_post
-            if bool(cfg.get("cinema_audio_polish", True)) and os.environ.get("FILMKIT_CINEMA_AUDIO_POLISH", "1") not in ("0", "false", "off"):
+            if bool(cfg.get("cinema_audio_polish", False)) and os.environ.get("FILMKIT_CINEMA_AUDIO_POLISH", "1") not in ("0", "false", "off"):
                 ctrl_u = str(cfg.get("control_url") or os.environ.get("FILMKIT_CONTROL_URL") or "").strip()
                 ctrl_t = str(cfg.get("control_token") or os.environ.get("FILMKIT_CONTROL_TOKEN") or "").strip()
                 adr_out = workdir / "_cat_audio_adr.wav"
@@ -377,14 +377,14 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         cleanup_extra.append("_bgm_trim.mp3")
 
     bgm_emotion_filter = None
-    if bgm and bool(cfg.get("bgm_emotion_curve", True)):
+    if bgm and bool(cfg.get("bgm_emotion_curve", False)):
         bgm_emotion_filter = vid.build_emotion_bgm_filter(durations, shot_emotions, auto_arc=True)
         if bgm_emotion_filter:
             log("  BGM 动态情绪包络: 已启用（随剧情铺垫/留白/反转自动起伏 + 对白自动闪避）")
 
-    # 同场景连续环境底噪（Room Tone）：贯穿同场景多镜不断开，抹平剪辑切缝
+    # 同场景连续环境底噪（Room Tone）：默认 none 保留原生现场声，显式配置时贯穿同场景多镜
     room_tone_track = None
-    room_tone_setting = str(cfg.get("room_tone", "auto") or "none").strip()
+    room_tone_setting = str(cfg.get("room_tone", "none") or "none").strip()
     if mode in ("mix", "native") and room_tone_setting.lower() not in ("none", "off", "false", "0", ""):
         from filmkit import sfx as sfx_mod
         base_rt = sfx_mod.infer_room_tone_for_episode(

@@ -151,6 +151,35 @@ def test_first_frame_only_mode_drops_competing_portrait_refs_and_keeps_audio_loc
     # luminous_porcelain 默认不叠加糊画面柔焦光晕
     lp_chains = film_lut.build_luminous_porcelain_chains("[0:v]", "[out]")
     assert all("gblur" not in c for c in lp_chains), lp_chains
+    # v5.11.2 全部 5 项尾段负优化收口校验
+    assert spec.selective_face_refine is False
+    # 1) 远景与斜角双人镜不再被正脸 ArcFace 假误杀
+    wide_ok = prod.judge_scene_candidate(
+        {"idx": 1, "min_id": 0.65, "beats": [{"at": 0.0, "scale": "wide", "eyeline": "each_other"}]},
+        {"per_beat": [{"beat": 1, "key": "lin", "mean": 0.252, "presence": 0.0, "scale": "wide", "eyeline": "each_other"}]},
+        vlm_ok=True, asr_ok=True,
+    )
+    assert wide_ok["passed"] is True, wide_ok
+    two_ok = prod.judge_scene_candidate(
+        {"idx": 2, "min_id": 0.65, "beats": [{"at": 0.0, "scale": "two_shot", "eyeline": "each_other"}]},
+        {"per_beat": [{"beat": 1, "key": "chen", "mean": 0.439, "presence": 1.0, "scale": "two_shot", "eyeline": "each_other",
+                       "costars": [{"key": "lin", "mean": 0.369, "presence": 0.67, "skipped": False}]}]},
+        vlm_ok=True, asr_ok=True,
+    )
+    assert two_ok["passed"] is True, two_ok
+    # 2) video_skin_look_clause 去掉 frontal 强绑正面打光
+    assert "frontal" not in cine.video_skin_look_clause("luminous_fair", commercial_native=True).lower()
+    assert "frontal" not in cine.video_skin_look_clause("luminous_fair", commercial_native=False).lower()
+    # 3) assemble.py 默认值与 production.py / studio_store.py 全面同步
+    asm_src = (ROOT / "filmkit" / "pipeline" / "assemble.py").read_text(encoding="utf-8")
+    assert 'cfg.get("scene_color_match", False)' in asm_src
+    assert 'cfg.get("cinema_audio_polish", False)' in asm_src
+    assert 'cfg.get("bgm_emotion_curve", False)' in asm_src
+    assert 'cfg.get("room_tone", "none")' in asm_src
+    # 4) engines.py 不再强推正面平光与全员 to_camera 盯镜
+    eng_src = (ROOT / "filmkit" / "serve" / "engines.py").read_text(encoding="utf-8")
+    assert "frontal beauty key light" not in eng_src.lower()
+    assert "direct frontal eye-line clarity" not in eng_src.lower()
 
 
 if __name__ == "__main__":

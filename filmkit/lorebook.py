@@ -466,7 +466,7 @@ def export_h3_production_script(
     eff_genre = str(genre or res.get("genre") or project_name or "").strip()
     eff_look = _cine.resolve_portrait_look(portrait_look, genre=eff_genre, style_base=str(dir_spec.get("style") or ""))
     default_style = (
-        "High-clarity Chinese modern cinema photography, soft diffused frontal beauty key light, fair clear translucent luminous skin, crisp eye catchlights, natural lens depth"
+        "High-clarity Chinese modern cinema photography, soft motivated natural key light, fair clear translucent luminous skin, crisp eye catchlights, natural lens depth"
         if eff_look == "luminous_fair"
         else "Prestige Chinese cinema realism, flattering motivated cinematic lighting, healthy natural skin texture, natural lens depth"
     )
