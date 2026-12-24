@@ -385,16 +385,34 @@ class RenderCache:
             raise SystemExit(f"{path.name} 与已确认版本不一致，请重新出剧情版并确认")
         if selected:
             with self._lock:
-                for old in (path, meta, qc_report_path(path)):
+                self.valid.pop(path, None)
+                artifacts = [path, meta, qc_report_path(path)]
+                if path.suffix.lower() == ".mp4":
+                    artifacts.append(path.with_suffix(".latent"))
+                for old in artifacts:
                     if old.is_file():
                         self.archive.mkdir(parents=True, exist_ok=True)
                         old.replace(self.archive / old.name)
         return False
 
-    def commit(self, path):
+    @classmethod
+    def verified_latent(cls, path):
+        """只使用本次生成时同时落盘、且与视频一同校验过的 latent。"""
+        record = read_record(cls.record(path))
+        sidecar = path.with_suffix(".latent")
+        if (record.get("latent") and sidecar.is_file() and record.get("output")
+                and record["output"] == file_digest(path) and record["latent"] == file_digest(sidecar)):
+            return sidecar
+        return None
+
+    def commit(self, path, *, with_latent=False):
         if self.ready(path):
             signature = file_digest(path)
             record = {"input": self.keys[path], "output": signature}
+            if with_latent:
+                sidecar = path.with_suffix(".latent")
+                if sidecar.is_file() and sidecar.stat().st_size > 1024:
+                    record["latent"] = file_digest(sidecar)
             qc = file_digest(qc_report_path(path))
             if qc:
                 record["qc"] = qc

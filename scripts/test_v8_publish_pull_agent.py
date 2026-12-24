@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -48,6 +49,13 @@ def _wait(fn, timeout=15.0):
     raise AssertionError("等待超时")
 
 
+def _offline_copy(test):
+    # 保留真实的备片、规则文案和代理链路，避免读取开发机凭证后访问外部文案服务。
+    test = patch("filmkit.storyboard._api_key", new=lambda: "")(test)
+    return patch("filmkit.serve.engines._call_openai_compat_storyboard", new=lambda *_: ("", None))(test)
+
+
+@_offline_copy
 def test_pull_agent_end_to_end():
     ffmpeg = vid.find_ffmpeg(None)
     with tempfile.TemporaryDirectory() as td:
@@ -139,6 +147,7 @@ def test_pull_agent_end_to_end():
     print("[PASS] pull agent: queue -> heartbeat -> claim -> assets -> report -> login relay -> restart recovery")
 
 
+@_offline_copy
 def test_redispatch_while_running_and_claim_lost():
     ffmpeg = vid.find_ffmpeg(None)
     with tempfile.TemporaryDirectory() as td:
@@ -206,6 +215,7 @@ def test_redispatch_while_running_and_claim_lost():
     print("[PASS] re-dispatch while running keeps the claim; stale claim is dropped; cached film reused")
 
 
+@_offline_copy
 def test_lan_route_first_then_public():
     ffmpeg = vid.find_ffmpeg(None)
     with tempfile.TemporaryDirectory() as td:

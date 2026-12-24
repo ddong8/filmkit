@@ -1100,7 +1100,7 @@ def audit_narrative_watchability(
     story_ledger: dict[str, Any] | None = None,
     genre: str = "",
 ) -> list[dict[str, Any]]:
-    """叙事观赏性四大硬检（根治「一人一句轮流报幕」「半截电报谜语短词」「末场天降神秘大佬」「保安对讲机违和道具」）：
+    """叙事观赏性硬检（连续独白和听者缺席也纳入结构复审）：
     1) 反轮流报幕（Anti-Turn-Taking Roulette）：全集 >=6 句开口却 0 次同一角色连续追击（100% A->B->C->D 轮换），告警要求加入主角 2~3 拍连续剥皮反杀段与双人同框交锋；
     2) 反电报谜语短词（Anti-Cryptic-Telegraph）：全集 >=5 句开口且均长 <9.5 字，告警要求恢复 12~24 字信息清楚、前因后果完整的自然人话；
     3) 防末场天降未铺垫大佬（Unintroduced Last-Act Mystery Title）：末场首次冒出前文/人物表/账本均未提及的「陈董/王总」等神秘称谓；
@@ -1114,26 +1114,48 @@ def audit_narrative_watchability(
     spk_seq: list[str] = []
     uninterrupted: list[str] = []
     longest: list[str] = []
+    long_speeches: list[dict[str, Any]] = []
     line_lens: list[int] = []
     is_tactical_genre = any(k in str(genre or "").lower() for k in ("刑侦", "警匪", "军事", "特种", "谍战", "police", "military", "tactical"))
 
     for si, sc in enumerate(scenes, 1):
         s_idx = int(sc.get("scene_idx") or si)
         staged = False
+        solo, solo_count, solo_units = "", 0, 0
+        scene_cast = _names(sc.get("cast"))
+        flagged = False
         for b in sc.get("beats") or []:
             if not isinstance(b, dict):
                 continue
-            spk = str(b.get("speaker") or "").strip()
-            line = str(b.get("line") or b.get("dialogue") or "").strip()
+            spk, line = _spoken_part(b)
+            if line and not spk and len(scene_cast) == 1:
+                spk = scene_cast[0]
             tell = str(b.get("physical_tell") or b.get("action") or "").strip()
             staged |= bool(tell)
             # 连续说话换不换人都可能只是报幕。无词动作、听者入画反应才真正打断口播。
-            if (not line and tell) or (b.get("listener") and b.get("reaction")):
+            if (not line and (tell or b.get("focus") or b.get("no_face"))) or (
+                b.get("listener") and b.get("listener") != spk and b.get("reaction")
+            ):
                 uninterrupted = []
+                solo, solo_count, solo_units = "", 0, 0
             elif line and spk:
                 uninterrupted.append(spk)
                 if len(uninterrupted) > len(longest):
                     longest = uninterrupted
+                if spk != solo:
+                    solo, solo_count, solo_units = spk, 0, 0
+                units = _count_cn_units(line)
+                solo_count += 1
+                solo_units += units
+                # 连续两句短追问可以形成压迫感。长句本身超过整场窗口，或三句以上连续占满一场，则先改动作节奏。
+                spoken_sec = solo_units / 2.4 + 0.65 * solo_count
+                if not flagged and (units / 2.4 + 0.65 > 15 or (solo_count >= 3 and spoken_sec > 15)):
+                    flagged = True
+                    long_speeches.append({
+                        "code": "long_monologue", "severity": "error", "category": "pacing_density", "scene_idx": s_idx,
+                        "issue": f"第 {s_idx} 场{spk}连续独白 {solo_count} 句，约 {spoken_sec:.1f} 秒，听者或行动介入太晚",
+                        "rewrite_directive": "第一条关键信息出现后就让对手试图阻止，下一条改变其行动。独处时用已有道具或动作打断解释，保留完整句意。",
+                    })
             if line:
                 n_u = _count_cn_units(line)
                 if n_u > 0:
@@ -1157,12 +1179,14 @@ def audit_narrative_watchability(
                 "rewrite_directive": "写出可见的证据或选择，以及它怎样迫使对手改变之前的动作。禁止直接跳到结论。",
             })
 
-    if len(longest) >= 6 and len(set(spk_seq)) > 1:
+    if len(longest) >= 6:
         issues.append({
             "code": "unbroken_dialogue", "severity": "error", "category": "pacing_density", "scene_idx": 0,
             "issue": f"连续 {len(longest)} 句都在讲话，缺少听者反应或物证动作",
             "rewrite_directive": "在第一次试探、证物出现或立场变化时切给对手，写无词动作或同框 listener 和 reaction，禁止改成一人连念数句。",
         })
+    else:
+        issues.extend(long_speeches)
     last = [b for b in scenes[-1].get("beats") or [] if isinstance(b, dict)]
     if len(last) >= 2 and _line(last[-1]) and _line(last[-2]) and last[-1].get("speaker") == last[-2].get("speaker"):
         if re.search(r"终究|到头来|这就是|从今以后|记住了|道理很简单|我终于明白|做人要", _line(last[-1])):
@@ -2410,6 +2434,7 @@ def _build_dialogue_prompt(
         "4) 严格拉开角色声线差距：对照机械语态卡与标杆原句，让每个角色句长、口癖、压迫感迥异；\n"
         "5) 台词可长可短。需交代因果时用 12~24 字自然口语或有力的打断；24~48 字是整场参考量，不是每段要填满的配额。每秒 2.4 字，句间留气口。优先减少解释，避免轮流报幕或一人连念结论。末场不用新人物代替主角解决问题；\n"
         "6) 反平淡与去念稿铁律。允许掩饰、犹豫或试探。tone 写具体声学表演指示，如先压低声音试探，听见动静后收住尾音。交代谁对谁做了什么、对方因此停止或改做什么。每次关键反转在对白前后安排可见反应，允许无词拍。结尾停在选择与后果上，不再用金句复述。道具交接必须写明同一件物品和交接前后持有人；\n"
+        "遇到连续揭底，听者在第一条线索出现时就应行动。让对方打断、掩饰或试着取回眼前的东西，后一句令动作中止或变向。独处时用行动代替解释。别把所有反应留到结尾。\n"
         "7) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
         f"{fs_block}\n{ex_block}\n"
         f"角色机械语态卡：\n{vc_block}\n\n"
@@ -2539,9 +2564,10 @@ def _build_director_prompt(
             "2) 把文学剧本里的 `physical_tell` 转成简洁干净的英文电影画面（`camera` 写明机位/焦段与显式 H3 三段式运镜，`action` 写明物理动作与自然表情，`micro_acting` 限 15 词以内纯动作描写——严禁写 `Baseline:` / `Gaze shift:` / `Physiological reaction:` 等临床前缀，严禁编造 `lapel camera` / `body-cam` / `voice recorder` / `walkie-talkie` 等电子小道具！）；\n"
             "2a) 双人同框飙戏与反单人轮流点名（重要）：凡是两人当面挑衅、挽臂炫耀、递交文件、夺物翻脸或贴身对峙的拍，优先使用 `scale: \"two_shot\"` 或 `\"ots\"` 把两名角色排进同一画面真实互动，全集双人同框/过肩拍不少于 25%，彻底杜绝全片都是单人孤立半身像轮流切镜；\n"
             "2c) 同框优先选择 duel 中真正交锋的两个人。首句结束前把反应放到听者或证据上，主要反转前后保留无词动作。摄影机放在对手视点，让正脸对镜有动机。切镜后道具外观、持有人、手势和轴线相接。只写当前动作产生的声音。\n"
+            "连续三句以上，先交代人物关系，再拍对方试图阻止或收回动作的瞬间，最后一句才揭底。每镜从第一帧就达到所写景别，拍反应时让手势和表情变化，保持人脸大小。\n"
             "2b) 运镜多样性与防「由远及近」推近泛滥铁律（2026 MiniMax-H3 电影规范）：每场戏最多只允许 1 拍使用 push-in/dolly-in（专留给情绪爆点或真相反转），全集 push-in 严格 <= 20% 且严禁连续两拍推近！其余拍必须积极轮换：① 锁定三脚架定机位（locked-off tripod shot, zero forward push-in or zoom，靠人物走位和微表演制造压迫）、② 前后景移焦（stationary camera racking crisp focus from foreground prop onto the eyes）、③ 横向滑轨横移（trucks left/right with medium amplitude at steady speed, constant distance with zero push-in）、④ 由近及远后拉揭示环境（pulls steadily backward revealing the room）、⑤ 水平摇镜（pans smoothly left/right）、⑥ 垂直升降（pedestals up/down）与⑦ 等距弧线绕拍（constant-distance arc）；每拍必须写清运镜向量或锁定锚点，杜绝留白让模型自动飘成前推！\n"
             "3) 视线硬规范（必须遵守）：所有人物开口说话的特写和中景镜头默认必须使用 `eyeline: \"to_camera\"`（正脸 0 度对准镜头、双眼直视镜头自然说话，配合真实眨眼与微表情，严禁说话时把脸偏转 30~45° 看向画外）；仅纯远景入场(`wide`)、纯道具大特写(`at_prop`)或极少数背影过肩(`ots`)才使用非正对视线；\n"
-            "3b) 3D 场景光源地理锁 + 动作遮丑快切 + 带字信物防乱码（2026 院线级短剧铁律）：每场戏必须输出 `light_geography` 锁死主光与阴影方位（例如主光恒定在镜头左侧 3/4、右侧柔和补光，同一场所有正反打/切镜绝不左右翻光）；遇到拔刀/擒拿/摔杯/近身格斗等复杂肢体交互时，严禁单拍连续扭打 >4 秒，必须按「起势 1s -> 撞击瞬切 -> 对手震惊反应」切镜遮丑；遇到竹简/密信/官印/合同/手机屏等带字信物时，动作需保持信物短暂静止清晰、严禁高速翻甩或生成乱码字符；\n"
+            "3b) 3D 场景光源地理锁 + 动作遮丑快切 + 带字信物防乱码（2026 院线级短剧铁律）：每场戏必须输出 `light_geography` 锁死主光与阴影方位（例如主光恒定在镜头左侧 3/4、右侧柔和补光，同一场所有正反打/切镜绝不左右翻光）；遇到拔刀/擒拿/摔杯/近身格斗等复杂肢体交互时，严禁单拍连续扭打 >4 秒，必须按「起势 1s -> 撞击瞬切 -> 对手震惊反应」切镜遮丑；遇到证书、合同、密信、手机屏等道具时，拍清持握与交接，保留参考图案，没有原稿时展示无字背面或侧面，禁止编造字样。\n"
             "4) 英文 `sound` 写明具体物理拟音词（供 MMAudio v2 44k 帧级拟音使用）；\n"
             "5) 保留原台词和发言人，英文 tone 写重音与呼吸。对白按每秒约 2.4 字另留 0.65 秒气口；无声反应 1.8~3 秒。超预算时保留完整语句交由后续分段，不压缩口播。\n\n"
             f"角色外貌表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
@@ -2595,7 +2621,8 @@ def _build_director_prompt(
         "分镜硬规范：\n"
         "1) 景别与运镜交替：`wide` / `medium_wide` / `ots` / `medium` / `closeup` / `extreme_closeup` 错落推进，禁止连续 >2 镜同景别同角度；运镜积极轮换 `locked_static` / `rack_focus` / `truck_left` / `truck_right` / `dolly_out` / `pan_left` / `pan_right` / `pedestal_up` / `arc_orbit`，`zoom_in`/`dolly_in` 全集严格 <= 20% 且严禁连续推近；\n"
         "2) 视线硬规范：所有人物开口说话的特写/中景镜头默认使用 `eyeline: \"to_camera\"`（正脸与双眼直接对准镜头自然说话，杜绝长期侧脸偏镜）；仅全景走位/纯道具特写才用非正对视线；\n"
-        "2b) 3D 场景光源地理锁 + 动作快切防穿帮：同场景连续镜头的 `prompt` 必须锁死同一主光方位（如主光固定镜头左侧、右侧补光，严禁正反打翻光）；复杂近身格斗/摔物用「起势 -> 撞击瞬切 -> 反应」短拍规避多手畸变；带字信物（竹简/合同/手机屏/印章）须保持短暂稳定对焦不乱转防乱码；\n"
+        "2b) 3D 场景光源地理锁 + 动作快切防穿帮：同场景连续镜头的 `prompt` 必须锁死同一主光方位（如主光固定镜头左侧、右侧补光，严禁正反打翻光）；复杂近身格斗/摔物用「起势 -> 撞击瞬切 -> 反应」短拍规避多手畸变；证书、合同、印章、手机屏等须稳定呈现交接动作和材质，保留参考图案，无原稿用无字背面或侧面，禁止编造字样。\n"
+        "连续三句以上，第一条关键信息出现后就让听者介入，拍他被打断的动作。反应镜从第一帧即为目标景别，表演时保持人脸大小。\n"
         "3) `prompt` 必须写细致的英文电影画面描述，把文学剧本里的 `physical_tell` 具象化为镜头、光线、道具交互与自然微动作（按题材匹配清透柔光人像或对应时代电影质感，无文字水印）；\n"
         "4) `acting` 把 `subtext` 与 `tone` 凝练为给视频模型与配音的表演指导；\n"
         "5) 写明 scene_idx 对应文学场次。两人对峙优先让真正对手同框 two_shot 或过肩 ots，镜头在对手方向。反转优先拍听者或物证的无词动作，保留朝向与持有人。对白时长按每秒约 2.4 字另留气口，不要整齐的念稿节奏。\n\n"
@@ -2653,6 +2680,13 @@ def _spoken_part(shot: dict[str, Any]) -> tuple[str, str]:
     return speaker or next(iter(cast), ""), line
 
 
+# 分镜表里需要原样往返的拍摄指令。台词、字幕、时长和机位以当前分镜为准。
+_BEAT_FIELDS = (
+    "reaction", "reaction_duration", "must_show_events", "break_continuity", "continue_action",
+    "chain_tail", "chain_tail_frames", "offscreen", "voice_space", "voice_over",
+)
+
+
 def studio_shots_to_scenes(shots: list[dict[str, Any]], draft: dict[str, Any]) -> list[dict[str, Any]]:
     """保留导演的取景、动作和台词，不用文学稿覆盖已有分镜。"""
     literary = [s for s in draft.get("scenes") or [] if isinstance(s, dict)]
@@ -2667,7 +2701,8 @@ def studio_shots_to_scenes(shots: list[dict[str, Any]], draft: dict[str, Any]) -
         src = scene_map.get(key, {})
         if key != prev_key:
             scenes.append({
-                "idx": len(scenes) + 1,
+                "idx": shot.get("scene_idx") or src.get("scene_idx") or len(scenes) + 1,
+                **{k: shot[k] for k in ("scene_id", "continuity_id") if shot.get(k)},
                 "location": shot.get("location") or src.get("location") or "",
                 "cast": _names(src.get("cast")),
                 "emotion": shot.get("emotion") or src.get("emotion") or "tension",
@@ -2677,23 +2712,39 @@ def studio_shots_to_scenes(shots: list[dict[str, Any]], draft: dict[str, Any]) -
             prev_key = key
         sc = scenes[-1]
         cast = _names(shot.get("cast"))
-        spk, line = _spoken_part(shot)
+        # 演播台的 dialogue 可以改发言人，也可以清空。禁止从缓存 line 恢复已删对白。
+        raw = str(shot.get("dialogue", shot.get("line")) or "").strip()
+        split = re.match(r"^([^：:]{1,10})[：:]\s*(.+)", raw)
+        if split:
+            spk, line = split[1].strip(), split[2].strip()
+        else:
+            spk, line = _spoken_part({**shot, "line": raw, "dialogue": ""})
         sc["cast"] = _names(sc["cast"] + cast + [spk])
         scale = shot.get("shot_scale") or "medium"
         pair = scale in ("two_shot", "ots")
         partner = next((name for name in cast if name != spk), "") if pair and spk else ""
+        focus = shot.get("focus") or spk or next(iter(cast), "")
+        if shot.get("speaker") and focus == shot.get("speaker") and spk:
+            focus = spk
+        listener = shot.get("listener") or partner
+        camera = str(shot.get("camera") or "").strip()
+        action = str(shot.get("prompt") or "").strip()
+        if camera:
+            # h3_scenes_to_studio 将场地和机位一起交给画面模型，返回结构化分镜时不要重复拼接。
+            prefix = " ".join(filter(None, [str(shot.get("location") or ""), camera]))
+            if action.startswith(prefix):
+                action = action[len(prefix):].strip()
         beat = {
             "line": line, "speaker": spk, "scale": scale,
-            "focus": shot.get("focus") or spk or next(iter(cast), ""),
-            "listener": shot.get("listener") or partner,
-            "camera": shot.get("camera") or "", "motion": shot.get("motion") or "",
-            "action": shot.get("prompt") or "", "tone": shot.get("acting") or "",
+            "focus": focus,
+            "listener": partner if listener == spk else listener,
+            "camera": camera, "motion": shot.get("motion") or "",
+            "action": action, "tone": shot.get("acting") or "",
             "sound": shot.get("sfx") or "", "studio_index": pos,
             "at": round(sum(b["duration"] for b in sc["beats"]), 2),
             "duration": float(shot.get("duration") or 4),
         }
-        for field in ("camera_angle", "eyeline", "reaction", "prop_state", "prop_refs", "no_face", "reaction_cut", "audio_bridge",
-                      "continue_action", "offscreen", "voice_space", "voice_over"):
+        for field in ("camera_angle", "eyeline", "prop_state", "prop_refs", "no_face", "reaction_cut", "audio_bridge", *_BEAT_FIELDS):
             if field in shot:
                 beat[field] = shot[field]
         sc["beats"].append(beat)
@@ -2716,11 +2767,19 @@ def h3_scenes_to_studio(scenes: list[dict[str, Any]], original: list[dict[str, A
             if (beat.get("reaction_cut") and bi and shots[-1].get("dialogue")
                     and not scene["beats"][bi - 1].get("audio_bridge")):
                 shots[-1]["audio_bridge"] = "lcut"
-            move = cine.classify_camera_move(str(beat.get("camera") or ""))
-            motion = {"pull_out": "dolly_out", "push_in": "dolly_in", "rack_focus": "rack_focus"}.get(move, "locked_static")
+            camera = str(beat.get("camera") or "")
+            move = cine.classify_camera_move(camera, str(beat.get("camera_move") or ""))
+            motion = {
+                "pull_out": "dolly_out", "push_in": "dolly_in", "rack_focus": "rack_focus", "arc_orbit": "arc_orbit",
+                "pan": "pan_left" if "left" in camera.lower() else "pan_right",
+                "truck_lateral": "truck_left" if "left" in camera.lower() else "truck_right",
+                "pedestal_tilt": "pedestal_down" if "down" in camera.lower() else "pedestal_up",
+            }.get(move, "locked_static")
             shots.append({
-                **prev, "scene_idx": scene.get("idx") or si, "cast": cast,
-                "hero": prev.get("hero", bi == 0 or scene.get("emotion") in ("climax", "twist")),
+                **prev, "scene_idx": scene.get("idx") or scene.get("scene_idx") or si, "cast": cast,
+                **{k: scene[k] for k in ("scene_id", "continuity_id", "location") if scene.get(k)},
+                **{k: beat[k] for k in _BEAT_FIELDS if k in beat},
+                "hero": prev.get("hero", bi == 0 or bool(beat.get("reaction_cut")) or scene.get("emotion") in ("climax", "twist")),
                 "shot_scale": beat.get("scale") or "medium", "camera_angle": beat.get("camera_angle") or "eye_level",
                 "eyeline": beat.get("eyeline") or ("to_camera" if line else "near_axis"),
                 "motion": beat.get("motion") or motion, "duration": beat.get("duration") or 2.0,
@@ -2729,7 +2788,8 @@ def h3_scenes_to_studio(scenes: list[dict[str, Any]], original: list[dict[str, A
                 "link_prev": bool(prev.get("link_prev") or beat.get("continue_action")),
                 "acting": " ".join(str(v) for v in (beat.get("tone"), beat.get("subtext")) if v),
                 "emotion": scene.get("emotion") or "", "audio_bridge": beat.get("audio_bridge") or "none",
-                "sfx": beat.get("sound") or "", "prompt": prompt, "speaker": spk,
+                "sfx": beat.get("sound") or "", "prompt": prompt, "camera": camera,
+                "speaker": spk, "focus": beat.get("focus") or spk,
                 "listener": beat.get("listener") or "", "reaction_cut": bool(beat.get("reaction_cut")),
                 "no_face": bool(beat.get("no_face")), "prop_state": beat.get("prop_state") or "",
                 "prop_refs": _names(beat.get("prop_refs")),
@@ -2763,6 +2823,27 @@ def _align_direction_beats(original: list[dict[str, Any]], beats: list[dict[str,
     return None if any(_line(b) for b in beats[cursor:]) else aligned
 
 
+def _listener_beat(partner: str, step: dict[str, Any], start: float) -> dict[str, Any]:
+    """延续已有动作，尽量不给场景增添新道具，也不替听者添加对白。"""
+    action = str(step.get("action") or "")
+    hands = bool(step.get("prop_state") or step.get("prop_refs") or re.search(
+        r"合同|协议|纸张|公章|印章|文件|凭证|票据|\b(?:contract|document|paper|folder|receipt)\b", action, re.I,
+    ))
+    if hands:
+        reaction = "One hand starts to reach towards the object just outside the frame, then stops short of touching it."
+    elif str(step["line"]).endswith(("?", "？")):
+        reaction = "Starts to nod in reply, catches the implication of the question and holds back."
+    else:
+        reaction = "Starts to interrupt with a raised hand, then quietly lowers it as the words register."
+    framing = "waist-up medium shot including both hands" if hands else "chest-up reverse angle"
+    return {
+        "at": round(start, 2), "duration": 1.8, "reaction_duration": 1.8, "line": "", "speaker": "",
+        "focus": partner, "reaction_cut": True, "scale": "medium" if hands else "closeup", "eyeline": "near_axis",
+        "action": f"{partner} listens silently. {reaction}",
+        "camera": f"Locked-off {framing} at the speaker's eye level from the first frame, constant distance.",
+    }
+
+
 def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -> dict[str, Any]:
     """只用本场已出现的人物；缺镜或改词的场次回到原文，保留其它场次的导演设计。"""
     original = [b for b in source.get("beats") or [] if isinstance(b, dict)]
@@ -2781,9 +2862,9 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
         # 三人以上的场次优先确认实际交锋的两位。明确没有现场对手时尊重空数组。
         active = _names([_spoken_part(b)[0] for b in original])
         duel = [] if "duel" in source else (active if len(active) == 2 else cast if len(cast) == 2 else [])
-    has_silent = any(not _line(b) for b in beats)
     prepared: list[dict[str, Any]] = []
-    reply_inserted = False
+    last_reply = -3
+    allow_reaction = source.get("reaction_cut") is not False and proposal.get("reaction_cut") is not False
     pair_seen = False
     cur_t = 0.0
     for bi, b in enumerate(beats):
@@ -2804,15 +2885,20 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
         partner = "" if remote or spk not in duel else duel[1 - duel.index(spk)]
         scale = str(item.get("scale") or item.get("shot_scale") or ("medium" if line else "closeup"))
         camera = str(item.get("camera") or "").strip()
+        if (line and not camera and not item.get("scale") and not item.get("shot_scale") and not item.get("continue_action")
+                and not item.get("prop_state") and not item.get("prop_refs") and prepared and prepared[-1]["scale"] == scale):
+            scale = "closeup"
         if spk and not remote and (listener or (partner and (scale in ("two_shot", "ots") or not pair_seen))):
             listener = listener or partner
             if scale not in ("two_shot", "ots"):
                 scale = "two_shot"
                 camera = "Locked-off waist-up two-shot, both faces and hands stay in frame at constant size."
-                item["motion"] = "locked_static"
+                item["motion"] = item["camera_move"] = "locked_static"
             pair_seen = True
-            action = f"{action} {listener} remains on the opposite side of the frame, listening silently."
-            if item.get("reaction"):
+            placement = f"{listener} remains on the opposite side of the frame, listening silently."
+            if placement not in action:
+                action = f"{action} {placement}".strip()
+            if item.get("reaction") and str(item["reaction"]) not in action:
                 action += f" {item['reaction']}"
         elif line and scale in ("two_shot", "ots") and (len(cast) < 2 or remote):
             scale, camera = "medium", ""
@@ -2824,8 +2910,11 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
         eye = item.get("eyeline") or item.get("eyeline_hint")
         if eye not in cine.EYELINE_DIRECTIVES:
             eye = "at_prop" if no_face else ("to_camera" if line else "near_axis")
-        if not camera and item.get("motion"):
-            camera = cine.CAMERA_MOVE_DIRECTIVES.get(str(item["motion"]), "")
+        if not camera:
+            move = str(item.get("camera_move") or item.get("motion") or "")
+            if cine.classify_camera_move("", move) == "push_in":
+                move = "dolly_in"
+            camera = cine.CAMERA_MOVE_DIRECTIVES.get(move, "")
         step = {
             **item, "at": round(cur_t, 2), "duration": round(dur, 2),
             "speaker": spk, "line": line, "focus": focus, "listener": listener,
@@ -2835,17 +2924,23 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
         }
         prepared.append(step)
         cur_t += dur
-        if not has_silent and not reply_inserted and partner and (climax or len(beats) >= 3) and len(beats) >= 2:
-            reaction = ("Hold the end of the preceding gesture, then draw breath to respond." if item.get("reaction")
-                        else "Pauses mid-gesture, lets the last words register, then shifts weight to respond.")
-            prepared.append({
-                "at": round(cur_t, 2), "duration": 1.8, "reaction_duration": 1.8, "line": "", "speaker": "",
-                "focus": partner, "reaction_cut": True, "scale": "closeup", "eyeline": "near_axis",
-                "action": f"{partner} listens silently. {reaction}",
-                "camera": "Locked-off reverse close-up at the speaker's eye level, constant distance.",
-            })
-            cur_t += 1.8
-            reply_inserted = True
+        # 检查相邻发言。结尾已有听者镜也不能抵消前面几十秒的连续独白。
+        if not line or (listener and item.get("reaction")):
+            last_reply = -3
+            continue
+        target = listener or partner
+        if not allow_reaction or not target or bi - last_reply < 3 or bi + 1 >= len(beats):
+            continue
+        nxt = {**aligned[bi + 1], **beats[bi + 1]}
+        if (not _line(nxt) or nxt.get("continue_action") or nxt.get("chain_tail") or nxt.get("break_continuity")
+                or nxt.get("link_prev") or item.get("audio_bridge") in ("hard", "jcut")):
+            continue
+        three_lines = bi + 2 < len(beats) and _line(beats[bi + 2])
+        if three_lines or (climax and len(beats) == 2):
+            reply = _listener_beat(target, step, cur_t)
+            prepared.append(reply)
+            cur_t += reply["duration"]
+            last_reply = bi
     return {
         **proposal, "idx": idx, "cast": cast, "emotion": emotion,
         "length": proposal.get("length") or max(124, min(362, math.ceil((cur_t * 24 - 5) / 17) * 17 + 5)),

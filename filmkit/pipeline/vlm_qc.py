@@ -34,6 +34,8 @@ DEFAULT_VLM_QC_MODEL = _gm.DEFAULT_VLM_QC_MODEL
 DEFAULT_VLM_QC_MIN_SCORE = 7.0
 DEFAULT_VLM_QC_MAX_RETRIES = 1
 DEFAULT_FACE_ID_MIN_SIM = 0.55
+FRAMING_CORRECTION = ("Keep the subject at the planned size, with both shoulders in frame. "
+                      "Respect the specified camera path without a forward zoom or a lunge toward the lens.")
 
 
 def review_pending(result: dict[str, Any] | None) -> bool:
@@ -74,6 +76,7 @@ class ReviewDecision:
 
 def review_candidate(
     qc: dict[str, Any], asr: dict[str, Any], dyn: dict[str, Any] | None = None, *, attempt: int = 0,
+    shot: dict[str, Any] | None = None,
 ) -> ReviewDecision:
     """CLI、Studio H3 与 Omni 共享同一选片顺序和可追溯的来源标签。"""
     dyn = dyn or {}
@@ -81,6 +84,9 @@ def review_candidate(
     if dyn.get("skipped") or gnm.get("skipped"):
         gnm = {}
     face_failed = any(gnm.get(k) for k in ("lip_frozen_flag", "dead_stare_flag", "face_distortion_flag"))
+    from .direction import framing_fault
+    framing = framing_fault(shot or {}, dyn)
+    face_failed = face_failed or bool(framing)
     pending = review_pending(qc) or review_pending(asr)
     passed = review_passed(qc) and review_passed(asr) and not face_failed and not dyn.get("stiff_flag")
     tags = []
@@ -104,6 +110,8 @@ def review_candidate(
             score += (float(dyn["dynamics_score"]) - 0.72) * 2.0
         score -= 1.2 * (int(bool(dyn.get("stiff_flag"))) + int(face_failed))
     issues = [str(msg) for report in (qc, asr, dyn) for msg in report.get("issues") or []]
+    if framing:
+        issues.append(framing)
     if pending and not issues:
         issues.append("在线质检未完成，请复核现有素材")
     return ReviewDecision(passed, pending, round(score, 2), face_failed, "".join(tags) + ("" if passed else "!"), issues)
@@ -710,7 +718,9 @@ _QC_SYSTEM_PROMPT = (
     "2. style_score (0-10): Background environment, color palette, lighting, and art style remain consistent without sudden warm/cool or style shifts.\n"
     "3. framing_score (0-10): Primary speaking subject stays properly framed in ONE unbroken continuous camera take. A smooth, gradual cinematic dolly push-in where the exact same room geometry and body posture evolve seamlessly is GOOD (>=7.5). HOWEVER, penalize heavily (<=4.5) ANY mid-shot jump cut, sudden abrupt scale jump from medium shot to tight headshot between adjacent panels, abrupt angle flip, foreground shoulder/head sweeping across and blocking the center face, posture teleporting (standing suddenly becoming seated), newly invented background walls/paintings, or speaker walking out of frame.\n"
     "4. artifact_score (0-10): Free of double weapons/bows, mangled extra hands/fingers, unprompted fire/sparks/smoke on indoor props, severe melting, black/corrupted frames, "
-    "or props rendered as the wrong object versus the intended action (e.g. an auction paddle turning into a table tennis racket).\n"
+    "or props rendered as the wrong object versus the intended action (e.g. an auction paddle turning into a table tennis racket). "
+    "If visible writing on a document, certificate, screen or other prop is clearly gibberish or mutates between frames, "
+    "set garbled_prop_text=true and artifact_score <= 5. Do not flag small, defocused or intentionally hidden text.\n"
     "5. performance_score (0-10): Acting looks like a restrained, genuinely human prestige-drama performance — natural blinking, subtle living eye gaze, "
     "organic brow/cheek micro-expressions, and relaxed realistic mouth movement matching the dialogue emotion. Penalize heavily (<=5.0) BOTH extremes: "
     "(a) a frozen, blank, unblinking mannequin-like face where only the mouth moves; AND "
@@ -719,7 +729,7 @@ _QC_SYSTEM_PROMPT = (
     "6. Mandatory physical events (if listed under [Mandatory Visual Action Verification]): inspect ALL panels carefully and verify whether EACH listed physical event visibly happens on screen. If a character only speaks without performing the required physical action (e.g. says 'fire' with zero visible muzzle flash/recoil, or reacts to a broken banner with zero broken banner/sparks), mark present=false and all_events_present=false.\n\n"
     "Return ONLY valid compact JSON (no markdown fences):\n"
     '{"identity_score": 9.0, "style_score": 8.5, "framing_score": 9.0, "artifact_score": 9.0, "performance_score": 8.5, '
-    '"all_events_present": true, "events_verified": [], '
+    '"all_events_present": true, "events_verified": [], "garbled_prop_text": false, '
     '"issues": ["short issue if any"], '
     '"fix_hint": "concise English camera/continuity/action lock instruction if any score < 7 or any mandatory event is missing, else empty string"}'
 )
@@ -1023,6 +1033,11 @@ def _score_dict_to_result(
     raw_issues = data.get("issues")
     issues = [str(x).strip() for x in raw_issues if str(x).strip()] if isinstance(raw_issues, list) else []
     fix_hint = str(data.get("fix_hint") or "").strip()
+    if data.get("garbled_prop_text") is True:
+        passed = False
+        issues.append("道具文字乱码或跨帧变化")
+        fix_hint = (fix_hint + " Preserve supplied artwork or show the plain reverse of the prop. "
+                    "Keep the action visible without invented lettering.").strip()
 
     req_events = [str(e).strip() for e in (must_show_events or []) if str(e).strip()]
     raw_ev = data.get("events_verified")
@@ -1206,10 +1221,13 @@ def evaluate_shot_clip(
             return out_err
 
 
-def motion_reroll_hint(dyn: dict[str, Any], *, has_speech: bool) -> str:
+def motion_reroll_hint(dyn: dict[str, Any], *, has_speech: bool, shot: dict | None = None) -> str:
     """只修正检测到的问题。无对白镜头不向模型暗示说话动作。"""
     face = dyn.get("gnm_face") or {}
     hints = []
+    from .direction import framing_fault
+    if framing_fault(shot or {}, dyn):
+        hints.append(FRAMING_CORRECTION)
     if face.get("face_distortion_flag"):
         hints.append("Keep facial proportions and landmarks stable through the action.")
     if face.get("dead_stare_flag"):

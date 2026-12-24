@@ -127,7 +127,7 @@
 - 代码: `make_film.py#DEFAULTS`, `make_film.py#main`, `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`, `filmkit/serve/studio_store.py#confirm_episode_story`, `filmkit/serve/studio_store.py#replace_episode_shots`, `filmkit/serve/studio_store.py#compile_episode_config`, `filmkit/serve/studio_api.py#animate_shot`, `filmkit/serve/studio_api.py#batch_animate_episode`, `filmkit/serve/studio_api.py#batch_upscale_episode`, `web/src/components/StoryboardStudio.tsx`
 - 测试: `scripts/test_v5_full_optimization.py#test_story_before_upscale_gate`
 - 要求: `"upscale": False` @ `make_film.py`; `"upscale_enabled": False` @ `filmkit/serve/studio_store.py`; `story_confirmed` @ `filmkit/serve/studio_api.py`; `if not ep.get("story_confirmed"):` @ `filmkit/serve/studio_api.py`; `UPDATE episodes SET story_confirmed=0, story_confirmed_at=0` @ `filmkit/serve/studio_store.py`
-- 说明: CLI 和 Studio 均默认关闭超分。单镜、批量和跨集新拍先交付原分辨率。剧情确认和选用画面分开记录；重拍、上传、改选新候选须复核。合成时遵守超分开关与确认版本，独立 batch-upscale 直接复用已确认的动态片段。CLI 审看剧情版后单独执行 --confirm-story，单片制片脚本使用 master、confirm、upscale。
+- 说明: CLI 和 Studio 均默认关闭超分。单镜、批量和跨集新拍先交付原分辨率。剧情确认和选用画面分开记录，重拍、上传、改选新候选须复核。合成时遵守超分开关与确认版本，独立 batch-upscale 直接复用已确认的动态片段。CLI 审看剧情版后单独执行 --confirm-story。单片制片脚本依次使用 master、confirm、upscale。确认版本绑定剪辑清单，超分合成沿用已审切点、字幕时序及原音轨。旧版缺失清单时须重新生成并确认剧情版。回归见 scripts/test_film_review_integrity.py 与 scripts/test_edit_timeline.py。
 - 测试补充: `scripts/test_v15_full_platform_optimizations.py#test_story_confirmed_invalidation`
 
 ### R-STORY-DRIVEN-LIGHTING 画面光影按具体剧情与题材决定，不全局写死明亮画风

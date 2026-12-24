@@ -21,10 +21,40 @@ def same_scene(left: dict, right: dict) -> bool:
     first, second = continuity_key(left), continuity_key(right)
     if (first or second) and first != second:
         return False
-    for key in ("location", "color_group"):
+    for key in ("location", "color_group", "scene_idx", "source_scene_idx"):
         if left.get(key) and right.get(key) and left[key] != right[key]:
             return False
     return True
+
+
+def framing_fault(shot: dict, dynamics: dict) -> str:
+    """只评估单人单镜的非预期变焦。横移、固定和小幅运镜均有明确幅度约束。"""
+    beats = shot.get("beats") or [shot]
+    gnm = dynamics.get("gnm_face") or {}
+    if len(beats) != 1 or dynamics.get("skipped") or gnm.get("skipped"):
+        return ""
+    beat = beats[0]
+    if (shot.get("allow_scale_change") or beat.get("allow_scale_change") or beat.get("no_face")
+            or beat.get("scale", shot.get("shot_scale")) in {"two_shot", "ots", "insert", "wide", "profile", "extreme_closeup"}
+            or (beat.get("focus") and beat.get("speaker") and beat["focus"] != beat["speaker"])):
+        return ""
+    camera = str(beat.get("camera") or beat.get("motion") or shot.get("camera_move") or shot.get("motion") or "")
+    explicit = beat.get("max_face_scale_change", shot.get("max_face_scale_change"))
+    if re.search(r"locked[-_ ](?:off|static)|固定机位|^static$|^rack_focus$", camera, re.I):
+        mode = "固定机位"
+    elif re.search(r"truck[s_ ]|横移|(?:constant|stationary|consistent)[ -](?:camera |framing )?distance", camera, re.I):
+        mode = "等距运镜"
+    elif re.search(r"small amplitude|微推|轻推|小幅", camera, re.I):
+        mode = "小幅运镜"
+    elif explicit is not None:
+        mode = "指定景别"
+    else:
+        return ""
+    limit = float(explicit if explicit is not None else 1.65)
+    ratio = float(gnm.get("face_scale_change") or 0)
+    if limit > 1 and ratio > limit:
+        return f"{mode}人脸占宽变化 {ratio:.2f} 倍，超过 {limit:.2f} 倍，需复核"
+    return ""
 
 
 def acting_faults(shot: dict, dynamics: dict) -> list[str]:
@@ -51,12 +81,9 @@ def acting_faults(shot: dict, dynamics: dict) -> list[str]:
     if spoken and (dynamics.get("stiff_flag") or gnm.get("dead_stare_flag")
                    or (gnm.get("flat_expression_flag") and float(gnm.get("expression_liveliness", 1)) < 0.18)):
         faults.append("说话人表演僵硬")
-    camera = str(beat.get("camera") or shot.get("camera_move") or "")
-    locked = re.search(r"locked[- ]off|stationary distance|固定机位|^static$", camera, re.I)
-    limit = float(shot.get("max_face_scale_change", 2.0))
-    ratio = gnm.get("face_scale_change")
-    if locked and ratio and limit > 1 and ratio > limit and not shot.get("allow_scale_change"):
-        faults.append(f"固定机位人脸占宽变化 {ratio:.2f} 倍，需复核")
+    framing = framing_fault(shot, dynamics)
+    if framing:
+        faults.append(framing)
     return faults
 
 
@@ -77,7 +104,7 @@ def review_take(shot: dict, record: dict) -> dict:
         return {**record, "shot": idx, "qc_failed": True, "review_pending": True,
                 "judge": {"passed": False, "reasons": ["质检记录缺失、损坏或镜号不符，待复核"]}}
     reasons = list(reasons)
-    pending = vlm_qc.review_pending(vision) or vlm_qc.review_pending(audio)
+    pending = bool(record.get("review_pending")) or vlm_qc.review_pending(vision) or vlm_qc.review_pending(audio)
     if pending:
         reasons.append("在线质检未完成，待复核")
     if vision and not vlm_qc.review_passed(vision):
@@ -85,6 +112,8 @@ def review_take(shot: dict, record: dict) -> dict:
     if audio and not vlm_qc.review_passed(audio):
         reasons.append("ASR 台词未达标")
     reasons.extend(acting_faults(shot, dynamics))
+    if record.get("qc_failed") and not reasons:
+        reasons.append("原质检标记未通过，需重新评分")
     passed = bool(judge.get("passed", not record.get("qc_failed"))) and not reasons
     return {**record, "shot": idx, "qc_failed": not passed, "review_pending": pending,
             "judge": {**judge, "passed": passed, "reasons": list(dict.fromkeys(reasons))}}
@@ -93,59 +122,163 @@ def review_take(shot: dict, record: dict) -> dict:
 def correction(record: dict) -> str:
     parts = [str((record.get(k) or {}).get("fix_hint") or "") for k in ("vlm", "asr")]
     reasons = " ".join(record.get("judge", {}).get("reasons") or [])
-    if "固定机位" in reasons:
-        parts.append("Keep the subject at a constant distance and size, both shoulders in frame throughout.")
+    if "人脸占宽变化" in reasons:
+        parts.append(vlm_qc.FRAMING_CORRECTION)
     if "口型冻结" in reasons or "表演僵硬" in reasons:
         parts.append("Articulate each word visibly. React to the other person's action with a natural change in expression.")
     return " ".join(p for p in parts if p)
 
 
+def protected_timing(shot: dict) -> bool:
+    """已指定时序或镜尾必须展示动作时，自动剪辑与踩点都不抢画面。"""
+    beats = shot.get("beats") or []
+    if len(beats) > 1:
+        return True
+    for item in [shot, *beats]:
+        if any(item.get(k) for k in ("must_show_events", "prop_state", "foley_cues", "continue_action")):
+            return True
+        if any(float(item.get(k) or 0) > 0 for k in ("trim_head", "trim_tail", "trim_start", "trim_end")):
+            return True
+    return False
+
+
 def reaction_shift(current: dict, following: dict, duration: float, next_duration: float,
                    speech_end: float | None, fps: float) -> float:
-    """在最后一个词结束前换画面，原声音轨从原起点完整播放。"""
+    """只在确认有尾音的同场对白上提前切入无词反应，不移动原音。"""
     if not same_scene(current, following) or min(duration, next_duration) < 1.2:
         return 0.0
-    if str(current.get("audio_bridge", "")).lower() in ("hard", "none", "jcut"):
+    if protected_timing(current) or protected_timing(following):
         return 0.0
-    if following.get("reaction_cut") is False or len(following.get("beats") or []) > 1:
+    bridge = str(current.get("audio_bridge") or "").strip().lower()
+    if bridge in ("hard", "none", "jcut"):
         return 0.0
-    if following.get("line") or following.get("dialogue") or following.get("lip_sync"):
+    beat = (following.get("beats") or [following])[0]
+    if following.get("reaction_cut") is False or beat.get("reaction_cut") is False:
+        return 0.0
+    if any(x.get("line") or x.get("dialogue") or x.get("dialogue_lines") or x.get("lip_sync")
+           for x in (following, beat)):
         return 0.0
     if not (current.get("line") or current.get("dialogue") or current.get("lip_sync")):
         return 0.0
-    if speech_end is not None and not 0 < speech_end <= duration + 0.1:
+    listener = (beat.get("focus") and beat.get("focus") != current.get("speaker")
+                and beat.get("scale") in ("closeup", "medium"))
+    if not (following.get("reaction_cut") or beat.get("reaction_cut") or listener
+            or bridge in ("lcut", "jlcut") or following.get("lip_sync") is False):
         return 0.0
-    pad = max(0.0, duration - (speech_end or duration))
+    if speech_end is None or not 0 < speech_end <= duration + 0.1 or fps <= 0:
+        return 0.0
+    pad = max(0.0, duration - speech_end)
     shift = min(pad + float(current.get("lcut_sec", 0.42)), duration * 0.32, next_duration * 0.55)
     if shift < pad + 0.12:
         return 0.0
     return round(shift * fps) / fps
 
 
+def _approved_reactions(edits: list[dict], shots: list[dict], durations: list[float], fps: int) -> dict:
+    """先校验完整清单，防止错镜、重复或不合法的时间被局部应用。"""
+    if not isinstance(edits, list):
+        raise ValueError("剧情版反应剪辑清单损坏")
+    pairs = {(a["idx"], b["idx"]): i for i, (a, b) in enumerate(zip(shots, shots[1:]))}
+    planned = {}
+    last = -2
+    for edit in edits:
+        try:
+            i = pairs[(edit["from"], edit["to"])]
+            cut, end, overlap = (float(edit[k]) for k in ("cut_sec", "voice_end_sec", "overlap_sec"))
+        except (TypeError, KeyError, ValueError) as exc:
+            raise ValueError("剧情版反应剪辑镜号或时间不匹配") from exc
+        if (i <= last + 1 or not 0.5 <= cut < end <= durations[i] + 0.1
+                or not 0 < overlap < durations[i + 1]
+                or abs(cut + overlap - durations[i]) > 1 / fps + 0.001):
+            raise ValueError(f"镜{edit['from']} 与剧情版反应剪辑切点不一致")
+        planned[i] = (cut, end)
+        last = i
+    return planned
+
+
 def cut_to_reactions(ff: str, fp: str, work: Path, shots: list[dict], segments: list[str],
-                     durations: list[float], subtitles: list, fps: int, crf: int) -> list[dict]:
-    """仅裁画面，调用端保留对白段原音轨、原声长。返回镜号与时间供复核。"""
+                     durations: list[float], subtitles: list, fps: int, crf: int,
+                     approved_edits: list[dict] | None = None, *, cache=False, preset="medium",
+                     threads=2, audio_segments=None) -> list[dict]:
+    """仅裁画面。确认版按原切点逐帧重放，包括完全没有切点的版本。"""
+    import hashlib
+
     edits = []
+    approved = None if approved_edits is None else _approved_reactions(approved_edits, shots, durations, fps)
     for i, (cur, nxt) in enumerate(zip(shots, shots[1:])):
-        beat = (nxt.get("beats") or [nxt])[0]
-        if not (nxt.get("reaction_cut") or cur.get("audio_bridge") in ("lcut", "jlcut")
-                or (beat.get("focus") and beat.get("focus") != cur.get("speaker") and beat.get("scale") in ("closeup", "medium"))):
-            continue
-        if len(cur.get("beats") or []) > 1 or nxt.get("foley_cues") or cur.get("foley_cues"):
-            continue
-        end = subtitles[i][-1][1] if subtitles[i] else None
-        if end is None:
-            continue
-        shift = reaction_shift(cur, nxt, durations[i], durations[i + 1], end, fps)
-        if not shift or not vid.has_audio(work / segments[i], ff, fp):
-            continue
         original = durations[i]
+        if approved is not None:
+            if i not in approved:
+                continue
+            target, end = approved[i]
+        else:
+            end = subtitles[i][-1][1] if subtitles[i] else None
+            shift = reaction_shift(cur, nxt, original, durations[i + 1], end, fps)
+            if not shift:
+                continue
+            target = original - shift
+        if not vid.has_audio(work / (audio_segments or segments)[i], ff, fp):
+            if approved is not None:
+                raise ValueError(f"镜{cur['idx']} 缺少剧情版反应剪辑的原声")
+            continue
         dest = work / f"reaction_{i:03d}.mp4"
-        vid.trim_clip_video_end(ff, work / segments[i], dest, original - shift, crf=crf)
+        if cache:
+            sig = hashlib.sha256(f"{segments[i]}:{target:.3f}:{fps}:{crf}".encode()).hexdigest()[:16]
+            dest = work / f"_lcutv_{i:02d}_{sig}.mp4"
+        if not cache or not dest.is_file() or dest.stat().st_size <= 8192:
+            vid.trim_clip_video_end(ff, work / segments[i], dest, target, crf=crf, preset=preset, threads=threads)
         actual = float(vid.probe_duration(dest, ff, fp) or 0)
-        if abs(actual - (original - shift)) > 1.5 / fps:
+        if not 0 < actual < original or abs(actual - target) > (0.5 if approved is not None else 1.5) / fps:
             raise RuntimeError(f"镜{cur['idx']} 反应剪辑帧长异常")
         durations[i], segments[i] = actual, dest.name
         edits.append({"from": cur["idx"], "to": nxt["idx"], "cut_sec": round(actual, 3),
                       "voice_end_sec": round(end, 3), "overlap_sec": round(original - actual, 3)})
     return edits
+
+
+def timeline_shots(shots: list[dict], count: int, kept_indices=None) -> list[dict]:
+    """给缺少制片镜号的演播台分镜编号，不跨过缺片拼接对白。"""
+    out = []
+    for i in range(count):
+        idx = int(kept_indices[i]) if kept_indices else i + 1
+        shot = shots[idx - 1] if 1 <= idx <= len(shots) else {}
+        item = {**(shot if isinstance(shot, dict) else {}), "idx": idx}
+        if i and idx != out[-1]["idx"] + 1:
+            item["break_continuity"] = True
+        out.append(item)
+    return out
+
+
+def relative_subtitles(subtitles, durations):
+    """把未剪前的全局字幕按原镜头分组，尾词作为反应剪辑的时间依据。"""
+    from bisect import bisect_right
+    from itertools import accumulate
+
+    starts = list(accumulate(durations, initial=0.0))
+    groups = [[] for _ in durations]
+    for start, end, text in subtitles or []:
+        i = bisect_right(starts, start + 0.001) - 1
+        if 0 <= i < len(groups):
+            groups[i].append((start - starts[i], end - starts[i], text))
+    return groups
+
+
+def retime_cues(cues, before, after, pauses=None):
+    """原镜头归属只判定一次，字幕、停顿点和贴片跟随实际切点等量前移。"""
+    from bisect import bisect_right
+    from itertools import accumulate
+
+    if not cues or before == after:
+        return cues, pauses
+    starts = list(accumulate(before, initial=0.0))[:-1]
+    offsets = list(accumulate((old - new for old, new in zip(before, after)), initial=0.0))
+    out = []
+    shifted = [] if pauses is not None else None
+    for n, (start, end, text) in enumerate(cues):
+        i = max(0, bisect_right(starts, start + 0.001) - 1)
+        delta = offsets[i]
+        out.append((max(0.0, start - delta), max(0.1, end - delta), text))
+        if shifted is not None:
+            times = pauses[n] if n < len(pauses) else []
+            shifted.append([max(0.0, t - delta) for t in times or []])
+    return out, shifted

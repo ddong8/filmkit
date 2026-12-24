@@ -46,6 +46,7 @@ from filmkit.serve.studio_schemas import (  # noqa: E402
     SettingsPatchReq,
     ShotCreateReq,
     ShotPatchReq,
+    shot_direction,
     TtsTestReq,
 )
 
@@ -1049,6 +1050,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             else:
                 cal_dur = round(max(2.5, min(8.0, raw_dur)), 2)
             shots_payload.append({
+                **shot_direction(raw),
+                "scene_id": str(raw.get("scene_id") or ""),
                 "shot_type": "clip" if hero else "image",
                 "duration": cal_dur,
                 "motion": raw.get("motion") if raw.get("motion") in motions else "locked_static",
@@ -1071,11 +1074,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "prompt": str(raw.get("prompt") or "").strip(),
             })
 
-        ep_upd: dict[str, Any] = {"story_text": body.story_text}
-        if wr_report is not None:
-            ep_upd["writers_room_report"] = wr_report
-        studio.update_episode(eid, **ep_upd)
-        shots = studio.replace_episode_shots(eid, shots_payload)
+        studio.update_episode(eid, story_text=body.story_text)
+        shots = studio.replace_episode_shots(eid, shots_payload, writers_room_report=wr_report or {})
         out_payload = {
             "model": used_model,
             "project": studio.get_project(proj["id"]),
@@ -1248,10 +1248,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 rp = (srv.root / chars[name]["reference_path"]).resolve()
                 if rp.is_file() and rp not in ref_paths:
                     ref_paths.append(rp)
-        full_prompt = engines.compose_shot_prompt(
-            proj.get("style", ""), shot.get("prompt", ""),
-            shot.get("shot_scale", ""), shot.get("camera_angle", ""),
-        )
+        full_prompt = engines.compose_studio_prompt(proj.get("style", ""), shot)
         if not full_prompt.strip():
             raise HTTPException(status_code=400, detail="请先填写分镜英文提示词 Prompt")
 
@@ -1440,10 +1437,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
         has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
         full_prompt = _append_continuity_hint(
-            engines.compose_shot_prompt(
-                proj.get("style", ""), shot.get("prompt", ""),
-                shot.get("shot_scale", ""), shot.get("camera_angle", ""),
-            ),
+            engines.compose_studio_prompt(proj.get("style", ""), shot),
             studio,
             proj["id"],
         )
@@ -2033,10 +2027,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     rp = (srv.root / chars[name]["reference_path"]).resolve()
                     if rp.is_file() and rp not in ref_paths:
                         ref_paths.append(rp)
-            full_prompt = engines.compose_shot_prompt(
-                proj.get("style", ""), s.get("prompt", ""),
-                s.get("shot_scale", ""), s.get("camera_angle", ""),
-            )
+            full_prompt = engines.compose_studio_prompt(proj.get("style", ""), s)
             if not full_prompt:
                 raise RuntimeError(f"第 {s['sort_order']} 镜缺少提示词 Prompt")
             rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{s['sort_order']:02d}_batch_{uuid.uuid4().hex[:6]}.png"
@@ -2201,10 +2192,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     raise RuntimeError(f"第 {fresh['sort_order']} 镜缺少静态首帧图，请先批量生图（或在 Gemini Omni / 火山方舟模式下直接转动态）")
                 src_img = None
             full_prompt = _append_continuity_hint(
-                engines.compose_shot_prompt(
-                    proj.get("style", ""), fresh.get("prompt", ""),
-                    fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
-                ),
+                engines.compose_studio_prompt(proj.get("style", ""), fresh),
                 studio,
                 proj["id"],
             )
@@ -2266,10 +2254,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 fr = studio.get_shot(seg["id"]) or seg
                 seg_payloads.append({
                     "duration": float(fr.get("duration") or 4.0),
-                    "prompt": engines.compose_shot_prompt(
-                        proj.get("style", ""), fr.get("prompt", ""),
-                        fr.get("shot_scale", ""), fr.get("camera_angle", ""),
-                    ),
+                    "prompt": engines.compose_studio_prompt(proj.get("style", ""), fr),
                     "dialogue": (fr.get("dialogue") or "").strip(),
                     "acting": fr.get("acting") or "",
                     "sfx": fr.get("sfx") or "",
@@ -2687,10 +2672,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                 raise RuntimeError(f"{ep['slug']} #{fresh['sort_order']} 缺少静态首帧图")
                             src_img = None
                         full_prompt = _append_continuity_hint(
-                            engines.compose_shot_prompt(
-                                proj.get("style", ""), fresh.get("prompt", ""),
-                                fresh.get("shot_scale", ""), fresh.get("camera_angle", ""),
-                            ),
+                            engines.compose_studio_prompt(proj.get("style", ""), fresh),
                             studio,
                             proj["id"],
                         )

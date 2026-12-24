@@ -804,7 +804,7 @@ def prepare_lipsync_shot_audio(
 
 
 def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdir, ffmpeg, ffprobe,
-                         *, max_tempo: float = MAX_NATURAL_SPEECH_TEMPO):
+                         *, max_tempo: float = MAX_NATURAL_SPEECH_TEMPO, cut_overlaps=None):
     """把已合成的对白音频按整片时间轴排布,混成一条带广播级精修与空间声学的对白轨。
 
     kept_durations / kept_shot_indices:成片**实际保留**的镜头时长和原始 shot 索引
@@ -819,6 +819,9 @@ def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdi
     kept_len = {}                        # 原始 shot 索引 -> 在 kept 里的镜头时长
     acc = 0.0
     for ki, idx in enumerate(kept_shot_indices):
+        # 只调整本镜在时间轴的起点。口型已按原镜长驱动，叠化不能再把台词加速。
+        if cut_overlaps:
+            acc -= cut_overlaps[ki]
         kept_start[idx] = acc
         kept_len[idx] = kept_durations[ki]
         acc += kept_durations[ki]
@@ -843,8 +846,7 @@ def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdi
         items.append((start, Path(path).relative_to(workdir).as_posix(), space, tempo))
 
     log(f"  对白 {len(items)} 句已排轨 (含广播级人声精修与空间声学)")
-    total = sum(kept_durations)
-    return vid.make_dialogue_track(ffmpeg, workdir, items, "_dialogue.m4a", total=total)
+    return vid.make_dialogue_track(ffmpeg, workdir, items, "_dialogue.m4a", total=acc)
 
 
 def collect_shot_speech_pauses(lines, files, kept_durations, kept_shot_indices, ffmpeg, ffprobe,

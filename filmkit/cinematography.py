@@ -690,7 +690,7 @@ _CAM_STATIC_RE = re.compile(r"\b(?:locked[- ]?off|static|tripod|stationary|rock[
 _PUSH_CLAUSE_STRIP_RE = re.compile(
     r",?\s*(?:with\s+)?(?:a\s+)?(?:slow|subtle|quick|brisk|aggressive|smooth|measured|disciplined|decisive|motivated|gradual|imperceptible|gentle|cold|sharp)?\s*"
     r"(?:slow|subtle|decisive|motivated|disciplined|sharp|cold|aggressive|smooth)?\s*"
-    r"(?:dolly[- ]?in|push[- ]?in|pushing\s+(?:(?!backward\b)[a-z]+\s+)?(?:in(?!\s+front\b)|forward|closer|toward[^,.;]*)|"
+    r"(?:(?:the\s+)?camera\s+)?(?:(?:dolly|push|zoom)[- _]?in\b|push(?:es|ing)\s+(?:(?!backward\b)[a-z]+\s+)?(?:in(?!\s+front\b)|forward|closer|toward)[^,.;]*|"
     r"creeping\s+(?:(?!backward\b)[a-z]+\s+)?(?:closer|in(?!\s+front\b)|forward)[^,.;]*|"
     r"gliding\s+(?:(?!backward\b)[a-z]+\s+)?forward[^,.;]*|moving\s+(?:(?!backward\b)[a-z]+\s+)?closer[^,.;]*|"
     r"tightening\s+(?:(?!backward\b)[a-z]+\s+)?(?:in(?!\s+front\b)|onto|toward)[^,.;]*)",
@@ -910,6 +910,10 @@ def enforce_camera_choreography(
                 rot_i += 1
                 s["camera_move"] = chosen
                 s["motion"] = chosen
+                if cur_mv == "push_in" and s.get("camera"):
+                    s["camera"] = _rewrite_camera_clause_to_move(
+                        s["camera"], s.get("shot_scale", "medium"), CAMERA_MOVE_DIRECTIVES[chosen], replace_push=True,
+                    )
         return out
 
     out_scenes: list[dict[str, Any]] = []
@@ -958,21 +962,18 @@ def enforce_camera_choreography(
         cam_txt = str(b.get("camera") or "").strip()
         palette = _H3_REPLACEMENT_MOVES_BY_SCALE.get(sc_name, _H3_REPLACEMENT_MOVES_BY_SCALE["medium"])
 
-        if mv_cls == "push_in" and pos not in keep_pos:
+        if (mv_cls == "push_in" and pos not in keep_pos) or mv_cls == "unanchored":
             picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
             if picked_kind == prev_move_kind and len(palette) > 1:
                 rot_cursor += 1
                 picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
             rot_cursor += 1
-            b["camera"] = _rewrite_camera_clause_to_move(cam_txt, sc_name, picked_phrase, replace_push=True)
-            prev_move_kind = picked_kind
-        elif mv_cls == "unanchored":
-            picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
-            if picked_kind == prev_move_kind and len(palette) > 1:
-                rot_cursor += 1
-                picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
-            rot_cursor += 1
-            b["camera"] = _rewrite_camera_clause_to_move(cam_txt, sc_name, picked_phrase, replace_push=False)
+            b["camera"] = _rewrite_camera_clause_to_move(cam_txt, sc_name, picked_phrase, replace_push=mv_cls == "push_in")
+            # 只改英文机位会被更高优先级的 motion 或 camera_move 重新覆盖，尤其在 Studio 往返时。
+            if mv_cls == "push_in":
+                for key in ("motion", "camera_move"):
+                    if key in b:
+                        b[key] = "dolly_out" if picked_kind == "pull_out" else picked_kind
             prev_move_kind = picked_kind
         elif mv_cls == "locked_static":
             if not _CAM_ANTI_PUSH_PHRASE_RE.search(cam_txt):
@@ -1088,9 +1089,23 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
 _TEXT_PROP_RE = re.compile(
     r"(?:bamboo\s+slips?|wooden\s+slips?|scroll|sealed\s+letter|secret\s+letter|official\s+seal|jade\s+seal|bronze\s+seal|"
     r"wax\s+seal|tally|token|ledger|account\s+book|contract|document|resume|certificate|phone\s+screen|handwritten\s+note|newspaper|"
-    r"竹简|木牍|密信|官印|印章|虎符|令牌|账册|账本|合同|契约|休书|圣旨|名片|手机屏|书信|公文)",
+    r"\b(?:portfolio|booklet|folder|paperwork|deed|receipt|invoice|(?:transaction|payment|bank|deposit)\s+slip)s?\b|"
+    r"竹简|木牍|密信|官印|印章|虎符|令牌|账册|账本|合同|契约|休书|圣旨|名片|手机屏|书信|公文|证书|房产证|产权证|通知书|文件夹|回执|回单|凭条|收据|发票)",
     re.IGNORECASE,
 )
+
+
+def text_prop_direction(visual: str) -> str:
+    """把道具的形状和动作用作叙事线索，避免诱导模型把伪字排在正面。"""
+    visible = re.sub(r"<d>.*?</d>", "", visual, flags=re.I | re.S)
+    if "Hero prop stability:" in visible or not _TEXT_PROP_RE.search(visible):
+        return ""
+    return (
+        "Hero prop stability: keep the object's shape, color, edges and hand contact steady. "
+        "Preserve any supplied artwork exactly. Otherwise show the plain reverse or tilt the printed face "
+        "away, keeping the required action visible. Never invent lettering, logos or glyphs."
+    )
+
 
 _COMPLEX_ACTION_RE = re.compile(
     r"(?:sword\s*fight|grappl|wrestl|brawl|punch(?:es|ing)?|kick(?:s|ing)?|slash(?:es|ing)?|stab(?:s|bing)?|"
@@ -1157,11 +1172,11 @@ def detect_text_prop_beats(shot: dict[str, Any]) -> list[int]:
     if beats:
         hits: list[int] = []
         for bi, b in enumerate(beats, 1):
-            blob = " ".join(str(b.get(k) or "") for k in ("action", "micro_acting", "camera", "subtext"))
+            blob = " ".join(str(b.get(k) or "") for k in ("action", "micro_acting", "camera", "subtext", "prop_state"))
             if _TEXT_PROP_RE.search(blob):
                 hits.append(bi)
         return hits
-    blob = " ".join(str(shot.get(k) or "") for k in ("action", "prompt", "camera", "first_frame_prompt"))
+    blob = " ".join(str(shot.get(k) or "") for k in ("action", "prompt", "camera", "first_frame_prompt", "prop_state"))
     return [1] if _TEXT_PROP_RE.search(blob) else []
 
 
@@ -1650,7 +1665,7 @@ def build_multishot_scene_prompt(
         seg = f"[Shot {i + 1}] "
         if i > 0:
             seg += f"At {_fmt_ts(windows[i][0])}, hard cut to "
-        cam_cls = classify_camera_move(cam, str(b.get("camera_move") or ""))
+        cam_cls = classify_camera_move(cam, str(b.get("camera_move") or b.get("motion") or ""))
         if cam and cam_cls in ("unanchored", "locked_static") and not _CAM_ANTI_PUSH_PHRASE_RE.search(cam):
             cam = f"{cam.rstrip(' ,.;')}, holding stationary camera distance with zero forward push-in or zoom"
         seg += (cam[0].lower() + cam[1:] if (i > 0 and cam) else cam)
@@ -1663,6 +1678,12 @@ def build_multishot_scene_prompt(
             seg += "Keep the same field of view, frame edges and background landmarks at the start, midpoint and end. "
             if not b.get("no_face"):
                 seg += "Keep headroom and subject size stable; let the gesture carry the change. "
+        if not b.get("no_face") and b_scale in ("medium", "closeup", "two_shot"):
+            if cam_cls in ("locked_static", "unanchored", "rack_focus", "truck_lateral", "pan", "pedestal_tilt", "arc_orbit"):
+                frame = {"medium": "waist-up", "closeup": "head and shoulders", "two_shot": "both people waist-up"}[b_scale]
+                seg += f"Open already framed on {frame}. Retain this crop and apparent size through the final frame. "
+            elif cam_cls == "push_in":
+                seg += "Begin at the specified framing and move only slightly. Stop before cropping the chin or hairline. "
         if b_scale == "two_shot" and not b.get("no_face"):
             seg += (
                 "Two-character same-frame staging: keep both characters visibly together in the same 35mm vertical frame throughout the entire shot "
@@ -1722,11 +1743,8 @@ def build_multishot_scene_prompt(
         if b.get("sound") and len(beats) > 1:
             seg += f"Sync this sound only to the visible action in this beat: {b['sound']}. "
         beat_blob = f"{cam} {act} {micro} {prop}"
-        if _TEXT_PROP_RE.search(beat_blob):
-            seg += (
-                "Hero prop stability: hold the inscribed prop steady in crisp focus with clean authentic proportions — "
-                "zero rapid spinning, zero morphing markings, zero garbled floating text. "
-            )
+        if prop_guard := text_prop_direction(beat_blob):
+            seg += prop_guard + " "
         if _COMPLEX_ACTION_RE.search(beat_blob):
             seg += (
                 "Action cut-on-impact clarity: preserve crisp distinct hand silhouettes, natural five-finger anatomy, "
@@ -1866,11 +1884,8 @@ def build_cinema_h3_prompt(
             "Strictly preserve the exact rigid geometry, material texture, proportions and steady placement of every featured prop from the reference images and first frame — "
             "zero warping, zero morphing, zero unprompted fire, flames, smoke or sparks, zero duplicate objects or mangled hands. "
         )
-    if _TEXT_PROP_RE.search(action):
-        weapon_guard += (
-            "Hero prop stability: keep the inscribed slip/letter/seal/contract held steady in crisp focus — "
-            "zero rapid spinning, zero morphing markings, zero garbled glyphs. "
-        )
+    if prop_guard := text_prop_direction(f"{action} {shot.get('prop_state') or ''}"):
+        weapon_guard += prop_guard + " "
     if not (action_physics or shot.get("weapon_action")) and _COMPLEX_ACTION_RE.search(action):
         weapon_guard += (
             "Action cut-on-impact clarity: keep crisp distinct hand silhouettes, natural five-finger anatomy, "

@@ -166,15 +166,45 @@ class ExportScriptReq(BaseModel):
     save_to_disk: bool = False
 
 
-class ShotCreateReq(BaseModel):
+class ShotDirection(BaseModel):
+    """编剧室、分镜增改与剪辑共用的导演标记，显式 False 不能丢。"""
+    scene_idx: int | str | None = None
+    continuity_id: str | None = None
+    location: str | None = None
+    speaker: str | None = None
+    listener: str | None = None
+    focus: str | None = None
+    camera: str | None = None
+    no_face: bool | None = None
+    offscreen: bool | None = None
+    voice_over: bool | None = None
+    reaction: str | None = None
+    reaction_cut: bool | None = None
+    reaction_duration: float | None = Field(default=None, gt=0)
+    prop_state: str | None = None
+    prop_refs: list[str] | None = None
+    must_show_events: list[str] | None = None
+    continue_action: bool | None = None
+    break_continuity: bool | None = None
+    chain_tail: bool | None = None
+    chain_tail_frames: int | None = Field(default=None, ge=0)
+
+
+def shot_direction(data: dict[str, Any]) -> dict[str, Any]:
+    return {key: data[key] for key in ShotDirection.model_fields if data.get(key) is not None}
+
+
+class ShotCreateReq(ShotDirection):
     shot_type: str = "image"
     duration: float = 3.5
-    motion: str = "zoom_in"
+    motion: str = "locked_static"
     cast: list[str] = Field(default_factory=list)
     dialogue: str = ""
     subtitle: str = ""
     prompt: str = ""
     scene_id: str = ""
+    lip_sync: bool | None = None
+    audio_bridge: str = ""
     last_frame_path: str = ""
     speaker_side: str = ""
     engine_override: str = ""
@@ -182,7 +212,7 @@ class ShotCreateReq(BaseModel):
     product_overlay_pos: str = "bottom_right"
 
 
-class ShotPatchReq(BaseModel):
+class ShotPatchReq(ShotDirection):
     shot_type: str | None = None
     duration: float | None = None
     motion: str | None = None

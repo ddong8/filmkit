@@ -142,7 +142,9 @@ def test_compute_bundles_and_voice_ref_prompt():
         has_voice_ref=True,
     )
     assert "<Picture 1>" in p and "<Audio 1>" in p
-    assert "exact voice timbre and cadence of <Audio 1>" in p
+    assert "Match only the voice timbre of <Audio 1>" in p
+    assert "standard Mainland Mandarin Chinese" in p and "zero regional dialect or accent" in p
+    assert "timbre and cadence" not in p
 
 
 if __name__ == "__main__":

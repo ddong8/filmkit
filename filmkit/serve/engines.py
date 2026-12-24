@@ -633,6 +633,44 @@ def compose_shot_prompt(style: str, prompt: str, shot_scale: str = "", camera_an
     return ", ".join(p for p in parts if p)
 
 
+def directed_action(shot: dict[str, Any]) -> str:
+    """剪辑保护和生成使用同一套物件、无词反应与必达动作。"""
+    from filmkit.cinematography import text_prop_direction
+
+    action = str(shot.get("prompt") or "").strip()
+    visual, marker, sound = action.partition("overall_soundscape:")
+    parts = []
+    if shot.get("no_face"):
+        parts.append("Insert detail only. Keep faces out of frame.")
+    events = shot.get("must_show_events") or []
+    if isinstance(events, str):
+        events = [events]
+    if not isinstance(events, list):
+        events = []
+    for label, text in (
+        ("Visible prop continuity", shot.get("prop_state")),
+        ("Silent reaction", shot.get("reaction")),
+        *(("Show this action on screen", event) for event in events),
+    ):
+        if isinstance(text, str) and text and text not in visual:
+            clean = re.sub(r"</?d>|(?:overall_soundscape|non_diegetic_music|integrated_multimodal_description):",
+                           "", text, flags=re.I).strip()
+            if clean:
+                parts.append(f"{label}: {clean}.")
+    if prop_guard := text_prop_direction(" ".join([visual, *parts])):
+        parts.append(prop_guard)
+    if not parts:
+        return action
+    return " ".join([visual.rstrip(), *parts]).strip() + ("\n" + marker + sound if marker else "")
+
+
+def compose_studio_prompt(style: str, shot: dict[str, Any]) -> str:
+    return compose_shot_prompt(
+        style, directed_action(shot), shot.get("shot_scale", ""), shot.get("camera_angle", ""),
+        "at_prop" if shot.get("no_face") else shot.get("eyeline", ""),
+    )
+
+
 def run_ai_breakdown(
     story_text: str,
     num_shots: int,
@@ -704,7 +742,7 @@ def run_ai_breakdown(
         "[Cinema Blocking & Scale Variety]\n"
         "- Use real television drama blocking with foreground/midground depth and dynamic movement instead of static frozen standing.\n"
         "- Default to `eyeline: \"to_camera\"` for speaking close-ups and medium shots so characters' eyes and full front face directly engage the viewer; use `at_prop` / `wide` / `ots` for pure prop inserts, establishing shots, and occasional over-the-shoulder coverage.\n"
-        "- Action Cut-on-Impact & Hero Prop Discipline: split intense physical actions (combat, grabbing, slamming, shattering) into punchy cut-on-impact beats (windup -> impact cutaway -> reaction) instead of long tangled wrestling takes; keep inscribed hero props (bamboo slips, seals, contracts, letters, phone screens) held briefly steady in crisp focus without rapid spinning or garbled markings.\n"
+        "- Action Cut-on-Impact & Hero Prop Discipline: split intense physical actions (combat, grabbing, slamming, shattering) into punchy cut-on-impact beats (windup -> impact cutaway -> reaction). Hold contracts, certificates and screens steady, showing the plain reverse or supplied artwork. Never invent text.\n"
         "[Natural Live-Action Directing Rules]\n"
         "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
         "- Physical micro-actions while speaking: anchor characters in real spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
@@ -1131,7 +1169,7 @@ def build_h3_multimodal_prompt(
 
     from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
 
-    composed_visual = compose_shot_prompt(style, raw_visual, shot_scale, camera_angle, eyeline=eyeline)
+    composed_visual = compose_shot_prompt(style, directed_action({"prompt": raw_visual}), shot_scale, camera_angle, eyeline=eyeline)
     cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with organic handheld cinema breathing.")
     speaker, raw_line = _split_dialogue_speaker(dialogue)
     line = sanitize_mandarin_dialogue_text(raw_line, strict_mandarin=True) if raw_line else ""
@@ -1145,7 +1183,7 @@ def build_h3_multimodal_prompt(
         act_clause = f", with {acting.strip()} tone and natural micro-expressions" if (acting or "").strip() else ", with natural realistic micro-expressions and conversational pacing"
         if has_voice_ref:
             desc_parts.append(
-                f"From the exact voice timbre and cadence of {audio_tag}, retain the timbre alone. "
+                f"Match only the voice timbre of {audio_tag}. "
                 f"Use fresh phrasing driven by this exchange ({voice_anchor}){act_clause}. {spk_label} says: <d>[{lang_tag}] {line} </d>"
             )
         else:
@@ -1381,8 +1419,9 @@ def _animate_via_comfy_h3(
     fps = 24
     snapped_len = estimate_h3_frame_length(
         duration, dialogue=dialogue, fps=fps, scene_mode=bool(settings.get("h3_scene_mode", True)),
-        allow_long=bool(use_ref2va and client.has_node("MiniMaxH3ContextWindows")),
+        allow_long=True,
     )
+    graphs.require_h3_context_windows(client, snapped_len)
     up_res = client.upload(image_path)
     uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
     uploaded_last: str | None = None
@@ -1563,6 +1602,7 @@ def _animate_via_comfy_h3(
         from filmkit import cinematography as cine
 
         scene_shot = {
+            "length": snapped_len,
             "refs": [lbl for _, lbl in char_ref_items],
             "cast_names": {lbl: lbl for _, lbl in char_ref_items},
             "beats": list(beats),
@@ -1629,13 +1669,15 @@ def _animate_via_comfy_h3(
             raise RuntimeError("ComfyUI H3 图生视频已完成但未产出视频文件。")
         dst_file.parent.mkdir(parents=True, exist_ok=True)
         client.download(outs[0], dst_file)
+        dst_latent = dst_file.with_suffix(".latent")
+        dst_latent.unlink(missing_ok=True)
         if can_save_latent:
             lat_outs = client.outputs(entry, kinds=("latents",))
             if lat_outs:
                 try:
-                    client.download(lat_outs[-1], dst_file.with_suffix(".latent"))
+                    client.download(lat_outs[-1], dst_latent)
                 except Exception:
-                    pass
+                    dst_latent.unlink(missing_ok=True)
 
     do_vlm_qc = bool(settings.get("vlm_qc_enabled", True)) if vlm_qc is None else bool(vlm_qc)
     _, _spoken_chk = _split_dialogue_speaker(dialogue)
@@ -1693,7 +1735,8 @@ def _animate_via_comfy_h3(
                 qc = f_qc.result() if f_qc is not None else {"passed": True, "skipped": True, "reason": "disabled"}
                 asr = f_asr.result() if f_asr is not None else {"passed": True, "skipped": True, "match_ratio": 1.0}
                 dyn = f_dyn.result() if f_dyn is not None else {"ok": True, "skipped": True, "dynamics_score": 0.75}
-            decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt)
+            framing = {"motion": motion, "shot_scale": shot_scale, "beats": beats}
+            decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt, shot=framing)
             if best_rank is None or decision.rank > best_rank:
                 best_rank = decision.rank
                 if best_tmp and best_tmp != cand_file and best_tmp != raw_best:
@@ -1709,7 +1752,7 @@ def _animate_via_comfy_h3(
             if not asr.get("passed") and not asr.get("skipped"):
                 next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
             if decision.face_failed or bool(dyn.get("stiff_flag")):
-                gnm_hint = vlm_qc_mod.motion_reroll_hint(dyn, has_speech=bool(_spoken_chk))
+                gnm_hint = vlm_qc_mod.motion_reroll_hint(dyn, has_speech=bool(_spoken_chk), shot=framing)
                 next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
             cur_prompt = next_prompt
         if best_tmp and best_tmp != raw_best and best_tmp.is_file():

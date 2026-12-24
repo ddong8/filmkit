@@ -160,7 +160,7 @@ def prepare_external_shot(cfg, config_path, index, shot, length, dest, ffmpeg, *
         dur = max(base_dur, (dialogue_dur + 0.6) if dialogue_dur else 0.0)
     if dialogue_dur and bool(cfg.get("fit_image_to_dialogue", True)):
         dur = max(dur, round(float(dialogue_dur) + 0.55, 2))
-    motion = shot.get("motion") or ("zoom_in" if index % 2 == 1 else "pan_right")
+    motion = shot.get("motion") or "locked_static"
     log(f"shot{index:02d}: 静态图运镜 ({src.name}, {motion}, {dur:.2f}s -> {w}x{h})…")
     vid.image_to_clip(
         ffmpeg, src, dest, w, h, fps, dur,
@@ -229,6 +229,10 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         base_text = (cfg.get("style", "") or "") + raw_prompt
     engine = cfg.get("engine", "h3")
     eff_cfg = dict(cfg)
+    if engine == "h3":
+        if shot.get("context_windows") is not None:
+            eff_cfg["context_windows"] = shot["context_windows"]
+        graphs.require_h3_context_windows(client, length, eff_cfg.get("context_windows"))
     if engine == "h3" and eff_cfg.get("h3_safe_sage_attention"):
         has_sage_node = bool(hasattr(client, "has_node") and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch"))
         if not has_sage_node:
@@ -331,7 +335,11 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                 else {"passed": True, "skipped": True, "match_ratio": 1.0}
             )
             v_score = vlm_qc_mod.review_score(qc)
-            decision = vlm_qc_mod.review_candidate(qc, asr, attempt=attempt)
+            dyn = {}
+            if do_vlm_qc and (shot.get("motion") or shot.get("camera") or shot.get("camera_move")):
+                from .motion_qc import evaluate_clip_dynamics
+                dyn = evaluate_clip_dynamics(cand_dest, ffmpeg=ffmpeg, has_speech=bool(shot_dialogue))
+            decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt, shot=shot)
             if best_rank is None or decision.rank > best_rank:
                 best_rank = decision.rank
                 if best_file and best_file != cand_dest and best_file != dest_path:
@@ -340,6 +348,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                 best_report = {
                     "shot": index, "attempt": attempt, "seed": cur_seed, "passed": decision.passed,
                     "review_pending": decision.pending, "score": decision.score, "vlm": qc, "asr": asr,
+                    "dynamics": dyn, "issues": decision.issues,
                 }
             if decision.passed or decision.pending or attempt >= max_qc_retries:
                 if not qc.get("skipped"):
@@ -357,6 +366,9 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
             if not asr.get("passed") and not asr.get("skipped"):
                 log(f"  [asr-qc] shot{index:02d} 听写未达标 (issues={asr.get('issues')})，趁热卡自动重抽 ({attempt + 1}/{max_qc_retries})…")
                 next_text = audio_sync_mod.build_audio_reroll_prompt(next_text, asr)
+            if decision.face_failed or dyn.get("stiff_flag"):
+                hint = vlm_qc_mod.motion_reroll_hint(dyn, has_speech=bool(shot_dialogue), shot=shot)
+                next_text = vlm_qc_mod.build_reroll_prompt(next_text, hint)
             cur_text = next_text
         if best_file and best_file != dest_path and best_file.is_file():
             shutil.move(str(best_file), str(dest_path))

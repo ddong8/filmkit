@@ -893,17 +893,18 @@ def collect_failed(spec: FilmSpec) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- 拍镜
 def _upload(spec: FilmSpec, client: ComfyClient, src: Path, name: str) -> str:
     spec.stage_dir.mkdir(parents=True, exist_ok=True)
-    dst = spec.stage_dir / name
-    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
-        dst.write_bytes(src.read_bytes())
-    for attempt in range(3):
-        try:
-            res = client.upload(dst)
-            return res["name"] if isinstance(res, dict) else str(res)
-        except Exception:
-            if attempt == 2:
-                raise
-            time.sleep(3)
+    # 每次上传使用独立的快照，既避免同名等长文件误复用，也不让并发请求相互覆盖。
+    with tempfile.TemporaryDirectory(dir=spec.stage_dir) as stage:
+        dst = Path(stage) / Path(name).name
+        shutil.copyfile(src, dst)
+        for attempt in range(3):
+            try:
+                res = client.upload(dst)
+                return res["name"] if isinstance(res, dict) else str(res)
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(3)
     raise RuntimeError(name)
 
 
@@ -1166,6 +1167,43 @@ def _shot_cache_spec(s: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in s.items() if k != "first_frame"}
 
 
+def _anchor_source_ok(shot, record, clip):
+    checked = direction.review_take(shot, record)
+    audio = checked.get("asr") or {}
+    timbre = checked.get("voice_timbre") or {}
+    if (checked["qc_failed"] or checked["review_pending"] or checked.get("asr_ok") is False
+            or audio.get("skipped") or not isinstance(timbre, dict) or timbre.get("passed") is False):
+        return False
+    expected = read_record(RenderCache.record(clip)).get("output")
+    return not expected or expected == file_digest(clip)
+
+
+def _voice_sample(ff, fp, clip, dest, window=None):
+    """自动声纹仅绑定已审原片中的对应发言区间，手工指定的角色声纹由 initial_anchors 管理。"""
+    key = digest((file_digest(clip), window))
+    meta = dest.with_suffix(".anchor.json")
+    old = read_record(meta)
+    if (old.get("source") == key and old.get("wav") and old["wav"] == file_digest(dest)
+            and dest.stat().st_size > 16_000):
+        return True
+    with tempfile.TemporaryDirectory(dir=dest.parent) as wd:
+        src = clip
+        duration = 4.0
+        if window is not None:
+            st, en = window
+            duration = min(4.0, max(1.5, en - st - 0.3))
+            src = Path(wd) / "segment.mp4"
+            vid.run([ff, "-y", "-v", "error", "-ss", f"{st:.3f}", "-to", f"{en:.3f}",
+                     "-i", str(clip), "-c:v", "libx264", "-crf", "20", "-c:a", "aac", str(src)])
+        wav = Path(wd) / "sample.wav"
+        if (not vid.extract_voice_anchor(ff, src, wav, duration=duration, ffprobe=fp)
+                or not wav.is_file() or wav.stat().st_size <= 16_000):
+            return False
+        wav.replace(dest)
+        write_record(meta, {"source": key, "wav": file_digest(dest)})
+        return True
+
+
 def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | None = None) -> list[dict[str, Any]]:
     from filmkit.pipeline import audio_sync, vlm_qc
 
@@ -1212,11 +1250,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         if Path(ap).is_file():
             anchors_remote[spk] = _upload(spec, client, Path(ap), f"{spec.slug}_anchor_{spk}.wav")
             anchors_local[spk] = Path(ap)
-    for ap in spec.anchor_dir.glob("*_voice_anchor.wav"):
-        spk = ap.name.replace("_voice_anchor.wav", "")
-        if spk not in anchors_remote and ap.stat().st_size > 16_000:
-            anchors_remote[spk] = _upload(spec, client, ap, f"{spec.slug}_anchor_{spk}.wav")
-            anchors_local[spk] = ap
+    # 自动声纹按镜号顺序从已通过的素材恢复，防止首镜引用自己的旧声音。
 
     w_gen, h_gen = spec.resolution_768p()
     cfg = {**DEFAULT_H3_CFG, "width": w_gen, "height": h_gen, **spec.h3_cfg}
@@ -1255,18 +1289,22 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         "face_id_qc_enabled": False,
     }
 
-    def _extract_anchor(s: dict[str, Any], clip: Path) -> None:
+    def _extract_anchor(s: dict[str, Any], clip: Path, record: dict) -> None:
         ext_k = s.get("extract_anchor")
-        if ext_k and ext_k not in anchors_remote:
+        if ext_k and ext_k not in anchors_remote and _anchor_source_ok(s, record, clip):
             ap = spec.anchor_dir / f"{ext_k}_voice_anchor.wav"
-            if vid.extract_voice_anchor(ff, clip, ap, duration=4.0, ffprobe=fp) and ap.stat().st_size > 16_000:
+            if _voice_sample(ff, fp, clip, ap):
                 anchors_remote[ext_k] = _upload(spec, client, ap, f"{spec.slug}_anchor_{ext_k}.wav")
                 anchors_local[ext_k] = ap
                 log(f"[VOICE ANCHOR] 已提取 {ext_k} 声纹锚点 ({ap.stat().st_size // 1024}KB)")
 
-    def _extract_scene_anchors(s: dict[str, Any], clip: Path) -> None:
+    def _extract_scene_anchors(s: dict[str, Any], clip: Path, record: dict) -> None:
         from filmkit import cinematography as cine
 
+        if not any(b.get("speaker") and b["speaker"] not in anchors_remote for b in s.get("beats") or []):
+            return
+        if not _anchor_source_ok(s, record, clip):
+            return
         total = float(vid.probe_duration(clip, ff, fp) or 10.0)
         for b, (st, en) in zip(s.get("beats") or [], cine.scene_beat_windows(s, total)):
             spk = str(b.get("speaker") or "").strip()
@@ -1274,14 +1312,11 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 continue
             if not (b.get("extract_anchor") or s.get("extract_anchors", True)):
                 continue
-            seg = spec.anchor_dir / f"_seg_{spk}.mp4"
-            vid.run([ff, "-y", "-v", "error", "-ss", f"{st:.3f}", "-to", f"{en:.3f}", "-i", str(clip), "-c:v", "libx264", "-crf", "20", "-c:a", "aac", str(seg)])
             ap = spec.anchor_dir / f"{spk}_voice_anchor.wav"
-            if vid.extract_voice_anchor(ff, seg, ap, duration=min(4.0, max(1.5, en - st - 0.3)), ffprobe=fp) and ap.stat().st_size > 16_000:
+            if _voice_sample(ff, fp, clip, ap, (st, en)):
                 anchors_remote[spk] = _upload(spec, client, ap, f"{spec.slug}_anchor_{spk}.wav")
                 anchors_local[spk] = ap
                 log(f"[VOICE ANCHOR] 从整场戏镜头提取 {spk} 声纹锚点 ({ap.stat().st_size // 1024}KB)")
-            seg.unlink(missing_ok=True)
 
     def _render_scene(s: dict[str, Any], idx: int, out_raw: Path, meta_file: Path) -> dict[str, Any]:
         """整场戏：一次生成 10~15 秒，内含原生多镜头切换、多人同框对戏与多说话人声纹；按镜头分段查脸。"""
@@ -1445,7 +1480,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             m = read_record(meta_file)
             if m:
                 log(f"[s{idx:02d}] CACHED scene qc_failed={bool(m.get('qc_failed'))}")
-                _extract_scene_anchors(s, out_raw)
+                _extract_scene_anchors(s, out_raw, m)
                 return direction.review_take(s, m)
         if meta_file.is_file():
             cache.archive.mkdir(parents=True, exist_ok=True)
@@ -1520,14 +1555,16 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 assert outs, "ComfyUI 没有产出"
                 client.download(outs[-1], cand)
                 assert vid.mp4_valid(cand, ff, fp), "下载的 mp4 无效"
+                got_latent = False
                 if save_latent and can_save_latent:
                     lat_outs = client.outputs(entry, kinds=("latents",))
                     if lat_outs:
                         try:
                             client.download(lat_outs[-1], cand_lat)
+                            got_latent = True
                         except Exception as exc:
                             log(f"[s{idx:02d}] 保存原始 Latent 侧车失败(不影响成片): {exc}")
-                cache.commit(cand)
+                cache.commit(cand, with_latent=got_latent)
                 log(f"[s{idx:02d}] DONE scene {tag} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
             cand_dur = float(vid.probe_duration(cand, ff, fp) or (int(s["length"]) / 24.0))
             wins = cine.scene_beat_windows(s, cand_dur)
@@ -1677,12 +1714,12 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     r_denoise = min(0.42, cfg_denoise) if lock_this_draft else 1.0
                     r_cand = spec.cand_dir / f"shot_{idx:02d}_t{ri}.mp4"
                     win_clip = Path(win_d["clip"])
-                    win_lat = win_clip.with_suffix(".latent")
+                    win_lat = RenderCache.verified_latent(win_clip) if lock_this_draft else None
                     r_rec = _run_and_score_scene_take(
                         shot_cfg, r_prompt, int(win_d["seed"]), r_cand, f"refine{ri}", ri,
                         save_latent=True,
                         init_video_path=(win_clip if (lock_this_draft and win_clip.is_file()) else None),
-                        init_latent_path=(win_lat if (lock_this_draft and win_lat.is_file()) else None),
+                        init_latent_path=win_lat,
                         refine_denoise=r_denoise,
                     )
                     refines.append(r_rec)
@@ -1702,8 +1739,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     break
         best = dict(pick_best(tries))
         shutil.copy2(best["clip"], out_raw)
-        best_lat = Path(best["clip"]).with_suffix(".latent")
-        if best_lat.is_file() and best_lat.stat().st_size > 1024:
+        best_lat = RenderCache.verified_latent(Path(best["clip"]))
+        if best_lat:
             shutil.copy2(best_lat, out_raw.with_suffix(".latent"))
             best["latent"] = str(out_raw.with_suffix(".latent"))
         best["qc_failed"] = not best["judge"]["passed"]
@@ -1711,10 +1748,10 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             {"attempt": t["attempt"], "tag": t.get("tag", ""), "passed": t["judge"]["passed"], "primary": t["judge"]["primary_mean"], "reasons": t["judge"]["reasons"]}
             for t in tries
         ]
-        cache.commit(out_raw)
+        cache.commit(out_raw, with_latent=bool(best_lat))
         write_record(meta_file, best)
         log(f"[s{idx:02d}] PICKED scene {best.get('tag') or ('try' + str(best['attempt']))} {'⚠ 仍未通过质检' if best['qc_failed'] else '合格'} {best['candidates']}")
-        _extract_scene_anchors(s, out_raw)
+        _extract_scene_anchors(s, out_raw, best)
         return best
 
     from filmkit import cinematography as cine
@@ -1732,13 +1769,14 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if prev_path.is_file():
                 previous_raw = prev_path
         if only is not None and idx not in only:
+            m = read_record(meta_file)
             if out_raw.is_file() and vid.mp4_valid(out_raw, ff, fp):
                 if cine.is_scene_shot(s):
-                    _extract_scene_anchors(s, out_raw)
+                    _extract_scene_anchors(s, out_raw, m)
                 else:
-                    _extract_anchor(s, out_raw)
+                    _extract_anchor(s, out_raw, m)
             if meta_file.is_file():
-                results.append(direction.review_take(s, read_record(meta_file)))
+                results.append(direction.review_take(s, m))
             continue
 
         if cine.is_scene_shot(s):
@@ -1785,7 +1823,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             m = read_record(meta_file)
             if m:
                 log(f"[s{idx:02d}] CACHED qc_failed={bool(m.get('qc_failed'))}")
-                _extract_anchor(s, out_raw)
+                _extract_anchor(s, out_raw, m)
                 results.append(direction.review_take(s, m))
                 continue
         if meta_file.is_file():
@@ -1877,7 +1915,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         flag = "⚠ 仍未通过质检，已标记 qc_failed" if best["qc_failed"] else "合格"
         log(f"[s{idx:02d}] PICKED try{best['attempt']} {flag} {best['candidates']}")
         results.append(best)
-        _extract_anchor(s, out_raw)
+        _extract_anchor(s, out_raw, best)
 
     (spec.film_dir / "gen_qc_report.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     failed = collect_failed(spec)
@@ -1932,6 +1970,16 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
     return spec.bgm_file if spec.bgm_file.is_file() else None
 
 
+def _validate_edit_plan(spec, plan):
+    """只重放对应分镜的已审时间轴。旧剧情版缺少剪辑记录时，先重新出审片版。"""
+    if (not plan or plan.get("version") != 1
+            or plan.get("fps") != int(spec.output_fps or 24)
+            or plan.get("transition") != spec.scene_transition
+            or not isinstance(plan.get("edits"), list)
+            or [r["idx"] for r in plan.get("clips", [])] != [int(s["idx"]) for s in spec.shots]):
+        raise SystemExit("缺少已确认的剪辑记录或帧率、转场、镜号发生变化，先运行 master 审看并重新确认")
+
+
 def _assemble(
     spec: FilmSpec,
     sources: list[Path],
@@ -1942,12 +1990,16 @@ def _assemble(
     out_name: str,
     crf: int,
     sub_outline: int,
+    approved_plan: dict | None = None,
 ) -> tuple[Path, float]:
     """逐镜标准化 → ASR 对齐字幕 → 跨镜光色对齐 → 拼接 → 配乐/底噪/响度母带 → 自检。"""
     from filmkit.pipeline import audio_sync
     from filmkit.pipeline.verify import verify as verify_film
 
-    api_base, proxy_secret, api_key = load_gemini_credentials()
+    if approved_plan is not None:
+        _validate_edit_plan(spec, approved_plan)
+    else:
+        api_base, proxy_secret, api_key = load_gemini_credentials()
     ff = vid.find_ffmpeg(None)
     fp = vid.find_ffprobe(ff)
     if work.exists():
@@ -1961,6 +2013,7 @@ def _assemble(
     shot_outro: tuple[int, float, float, str] | None = None
     shot_foleys: list[list[dict[str, Any]]] = []
     eff_fps = max(12, min(60, int(spec.output_fps or 24)))
+    timeline = []
     for si, (s, src) in enumerate(zip(spec.shots, sources)):
         idx = int(s["idx"])
         seg = work / f"seg_{idx:02d}.mp4"
@@ -1968,27 +2021,36 @@ def _assemble(
         dur = float(vid.probe_duration(seg, ff, fp) or 5.88)
         line_text = str(s.get("line") or s.get("dialogue") or "").strip()
         beats_list = list(s.get("beats") or [])
+        approved = approved_plan["clips"][si] if approved_plan is not None else None
+        hold = 0.0
+        tinfo = {}
+        protected = direction.protected_timing(s)
         # 生成窗口受最少帧数约束，实际剪辑按导演标记缩短无词反应，不截断对白和物件交接。
-        if (s.get("reaction_cut") and not line_text and len(beats_list) == 1 and not s.get("foley_cues")
-                and not s.get("must_show_events") and not s.get("trim_head") and not s.get("trim_tail")
-                and not beats_list[0].get("no_face") and not beats_list[0].get("prop_state")):
-            hold = float(s.get("reaction_duration", os.environ.get("FILMKIT_REACTION_HOLD_SEC", "2.2")))
-            if 1.2 <= hold < dur - 0.1:
-                dest = work / f"hold_{idx:02d}.mp4"
-                vid.run([ff, "-y", "-v", "error", "-i", str(seg), "-t", f"{hold:.3f}",
-                         "-c:v", "libx264", "-crf", str(crf), "-c:a", "copy", str(dest)])
-                seg = dest
-                dur = float(vid.probe_duration(seg, ff, fp) or hold)
+        if approved:
+            hold = approved["hold"]
+        elif (s.get("reaction_cut") and not line_text and len(beats_list) == 1 and not protected
+              and not beats_list[0].get("no_face")):
+            requested = float(s.get("reaction_duration", os.environ.get("FILMKIT_REACTION_HOLD_SEC", "2.2")))
+            if 1.2 <= requested < dur - 0.1:
+                hold = requested
+        if hold:
+            dest = work / f"hold_{idx:02d}.mp4"
+            vid.run([ff, "-y", "-v", "error", "-i", str(seg), "-t", f"{hold:.3f}",
+                     "-c:v", "libx264", "-crf", str(crf), "-c:a", "copy", str(dest)])
+            seg = dest
+            dur = float(vid.probe_duration(seg, ff, fp) or hold)
         is_single_spoken_beat = len(beats_list) <= 1 and bool(line_text)
         want_trim = (
-            (spec.trim_dead_air and not bool(s.get("no_trim")) and is_single_spoken_beat)
+            (spec.trim_dead_air and not protected and not bool(s.get("no_trim")) and is_single_spoken_beat)
             or s.get("trim_head") is not None
             or s.get("trim_tail") is not None
         )
+        if approved:
+            want_trim = bool(approved["head"] or approved["tail"])
         if want_trim:
             sp_st: float | None = None
             sp_en: float | None = None
-            if line_text:
+            if line_text and not approved:
                 v_ints, _ = audio_sync.detect_vocal_intervals(ff, seg)
                 if v_ints:
                     st0 = round(max(0.04, float(v_ints[0][0]) - 0.06), 3)
@@ -2002,8 +2064,8 @@ def _assemble(
                 speech_start=sp_st, speech_end=sp_en,
                 speech_lead_pad=lead_pad,
                 speech_tail_pad=tail_pad,
-                explicit_head=s.get("trim_head"),
-                explicit_tail=s.get("trim_tail"),
+                explicit_head=approved["head"] if approved else s.get("trim_head"),
+                explicit_tail=approved["tail"] if approved else s.get("trim_tail"),
                 min_duration=float(s.get("min_trim_duration") or (1.5 if not line_text else 1.8)),
                 crf=crf, preset="medium", threads=6,
             )
@@ -2015,7 +2077,11 @@ def _assemble(
 
         lip_flags.append(bool(line_text))
         rel_subs: list[tuple[float, float, str]] = []
-        if line_text:
+        if approved:
+            if abs(dur - approved["duration"]) > 1.5 / eff_fps:
+                raise RuntimeError(f"镜{idx} 超分画面与已确认时长不符，停止封装")
+            rel_subs = [tuple(part) for part in approved["subtitles"]]
+        elif line_text:
             try:
                 asr_res = audio_sync.asr_audit_clip(ff, seg, line_text, api_key=api_key, api_base=api_base, proxy_secret=proxy_secret)
                 log(f"[ASR s{idx:02d} ({s.get('speaker','')})] ratio={asr_res.get('match_ratio')} accent={asr_res.get('accent_issues')}")
@@ -2031,6 +2097,8 @@ def _assemble(
         else:
             log(f"[VISUAL s{idx:02d}] 无台词视觉/反应/道具镜 ({dur:.2f}s)，跳过 ASR 字幕")
         shot_subs.append(rel_subs)
+        timeline.append({"idx": idx, "hold": hold, "duration": dur, "subtitles": rel_subs,
+                         "head": tinfo.get("head_cut", 0), "tail": tinfo.get("tail_cut", 0)})
         # 用户铁律：全片只保留一种对白字幕，默认不压制剧情解说贴片（overlay）与大结局/本集完结字幕（outro）
         _allow_extra_captions = os.environ.get("FILMKIT_ENABLE_OVERLAY_OUTRO", "").strip() == "1"
         shot_overlays.append(
@@ -2110,8 +2178,11 @@ def _assemble(
     audio_durations: list[float] = list(durations)
     sound_sources = list(segments)
     edits = []
-    if os.environ.get("FILMKIT_TRUE_LCUT", "1").lower() not in ("false", "0", "off"):
-        edits = direction.cut_to_reactions(ff, fp, work, spec.shots, segments, durations, shot_subs, eff_fps, crf)
+    if approved_plan is not None or os.environ.get("FILMKIT_TRUE_LCUT", "1").lower() not in ("false", "0", "off"):
+        edits = direction.cut_to_reactions(
+            ff, fp, work, spec.shots, segments, durations, shot_subs, eff_fps, crf,
+            approved_edits=approved_plan["edits"] if approved_plan is not None else None,
+        )
     write_record(work / "reaction_edits.json", {"edits": edits})
     if edits:
         log(f"[L-CUT] 提前切到反应画面，保留原声和对白字幕 {edits}")
@@ -2144,6 +2215,12 @@ def _assemble(
         shot_starts.append(st_i)
         cur_end = st_i + float(d)
     total = float(vid.probe_duration(work / "_cat.mp4", ff, fp) or cur_end)
+    if approved_plan is not None:
+        starts = approved_plan["starts"]
+        if (len(starts) != len(shot_starts) or abs(total - approved_plan["total"]) > 1.5 / eff_fps
+                or any(abs(x - y) > 1.5 / eff_fps for x, y in zip(shot_starts, starts))):
+            raise RuntimeError("超分后镜头时间轴偏离审片版，已停止封装")
+        shot_starts = starts
 
     subs: list[tuple[float, float, str]] = []
     overlays: list[tuple[float, float, str]] = []
@@ -2184,6 +2261,20 @@ def _assemble(
         flags=re.M,
     )
     ass_path.write_text(ass_txt, encoding="utf-8")
+
+    if approved_plan is not None:
+        # 只替换画面像素，封装时原样复制剧情版音轨，不再次混音、生成拟音或在线听写。
+        out_mp4 = vid.finalize(
+            ff, work, "_cat.mp4", out_name, subtitle_filter=vid.build_ass_filter(ass_name),
+            approved_audio=_story_mp4_path(spec).resolve(), video_fade_out=approved_plan["fade"],
+            total=total, crf=crf, preset="medium", threads=6, film_finish=False,
+            film_mastering=spec.film_finish or "none", output_fps=eff_fps, strip_metadata=True,
+        )
+        ok, errs, warns = verify_film(out_mp4, ff, fp)
+        log(f"[VERIFY] ok={ok} errors={errs} warnings={warns}")
+        if not ok:
+            raise RuntimeError(f"成片自检未通过: {errs}")
+        return Path(out_mp4), total
 
     # 全程采用 48kHz 无损 PCM WAV 中间链路（只在最终 vid.finalize 编码一次 AAC，避免多代 AAC 劣化齿音并彻底杜绝双重粉红底噪）
     ac_audio_segments = sound_sources
@@ -2368,6 +2459,10 @@ def _assemble(
     log(f"[VERIFY] ok={ok} errors={errs} warnings={warns}")
     if not ok:
         raise RuntimeError(f"成片自检未通过: {errs}")
+    write_record(work / "edit_plan.json", {
+        "version": 1, "fps": eff_fps, "transition": spec.scene_transition, "fade": vid_fade_out,
+        "clips": timeline, "edits": edits, "starts": shot_starts, "total": total,
+    })
     return Path(out_mp4), total
 
 
@@ -2388,7 +2483,11 @@ def _build_studio_shots_payload(spec: FilmSpec, *, prefer_1080p: bool = False) -
             checked = direction.review_take(s, meta)
             if checked["qc_failed"]:
                 source += "+pending!" if checked["review_pending"] else "+failed!"
+        details = {k: s[k] for k in ("reaction_cut", "must_show_events", "prop_state", "break_continuity",
+                                      "continue_action", "prop_refs", "no_face", "reaction_duration",
+                                      "max_face_scale_change", "allow_scale_change") if s.get(k) is not None}
         out.append({
+            **details,
             "idx": idx,
             "speaker": str(s.get("speaker") or ""),
             "cast": list(s.get("refs") or ([s["speaker"]] if s.get("speaker") else [])),
@@ -2463,6 +2562,7 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     if spec.artifact_dir.resolve() != spec.film_dir.resolve():
         shutil.copy2(out_mp4, spec.artifact_dir / out_name)
     build_sheets(spec, final_local)
+    write_record(spec.film_dir / ".story_edit.json", read_record(spec.work_dir("768p") / "edit_plan.json"))
     write_record(spec.film_dir / ".story_draft.json", _story_snapshot(spec, final_local))
     # 素材变了，之前的剧情确认作废
     (spec.film_dir / STORY_CONFIRMED_MARK).unlink(missing_ok=True)
@@ -2474,6 +2574,7 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
 
 def _story_snapshot(spec, story):
     return {"story": file_digest(story), "shots": digest(spec.shots),
+            "edit": file_digest(spec.film_dir / ".story_edit.json"),
             "raw": {f"shot_{int(s['idx']):02d}": file_digest(spec.raw_dir / f"shot_{int(s['idx']):02d}_raw.mp4")
                     for s in spec.shots}}
 
@@ -2624,6 +2725,8 @@ def upscale(
     from filmkit.pipeline import face_lock, shots as shots_mod
 
     _check_story_confirmed(spec)
+    approved_plan = read_record(spec.film_dir / ".story_edit.json")
+    _validate_edit_plan(spec, approved_plan)
     ff = vid.find_ffmpeg(None)
     fp = vid.find_ffprobe(ff)
     req_engine = str(upscale_engine or spec.upscale_engine or "seedvr2").strip().lower()
@@ -2648,7 +2751,11 @@ def upscale(
         src = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
         sr = up_raw / f"shot_{idx:02d}_sr1080_raw.mp4"
         mt = up_matte / f"shot_{idx:02d}_sr1080_matte.mp4"
-        cached = cache.check(sr, digest((file_digest(src), up_cfg)))
+        latent = RenderCache.verified_latent(src) if req_engine == "h3_latent" else None
+        src_key = (file_digest(src), up_cfg)
+        if req_engine == "h3_latent":
+            src_key += ("verified-latent", file_digest(latent) if latent else None)
+        cached = cache.check(sr, digest(src_key))
         if cached:
             log(f"[UP s{idx:02d}] CACHED {sr.name}")
             matte_only.append((idx, src, sr, mt))
@@ -2725,9 +2832,9 @@ def upscale(
                     if up_loras:
                         l_cfg["loras"] = up_loras
                     s_up = {**s, "_face_ref_index": face_idx_up} if face_idx_up else s
-                    lat_src = src.with_suffix(".latent")
+                    lat_src = RenderCache.verified_latent(src)
                     lat_remote: str | None = None
-                    if lat_src.is_file() and lat_src.stat().st_size > 1024 and c0.has_node("LoadLatent"):
+                    if lat_src and c0.has_node("LoadLatent"):
                         lat_remote = _upload(spec, c0, lat_src, f"{spec.slug}_s{idx:02d}_src.latent")
                         log(f"[UP H3-LATENT s{idx:02d}] 命中零二次编码原始 Latent -> {lat_src.name}")
                     g_up = graphs.h3_latent_upscale_graph(
@@ -2824,7 +2931,9 @@ def upscale(
     out_name = f"{spec.slug}_h3_1080p_{fps_tag}fps_final.mp4"
     work = spec.work_dir("1080p")
     w_1080, h_1080 = spec.resolution_1080p()
-    out_mp4, total = _assemble(spec, sources, w_out=w_1080, h_out=h_1080, work=work, out_name=out_name, crf=15, sub_outline=12)
+    _check_story_confirmed(spec)
+    out_mp4, total = _assemble(spec, sources, w_out=w_1080, h_out=h_1080, work=work, out_name=out_name,
+                              crf=15, sub_outline=12, approved_plan=approved_plan)
     final_local = spec.film_dir / out_name
     shutil.copy2(out_mp4, final_local)
     if spec.artifact_dir.resolve() != spec.film_dir.resolve():
@@ -3290,6 +3399,9 @@ def rescore(spec: FilmSpec) -> list[dict[str, Any]]:
         else:
             ident = vlm_qc.score_clip_identity_multi([spec.ref_files[k] for k in keys], raw, frames=5, ffmpeg=ff, ffprobe=fp)
             judge = judge_candidate(s, ident, keys, **checks, costar_min_id=spec.costar_min_id, presence_min=spec.presence_min)
+        # 仅显式重新评分可替换旧的综合结论，在线检查状态从保留的原始记录重新判定。
+        m.pop("qc_failed", None)
+        m.pop("review_pending", None)
         m.update({"shot": idx, "identity": ident, "face_keys": keys, "judge": judge, "vlm_ok": vlm_ok, "asr_ok": asr_ok})
         m = direction.review_take(s, m)
         judge = m["judge"]

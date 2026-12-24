@@ -166,6 +166,7 @@ from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa
                                        detect_speech_pauses,
                                        _dialogue_subtitle_text)
 from filmkit.pipeline.assemble import assemble                            # noqa: E402
+from filmkit.pipeline.direction import protected_timing                  # noqa: E402
 from filmkit.pipeline.budget import needs_generation, needs_lips, render_route, report as budget_report  # noqa: E402
 
 
@@ -988,7 +989,7 @@ def main():
                     log(f"  [产品叠加] shot{index:02d} 已像素级合成 {ov_p.name} ({shot.get('product_overlay_pos') or 'bottom_right'})")
                     path = ov_done
         ep_bpm = max(0.0, float(cfg.get("bpm") or 0.0))
-        if ep_bpm > 0.0 and not str(shot.get("dialogue") or "").strip():
+        if ep_bpm > 0.0 and not str(shot.get("dialogue") or "").strip() and not protected_timing(shot):
             cur_d = float(actual_dur[index - 1] or vid.probe_duration(path, ffmpeg, ffprobe) or 0.0)
             snap_d = vid.snap_duration_to_bpm(cur_d, ep_bpm, max_sec=cur_d, trim_only=True)
             if cur_d > 0.5 and snap_d < cur_d - 0.08:
@@ -1003,7 +1004,7 @@ def main():
                     path = bpm_p
                     actual_dur[index - 1] = bpm_dur
         sub = shot.get("subtitle") or _dialogue_subtitle_text(shot)
-        if trim_dead_air and sub and vid.has_audio(path, ffmpeg, ffprobe):
+        if trim_dead_air and sub and not protected_timing(shot) and vid.has_audio(path, ffmpeg, ffprobe):
             trim_path = workdir / "video" / f"{cfg['title']}_shot{index:02d}_trim.mp4"
             trimmed, new_dur, did_trim = vid.trim_clip_dead_air(
                 ffmpeg, path, trim_path, ffprobe=ffprobe,
@@ -1062,11 +1063,12 @@ def main():
         log(f"  ! 只有 {len(segments)}/{len(shots)} 镜可用,先出个残片;补跑缺的镜后再跑一次即可。")
 
     # 对白混音:用各镜**实际**时长定位每句,别让声音溢出到下一镜的脸
-    dialogue_track = None
+    dialogue_builder = None
     subtitle_pauses = None
     if dial_lines:
-        dialogue_track = build_dialogue_track(dial_lines, dial_files, kept_durations,
-                                              kept_shot_indices, workdir, ffmpeg, ffprobe)
+        def dialogue_builder(overlaps):
+            return build_dialogue_track(dial_lines, dial_files, kept_durations, kept_shot_indices,
+                                        workdir, ffmpeg, ffprobe, cut_overlaps=overlaps)
         pause_map = collect_shot_speech_pauses(dial_lines, dial_files, kept_durations,
                                                kept_shot_indices, ffmpeg, ffprobe)
         subtitle_pauses = []
@@ -1095,7 +1097,7 @@ def main():
 
     try:
         out = assemble(cfg, workdir, ffmpeg, ffprobe, segments, kept_durations, subtitles,
-                       dialogue_track=dialogue_track, subtitle_pauses=subtitle_pauses,
+                       dialogue_builder=dialogue_builder, subtitle_pauses=subtitle_pauses,
                        kept_shot_indices=kept_shot_indices)
     except vid.FFmpegError as e:
         sys.exit(str(e))

@@ -17,7 +17,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from filmkit import sfx as sfx_mod, video as vid
-from filmkit.pipeline import audio_sync, keyframes as kf_mod
+from filmkit.pipeline import audio_sync, direction, keyframes as kf_mod
+from filmkit.pipeline.render_cache import file_digest
 from filmkit.pipeline.verify import verify as verify_film
 from filmkit.serve import storage_gc, studio_qc
 from filmkit.serve.studio_schemas import ShotTrimReq, StorageCleanupReq
@@ -275,15 +276,14 @@ def register_qc_storage_routes(
             has_ov = bool(ov_abs and ov_abs.is_file())
             ov_sig = ""
             if has_ov and ov_abs is not None:
-                ov_st = ov_abs.stat()
-                ov_sig = f":{ov_abs}:{ov_st.st_size}:{int(ov_st.st_mtime)}:{ov_pos}"
+                ov_sig = f":{ov_abs}:{file_digest(ov_abs)}:{ov_pos}"
             kf_sig = f":kf={json.dumps(shot_kfs, separators=(',', ':'))}:g={shot_gain:.2f}" if (has_kf or has_gain) else ""
             has_dialogue = bool(str(s.get("dialogue") or "").strip() or s.get("dialogue_lines"))
             # 启用踩点的旧缓存可能已把超过 8 秒的镜头或对白尾音裁掉。
-            bpm_sig = f"bpm-v2:{ep_bpm:.3f}:dialogue={int(has_dialogue)}" if ep_bpm else "bpm0.0"
-            stat = ap.stat()
+            allow_snap = ep_bpm > 0 and not direction.protected_timing(s)
+            bpm_sig = f"bpm-v3:{ep_bpm:.3f}:dialogue={int(has_dialogue)}" if allow_snap else "bpm0.0"
             sig = hashlib.sha256(
-                f"{ap}:{stat.st_size}:{int(stat.st_mtime)}:{w_out}x{h_out}:{ts_cut:.2f}:{te_cut:.2f}:{bpm_sig}{ov_sig}{kf_sig}".encode("utf-8")
+                f"{ap}:{file_digest(ap)}:{w_out}x{h_out}:{ts_cut:.3f}:{te_cut:.3f}:{bpm_sig}{ov_sig}{kf_sig}".encode("utf-8")
             ).hexdigest()[:16]
             seg = cache_dir / f"seg_{idx:02d}_{sig}.mp4"
             bpm_tmp = cache_dir / f"bpm_{idx:02d}_{sig}.mp4"
@@ -291,7 +291,7 @@ def register_qc_storage_routes(
                 reused_segs += 1
                 if has_ov:
                     overlays_applied += 1
-                if ep_bpm > 0.0 and bpm_tmp.is_file():
+                if allow_snap and bpm_tmp.is_file():
                     bpm_snapped += 1
                 if has_kf:
                     keyframes_applied += 1
@@ -304,7 +304,7 @@ def register_qc_storage_routes(
                     )
                     if did:
                         src_for_norm = cut_p
-                if ep_bpm > 0.0:
+                if allow_snap:
                     cur_d = float(vid.probe_duration(src_for_norm, ff, fp) or 0.0)
                     snap_d = vid.snap_duration_to_bpm(cur_d, ep_bpm, max_sec=cur_d, trim_only=True)
                     if has_dialogue and snap_d < cur_d - 0.08:
@@ -418,55 +418,15 @@ def register_qc_storage_routes(
             durations.append(dur)
             cur_t += dur
 
-        # 阶段三：真语音 L-Cut（说话镜切入静默反应镜时画面提前切、原声尾句自然延尾）与片尾追更卡
+        # 按照常规合成同样的时序判断与实际语音尾点裁画面，保留原始音轨。
         audio_segments = list(segments)
         audio_durations = list(durations)
         lcut_applied = 0
-        if bool(st.get("true_lcut_enabled", True)) and len(segments) >= 2:
-            lcut_shifts = [0.0] * len(segments)
-            for i in range(len(segments) - 1):
-                sh_cur = shots[i]
-                sh_nxt = shots[i + 1]
-                cur_spoken = bool((sh_cur.get("dialogue") or "").strip()) or bool(sh_cur.get("lip_sync"))
-                nxt_silent_reaction = (not (sh_nxt.get("dialogue") or "").strip()) and (sh_nxt.get("lip_sync") is False)
-                bridge_cur = str(sh_cur.get("audio_bridge") or "").strip().lower()
-                if bridge_cur in ("none", "hard"):
-                    continue
-                if cur_spoken and nxt_silent_reaction and durations[i] >= 2.4 and durations[i + 1] >= 1.8:
-                    shift = min(0.55, durations[i] * 0.16, durations[i + 1] * 0.25)
-                    if shift >= 0.22 and vid.has_audio(cache_dir / audio_segments[i], ff, fp):
-                        lc_sig = hashlib.sha256(f"{segments[i]}:{shift:.3f}".encode("utf-8")).hexdigest()[:12]
-                        lc_name = f"_lcutv_{i:02d}_{lc_sig}.mp4"
-                        new_v_dur = durations[i] - shift
-                        if not (cache_dir / lc_name).is_file():
-                            vid.trim_clip_video_end(
-                                ff, cache_dir / segments[i], cache_dir / lc_name, new_v_dur,
-                                crf=16, preset="fast", threads=4,
-                            )
-                        segments[i] = lc_name
-                        durations[i] = new_v_dur
-                        lcut_shifts[i + 1] = shift
-                        lcut_applied += 1
-            if lcut_applied and subs:
-                orig_starts = []
-                c0 = 0.0
-                for od in audio_durations:
-                    orig_starts.append(c0)
-                    c0 += od
-                cum = 0.0
-                cum_shifts = []
-                for sh_v in lcut_shifts:
-                    cum += sh_v
-                    cum_shifts.append(cum)
-                shifted_lcut_subs = []
-                for st_s, ed_s, txt_s in subs:
-                    idx_s = 0
-                    for j, o_st in enumerate(orig_starts):
-                        if st_s >= o_st - 0.05:
-                            idx_s = j
-                    dt = cum_shifts[min(idx_s, len(cum_shifts) - 1)]
-                    shifted_lcut_subs.append((max(0.0, st_s - dt), max(0.1, ed_s - dt), txt_s))
-                subs = shifted_lcut_subs
+        if st.get("true_lcut_enabled", True) and len(segments) >= 2:
+            lcut_applied = len(direction.cut_to_reactions(
+                ff, fp, cache_dir, direction.timeline_shots(shots, len(segments)), segments, durations,
+                direction.relative_subtitles(subs, durations), 30, 16, cache=True, preset="fast", threads=4,
+            ))
 
         export_profile = str(ep.get("export_profile") or "standard").strip().lower()
         if export_profile not in ("viral_skit", "clean_film", "standard"):
@@ -509,8 +469,10 @@ def register_qc_storage_routes(
         cat_sig = hashlib.sha256(",".join(segments).encode("utf-8")).hexdigest()[:16]
         transition_filter = None
         transition_mode = default_tr
+        raw_vid_durations = list(durations)
+        xfade_overlaps = [0.0] * len(durations)
         if use_xfade:
-            tr_sig = hashlib.sha256(f"{default_tr}:{tr_dur:.2f}:{shot_transitions}".encode("utf-8")).hexdigest()[:10]
+            tr_sig = hashlib.sha256(f"timeline2:{default_tr}:{tr_dur:.3f}:{shot_transitions}".encode("utf-8")).hexdigest()[:10]
             cat_name = f"_cat_xf_{cat_sig}_{tr_sig}.mp4"
             meta_p = cache_dir / f"_cat_xf_{cat_sig}_{tr_sig}.json"
             if (cache_dir / cat_name).is_file() and meta_p.is_file():
@@ -521,30 +483,10 @@ def register_qc_storage_routes(
                 _, adjusted_durs, xfade_overlaps = vid.concat_video_xfade(
                     ff, cache_dir, segments, durations, cat_name,
                     shot_transitions=shot_transitions if has_custom_tr else None,
-                    default_transition=default_tr if default_tr in vid.XFADE_TRANSITIONS else "dissolve",
+                    default_transition=default_tr,
                     xfade_dur=tr_dur, crf=16, preset="fast", threads=4,
                 )
                 meta_p.write_text(json.dumps({"durations": adjusted_durs, "overlaps": xfade_overlaps}), encoding="utf-8")
-            old_starts = []
-            c0 = 0.0
-            for d_old in durations:
-                old_starts.append(c0)
-                c0 += float(d_old)
-            cum_shift = 0.0
-            shift_by_shot = []
-            for ov in xfade_overlaps:
-                cum_shift += float(ov)
-                shift_by_shot.append(cum_shift)
-            if subs and cum_shift > 0.01:
-                shifted_subs = []
-                for st_s, ed_s, txt_s in subs:
-                    idx_s = 0
-                    for j, o_st in enumerate(old_starts):
-                        if st_s >= o_st - 0.05:
-                            idx_s = j
-                    sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
-                    shifted_subs.append((max(0.0, st_s - sh), max(0.1, ed_s - sh), txt_s))
-                subs = shifted_subs
             durations = adjusted_durs
             total = sum(durations)
             transition_mode = f"xfade:{default_tr}"
@@ -557,6 +499,9 @@ def register_qc_storage_routes(
                 shot_transitions=shot_transitions if has_custom_tr else None,
             )
 
+        subs, _ = direction.retime_cues(subs, audio_durations, durations)
+        overlays, _ = direction.retime_cues(overlays, audio_durations, durations)
+
         has_any_speech = any((s.get("dialogue") or "").strip() for s in shots)
         is_mv_no_speech = proj_preset == "music_video_rhythm" and not has_any_speech
         rt_tone = str(st.get("room_tone") or "auto").strip()
@@ -565,13 +510,14 @@ def register_qc_storage_routes(
         shot_audio_bridges = [str(s.get("audio_bridge") or "") for s in shots] + ([""] if end_card_start is not None else [])
         lip_flags = [bool(s.get("lip_sync", True)) for s in shots] + ([True] if end_card_start is not None else [])
         native_audio = vid.concat_audio(
-            ff, cache_dir, segments, durations, f"_aud_{cat_sig}.m4a", fp,
+            ff, cache_dir, segments, raw_vid_durations, f"_aud_{cat_sig}.m4a", fp,
             room_tone=not will_build_rt, jcut_sec=float(st.get("audio_jcut_sec", 0.10) or 0.0),
             lcut_sec=float(st.get("audio_lcut_sec", 0.14) or 0.0),
             shot_audio_bridges=shot_audio_bridges,
             lip_sync_flags=lip_flags,
             audio_segments=audio_segments,
             audio_durations=audio_durations,
+            cut_overlaps=xfade_overlaps,
             normalize_shots=True,
         )
 

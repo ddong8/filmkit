@@ -1,24 +1,16 @@
 """filmkit pipeline: assemble 段(从 make_film.py 拆出,行为不变)。
 """
 from .. import video as vid
-from .direction import reaction_shift
+from . import direction
 from pathlib import Path
 from .common import log, MIN_BYTES
 
 def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
-             dialogue_track=None, subtitle_pauses=None, kept_shot_indices=None):
+             dialogue_track=None, subtitle_pauses=None, kept_shot_indices=None, *, dialogue_builder=None):
     """拼接 + 混音 + 烧字幕 + 可选商业追更片尾卡。segments 是相对 workdir 的路径。"""
     segments = list(segments)
     durations = [float(d) for d in durations]
-    all_raw_shots = cfg.get("shots") or []
-    # 按 kept_shot_indices（1-based 镜号）对齐每个保留镜头的原始元数据，消除跳镜/失败镜导致的下标错位
-    if kept_shot_indices and len(kept_shot_indices) == len(segments):
-        raw_shots = [
-            all_raw_shots[idx - 1] if (1 <= int(idx) <= len(all_raw_shots) and isinstance(all_raw_shots[idx - 1], dict)) else {}
-            for idx in kept_shot_indices
-        ]
-    else:
-        raw_shots = all_raw_shots
+    raw_shots = direction.timeline_shots(cfg.get("shots") or [], len(segments), kept_shot_indices)
     cleanup_extra = []
     # 保留原始音轨来源与原长，供真语音 L-Cut 提前切画时延续说话人完整尾音
     audio_segments = list(segments)
@@ -56,57 +48,17 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         if cm_count:
             log(f"  同场景跨镜光色统一调色: 已自动对齐 {cm_count} 镜曝光与色温")
 
-    # 2) 真语音 L-Cut：说话镜切入静默反应镜时，提前 0.35–0.55s 切画面而让原声尾句自然说完在对方反应脸上
-    if bool(cfg.get("true_lcut_enabled", True)) and not dialogue_track and len(segments) >= 2:
-        lcut_shifts = [0.0] * len(segments)
-        lcut_applied = 0
-        for i in range(len(segments) - 1):
-            sh_cur = raw_shots[i] if (i < len(raw_shots) and isinstance(raw_shots[i], dict)) else {}
-            sh_nxt = raw_shots[i + 1] if (i + 1 < len(raw_shots) and isinstance(raw_shots[i + 1], dict)) else {}
-            cur_spoken = bool((sh_cur.get("dialogue") or "").strip()) or bool(sh_cur.get("lip_sync"))
-            nxt_silent_reaction = (not (sh_nxt.get("dialogue") or "").strip()) and (sh_nxt.get("lip_sync") is False)
-            if kept_shot_indices and len(kept_shot_indices) == len(segments) and int(kept_shot_indices[i+1]) != int(kept_shot_indices[i]) + 1:
-                continue  # 跳镜前后并非原定对手戏
-            if cur_spoken and nxt_silent_reaction and durations[i] >= 2.4 and durations[i + 1] >= 1.8:
-                start = sum(audio_durations[:i])
-                end = max((b - start for a, b, _ in subtitles or [] if start <= a < start + durations[i]), default=None)
-                shift = reaction_shift(sh_cur, sh_nxt, durations[i], durations[i + 1], end, float(cfg.get("fps") or 24))
-                if shift >= 0.22 and vid.has_audio(workdir / audio_segments[i], ffmpeg, ffprobe):
-                    lc_name = f"_lcutv_{i:02d}.mp4"
-                    new_v_dur = durations[i] - shift
-                    vid.trim_clip_video_end(
-                        ffmpeg, workdir / segments[i], workdir / lc_name, new_v_dur,
-                        crf=int(cfg.get("crf", 18)), preset=str(cfg.get("preset", "medium")),
-                        threads=int(cfg.get("encode_threads", 1)),
-                    )
-                    segments[i] = lc_name
-                    durations[i] = float(vid.probe_duration(workdir / lc_name, ffmpeg, ffprobe) or new_v_dur)
-                    cleanup_extra.append(lc_name)
-                    lcut_shifts[i + 1] = audio_durations[i] - durations[i]
-                    lcut_applied += 1
-        if lcut_applied and subtitles:
-            # 后续分镜的字幕起止时间同步前移累计 shift，说话镜自身字幕留在原语音时刻
-            orig_starts = []
-            c0 = 0.0
-            for od in audio_durations:
-                orig_starts.append(c0)
-                c0 += od
-            cum = 0.0
-            cum_shifts = []
-            for sh_v in lcut_shifts:
-                cum += sh_v
-                cum_shifts.append(cum)
-            new_subs = []
-            for st_s, ed_s, txt in subtitles:
-                idx_s = 0
-                for j, o_st in enumerate(orig_starts):
-                    if st_s >= o_st - 0.05:
-                        idx_s = j
-                dt = cum_shifts[min(idx_s, len(cum_shifts) - 1)]
-                new_subs.append((max(0.0, st_s - dt), max(0.1, ed_s - dt), txt))
-            subtitles = new_subs
-        if lcut_applied:
-            log(f"  电影级真 L-Cut: 已在 {lcut_applied} 处说话镜->反应镜切点启用声画错位延尾")
+    if cfg.get("true_lcut_enabled", True) and not (dialogue_track or dialogue_builder) and len(segments) >= 2:
+        before_cuts = list(segments)
+        edits = direction.cut_to_reactions(
+            ffmpeg, ffprobe, workdir, raw_shots, segments, durations,
+            direction.relative_subtitles(subtitles, durations), int(cfg.get("fps") or 24),
+            int(cfg.get("crf", 18)), audio_segments=audio_segments, preset=str(cfg.get("preset", "medium")),
+            threads=int(cfg.get("encode_threads", 1)),
+        )
+        if edits:
+            cleanup_extra.extend(new for old, new in zip(before_cuts, segments) if old != new)
+            log(f"  已在 {len(edits)} 处切入反应镜，保留说话人原声和字幕")
 
     export_profile = str(cfg.get("export_profile") or "standard").strip().lower()
     is_clean_film = export_profile == "clean_film"
@@ -138,6 +90,55 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         log(f"  片尾悬念追更卡: 已生成 ({end_card_dur:.1f}s)")
 
     total = sum(durations)
+    # 转场:支持逐镜指定 (cut / flash / whip_flash / fade / dip_black 及真叠化 dissolve/smoothleft/fadeblack)
+    shot_transitions = []
+    for i in range(len(durations)):
+        if end_card_text and i == len(durations) - 1:
+            shot_transitions.append("cut")
+        elif i < len(raw_shots) and isinstance(raw_shots[i], dict):
+            shot_transitions.append(raw_shots[i].get("transition"))
+        else:
+            shot_transitions.append(None)
+    has_custom_tr = any(shot_transitions)
+    default_tr = str(cfg.get("transition") or "fade").strip().lower()
+    use_xfade = (
+        len(segments) >= 2
+        and (
+            default_tr in vid.XFADE_TRANSITIONS
+            or any(str(t or "").strip().lower() in vid.XFADE_TRANSITIONS for t in shot_transitions)
+        )
+    )
+    xfade_overlaps = [0.0] * len(durations)
+    raw_vid_durations = list(durations)
+    if use_xfade:
+        log(f"拼接 {len(segments)} 镜({total:.1f}s，启用 FFmpeg xfade 真叠化转场)…")
+        _, adjusted_durs, xfade_overlaps = vid.concat_video_xfade(
+            ffmpeg, workdir, segments, durations, "_cat.mp4",
+            shot_transitions=shot_transitions if has_custom_tr else None,
+            default_transition=default_tr,
+            xfade_dur=float(cfg.get("transition_duration", 0.30)),
+            crf=int(cfg.get("crf", 18)),
+            preset=str(cfg.get("preset", "medium")),
+            threads=int(cfg.get("encode_threads", 1)),
+        )
+        durations = adjusted_durs
+        total = sum(durations)
+        transition = None
+    else:
+        transition = vid.build_transition_filter(
+            durations,
+            cfg.get("transition", "fade"),
+            float(cfg.get("transition_duration", 0.35)),
+            shot_transitions=shot_transitions if has_custom_tr else None,
+        )
+        if transition:
+            tr_desc = "逐镜定制(硬切/闪白/淡化)" if has_custom_tr else f"{cfg.get('transition')} {cfg.get('transition_duration', 0.35)}s"
+            log(f"  转场:{tr_desc}")
+
+    # 同一条最终时间轴驱动独立配音、字幕和气口。镜内语速保留原始口型时长。
+    if dialogue_builder is not None:
+        dialogue_track = dialogue_builder(xfade_overlaps[:len(raw_shots)])
+    subtitles, subtitle_pauses = direction.retime_cues(subtitles, audio_durations, durations, subtitle_pauses)
     style = cfg.get("subtitle_style") or (
         f"FontName={vid.default_font()},FontSize=24,PrimaryColour=&H00FFFFFF,"
         "OutlineColour=&HDD000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=45")
@@ -203,115 +204,6 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 + (f" + 规则徽章 {len(overlays)} 处" if (overlays and not is_clean_film and not is_viral_skit) else ""))
         elif subtitles:
             subtitle_filter = vid.build_subtitle_filter(f"{cfg['title']}.srt", style, cfg.get("fontsdir"))
-
-    # 转场:支持逐镜指定 (cut / flash / whip_flash / fade / dip_black 及真叠化 dissolve/smoothleft/fadeblack)
-    shot_transitions = []
-    for i in range(len(durations)):
-        if end_card_text and i == len(durations) - 1:
-            shot_transitions.append("cut")
-        elif i < len(raw_shots) and isinstance(raw_shots[i], dict):
-            shot_transitions.append(raw_shots[i].get("transition"))
-        else:
-            shot_transitions.append(None)
-    has_custom_tr = any(shot_transitions)
-    default_tr = str(cfg.get("transition") or "fade").strip().lower()
-    use_xfade = (
-        len(segments) >= 2
-        and (
-            default_tr in vid.XFADE_TRANSITIONS
-            or any(str(t or "").strip().lower() in vid.XFADE_TRANSITIONS for t in shot_transitions)
-        )
-    )
-    xfade_overlaps = [0.0] * len(durations)
-    raw_vid_durations = list(durations)
-    if use_xfade:
-        log(f"拼接 {len(segments)} 镜({total:.1f}s，启用 FFmpeg xfade 真叠化转场)…")
-        _, adjusted_durs, xfade_overlaps = vid.concat_video_xfade(
-            ffmpeg, workdir, segments, durations, "_cat.mp4",
-            shot_transitions=shot_transitions if has_custom_tr else None,
-            default_transition=default_tr if default_tr in vid.XFADE_TRANSITIONS else "dissolve",
-            xfade_dur=float(cfg.get("transition_duration", 0.30)),
-            crf=int(cfg.get("crf", 18)),
-            preset=str(cfg.get("preset", "medium")),
-            threads=int(cfg.get("encode_threads", 1)),
-        )
-        # xfade 重叠使后续时间轴整体前移，同步修正 durations 与字幕起止点确保音画字幕绝对零漂移
-        cum_shift = 0.0
-        old_starts = []
-        c0 = 0.0
-        for d in durations:
-            old_starts.append(c0)
-            c0 += float(d)
-        shift_by_shot = []
-        for ov in xfade_overlaps:
-            cum_shift += float(ov)
-            shift_by_shot.append(cum_shift)
-        if subtitles and cum_shift > 0.01:
-            shifted_subs = []
-            for st_s, ed_s, txt in subtitles:
-                # 定位该条字幕归属的分镜索引
-                idx_s = 0
-                for j, o_st in enumerate(old_starts):
-                    if st_s >= o_st - 0.05:
-                        idx_s = j
-                sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
-                shifted_subs.append((max(0.0, st_s - sh), max(0.1, ed_s - sh), txt))
-            subtitles = shifted_subs
-            if subtitle_pauses and len(subtitle_pauses) == len(subtitles):
-                new_pauses = []
-                for p_list, (st_s, _, _) in zip(subtitle_pauses, subtitles):
-                    idx_s = 0
-                    for j, o_st in enumerate(old_starts):
-                        if st_s >= o_st - 0.05:
-                            idx_s = j
-                    sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
-                    new_pauses.append([max(0.0, float(pt) - sh) for pt in (p_list or [])])
-                subtitle_pauses = new_pauses
-            if overlays:
-                shifted_ov = []
-                for ov_s, ov_e, ov_t in overlays:
-                    idx_s = 0
-                    for j, o_st in enumerate(old_starts):
-                        if ov_s >= o_st - 0.05:
-                            idx_s = j
-                    sh = shift_by_shot[min(idx_s, len(shift_by_shot) - 1)]
-                    shifted_ov.append((max(0.0, ov_s - sh), max(0.2, ov_e - sh), ov_t))
-                overlays = shifted_ov
-            new_total_preview = sum(adjusted_durs)
-            if outro_badge_text and new_total_preview >= 3.0:
-                outro_badge = (max(0.0, new_total_preview - 2.3), max(0.4, new_total_preview - 0.1), outro_badge_text)
-            if subtitle_filter:
-                if sub_preset and sub_preset != "classic_srt" and sub_preset in vid.SUBTITLE_PRESETS:
-                    ass_name = f"{cfg['title']}.ass"
-                    vid.write_ass(
-                        workdir / ass_name, subtitles,
-                        width=int(cfg.get("width", 1080)), height=int(cfg.get("height", 1920)),
-                        preset=sub_preset, title_banner=title_banner,
-                        split_sentences=bool(cfg.get("subtitle_split", True)),
-                        highlight_keywords=[] if is_clean_film else cfg.get("highlight_keywords"),
-                        subtitle_pauses=subtitle_pauses,
-                        overlays=[] if (is_clean_film or is_viral_skit) else overlays,
-                        strip_speaker=strip_speaker,
-                        top_badge=top_badge or None,
-                        top_badge_dur=float(cfg.get("top_badge_dur") or 6.0),
-                        outro_badge=outro_badge,
-                        karaoke=use_karaoke,
-                    )
-                else:
-                    vid.write_srt(workdir / f"{cfg['title']}.srt", subtitles, strip_speaker=strip_speaker)
-        durations = adjusted_durs
-        total = sum(durations)
-        transition = None
-    else:
-        transition = vid.build_transition_filter(
-            durations,
-            cfg.get("transition", "fade"),
-            float(cfg.get("transition_duration", 0.35)),
-            shot_transitions=shot_transitions if has_custom_tr else None,
-        )
-        if transition:
-            tr_desc = "逐镜定制(硬切/闪白/淡化)" if has_custom_tr else f"{cfg.get('transition')} {cfg.get('transition_duration', 0.35)}s"
-            log(f"  转场:{tr_desc}")
 
     # 点状 SFX / 毫秒级 Foley 音效贴片轨:按每镜起始时间或精确镜内偏移排轨 (48kHz 真立体声)
     sfx_track = None

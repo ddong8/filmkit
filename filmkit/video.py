@@ -1034,15 +1034,15 @@ def concat_video_xfade(
         concat_video(ffmpeg, workdir, segments, out_name)
         return out_name, [float(d) for d in durations], [0.0] * n
 
-    base_tr = (default_transition or "dissolve").strip().lower()
-    if base_tr not in XFADE_TRANSITIONS:
-        base_tr = "dissolve"
+    # 混合叠化和硬切时，空白切点沿用剧集设置。只有显式叠化才挪动下镜起点。
+    base_tr = (default_transition or "cut").strip().lower()
 
     inputs = []
     chains = []
     for i, seg in enumerate(segments):
         inputs += ["-i", str(seg)]
-        chains.append(f"[{i}:v]setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
+        # concat 输出 AVTB。先统一时基，否则先硬切再叠化会触发 xfade 时间基不匹配。
+        chains.append(f"[{i}:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
 
     cur_label = "[v0]"
     cur_end = float(durations[0])
@@ -1337,7 +1337,7 @@ def resolve_ending_fade(
     mode = str(ending_style or "auto").strip().lower()
     if mode in ("smash_black", "smash", "hard_black", "cliffhanger"):
         return (0.06, 0.35, "smash_black")
-    if mode in ("fade", "gentle", "soft_fade", "warm"):
+    if mode in ("fade", "gentle", "gentle_fade", "soft_fade", "warm"):
         return (float(default_video_fade), float(default_audio_fade), "fade")
     last_emo = ""
     for e in reversed(list(emotions or [])):
@@ -2951,9 +2951,13 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
              transition_filter=None, duck_bgm=True, loudnorm=True, target_lufs=-15.0,
              film_finish=True, video_fade_out=0.0, output_fps=None, strip_metadata=True,
              bgm_emotion_filter=None, bgm_vocal_pocket=True, suppress_native_speech=False,
-             room_tone_audio=None, room_tone_volume=0.06, film_mastering=None):
+             room_tone_audio=None, room_tone_volume=0.06, film_mastering=None, approved_audio=None):
     """最后一道:全片 35mm 电影胶片母带收口 + 烧字幕 + 可选自然淡出/30fps手机感帧率 + 48kHz真立体声混音（支持 BGM 无缝自动循环、人声频段 2.2kHz 让位雕刻、同场景连续底噪 Room Tone 黏合、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + h264/faststart。"""
     args = [ffmpeg, "-y", "-i", video_name]
+    if approved_audio:
+        if any((bgm, native_audio, dialogue_audio, sfx_audio, room_tone_audio)):
+            raise ValueError("复用审片音轨时不能重新混音")
+        args += ["-i", str(approved_audio)]
     audio_inputs = []
     if bgm:
         # 短于成片的配乐自动无缝循环，防止中后段突然断乐（由 -t total 与尾段 afade 精准收口）
@@ -3062,7 +3066,7 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
                 # 克隆配音覆盖原生说话片时深度抑制原片 300–3400Hz 人声频段，仅保留柔和低频环境氛围防双重叠音
                 chain += ",lowpass=f=280,equalizer=f=1200:t=q:w=0.6:g=-24"
             chain += f",volume={native_volume}"
-            if fade_start is not None and vfade_dur > 0.1:
+            if fade_start is not None and vfade_dur > 0:
                 na_fade = min(float(fade_out), max(0.35, vfade_dur))
                 na_st = max(0.0, float(total) - na_fade)
                 chain += f",afade=t=out:st={na_st:.3f}:d={na_fade:.2f}"
@@ -3122,7 +3126,9 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
     if chains:
         args += ["-filter_complex", ";".join(chains)]
     args += ["-map", video_label]
-    if audio_label:
+    if approved_audio:
+        args += ["-map", "1:a:0", "-c:a", "copy"]
+    elif audio_label:
         args += ["-map", audio_label]
         args += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
     else:
@@ -3134,7 +3140,7 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             eff_total = probe_duration(Path(workdir) / video_name, ffmpeg)
         except Exception:
             eff_total = None
-    if eff_total and float(eff_total) > 0:
+    if not approved_audio and eff_total and float(eff_total) > 0:
         args += ["-t", f"{float(eff_total):.3f}"]
     # -threads 默认 1:x264 多线程在高分辨率下会段错误(0xc0000005)。同一台机器上
     # PyAV 自带的 libx264 和 WinGet 装的 ffmpeg 两个独立构建都复现:1890x1080 多线程
@@ -3281,6 +3287,8 @@ _MOTION_SPECS = {
         "(iw-iw/zoom)*(on/{den})",
         "ih/2-(ih/zoom/2)",
     ),
+    "pedestal_up": ("1.08", "iw/2-(iw/zoom/2)", "(ih-ih/zoom)*(1-on/{den})"),
+    "pedestal_down": ("1.08", "iw/2-(iw/zoom/2)", "(ih-ih/zoom)*on/{den}"),
 }
 
 
@@ -3354,12 +3362,16 @@ def image_to_clip(ffmpeg, src, dst, width, height, fps, duration, *, motion="zoo
     w, h, fps_i = int(width), int(height), int(fps)
     dur = max(0.5, float(duration))
     n_frames = max(2, int(round(dur * fps_i)))
-    if motion == "static":
+    # 静帧可以模拟平移和推拉。固定镜及无法从单图还原的焦点转移、环绕保持原构图。
+    mode = str(motion or "").strip().lower()
+    mode = {"dolly_in": "zoom_in", "dolly_out": "zoom_out", "truck_left": "pan_left",
+            "truck_right": "pan_right", "push_in": "zoom_in", "pull_out": "zoom_out"}.get(mode, mode)
+    spec = _MOTION_SPECS.get(mode)
+    if not spec:
         vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase,"
               f"crop={w}:{h},setsar=1,fps={fps_i}")
         args = [ffmpeg, "-y", "-v", "error", "-loop", "1", "-t", f"{dur:.3f}", "-i", str(src)]
     else:
-        spec = _MOTION_SPECS.get(motion) or _MOTION_SPECS["zoom_in"]
         den = max(1, n_frames - 1)
         z_expr, x_expr, y_expr = (s.format(den=den) for s in spec)
         vf = (f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,"

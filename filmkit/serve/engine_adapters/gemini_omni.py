@@ -452,7 +452,8 @@ def animate_via_gemini_omni(
                     if do_vlm_qc
                     else {"ok": True, "skipped": True, "dynamics_score": 0.75}
                 )
-                decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt)
+                framing = {"motion": motion, "shot_scale": shot_scale}
+                decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt, shot=framing)
                 if best_rank is None or decision.rank > best_rank:
                     best_rank = decision.rank
                     if best_tmp and best_tmp != cand_file and best_tmp != raw_best:
@@ -468,7 +469,7 @@ def animate_via_gemini_omni(
                 if not asr.get("passed") and not asr.get("skipped"):
                     next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
                 if decision.face_failed or bool(dyn.get("stiff_flag")):
-                    gnm_hint = vlm_qc_mod.motion_reroll_hint(dyn, has_speech=bool(spoken_line))
+                    gnm_hint = vlm_qc_mod.motion_reroll_hint(dyn, has_speech=bool(spoken_line), shot=framing)
                     next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
                 cur_prompt = next_prompt
             if best_tmp and best_tmp != raw_best and best_tmp.is_file():

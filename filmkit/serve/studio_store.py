@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from filmkit.pipeline.vlm_qc import is_qc_failed_source
+from filmkit.serve.studio_schemas import shot_direction
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 
@@ -519,7 +520,11 @@ class StudioStore:
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         from filmkit.serve.store import backup_before_schema
-        backup_before_schema(self._conn, db_path, "episode_reviews")
+        shot_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(shots)")}
+        if shot_columns and "direction_json" not in shot_columns:
+            backup_before_schema(self._conn, db_path, "shots_direction")
+        else:
+            backup_before_schema(self._conn, db_path, "episode_reviews")
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=15000")
@@ -620,6 +625,7 @@ class StudioStore:
             ("shots", "lip_sync", "INTEGER NOT NULL DEFAULT 0"),
             ("shots", "link_prev", "INTEGER NOT NULL DEFAULT 0"),
             ("shots", "scene_id", "TEXT NOT NULL DEFAULT ''"),
+            ("shots", "direction_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("shots", "last_frame_path", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "emotion", "TEXT NOT NULL DEFAULT ''"),
             ("shots", "audio_bridge", "TEXT NOT NULL DEFAULT ''"),
@@ -1515,6 +1521,7 @@ class StudioStore:
     # ---------- Shots ----------
     def _hydrate_shot(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
+        d.update(shot_direction(json.loads(d.pop("direction_json", "{}") or "{}")))
         d["cast"] = json.loads(d.pop("cast_json", "[]") or "[]")
         d["candidates"] = json.loads(d.pop("candidates_json", "[]") or "[]")
         d["lip_sync"] = bool(d.get("lip_sync", 0))
@@ -1555,8 +1562,10 @@ class StudioStore:
             row = self._conn.execute("SELECT * FROM shots WHERE id=?", (sid,)).fetchone()
             return self._hydrate_shot(row) if row else None
 
-    def replace_episode_shots(self, episode_id: str, shots_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def replace_episode_shots(self, episode_id: str, shots_data: list[dict[str, Any]], *,
+                              writers_room_report: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         now = time.time()
+        ids = []
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM shots WHERE episode_id=?", (episode_id,))
             # 覆盖分镜意味着剧情发生变更，自动重置「剧情已确认」与前置「剧本审定通过」标记
@@ -1570,16 +1579,17 @@ class StudioStore:
             )
             for idx, s in enumerate(shots_data, 1):
                 sid = uuid.uuid4().hex[:10]
+                ids.append(sid)
                 self._conn.execute(
                     "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
                     "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,"
-                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,eyeline,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,speaker_side,engine_override,product_overlay_path,product_overlay_pos,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "transition,sfx,fx,acting,voice_space,overlay_text,shot_scale,camera_angle,eyeline,lip_sync,link_prev,scene_id,last_frame_path,emotion,audio_bridge,speaker_side,engine_override,product_overlay_path,product_overlay_pos,direction_json,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         sid, episode_id, idx,
                         s.get("shot_type", "image"),
                         float(s.get("duration") or 3.5),
-                        s.get("motion") or "zoom_in",
+                        s.get("motion") or "locked_static",
                         json.dumps(s.get("cast") or [], ensure_ascii=False),
                         s.get("dialogue") or "",
                         s.get("subtitle") or "",
@@ -1594,7 +1604,7 @@ class StudioStore:
                         s.get("shot_scale") or "",
                         s.get("camera_angle") or "",
                         s.get("eyeline") or "",
-                        1 if s.get("lip_sync") else 0,
+                        1 if s.get("lip_sync", bool(s.get("dialogue"))) else 0,
                         1 if s.get("link_prev") else 0,
                         s.get("scene_id") or "",
                         s.get("last_frame_path") or "",
@@ -1604,9 +1614,15 @@ class StudioStore:
                         _normalize_engine_override(s.get("engine_override")),
                         str(s.get("product_overlay_path") or "").strip(),
                         _normalize_overlay_pos(s.get("product_overlay_pos")),
+                        json.dumps(shot_direction(s), ensure_ascii=False, sort_keys=True),
                         now,
                     ),
                 )
+            if writers_room_report is not None:
+                # 报告与该次应用产生的镜号一起提交，重排后仍能找回原机位。
+                report = {**writers_room_report, "applied_shot_ids": ids} if writers_room_report else {}
+                self._conn.execute("UPDATE episodes SET writers_room_json=? WHERE id=?",
+                                   (json.dumps(report, ensure_ascii=False), episode_id))
         return self.list_shots(episode_id)
 
     def _invalidate_script_approval_locked(self, episode_id: str, now: float | None = None) -> None:
@@ -1621,6 +1637,7 @@ class StudioStore:
         )
 
     _SCRIPT_MUTATION_FIELDS = frozenset({
+        "direction_json",
         "duration", "cast_json", "dialogue", "subtitle", "prompt", "acting",
         "shot_scale", "camera_angle", "eyeline", "emotion", "sort_order", "scene_id",
     })
@@ -1645,13 +1662,13 @@ class StudioStore:
             order = int(row["m"]) + 1
             self._conn.execute(
                 "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
-                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,scene_id,last_frame_path,speaker_side,engine_override,product_overlay_path,product_overlay_pos,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "dialogue,subtitle,prompt,active_candidate_id,candidates_json,tts_preview_path,scene_id,last_frame_path,speaker_side,engine_override,product_overlay_path,product_overlay_pos,lip_sync,audio_bridge,direction_json,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     sid, episode_id, order,
                     fields.get("shot_type") or "image",
                     float(fields.get("duration") or 3.5),
-                    fields.get("motion") or "zoom_in",
+                    fields.get("motion") or "locked_static",
                     json.dumps(fields.get("cast") or [], ensure_ascii=False),
                     fields.get("dialogue") or "",
                     fields.get("subtitle") or "",
@@ -1663,6 +1680,9 @@ class StudioStore:
                     _normalize_engine_override(fields.get("engine_override")),
                     str(fields.get("product_overlay_path") or "").strip(),
                     _normalize_overlay_pos(fields.get("product_overlay_pos")),
+                    int(bool(fields.get("dialogue") if fields.get("lip_sync") is None else fields["lip_sync"])),
+                    fields.get("audio_bridge") or "",
+                    json.dumps(shot_direction(fields), ensure_ascii=False, sort_keys=True),
                     now,
                 ),
             )
@@ -1672,6 +1692,7 @@ class StudioStore:
         return self.get_shot(sid)
 
     _STORY_MUTATION_FIELDS = frozenset({
+        "direction_json",
         "duration", "motion", "transition", "sfx", "fx",
         "acting", "voice_space", "overlay_text", "shot_scale", "camera_angle", "eyeline",
         "scene_id", "last_frame_path", "emotion", "audio_bridge", "speaker_side",
@@ -1707,13 +1728,26 @@ class StudioStore:
         if "keyframes" in fields and fields["keyframes"] is not None:
             from filmkit.pipeline import keyframes as kf_mod
             updates["keyframes_json"] = json.dumps(kf_mod.normalize_keyframes(fields["keyframes"]), ensure_ascii=False)
-        if not updates:
+        direction = shot_direction(fields)
+        if not updates and not direction:
             return self.get_shot(sid)
         now = time.time()
         updates["updated_at"] = now
-        sql = ", ".join(f"{k}=?" for k in updates)
         with self._lock:
             ep_row = self._conn.execute("SELECT * FROM shots WHERE id=?", (sid,)).fetchone()
+            if ep_row:
+                previous = json.loads(ep_row["direction_json"] or "{}")
+                if "motion" in updates and updates["motion"] != ep_row["motion"] and "camera" not in direction:
+                    # 旧导演文案的推镜提示不能与用户重新指定的固定镜头同时送出。
+                    camera = str(previous.get("camera") or "")
+                    if camera:
+                        direction["camera"] = ""
+                        if camera in ep_row["prompt"] and "prompt" not in updates:
+                            updates["prompt"] = ep_row["prompt"].replace(camera, "", 1).strip()
+                if direction:
+                    merged = {**previous, **direction}
+                    updates["direction_json"] = json.dumps(merged, ensure_ascii=False, sort_keys=True)
+            sql = ", ".join(f"{k}=?" for k in updates)
             story_changed = ep_row and any(
                 ep_row[k] != value and (k in self._STORY_MUTATION_FIELDS or
                                         (k == "shot_type" and "active_candidate_id" not in updates))
@@ -2097,9 +2131,12 @@ class StudioStore:
             rows_in = []
             for s in shots_meta:
                 rows_in.append({
+                    **shot_direction(s),
+                    "scene_id": str(s.get("scene_id") or ""),
+                    "audio_bridge": str(s.get("audio_bridge") or ""),
                     "shot_type": "clip",
                     "duration": round(float(s.get("duration") or 5.0), 2),
-                    "motion": str(s.get("camera_move") or s.get("motion") or "dolly_in"),
+                    "motion": str(s.get("camera_move") or s.get("motion") or "locked_static"),
                     "cast": list(s.get("cast") or ([s["speaker"]] if s.get("speaker") else [])),
                     "dialogue": str(s.get("dialogue") or s.get("line") or ""),
                     "subtitle": str(s.get("subtitle") or s.get("dialogue") or s.get("line") or ""),
@@ -2766,25 +2803,26 @@ class StudioStore:
                     # H3 引擎下静态分镜图直接作为 MiniMaxH3ImageToVideo 的首帧锚点，而不是回退成静态 Ken Burns 运镜
                     item["first_frame"] = rel
                     item["seed"] = 1000 + idx
-                    item["length"] = eng.estimate_h3_frame_length(
-                        float(s.get("duration") or 4.0), dialogue=dial_str, fps=24,
-                        scene_mode=bool(st.get("h3_scene_mode", True)),
-                    )
                 else:
                     item["image"] = rel
-                    item["motion"] = s.get("motion") or "zoom_in"
+                    item["motion"] = s.get("motion") or "locked_static"
                     item["duration"] = round(float(s.get("duration") or 3.5), 2)
             elif engine == "external":
                 raise ValueError(f"第 {idx} 镜尚未上传或生成素材,无法直接合成成片")
             else:
                 item["seed"] = 1000 + idx
-                if engine == "h3":
+                if engine != "h3":
+                    item["length"] = max(61, int(round(float(s.get("duration") or 3.5) * 24)))
+            if engine == "h3" and "clip" not in item:
+                try:
                     item["length"] = eng.estimate_h3_frame_length(
                         float(s.get("duration") or 4.0), dialogue=dial_str, fps=24,
-                        scene_mode=bool(st.get("h3_scene_mode", True)),
+                        scene_mode=bool(st.get("h3_scene_mode", True)), allow_long=True,
                     )
-                else:
-                    item["length"] = max(61, int(round(float(s.get("duration") or 3.5) * 24)))
+                except ValueError as exc:
+                    raise ValueError(f"第 {idx} 镜：{exc}") from exc
+                if item["length"] > 362:
+                    item["context_windows"] = True
             if s.get("transition"):
                 item["transition"] = s["transition"]
             if s.get("sfx"):
@@ -2803,8 +2841,13 @@ class StudioStore:
                 item["camera_angle"] = s["camera_angle"]
             if s.get("eyeline"):
                 item["eyeline"] = s["eyeline"]
-            if s.get("lip_sync"):
-                item["lip_sync"] = True
+            item.update(shot_direction(s))
+            if s.get("motion"):
+                item["motion"] = s["motion"]
+            item["lip_sync"] = bool(s["lip_sync"])
+            scene_id = s.get("scene_id") or s.get("continuity_id") or s.get("scene_idx")
+            if scene_id:
+                item["scene_id"] = str(scene_id)
             if s.get("link_prev"):
                 item["link_prev"] = True
             if s.get("emotion"):
@@ -2833,18 +2876,18 @@ class StudioStore:
                 item["dialogue"] = s["dialogue"]
             if s.get("subtitle"):
                 item["subtitle"] = s["subtitle"]
-            if s.get("prompt"):
+            if s.get("prompt") or s.get("prop_state") or s.get("must_show_events") or s.get("reaction"):
                 if engine == "h3" and "clip" not in item:
                     spk_name, _ = eng._split_dialogue_speaker(dial_str)
                     shot_vref = voice_refs.get(spk_name) if spk_name else None
                     if shot_vref and Path(shot_vref).is_file():
                         item["voice_ref"] = shot_vref
                     item["prompt"] = eng.build_h3_multimodal_prompt(
-                        s["prompt"],
+                        eng.directed_action(s),
                         style=proj.get("style") or "",
                         shot_scale=s.get("shot_scale") or "",
                         camera_angle=s.get("camera_angle") or "",
-                        eyeline=s.get("eyeline") or "",
+                        eyeline="at_prop" if s.get("no_face") else s.get("eyeline") or "",
                         motion=s.get("motion") or "",
                         dialogue=dial_str,
                         acting=s.get("acting") or "",
@@ -2858,7 +2901,7 @@ class StudioStore:
                         has_voice_ref=bool(item.get("voice_ref")),
                     )
                 else:
-                    item["prompt"] = s["prompt"]
+                    item["prompt"] = eng.directed_action(s)
             compiled_shots.append(item)
 
         # 原生音画智能判断：

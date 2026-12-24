@@ -431,6 +431,35 @@ def _save_video(video, prefix, crf=None):
     return {"class_type": "SaveVideo", "inputs": inputs}
 
 
+def require_h3_context_windows(client, length, context_windows=None):
+    """整场超出单窗口时提前检查节点，不能悄悄截短已校准的台词。"""
+    if context_windows or int(length) > 362:
+        if not client.has_node("MiniMaxH3ContextWindows"):
+            raise RuntimeError(
+                f"本镜需要 {int(length)} 帧，当前算力缺少 MiniMaxH3ContextWindows，"
+                "请切换支持长场的算力，或在完整句之间拆镜。"
+            )
+
+
+def _h3_context_model(graph, cfg, model_out, length):
+    """首帧图生视频和多参考拍摄采用同一套上下文窗口。"""
+    cw = cfg.get("context_windows")
+    if not cw and int(length) <= 362:
+        return model_out
+    options = cw if isinstance(cw, dict) else {}
+    graph["16w"] = {"class_type": "MiniMaxH3ContextWindows", "inputs": {
+        "model": model_out,
+        "context_length": int(options.get("context_length", 243)),
+        "context_overlap": int(options.get("context_overlap", 39)),
+        "fuse_method": str(options.get("fuse_method", "pyramid")),
+        "freenoise": bool(options.get("freenoise", True)),
+        "split_conds_to_windows": bool(options.get("split_conds_to_windows", False)),
+        "sequential_steps": int(options.get("sequential_steps", 0)),
+        "carry_frames": int(options.get("carry_frames", 5)),
+    }}
+    return ["16w", 0]
+
+
 def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_frame=None, *, last_frame=None, loras=None):
     """文生视频(带原生立体声):H3 扩散 + 视频/音频双 VAE 解码 -> SaveVideo。
 
@@ -479,6 +508,7 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
             },
         }
         model_out = ["15c", 0]
+    model_out = _h3_context_model(graph, cfg, model_out, length)
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["15"] = {"class_type": "MiniMaxH3SigmaShift",
                        "inputs": {"model": model_out,
@@ -755,21 +785,7 @@ def h3_reference_graph(
             },
         }
         model_out = ["16c", 0]
-    cw = cfg.get("context_windows")
-    if cw or int(length) > 362:
-        cw_d = dict(cw) if isinstance(cw, dict) else {}
-        cw_inputs = {
-            "model": model_out,
-            "context_length": int(cw_d.get("context_length", 243)),
-            "context_overlap": int(cw_d.get("context_overlap", 39)),
-            "fuse_method": str(cw_d.get("fuse_method", "pyramid")),
-            "freenoise": bool(cw_d.get("freenoise", True)),
-            "split_conds_to_windows": bool(cw_d.get("split_conds_to_windows", False)),
-            "sequential_steps": int(cw_d.get("sequential_steps", 0)),
-            "carry_frames": int(cw_d.get("carry_frames", 5)),
-        }
-        graph["16w"] = {"class_type": "MiniMaxH3ContextWindows", "inputs": cw_inputs}
-        model_out = ["16w", 0]
+    model_out = _h3_context_model(graph, cfg, model_out, length)
     if cfg.get("h3_spectrum") and int(cfg.get("steps", 24)) >= 13:
         # ComfyUI-Spectrum-MiniMax-H3 无损切比雪夫特征预测（音频保真默认：offline_smoothing_replay=True, audio_blend_weight=0.0；严禁在 8 步 Turbo 草稿上叠加）
         sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}

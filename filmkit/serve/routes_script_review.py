@@ -17,7 +17,7 @@ from filmkit import script_review as sr_mod
 from filmkit import video as vid
 from filmkit import writers_room as wr_mod
 from filmkit.serve import engines
-from filmkit.serve.studio_schemas import ExportScriptReq, LorebookEntryReq, StoryLedgerPatchReq, WritersRoomReq
+from filmkit.serve.studio_schemas import ExportScriptReq, LorebookEntryReq, StoryLedgerPatchReq, WritersRoomReq, shot_direction
 
 
 class ScriptAuditReq(BaseModel):
@@ -261,6 +261,59 @@ async def build_zero_gpu_animatic(
         "size_bytes": out_mp4.stat().st_size,
         "updated_at": time.time(),
     }
+
+
+def _current_director(doc: dict, shots: list[dict], style: str) -> dict:
+    """始终取当前镜序和对白，只用绑定同一镜的导演原稿补足机位和调度。"""
+    spec = doc.get("director_spec") or {}
+    source = spec.get("h3_scenes") or []
+    pairs = [(scene, beat) for scene in source for beat in scene.get("beats") or []]
+    baseline = list(spec.get("shots") or []) or wr_mod.h3_scenes_to_studio(source)
+    origins = {sid: i for i, sid in enumerate(doc.get("applied_shot_ids") or [])}
+    linked: dict[int, tuple[dict, dict, dict]] = {}
+    rows = []
+    for pos, shot in enumerate(shots):
+        row = dict(shot)
+        index = origins.get(shot.get("id")) if origins else pos
+        if index is not None and index < len(baseline) and index < len(pairs):
+            old = baseline[index]
+            # 历史报告没有绑定镜号。只有镜数、位置和对白一致时才沿用导演细节。
+            if origins or (len(baseline) == len(shots) and old.get("dialogue") == row.get("dialogue")):
+                scene, beat = pairs[index]
+                linked[pos] = (scene, beat, old)
+                row = {**shot_direction(old), **row}
+        if row.get("scene_id"):
+            # 手动更换场景后按实际场景分组，不被旧 scene_idx 合并。
+            row.pop("scene_idx", None)
+        rows.append(row)
+
+    scenes = wr_mod.studio_shots_to_scenes(rows, doc.get("literary_script") or {})
+    for i, scene in enumerate(scenes):
+        first = linked.get(scene["beats"][0]["studio_index"])
+        if first:
+            original = first[0]
+            # 当前场次覆盖原稿，保留仅 H3 支持的布光、调度、物件与长场参数。
+            scene = scenes[i] = {**original, **scene}
+            if not scene.get("sound"):
+                scene["sound"] = original.get("sound", "")
+        for j, beat in enumerate(scene["beats"]):
+            pos = beat["studio_index"]
+            if pos not in linked:
+                continue
+            _, source_beat, old = linked[pos]
+            row = rows[pos]
+            merged = {**source_beat, **beat}
+            if row.get("prompt") == old.get("prompt") and source_beat.get("action"):
+                merged["action"] = source_beat["action"]
+            if row.get("motion") == old.get("motion") and row.get("shot_scale") == old.get("shot_scale"):
+                merged["camera"] = beat.get("camera") or source_beat.get("camera") or ""
+            else:
+                merged.pop("camera_move", None)
+                if row.get("camera") == old.get("camera"):
+                    merged["camera"] = ""
+            merged.pop("dialogue", None)
+            scene["beats"][j] = merged
+    return {**spec, "style": spec.get("style") or style, "shots": rows, "h3_scenes": scenes}
 
 
 def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> None:
@@ -582,12 +635,6 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         }
 
         updated_ledger = ledger
-        if req_b.update_ledger:
-            updated_ledger = studio.update_story_ledger(proj["id"], res["updated_story_ledger"], merge=False) or ledger
-            new_lore = res.get("new_lore_entries") or []
-            if new_lore and hasattr(studio, "update_lorebook"):
-                studio.update_lorebook(proj["id"], new_lore, merge=True)
-
         new_shots = studio.list_shots(eid)
         if req_b.apply_to_episode:
             old_shots = list(new_shots)
@@ -595,6 +642,8 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             raw_shots = list(dir_spec.get("shots") or [])
             if not raw_shots and dir_spec.get("h3_scenes"):
                 raw_shots = wr_mod.h3_scenes_to_studio(dir_spec["h3_scenes"])
+            if not raw_shots:
+                raise HTTPException(status_code=400, detail="编剧室未返回有效分镜，已保留原稿")
             if old_shots and raw_shots:
                 studio.save_script_revision(
                     eid,
@@ -632,6 +681,8 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                 else:
                     cal_dur = round(max(2.0, min(7.0, raw_dur)), 2)
                 shots_payload.append({
+                    **shot_direction(raw),
+                    "scene_id": str(raw.get("scene_id") or ""),
                     "shot_type": "clip" if bool(raw.get("hero")) else "image",
                     "duration": cal_dur,
                     "motion": str(raw.get("motion") or "locked_static"),
@@ -652,18 +703,17 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                     "subtitle": str(raw.get("subtitle") or dial).strip(),
                     "prompt": str(raw.get("prompt") or "").strip(),
                 })
-            ep_patch: dict[str, Any] = {
-                "story_text": story_in,
-                "writers_room_report": wr_summary_doc,
-            }
+            ep_patch: dict[str, Any] = {"story_text": story_in}
             if res.get("episode_title") and (not ep.get("title") or ep.get("title", "").startswith("第")):
                 ep_patch["title"] = res["episode_title"]
             studio.update_episode(eid, **ep_patch)
-            if shots_payload:
-                new_shots = studio.replace_episode_shots(eid, shots_payload)
+            new_shots = studio.replace_episode_shots(eid, shots_payload, writers_room_report=wr_summary_doc)
             studio.set_script_review_decision(eid, "reviewing")
-        else:
-            studio.update_episode(eid, writers_room_report=wr_summary_doc)
+            if req_b.update_ledger:
+                updated_ledger = studio.update_story_ledger(proj["id"], res["updated_story_ledger"], merge=False) or ledger
+                new_lore = res.get("new_lore_entries") or []
+                if new_lore and hasattr(studio, "update_lorebook"):
+                    studio.update_lorebook(proj["id"], new_lore, merge=True)
 
         return {
             "writers_room": wr_summary_doc,
@@ -744,55 +794,18 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         chars = studio.list_characters(proj["id"])
         wr_doc = ep.get("writers_room_report") if isinstance(ep.get("writers_room_report"), dict) else {}
 
-        # 若本集尚未运行编剧室，按当前演播台分镜自动归组构造标准文学场次，保证任意剧集均可一键导出
-        if not (wr_doc.get("literary_script") or {}).get("scenes") and not (wr_doc.get("director_spec") or {}).get("h3_scenes"):
-            shots = studio.list_shots(eid)
-            if not shots:
-                raise HTTPException(status_code=400, detail="本集既无编剧室定稿也无分镜，无法导出制片脚本")
-            synth_scenes = []
-            chunk_size = 3
-            for gi in range(0, len(shots), chunk_size):
-                grp = shots[gi : gi + chunk_size]
-                s_idx = gi // chunk_size + 1
-                beats = []
-                t_cur = 0.0
-                cast_set: list[str] = []
-                for s in grp:
-                    for c in s.get("cast") or []:
-                        if c and c not in cast_set:
-                            cast_set.append(c)
-                    raw_d = str(s.get("dialogue") or "").strip()
-                    spk, spoken = engines._split_dialogue_speaker(raw_d) if raw_d else ("", "")
-                    if not spk and s.get("cast"):
-                        spk = str(s["cast"][0])
-                    beats.append({
-                        "at": round(t_cur, 2),
-                        "speaker": spk if spoken else "",
-                        "objective": "",
-                        "subtext": str(s.get("acting") or ""),
-                        "physical_tell": str(s.get("prompt") or ""),
-                        "line": spoken,
-                        "tone": "restrained, sharp",
-                        "eyeline_hint": str(s.get("eyeline") or "near_axis"),
-                    })
-                    t_cur += float(s.get("duration") or 3.5)
-                synth_scenes.append({
-                    "scene_idx": s_idx,
-                    "location": str(ep.get("title") or f"Scene {s_idx}"),
-                    "cast": cast_set,
-                    "emotion": str(grp[0].get("emotion") or "tension"),
-                    "sound_cue": str(grp[0].get("sfx") or "realistic cinematic environmental foley"),
-                    "beats": beats,
-                })
+        shots = studio.list_shots(eid)
+        if shots:
             wr_doc = {
-                "episode_title": ep.get("title") or f"第{ep_num}集",
-                "logline": (ep.get("story_text") or "")[:120],
-                "hook_3s": "",
-                "cliffhanger": "",
-                "overall_score": 0,
-                "literary_script": {"scenes": synth_scenes},
-                "director_spec": {"shots": shots, "style": proj.get("style") or ""},
+                **wr_doc,
+                "episode_title": ep.get("title") or wr_doc.get("episode_title") or f"第{ep_num}集",
+                "logline": wr_doc.get("logline") or (ep.get("story_text") or "")[:120],
+                "director_spec": _current_director(wr_doc, shots, proj.get("style") or ""),
             }
+        elif wr_doc.get("applied_shot_ids") or not (
+            (wr_doc.get("literary_script") or {}).get("scenes") or (wr_doc.get("director_spec") or {}).get("h3_scenes")
+        ):
+            raise HTTPException(status_code=400, detail="本集没有可导出的有效分镜")
 
         # 自动查找同项目最新一集模板脚本复用角色定妆照与声纹
         prod_dir = srv.root / "scripts" / "productions"
@@ -818,7 +831,8 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"导出 H3 制片脚本失败: {exc}") from exc
 
-        scene_cnt = len((wr_doc.get("literary_script") or {}).get("scenes") or [])
+        scene_cnt = len((wr_doc.get("director_spec") or {}).get("h3_scenes")
+                        or (wr_doc.get("literary_script") or {}).get("scenes") or [])
         return {
             "filename": f"render_{proj['slug']}_ep{ep_num:02d}_h3.py",
             "episode_num": ep_num,
