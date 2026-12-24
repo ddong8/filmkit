@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 _VALID_EASINGS = ("linear", "ease_in_out", "ease_out")
@@ -154,18 +155,33 @@ def compile_keyframe_vf(
 
     need_opacity = any(abs(k["opacity"] - 1.0) > 0.01 for k in kfs)
     if need_opacity:
-        # 用首尾透明度在视频帧上做平滑黑场淡入/淡出（避免 geq 过慢）
-        op0 = kfs[0]["opacity"]
-        op1 = kfs[-1]["opacity"]
-        if op0 < 0.95:
-            fade_in_d = max(0.15, min(dur * 0.45, (kfs[1]["t"] * dur) if len(kfs) > 1 else 0.5))
-            parts.append(f"fade=t=in:st=0:d={fade_in_d:.3f}")
-        if op1 < 0.95:
-            fade_out_st = max(0.0, (kfs[-2]["t"] * dur) if len(kfs) > 1 else max(0.0, dur - 0.5))
-            fade_out_d = max(0.15, dur - fade_out_st)
-            parts.append(f"fade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.3f}")
+        # 以视频黑位 (Y=16) 为中心缩放亮度和色度，按帧计算每一段透明度。
+        # eq 的亮度对比度以 128 为中心，需平移回黑位。始终使用有限范围 YUV。
+        opacity = _piecewise_expr(kfs, "opacity", dur)
+        parts.append(
+            f"scale=out_range=tv,format=yuv420p,eq=eval=frame:contrast='{opacity}':"
+            f"brightness='(({opacity})-1)*112/255':saturation='{opacity}'"
+        )
 
     return ",".join(parts)
+
+
+def apply_keyframes(ffmpeg, ffprobe, source: Path, dest: Path, keyframes, *,
+                    crf=16, preset="fast", threads=4) -> Path:
+    """完整渲染与快封复用同一曲线。取裁帧、变速和超分后的实际画幅与时长。"""
+    from .. import video as vid
+
+    frames = normalize_keyframes(keyframes)
+    if not has_active_keyframes(frames):
+        return source
+    width, height = vid.probe_resolution(source, ffmpeg, ffprobe)
+    vf = compile_keyframe_vf(frames, width, height, vid.probe_duration(source, ffmpeg, ffprobe))
+    if not vf:
+        return source
+    vid.run([ffmpeg, "-y", "-v", "error", "-i", str(source), "-vf", vf,
+             "-c:v", "libx264", "-preset", str(preset), "-crf", str(crf),
+             "-threads", str(threads), "-pix_fmt", "yuv420p", "-c:a", "copy", str(dest)])
+    return dest
 
 
 def compile_audio_gain_af(audio_gain: float = 1.0) -> str:

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from filmkit import storyboard as gs
+from filmkit.speech import split_dialogue_speaker as _split_dialogue_speaker, voice_age, voice_gender
 
 CURATED_VOICES = [
     {"id": "Orus", "label": "Orus (Gemini棚录·沉稳冷峻青年男)", "gender": "male"},
@@ -111,20 +112,14 @@ async def synth_preview_tts(
     emotion: str = "",
 ) -> tuple[Path, str]:
     """为单句对白生成可直接在浏览器播放的音频文件，支持 IndexTTS 2/2.5、CosyVoice 3、Fish Speech、OpenAI TTS 与 edge-tts。"""
-    clean = text.strip()
-    for sep in ("：", ":"):
-        if sep in clean:
-            _, clean = clean.split(sep, 1)
-            clean = clean.strip()
-            break
-    if not clean:
-        raise ValueError("台词内容为空，无法试听")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
+    _, clean = _split_dialogue_speaker(text)
     st = settings or {}
     from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
     strict_cn = bool(st.get("mandarin_strict_clone", True))
-    clean = sanitize_mandarin_dialogue_text(clean, strict_mandarin=strict_cn) or clean
+    clean = sanitize_mandarin_dialogue_text(clean, strict_mandarin=strict_cn)
+    if not clean:
+        raise ValueError("台词内容为空，无法试听")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     tts_engine = (st.get("tts_engine") or "edge_tts").strip()
     if tts_engine in ("native_h3", "native", "none"):
@@ -620,7 +615,14 @@ _ANGLE_PROMPT_MAP = {
 def compose_shot_prompt(style: str, prompt: str, shot_scale: str = "", camera_angle: str = "", eyeline: str = "") -> str:
     """把项目全局画风、景别、机位角度、视线方向与单镜描述拼成高一致性影视级 Prompt。"""
     eye_hint = ""
-    if (eyeline or "").strip():
+    if "Insert detail only" in (prompt or ""):
+        from filmkit import cinematography as _cine
+        style = _cine.strip_human_skin_clauses(style or "")
+        if shot_scale not in ("wide", "extreme_closeup"):
+            shot_scale = "extreme_closeup"
+        if camera_angle == "over_shoulder":
+            camera_angle = ""
+    elif (eyeline or "").strip():
         from filmkit import cinematography as _cine
         eye_hint = _cine.EYELINE_DIRECTIVES.get((eyeline or "").strip().lower(), "")
     parts = [
@@ -633,20 +635,24 @@ def compose_shot_prompt(style: str, prompt: str, shot_scale: str = "", camera_an
     return ", ".join(p for p in parts if p)
 
 
+def shot_settings(settings: dict[str, Any], shot: dict[str, Any]) -> dict[str, Any]:
+    """每镜单独携带动作清单，避免并发生成复用同一个设置字典时互相覆盖。"""
+    from filmkit.pipeline.vlm_qc import shot_events
+
+    return {**settings, "must_show_events": shot_events(shot)}
+
+
 def directed_action(shot: dict[str, Any]) -> str:
     """剪辑保护和生成使用同一套物件、无词反应与必达动作。"""
-    from filmkit.cinematography import text_prop_direction
+    from filmkit.cinematography import is_no_face_shot, text_prop_direction
+    from filmkit.pipeline.vlm_qc import shot_events
 
     action = str(shot.get("prompt") or "").strip()
     visual, marker, sound = action.partition("overall_soundscape:")
     parts = []
-    if shot.get("no_face"):
+    if is_no_face_shot(shot) and "Insert detail only" not in visual:
         parts.append("Insert detail only. Keep faces out of frame.")
-    events = shot.get("must_show_events") or []
-    if isinstance(events, str):
-        events = [events]
-    if not isinstance(events, list):
-        events = []
+    events = shot_events(shot)
     for label, text in (
         ("Visible prop continuity", shot.get("prop_state")),
         ("Silent reaction", shot.get("reaction")),
@@ -667,7 +673,7 @@ def directed_action(shot: dict[str, Any]) -> str:
 def compose_studio_prompt(style: str, shot: dict[str, Any]) -> str:
     return compose_shot_prompt(
         style, directed_action(shot), shot.get("shot_scale", ""), shot.get("camera_angle", ""),
-        "at_prop" if shot.get("no_face") else shot.get("eyeline", ""),
+        "" if shot.get("no_face") else shot.get("eyeline", ""),
     )
 
 
@@ -741,7 +747,8 @@ def run_ai_breakdown(
         "- 3D Scene Lighting Geography Lock: within every continuous scene (`link_prev: true`), lock the primary key-light side (e.g., camera-left 3/4 key with camera-right fill) across every cut and reverse-shot so shadows and highlights never flip left-to-right between shots.\n"
         "[Cinema Blocking & Scale Variety]\n"
         "- Use real television drama blocking with foreground/midground depth and dynamic movement instead of static frozen standing.\n"
-        "- Default to `eyeline: \"to_camera\"` for speaking close-ups and medium shots so characters' eyes and full front face directly engage the viewer; use `at_prop` / `wide` / `ots` for pure prop inserts, establishing shots, and occasional over-the-shoulder coverage.\n"
+        "- Use eyeline to_camera for speaking close-ups and medium shots. Use at_prop when a visible actor looks at a prop. For pure object inserts use no_face: true, empty cast and empty eyeline. Never add an actor looking up from an insert.\n"
+        "- List plot-critical visible actions in must_show_events as an array of observable changes specific to this shot. Keep the original prop, actor and outcome. Leave the array empty when no action is essential.\n"
         "- Action Cut-on-Impact & Hero Prop Discipline: split intense physical actions (combat, grabbing, slamming, shattering) into punchy cut-on-impact beats (windup -> impact cutaway -> reaction). Hold contracts, certificates and screens steady, showing the plain reverse or supplied artwork. Never invent text.\n"
         "[Natural Live-Action Directing Rules]\n"
         "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
@@ -1044,45 +1051,33 @@ _H3_PRESET_MUSIC = {
     "feature_film_trailer": "None. Pure cinema dialogue and crisp environmental sound effects only; theatrical trailer score and braams mixed in final master.",
 }
 
-_FEMALE_VOICE_TOKENS = (
-    "xiaoxiao", "xiaoyi", "xiaobei", "xiaoni", "achernar", "despina", "kore", "aoede", "leda", "zephyr",
-    "female", "woman", "girl", "lady", "heiress", "socialite", "女", "姐", "妹", "娘", "妈", "母", "婆", "妻",
-)
-_ELDER_VOICE_TOKENS = ("yunyang", "algenib", "elder", "old", "father", "grandfather", "老", "爷", "伯", "叔", "父")
-
-
-def _split_dialogue_speaker(dialogue: str) -> tuple[str, str]:
-    raw = (dialogue or "").strip()
-    if not raw:
-        return "", ""
-    for sep in ("：", ":"):
-        if sep in raw:
-            spk, line = raw.split(sep, 1)
-            if 0 < len(spk.strip()) <= 10:
-                return spk.strip(), line.strip()
-    return "", raw
+_VOICE_GENDERS = {v["id"].lower(): v["gender"] for v in CURATED_VOICES}
 
 
 def _derive_h3_voice_anchor(speaker_name: str = "", speaker_info: dict[str, Any] | None = None) -> str:
     """为角色生成跨镜一致的现代国产剧自然口语声线锚点，杜绝播音腔/译制腔。"""
     info = speaker_info or {}
-    combined = " ".join([
-        str(speaker_name or ""),
-        str(info.get("voice") or ""),
-        str(info.get("role") or ""),
-        str(info.get("look") or ""),
-    ]).lower()
-    is_female = any(t in combined for t in _FEMALE_VOICE_TOKENS)
-    is_elder = any(t in combined for t in _ELDER_VOICE_TOKENS)
-    if is_female:
-        if any(k in combined for k in ("heiress", "ceo", "boss", "冷艳", "霸总", "御姐", "干练", "kore")):
-            return "natural realistic contemporary 26-year-old mainland Chinese female voice, calm poised cool clear conversational Mandarin, zero theatrical or broadcast cadence"
-        if any(k in combined for k in ("young", "24", "22", "girl", "少女", "娇", "xiaoyi")):
-            return "natural realistic contemporary 24-year-old young mainland Chinese female voice, bright crisp expressive modern Mandarin, zero theatrical cadence"
-        return "natural realistic contemporary 26-year-old mainland Chinese female voice, warm clear conversational Mandarin, zero theatrical or broadcast cadence"
-    if is_elder:
-        return "natural realistic mature 55-year-old mainland Chinese male voice, deep steady conversational Mandarin, zero theatrical cadence"
-    return "natural realistic contemporary 29-year-old mainland Chinese male baritone voice, clean modern conversational Mandarin, zero theatrical or broadcast cadence"
+    # “女主的丈夫”描述的是丈夫。人物年龄优先于形容词，year-old / gold 不代表年长。
+    role = str(info.get("role") or "").lower().split("的")[-1]
+    look = str(info.get("look") or "").lower()
+    voice = str(info.get("voice") or "").strip().lower()
+    gender = voice_gender(info.get("gender"), info.get("sex"), look, role, _VOICE_GENDERS.get(voice), speaker_name)
+    age = str(info.get("age") or "").strip()
+    details = f"{age} {look} {role}"
+    years = voice_age(details, age)
+    if years:
+        maturity = f"{years}-year-old"
+    elif re.search(r"\b(?:senior|elderly|old (?:man|woman)|grandmother|grandfather)\b|高龄|老年|年迈|爷爷|奶奶|外婆|外公|老太太", details):
+        maturity = "elderly"
+    elif re.search(r"\bmiddle[- ]aged\b|中年", details):
+        maturity = "middle-aged"
+    elif re.search(r"\byoung\b|青年|年轻", details):
+        maturity = "young"
+    else:
+        maturity = "age-appropriate"
+    profile = " ".join(filter(None, (maturity, gender)))
+    return (f"natural realistic {profile} voice matching the speaker, conversational standard Mainland Mandarin Chinese "
+            "with accurate tones, zero regional accent, zero theatrical or broadcast cadence")
 
 
 def estimate_h3_frame_length(
@@ -1154,7 +1149,7 @@ def build_h3_multimodal_prompt(
     audio_tag = f"<Audio {int(voice_ref_index)}>"
     ref_header = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
     voice_header = (
-        f"Voice identity reference: The primary on-camera speaker (S1) clones ONLY the vocal timbre of {audio_tag}, "
+        f"Voice identity reference: The primary speaker (S1) clones ONLY the vocal timbre of {audio_tag}, "
         f"speaking strictly in standard Mainland Mandarin Chinese with accurate four tones and zero regional dialect or accent.\n\n"
         if has_voice_ref else ""
     )
@@ -1169,13 +1164,20 @@ def build_h3_multimodal_prompt(
 
     from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
 
-    composed_visual = compose_shot_prompt(style, directed_action({"prompt": raw_visual}), shot_scale, camera_angle, eyeline=eyeline)
+    composed_visual = compose_shot_prompt(
+        style, directed_action({"prompt": raw_visual, "shot_scale": shot_scale, "dialogue": dialogue}),
+        shot_scale, camera_angle, eyeline=eyeline,
+    )
     cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with organic handheld cinema breathing.")
-    speaker, raw_line = _split_dialogue_speaker(dialogue)
+    speaker_name = (speaker_info or {}).get("name")
+    speaker, raw_line = _split_dialogue_speaker(dialogue, [speaker_name] if speaker_name else other_cast)
     line = sanitize_mandarin_dialogue_text(raw_line, strict_mandarin=True) if raw_line else ""
 
     desc_parts = [f"[Shot 1] {composed_visual}.", cam_hint]
-    if line:
+    insert_only = "Insert detail only" in composed_visual
+    if line and insert_only:
+        desc_parts.append(f'{speaker or "The speaker"} (S1) speaks off-screen in standard Mainland Mandarin Chinese: <d>[Chinese] {line} </d>')
+    elif line:
         # 判断语言标签：含中文字符用 [Chinese]，纯英文用 [English]
         lang_tag = "Chinese" if re.search(r"[\u4e00-\u9fff]", line) else "English"
         voice_anchor = _derive_h3_voice_anchor(speaker, speaker_info)
@@ -1191,22 +1193,24 @@ def build_h3_multimodal_prompt(
                 f"Speaking in a {voice_anchor}{act_clause}, {spk_label} says: <d>[{lang_tag}] {line} </d>"
             )
         silent_others = [c.strip() for c in (other_cast or []) if c and c.strip() and c.strip() != speaker]
-        if silent_others:
+        if speaker and silent_others:
             other_labels = ", ".join(f"{nm} (S{idx})" for idx, nm in enumerate(silent_others, 2))
             desc_parts.append(
                 f"Other on-screen characters ({other_labels}) remain strictly silent with their lips naturally closed, reacting only through subtle eye gaze, posture, and natural breathing."
             )
         desc_parts.append(NATURAL_ACTING_CLAUSE)
+    elif insert_only:
+        desc_parts.append("No spoken dialogue. Hold on the object and its visible physical change.")
     else:
         desc_parts.append("No spoken dialogue; characters act naturally through subtle gaze, posture, and realistic physical movement.")
     on_screen = {c.strip() for c in (other_cast or []) if c and c.strip()}
     if speaker:
         on_screen.add(speaker.strip())
-    if len(on_screen) >= 2:
+    if len(on_screen) >= 2 and not insert_only:
         desc_parts.append(MULTI_CAST_FRAMING_CLAUSE)
     desc_parts.append(PROP_HAND_STABILITY_CLAUSE)
     genre_shot_rule = (GENRE_DIRECTING_RULES.get((preset or "").strip(), {}) or {}).get("shot")
-    if genre_shot_rule:
+    if genre_shot_rule and not insert_only:
         desc_parts.append(genre_shot_rule)
 
     sound_base = _H3_SOUNDSCAPE_HINTS.get((voice_space or "indoor_room").strip(), _H3_SOUNDSCAPE_HINTS["indoor_room"])
@@ -1680,6 +1684,7 @@ def _animate_via_comfy_h3(
                     dst_latent.unlink(missing_ok=True)
 
     do_vlm_qc = bool(settings.get("vlm_qc_enabled", True)) if vlm_qc is None else bool(vlm_qc)
+    _req_events = vlm_qc_mod.shot_events({"must_show_events": settings.get("must_show_events"), "beats": beats})
     _, _spoken_chk = _split_dialogue_speaker(dialogue)
     do_asr_qc = bool(settings.get("asr_qc_enabled", do_vlm_qc)) and bool(_spoken_chk) and (vlm_qc is not False)
     max_qc_retries = max(0, min(2, int(settings.get("vlm_qc_max_retries", 1)))) if (do_vlm_qc or do_asr_qc) else 0
@@ -1689,16 +1694,16 @@ def _animate_via_comfy_h3(
     best_rank: tuple[bool, bool, float] | None = None
     best_tmp: Path | None = None
     best_issues: list[str] = []
+    best_report = None
     qc_suffix = ""
     try:
         for attempt in range(max_qc_retries + 1):
             cur_seed = base_seed + attempt * 7919
             cand_file = raw_best if attempt == 0 else out_path.with_suffix(f".qc_r{attempt}.mp4")
             _run_once(cfg, cur_prompt, cur_seed, cand_file)
-            if not do_vlm_qc and not do_asr_qc:
+            if not do_vlm_qc and not do_asr_qc and not _req_events:
                 best_tmp = cand_file
                 break
-            _req_events = settings.get("must_show_events") or None
             from concurrent.futures import ThreadPoolExecutor
             from filmkit.pipeline import motion_qc as motion_qc_mod
 
@@ -1732,10 +1737,12 @@ def _animate_via_comfy_h3(
                     if do_vlm_qc
                     else None
                 )
-                qc = f_qc.result() if f_qc is not None else {"passed": True, "skipped": True, "reason": "disabled"}
+                qc = f_qc.result() if f_qc is not None else vlm_qc_mod.unchecked_events(
+                    {"passed": True, "skipped": True, "reason": "disabled"}, _req_events,
+                )
                 asr = f_asr.result() if f_asr is not None else {"passed": True, "skipped": True, "match_ratio": 1.0}
                 dyn = f_dyn.result() if f_dyn is not None else {"ok": True, "skipped": True, "dynamics_score": 0.75}
-            framing = {"motion": motion, "shot_scale": shot_scale, "beats": beats}
+            framing = {"motion": motion, "shot_scale": shot_scale, "beats": beats, "must_show_events": _req_events}
             decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt, shot=framing)
             if best_rank is None or decision.rank > best_rank:
                 best_rank = decision.rank
@@ -1744,6 +1751,11 @@ def _animate_via_comfy_h3(
                 best_tmp = cand_file
                 qc_suffix = decision.suffix
                 best_issues = decision.issues
+                if _req_events:
+                    best_report = {
+                        "passed": decision.passed, "review_pending": decision.pending, "vlm": qc, "asr": asr,
+                        "issues": best_issues, "attempt": attempt,
+                    }
             if decision.passed or decision.pending or attempt >= max_qc_retries:
                 break
             next_prompt = h3_prompt
@@ -1762,6 +1774,9 @@ def _animate_via_comfy_h3(
                 shutil.move(str(best_lat), str(raw_best.with_suffix(".latent")))
             else:
                 raw_best.with_suffix(".latent").unlink(missing_ok=True)
+        if best_report:
+            from filmkit.pipeline.shots import write_qc_report
+            write_qc_report(out_path, best_report, attempts=attempt + 1)
         if qc_suffix.endswith("!") and str(settings.get("qc_fail_policy") or "warn").strip().lower() == "block":
             raw_best.unlink(missing_ok=True)
             raw_best.with_suffix(".latent").unlink(missing_ok=True)
@@ -1880,6 +1895,8 @@ def build_kling_multishot_payload(
     has_audio: bool = True,
 ) -> dict[str, Any]:
     """构造商业视频网关请求体（原生支持 Kling 3.0 Custom Multi-Shot 最多 6 切镜/15s + 原生音频，兼容单镜回退）。"""
+    from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
+
     m_low = (model or "kling-3.0").strip().lower()
     is_kling3 = "kling" in m_low and any(tok in m_low for tok in ("3.0", "3-0", "v3", "o3"))
     max_dur = 30 if ("2-5" in m_low or "2.5" in m_low) else 15
@@ -1901,9 +1918,10 @@ def build_kling_multishot_payload(
         combined_lines = []
         any_audio = False
         for i, (seg, s_dur) in enumerate(zip(clipped, alloc), 1):
-            p_txt = str(seg.get("prompt") or "").strip()
+            p_txt = directed_action(seg)
             dial = str(seg.get("dialogue") or "").strip()
-            spk, line = _split_dialogue_speaker(dial)
+            spk, line = _split_dialogue_speaker(dial, seg.get("cast"))
+            line = sanitize_mandarin_dialogue_text(line)
             if line:
                 any_audio = True
                 who = spk or "Speaker"
@@ -1956,6 +1974,7 @@ def _animate_via_openai_compat(
     out_path: Path,
     *,
     dialogue: str = "",
+    other_cast: list[str] | None = None,
     sfx: str = "",
     multi_shot_segments: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, str]:
@@ -1973,11 +1992,11 @@ def _animate_via_openai_compat(
     from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
 
     ratio = {"vertical": "9:16", "square": "1:1", "landscape": "16:9"}.get(aspect, "9:16")
-    _, raw_spoken = _split_dialogue_speaker(dialogue)
+    speaker, raw_spoken = _split_dialogue_speaker(dialogue, other_cast)
     spoken_line = sanitize_mandarin_dialogue_text(raw_spoken, strict_mandarin=True) if raw_spoken else ""
     eff_prompt = prompt
     if spoken_line and spoken_line not in eff_prompt:
-        eff_prompt = f"{eff_prompt.rstrip('. ')}. Spoken dialogue in standard Mainland Mandarin Chinese: \"{spoken_line}\""
+        eff_prompt = f"{eff_prompt.rstrip('. ')}. {speaker or 'The speaker'} speaks in standard Mainland Mandarin Chinese: \"{spoken_line}\""
     if (sfx or "").strip() and sfx.strip() not in eff_prompt:
         eff_prompt = f"{eff_prompt.rstrip('. ')}. Ambient & SFX: {sfx.strip()}"
     has_audio = bool(spoken_line or (sfx or "").strip() or (multi_shot_segments and len(multi_shot_segments) >= 2))
@@ -2203,6 +2222,28 @@ def _animate_via_comfy_wan22(
     return out_path, tag
 
 
+def verify_required_actions(
+    clip: Path, source: str, settings: dict[str, Any], *, prompt: str, preset: str = "",
+) -> tuple[Path, str]:
+    """没有原生重抽循环的引擎，在单镜下载或多镜实际切分之后再核对动作。"""
+    from filmkit.pipeline import vlm_qc
+
+    events = vlm_qc.required_events(settings.get("must_show_events"))
+    if not events:
+        return clip, source
+    qc = vlm_qc.evaluate_shot_clip(
+        clip, prompt_context=prompt, preset=preset, settings=settings, must_show_events=events,
+    )
+    decision = vlm_qc.review_candidate(qc, {"passed": True, "skipped": True}, shot={"must_show_events": events})
+    from filmkit.pipeline.shots import write_qc_report
+    write_qc_report(clip, {
+        "passed": decision.passed, "review_pending": decision.pending, "vlm": qc, "source": source + decision.suffix,
+    })
+    if not decision.passed and str(settings.get("qc_fail_policy") or "warn").strip().lower() == "block":
+        raise RuntimeError("必达动作质检未通过：" + "、".join(decision.issues))
+    return clip, source + decision.suffix
+
+
 def animate_shot_i2v(
     image_path: Path | None,
     prompt: str,
@@ -2239,15 +2280,22 @@ def animate_shot_i2v(
     - `openai_compat`: 商业视频网关（Kling / Seedance / Veo）
     """
     engine = (settings.get("video_i2v_engine") or "comfy_h3").strip()
+    if settings.get("must_show_events"):
+        prompt = directed_action({"prompt": prompt, "must_show_events": settings["must_show_events"]})
+
+    def reviewed(result: tuple[Path, str]) -> tuple[Path, str]:
+        qc_settings = settings if vlm_qc is None else {**settings, "vlm_qc_enabled": vlm_qc}
+        return verify_required_actions(*result, qc_settings, prompt=prompt, preset=preset)
+
     if engine == "comfy_wan22":
-        return _animate_via_comfy_wan22(
+        return reviewed(_animate_via_comfy_wan22(
             image_path, prompt, aspect, duration, settings, out_path,
             last_frame_path=last_frame_path,
             preset=preset,
             motion=motion,
             comfy_host=comfy_host,
             character_loras=character_loras,
-        )
+        ))
     if engine == "gemini_omni":
         return _animate_via_gemini_omni(
             image_path, prompt, aspect, duration, settings, out_path,
@@ -2269,7 +2317,7 @@ def animate_shot_i2v(
             shot_scale=shot_scale,
         )
     if engine == "openai_compat" and is_volc_ark_video_settings(settings):
-        return _animate_via_volc_ark(
+        return reviewed(_animate_via_volc_ark(
             image_path, prompt, aspect, duration, settings, out_path,
             dialogue=dialogue,
             acting=acting,
@@ -2285,15 +2333,15 @@ def animate_shot_i2v(
             ref_image_labels=ref_image_labels,
             multi_shot_segments=multi_shot_segments if settings.get("multi_shot_enabled", True) else None,
             shot_scale=shot_scale,
-        )
+        ))
     if engine == "openai_compat":
         ms_segs = multi_shot_segments if settings.get("multi_shot_enabled", True) else None
         if not ms_segs and (not image_path or not image_path.is_file()):
             raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
-        return _animate_via_openai_compat(
+        return reviewed(_animate_via_openai_compat(
             image_path, prompt, aspect, duration, settings, out_path,
-            dialogue=dialogue, sfx=sfx, multi_shot_segments=ms_segs,
-        )
+            dialogue=dialogue, other_cast=other_cast, sfx=sfx, multi_shot_segments=ms_segs,
+        ))
     if not image_path or not image_path.is_file():
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
     h3_extra_loras: list[Any] = []

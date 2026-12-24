@@ -136,7 +136,7 @@ def test_clean_micro_acting_and_two_shot_prompt() -> None:
     assert "Gaze shift:" not in cleaned
     assert "Physiological reaction:" not in cleaned
     assert "lapel evidence camera" not in cleaned.lower()
-    assert "walkie-talkie" not in cleaned.lower()
+    assert "handheld walkie-talkie" in cleaned.lower()
     assert "tailored blazer lapel" in cleaned
 
     prompt = cine.build_multishot_scene_prompt({
@@ -163,7 +163,7 @@ def test_clean_micro_acting_and_two_shot_prompt() -> None:
     assert "Natural dual-character frontal clarity within the 35mm two-shot" in prompt
     assert "without cropping to a solo close-up" in prompt
     assert "Baseline:" not in prompt
-    assert "walkie-talkie" not in prompt.lower()
+    assert "handheld walkie-talkie" in prompt.lower()
 
 
 def test_focused_shots_export_granularity() -> None:

@@ -147,7 +147,7 @@ def test_studio_store_compile_modes():
             store.create_character(proj["id"], "顾承泽", role="CEO", voice="Orus")
             store.create_character(proj["id"], "苏晴", role="女配", voice="Achernar")
 
-            # Case A: engine="h3" + 静态首帧图 -> 未确认剧情时强制 upscale=False；确认剧情且开启开关后启用 7b_fp16 超分
+            # Case A: engine="h3" + 静态首帧图，即便确认剧情且开启开关后也须先复核动态片。
             ep_h3 = store.create_episode(proj["id"], "第1集H3", engine="h3")
             img_rel = "assets/test_s1.png"
             (root / img_rel).parent.mkdir(parents=True, exist_ok=True)
@@ -166,11 +166,12 @@ def test_studio_store_compile_modes():
             store.update_settings({"upscale_enabled": True})
             cfg_h3_still_unconfirmed, _ = store.compile_episode_config(root, ep_h3["id"])
             assert cfg_h3_still_unconfirmed["upscale"] is False, "Unconfirmed episode must never auto-upscale"
-            store.confirm_episode_story(ep_h3["id"], True)
+            confirmed = store.confirm_episode_story(ep_h3["id"], True)
+            assert confirmed["story_confirmed"] and not confirmed["media_confirmed"]
             cfg_h3, _ = store.compile_episode_config(root, ep_h3["id"])
             assert cfg_h3["engine"] == "h3"
             assert cfg_h3["tts"] == "none", f"H3 must skip external TTS, got {cfg_h3.get('tts')}"
-            assert cfg_h3["upscale"] is True and cfg_h3["upscale_model"] == "7b_fp16"
+            assert cfg_h3["upscale"] is False
             assert cfg_h3["native_volume"] == 1.0
             assert cfg_h3["film_finish"] == "natural"
             assert cfg_h3["natural_audio_glue"] is True

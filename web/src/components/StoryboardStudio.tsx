@@ -102,7 +102,6 @@ export function StoryboardStudio({
   const [renderBusy, setRenderBusy] = useState(false);
   const [busyShotId, setBusyShotId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [audioMap, setAudioMap] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
   const [creatingEp, setCreatingEp] = useState(false);
   const [newEpTitle, setNewEpTitle] = useState("");
@@ -145,7 +144,9 @@ export function StoryboardStudio({
   const hasEpisodeVideo = Boolean(detail?.has_video);
   const unavailable = shots.filter((s) => s.active_candidate?.revision === "missing");
   const readyCount = shots.filter((s) => s.shot_type === "comfy" || Boolean(s.active_candidate)).length - unavailable.length;
-  const clipCount = shots.filter((s) => s.active_candidate?.kind === "clip" && s.active_candidate.revision !== "missing").length;
+  const clipCount = shots.filter((s) => s.active_candidate && s.active_candidate.id === s.active_candidate_id
+    && ["clip", "video"].includes(s.active_candidate.kind) && s.active_candidate.revision !== "missing").length;
+  const allClipsReady = shots.length > 0 && clipCount === shots.length;
   const missingShots = shots.filter((s) => s.shot_type !== "comfy" && !s.active_candidate);
   const totalDur = shots.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
 
@@ -643,8 +644,8 @@ export function StoryboardStudio({
     setBusyShotId(`tts-${sid}`);
     setNotice(null);
     try {
-      const res = await studioApi.ttsPreviewShot(sid);
-      setAudioMap((prev) => ({ ...prev, [sid]: res.url }));
+      await studioApi.ttsPreviewShot(sid);
+      await onRefreshAll();
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
       setNotice({ text: err instanceof Error ? err.message : "配音试听失败", ok: false });
@@ -689,11 +690,15 @@ export function StoryboardStudio({
 
   async function handleConfirmStory() {
     if (!episode) return;
-    const nextVal = unavailable.length > 0 ? false : (!episode.story_confirmed || !episode.media_confirmed);
+    const nextVal = unavailable.length === 0 && (!episode.story_confirmed || (allClipsReady && !episode.media_confirmed));
     setNotice(null);
     try {
       const { episode: updated } = await studioApi.confirmStory(episode.id, nextVal, detail?.preview_version);
       await onRefreshAll();
+      if (nextVal && !allClipsReady) {
+        setNotice({ text: "剧情已确认。待每一镜选好动态视频后，请复核画面再超分。", ok: true });
+        return;
+      }
       if (nextVal && !updated.media_confirmed) {
         setNotice({ text: "剧情已确认，部分素材缺失或已变化。请检查分镜并重新复核画面。", ok: false });
         return;
@@ -901,7 +906,7 @@ export function StoryboardStudio({
                 {episode.story_confirmed
                   ? unavailable.length > 0
                     ? "撤销确认（缺素材）"
-                    : episode.media_confirmed
+                    : episode.media_confirmed || !allClipsReady
                       ? "剧情已确认"
                       : "复核新画面"
                   : "确认剧情"}
@@ -955,7 +960,8 @@ export function StoryboardStudio({
 
             <button
               type="button"
-              disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || clipCount === 0 || unavailable.length > 0}
+              disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || !allClipsReady}
+              title={allClipsReady ? undefined : "需为每一镜选好动态视频后才能超分"}
               onClick={episode?.media_confirmed ? handleBatchUpscale : handleConfirmAndUpscale}
               className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#262634] bg-[#161620] px-2.5 py-1 text-xs font-medium text-[#D8D6D0] transition-colors duration-150 hover:border-[#48485E] hover:text-[#F6F4EF] disabled:opacity-40"
             >
@@ -1869,9 +1875,7 @@ export function StoryboardStudio({
         {shots.map((shot, idx) => {
           const active = shot.active_candidate;
           const previewUrl = active ? candidateUrl(active) : null;
-          const ttsUrl =
-            audioMap[shot.id] ||
-            (shot.tts_preview_path ? `/api/assets?path=${encodeURIComponent(shot.tts_preview_path)}` : null);
+          const ttsUrl = shot.tts_preview_path ? `/api/assets?path=${encodeURIComponent(shot.tts_preview_path)}` : null;
           const activeQc = parseQcBadge(active?.source);
           const boundScene = shot.scene_id ? scenes.find((sc) => sc.id === shot.scene_id) : null;
           const advOpen = Boolean(expandedAdvShots[shot.id]);

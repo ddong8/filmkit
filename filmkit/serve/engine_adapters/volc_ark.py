@@ -12,6 +12,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from filmkit.speech import resolve_speaker
+from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
+
 
 def _encode_data_url(img_path: Path) -> str:
     mime = mimetypes.guess_type(str(img_path))[0] or "image/png"
@@ -65,35 +68,40 @@ def build_volc_ark_prompt(
 ) -> str:
     parts: list[str] = []
     clean_prompt = (prompt or "").strip()
+    insert_only = "Insert detail only" in clean_prompt
     if clean_prompt:
         parts.append(clean_prompt)
-    if not has_first_frame and speaker_info:
+    if not has_first_frame and speaker_info and not insert_only:
         look = str(speaker_info.get("look") or "").strip()
         name = str(speaker_info.get("name") or "").strip()
         if look:
             parts.append(f"Character appearance anchor ({name or 'lead'}): {look[:200]}.")
     if (motion or "").strip():
         parts.append(f"Camera movement: {motion.strip()}.")
-    if (acting or "").strip():
+    if (acting or "").strip() and not insert_only:
         parts.append(f"Performance & expression: {acting.strip()}.")
     spk_name, spoken_line = split_speaker_fn(dialogue)
-    if spoken_line:
+    spoken_line = sanitize_mandarin_dialogue_text(spoken_line)
+    spk_name = resolve_speaker(spk_name or (speaker_info or {}).get("name"), other_cast)
+    if spoken_line and insert_only:
+        parts.append(f'{spk_name or "The speaker"} speaks off-screen in standard Mainland Mandarin Chinese: "{spoken_line}"')
+    elif spoken_line:
         who = spk_name or "The speaker"
         parts.append(
             f"{who} speaks naturally in clear standard Mainland Mandarin Chinese with accurate four tones, "
             f"crisp enunciation, and synchronized lip movement, completing every word cleanly before the clip ends: \"{spoken_line}\""
         )
-        listeners = [c for c in (other_cast or []) if c and c != spk_name]
+        listeners = [c.strip() for c in (other_cast or []) if spk_name and c and c.strip() != spk_name]
         if listeners:
             parts.append(f"{', '.join(listeners)} listen silently without speaking.")
     if (sfx or "").strip():
         parts.append(f"Ambient foley sound: {sfx.strip()}.")
     from filmkit.serve import engines as _eng
     genre_rule = (_eng.GENRE_DIRECTING_RULES.get((preset or "").strip(), {}) or {}).get("shot")
-    if genre_rule:
+    if genre_rule and not insert_only:
         parts.append(genre_rule)
     is_stylized = (preset or "").strip().lower() in ("guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime")
-    if is_stylized:
+    if is_stylized or insert_only:
         parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")
     else:
         from filmkit import cinematography as _cine
@@ -164,6 +172,7 @@ def build_volc_ark_multishot_prompt(
         "maintain 100% identical character faces, hairstyles, outfits, props, room layout, "
         "practical light direction, and strict 180-degree eye-line axis across every internal cut."
     ]
+    from filmkit.serve import engines as _eng
     clock = 0.0
     want_audio = False
     for idx, seg in enumerate(sub_shots, 1):
@@ -175,25 +184,26 @@ def build_volc_ark_multishot_prompt(
         cam_tag = ", ".join(x for x in (scale, angle) if x)
         header = f"[Shot {idx} | {t0:.1f}s-{t1:.1f}s" + (f" | {cam_tag}]" if cam_tag else "]")
         seg_bits: list[str] = [header]
-        p_txt = str(seg.get("prompt") or "").strip()
+        p_txt = _eng.directed_action(seg)
         if p_txt:
             seg_bits.append(p_txt)
         motion = str(seg.get("motion") or "").strip()
         if motion:
             seg_bits.append(f"Camera: {motion}.")
         acting = str(seg.get("acting") or "").strip()
-        if acting:
+        if acting and "Insert detail only" not in p_txt:
             seg_bits.append(f"Acting: {acting}.")
         dial = str(seg.get("dialogue") or "").strip()
         spk, line = split_speaker_fn(dial)
+        spk = resolve_speaker(spk, seg.get("cast"))
+        line = sanitize_mandarin_dialogue_text(line)
         if line:
             want_audio = True
             who = spk or "Speaker"
-            seg_bits.append(
-                f"{who} speaks naturally in clear standard Mainland Mandarin Chinese with synced lips: \"{line}\""
-            )
-            others = [c for c in (seg.get("cast") or []) if c and c != spk]
-            if others:
+            delivery = "off-screen" if "Insert detail only" in p_txt else "with synced lips"
+            seg_bits.append(f'{who} speaks naturally in clear standard Mainland Mandarin Chinese {delivery}: "{line}"')
+            others = [c.strip() for c in (seg.get("cast") or []) if spk and c and c.strip() != spk]
+            if others and delivery != "off-screen":
                 seg_bits.append(f"{', '.join(others)} listen silently with closed lips.")
         sfx = str(seg.get("sfx") or "").strip()
         if sfx:
@@ -201,7 +211,6 @@ def build_volc_ark_multishot_prompt(
             seg_bits.append(f"Foley: {sfx}.")
         parts.append(" ".join(seg_bits))
 
-    from filmkit.serve import engines as _eng
     genre_rule = (_eng.GENRE_DIRECTING_RULES.get((preset or "").strip(), {}) or {}).get("shot")
     if genre_rule:
         parts.append(genre_rule)

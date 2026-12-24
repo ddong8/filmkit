@@ -490,7 +490,7 @@ def test_chinese_viral_skit_and_localization():
     for tag in packager.WEIXIN_SAFE_FALLBACK_TAGS:
         assert not packager._is_weixin_forbidden_tag(tag)
 
-    # 6) 爆梗段子轻综艺去短剧指纹模式（viral_skit + skit_variety + 30fps + 顶部贴条 + 片尾全篇完闭环 + 净身元数据）
+    # 6) 轻综艺模板默认只保留对白，手工指定的贴片仍可导出
     ffmpeg = vid.find_ffmpeg(None)
     ffprobe = vid.find_ffprobe(ffmpeg)
     with tempfile.TemporaryDirectory() as td:
@@ -506,8 +506,7 @@ def test_chinese_viral_skit_and_localization():
             assert cfg_skit["export_profile"] == "viral_skit"
             assert cfg_skit["subtitle_preset"] == "skit_variety"
             assert cfg_skit["output_fps"] == 30
-            assert cfg_skit["top_badge"] == "家宴催婚反杀"
-            assert "全篇完" in cfg_skit["outro_badge"]
+            assert cfg_skit["top_badge"] == cfg_skit["outro_badge"] == ""
         finally:
             store.close()
 

@@ -318,16 +318,17 @@ def format_lorebook_prompt(hits: list[dict[str, Any]] | None) -> str:
 # =====================================================================
 # 一键导出可执行 MiniMax-H3 制片脚本
 # =====================================================================
+_KNOWN_CAST_KEYS = {
+    "沈归": "shen", "赵虎": "zhao", "冯破": "feng", "冯彪": "feng",
+    "钱书吏": "qian", "钱仓曹": "qian", "苏合": "suhe", "苏禾": "suhe",
+}
+
+
 def _make_ref_key(name: str, existing: set[str]) -> str:
-    known = {
-        "沈归": "shen", "赵虎": "zhao", "冯破": "feng", "冯彪": "feng",
-        "钱书吏": "qian", "钱仓曹": "qian", "苏合": "suhe", "苏禾": "suhe",
-    }
     clean = str(name or "").strip()
-    if clean in known and known[clean] not in existing:
-        return known[clean]
-    if clean in known:
-        return known[clean]
+    known = _KNOWN_CAST_KEYS.get(clean)
+    if known and known not in existing:
+        return known
     ascii_slug = re.sub(r"[^a-z0-9]+", "_", clean.lower()).strip("_")
     if ascii_slug and ascii_slug not in existing:
         return ascii_slug
@@ -443,6 +444,7 @@ def export_h3_production_script(
     - "focused_shots"：每拍独立生成，帧数按对白与动作时长对齐 17k+5 网格，仅传实际登场的角色照。
     """
     from filmkit import cinematography as _cine
+    from filmkit.writers_room import listener_reaction
 
     res = writers_room_result if isinstance(writers_room_result, dict) else {}
     dir_spec = res.get("director_spec") if isinstance(res.get("director_spec"), dict) else {}
@@ -488,6 +490,7 @@ def export_h3_production_script(
             from filmkit import production as _prod
             prev_spec, mod = _prod.load_spec(Path(template_script_path))
             tpl_mod["cast_names"] = dict(getattr(mod, "CAST_NAMES", {}) or {})
+            tpl_mod["names_cn"] = [c.get("name") for c in prev_spec.characters_meta if isinstance(c, dict)]
             tpl_mod["cast_desc"] = dict(getattr(mod, "CAST_DESC", {}) or {})
             tpl_mod["voice_specs"] = dict(getattr(mod, "VOICE_SPECS", {}) or {})
             tpl_mod["ref_files"] = {k: str(v) for k, v in (prev_spec.ref_files or {}).items()}
@@ -498,30 +501,50 @@ def export_h3_production_script(
 
     # 建立中文角色名 -> ref_key 映射（优先尊重调用方显式指定的 ref_key）
     name_to_key: dict[str, str] = {}
-    used_keys: set[str] = set()
-    declared_keys: set[str] = set(tpl_mod.get("cast_names") or {})
+    previous_cast = tpl_mod.get("cast_names") or {}
+    previous_keys = {str(name).strip(): key for key, name in previous_cast.items()}
+    used_keys: set[str] = set(previous_cast)
+    declared_keys: set[str] = set(previous_cast)
     char_list = list(characters or [])
-    for ch in char_list:
+    # 早期剧集 CAST_NAMES 使用英文（如 Captain Feng Biao），剧本使用中文。
+    # 只有旧英文键对应的一个中文角色可以继承素材。两个别名同场时优先继承原角色。
+    active_names = [str(ch.get("name") or "").strip() for ch in char_list]
+    for scene in h3_scenes:
+        active_names.extend(scene.get("cast") or [])
+        active_names.extend(b.get(k) for b in scene.get("beats") or [] if isinstance(b, dict)
+                            for k in ("speaker", "listener", "focus"))
+    for key, label in previous_cast.items():
+        if label in active_names or not str(label).isascii() or key not in re.sub("[^a-z]", "", str(label).lower()):
+            continue
+        aliases = [name for name in active_names if _KNOWN_CAST_KEYS.get(str(name)) == key and name not in previous_keys]
+        if aliases:
+            preferred = next((name for name in aliases if name in tpl_mod["names_cn"]), aliases[0])
+            previous_keys[preferred] = key
+    # 先留出显式键和上集角色的键，避免同姓、别名或演员次序改变后串脸。
+    for ch in sorted(char_list, key=lambda item: not item.get("ref_key")):
         cn = str(ch.get("name") or "").strip()
-        if not cn:
+        if not cn or cn in name_to_key:
             continue
         explicit_k = str(ch.get("ref_key") or "").strip().lower()
-        k = explicit_k if (explicit_k and explicit_k not in used_keys) else _make_ref_key(cn, used_keys)
+        if re.fullmatch(r"[\w-]{1,64}", explicit_k) and explicit_k not in used_keys:
+            k = explicit_k
+        else:
+            k = previous_keys.get(cn) or _make_ref_key(cn, used_keys)
         name_to_key[cn] = k
         used_keys.add(k)
         declared_keys.add(k)
     for sc in h3_scenes:
         for cn in list(sc.get("cast") or []):
             cn_s = str(cn or "").strip()
-            if cn_s and cn_s not in name_to_key:
-                k = _make_ref_key(cn_s, used_keys)
+            if cn_s and cn_s not in name_to_key and cn_s not in used_keys:
+                k = previous_keys.get(cn_s) or _make_ref_key(cn_s, used_keys)
                 name_to_key[cn_s] = k
                 used_keys.add(k)
         for b in sc.get("beats") or []:
             for fld in ("speaker", "focus", "listener"):
                 cn_s = str(b.get(fld) or "").strip()
                 if cn_s and cn_s not in name_to_key and cn_s not in used_keys:
-                    k = _make_ref_key(cn_s, used_keys)
+                    k = previous_keys.get(cn_s) or _make_ref_key(cn_s, used_keys)
                     name_to_key[cn_s] = k
                     used_keys.add(k)
 
@@ -537,10 +560,40 @@ def export_h3_production_script(
     cast_desc: dict[str, str] = dict(tpl_mod.get("cast_desc") or {})
     voice_specs: dict[str, str] = dict(tpl_mod.get("voice_specs") or {})
     chars_meta: list[dict[str, Any]] = []
+    roots = [Path(__file__).resolve().parents[1]]
+    for path in (template_script_path, out_path):
+        if path and Path(path).parent.name == "productions":
+            roots.append(Path(path).resolve().parents[2])
+
+    def _relative_asset(value: Any, *, required: bool = False) -> str:
+        raw = str(value or "").strip().replace("\\", "/")
+        if not raw:
+            return ""
+        asset = Path(raw.lstrip("/") if raw.startswith(("/assets/", "/films/")) else raw)
+        if asset.is_absolute():
+            for root in roots:
+                if asset.is_relative_to(root):
+                    asset = asset.relative_to(root)
+                    break
+        if not asset.is_absolute() and ".." not in asset.parts and asset.parts[:1] in {("assets",), ("films",)}:
+            return asset.as_posix()
+        if required:
+            raise ValueError("角色头像和音色必须使用项目 assets 或 films 内的文件")
+        return ""
+
+    portraits: dict[str, str] = {}
+    voice_files: dict[str, str] = {}
+    for key in declared_keys:
+        portraits[key] = _relative_asset((tpl_mod.get("ref_files") or {}).get(key))
+        voice_files[key] = _relative_asset((tpl_mod.get("anchors") or {}).get(key))
     for cn, k in name_to_key.items():
         ch_obj = next((c for c in char_list if str(c.get("name") or "").strip() == cn), {})
+        if ch_obj.get("reference_path"):
+            portraits[k] = _relative_asset(ch_obj["reference_path"], required=True)
+        if ch_obj.get("voice_ref_path"):
+            voice_files[k] = _relative_asset(ch_obj["voice_ref_path"], required=True)
         cast_names.setdefault(k, cn)
-        if ch_obj.get("look") and k not in cast_desc:
+        if ch_obj.get("look"):
             cast_desc[k] = str(ch_obj["look"]).strip()
         default_skin_hint = "fair clear translucent luminous East Asian complexion" if eff_look == "luminous_fair" else "natural healthy East Asian complexion"
         cast_desc.setdefault(k, f"Authentic Chinese character {cn}, {default_skin_hint}")
@@ -569,11 +622,16 @@ def export_h3_production_script(
         values = [raw] if isinstance(raw, str) else raw
         return [e.strip() for e in values if isinstance(e, str) and e.strip()] if isinstance(values, list) else []
 
+    previous_prop = ""
+    prop_states: dict[str, str] = {}
     for si, sc in enumerate(h3_scenes, 1):
         location = str(sc.get("location") or "").strip()
         loc_slug = re.sub(r"\W+", "_", location.lower()).strip("_")[:28] or f"loc{si:02d}"
         scene_key = f"{film_slug}_s{si:02d}"
         continuity = str(sc.get("continuity_id") or scene_key).strip()
+        if not shots_py or shots_py[-1]["continuity_id"] != continuity:
+            previous_prop = ""
+            prop_states.clear()
         cast_keys = [_to_key(name) for name in sc.get("cast") or []]
         sc_refs = list(dict.fromkeys(k for k in cast_keys if k in eligible))
         beats_out: list[dict[str, Any]] = []
@@ -591,6 +649,10 @@ def export_h3_production_script(
                 focus = focus or speaker
             scale = str(b.get("scale") or b.get("shot_scale") or "medium").lower().strip()
             no_face = bool(b.get("no_face")) or bool(focus and focus not in eligible)
+            remote = b.get("offscreen") or b.get("voice_over") or b.get("voice_space") == "phone_call"
+            if (not listener and not remote and speaker in sc_refs and line and len(sc_refs) == 2
+                    and scale in ("two_shot", "ots")):
+                listener = next(key for key in sc_refs if key != speaker)
             eye = "at_prop" if no_face else ("each_other" if scale == "ots" else "near_axis")
             if line and not no_face and scale not in ("wide", "ots", "extreme_closeup"):
                 eye = "to_camera"
@@ -613,8 +675,10 @@ def export_h3_production_script(
                     beat[name] = b[name]
             if speaker:
                 beat["speaker"] = speaker
-            if listener in eligible and listener != speaker and not no_face:
+            if listener in eligible and listener != speaker and not no_face and not remote:
                 beat["listener"] = listener
+                if line and not beat.get("reaction"):
+                    beat["reaction"] = listener_reaction({**b, "line": line, "scale": scale})
             if no_face:
                 beat["no_face"] = True
             elif focus:
@@ -634,7 +698,6 @@ def export_h3_production_script(
             beats_out, focused=focused, requested_frames=int(sc.get("length") or 0),
             allow_long=sc.get("context_windows") is not False,
         )
-        previous_prop = ""
         for ti, take in enumerate(takes, 1):
             beats = take["beats"]
             first = beats[0]
@@ -680,11 +743,21 @@ def export_h3_production_script(
             if first.get("break_continuity") or (ti == 1 and sc.get("break_continuity")):
                 entry["break_continuity"] = True
                 previous_prop = ""
-            if previous_prop:
-                entry["previous_prop_state"] = previous_prop
+                prop_states.clear()
+            # 两种道具交替出镜时按道具取上一状态，避免把刚切走的另一件物品带进特写。
+            first_props = first.get("prop_refs") or _events(sc.get("prop_refs"))
+            prior = " / ".join(dict.fromkeys(prop_states[key] for key in first_props if key in prop_states))
+            if prior or (previous_prop and not first_props):
+                entry["previous_prop_state"] = prior or previous_prop
             for beat in beats:
+                if beat.get("break_continuity"):
+                    previous_prop = ""
+                    prop_states.clear()
                 if beat.get("prop_state"):
                     previous_prop = str(beat["prop_state"]).strip()
+                    keys = beat.get("prop_refs") or _events(sc.get("prop_refs"))
+                    if len(keys) == 1:
+                        prop_states[keys[0]] = previous_prop
             if single and first.get("prop_state"):
                 entry["prop_state"] = first["prop_state"]
             if single and first.get("audio_bridge"):
@@ -746,6 +819,7 @@ if str(ROOT) not in sys.path:
 
 from filmkit import cinematography as cine
 from filmkit.lorebook import resolve_prop_assets
+from filmkit.production import initial_anchor_ok
 
 PROJECT_SLUG = {project_slug!r}
 PROJECT_NAME = {project_name!r}
@@ -777,21 +851,28 @@ CAST_DESC = {json.dumps(cast_desc, ensure_ascii=False, indent=4)}
 VOICE_SPECS = {json.dumps(voice_specs, ensure_ascii=False, indent=4)}
 CHARACTERS_META = {json.dumps(chars_meta, ensure_ascii=False, indent=4)}
 STYLE_BASE = {style_base!r}
-PREV_FILM_DIR = Path({str(tpl_mod.get("prev_film_dir") or (Path("films") / prev_slug if prev_slug else ""))!r})
+PREV_FILM_DIR = ROOT / "films" / {str(Path(tpl_mod.get("prev_film_dir") or prev_slug or film_slug).name)!r}
 PROP_BIBLE = resolve_prop_assets(ROOT, PROJECT_SLUG, [FILM_DIR, PREV_FILM_DIR], {prop_names!r})
 
 _REF_KEYS = {repr(sorted(declared_keys) if declared_keys else list(cast_names.keys()))}
+_PORTRAITS = {portraits!r}
+_VOICE_FILES = {voice_files!r}
 REF_FILES: dict[str, Path] = {{}}
 for _rk in _REF_KEYS:
     _local = ASSETS_DIR / f"char_{{_rk}}.jpg"
-    _prev = (PREV_FILM_DIR / "assets" / f"char_{{_rk}}.jpg") if str(PREV_FILM_DIR) else _local
-    REF_FILES[_rk] = _local if _local.exists() else (_prev if _prev.exists() else _local)
+    _prev = PREV_FILM_DIR / "assets" / _local.name
+    _portrait = _PORTRAITS.get(_rk)
+    REF_FILES[_rk] = ROOT / _portrait if _portrait else (_prev if not _local.exists() and _prev.exists() else _local)
 
 INITIAL_ANCHORS: dict[str, Path] = {{}}
-for _rk in CAST_NAMES:
-    for _cand_dir in (ANCHOR_DIR, PREV_FILM_DIR / "voice_anchors" if str(PREV_FILM_DIR) else ANCHOR_DIR, ROOT / "films" / f"{{PROJECT_SLUG}}_ep01" / "voice_anchors"):
+for _rk in _REF_KEYS:
+    _voice = _VOICE_FILES.get(_rk)
+    if _voice and initial_anchor_ok(ANCHOR_DIR, _rk, ROOT / _voice):
+        INITIAL_ANCHORS[_rk] = ROOT / _voice
+        continue
+    for _cand_dir in (PREV_FILM_DIR / "voice_anchors", ROOT / "films" / f"{{PROJECT_SLUG}}_ep01" / "voice_anchors"):
         _ap = _cand_dir / f"{{_rk}}_voice_anchor.wav"
-        if _ap.exists():
+        if _ap.is_file() and initial_anchor_ok(ANCHOR_DIR, _rk, _ap):
             INITIAL_ANCHORS[_rk] = _ap
             break
 

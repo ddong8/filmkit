@@ -39,12 +39,10 @@ def _make_av_clip(ffmpeg: str, out: Path, color: str, freq: int, dur: float = 2.
 
 
 def test_mandarin_sanitizer_and_broadcast_voice_spaces():
-    # 1) 纯普通话方言与舞台括号清洗（保留真实词汇“女儿/儿子/儿童”）
+    # 1) 去掉表演标注，普通话控制不得改变原句用词、人物关系或儿化词。
     cleaned = dialogue.sanitize_mandarin_dialogue_text("（冷笑）咱干啥去哪儿啊？俺女儿咋办儿？", strict_mandarin=True)
     assert "冷笑" not in cleaned
-    assert "干什么" in cleaned and "哪里" in cleaned and "怎么办" in cleaned
-    assert "女儿" in cleaned
-    assert "啥" not in cleaned and "咋" not in cleaned and "俺" not in cleaned
+    assert cleaned == "咱干啥去哪儿啊？俺女儿咋办儿？"
 
     # 2) 验证所有 10 种声场均已注册且广播级人声母带链可真实渲染
     for sp in ("indoor_room", "warm_living_room", "car_interior", "outdoor_street",

@@ -100,7 +100,10 @@ def test_no_face_macro_sanitization_and_fl2va_lock() -> None:
              mock.patch("filmkit.production.load_gemini_credentials", return_value=("", "", "")), \
              mock.patch("filmkit.graphs.resolve_ref2va_model", return_value="ref2va.safetensors"), \
              mock.patch("filmkit.graphs.resolve_all", return_value=({"diffusion": "ref2va.safetensors", "encoder": "qwen.safetensors", "video_vae": "v.safetensors", "audio_vae": "a.safetensors"}, [])), \
-             mock.patch("filmkit.pipeline.vlm_qc.evaluate_shot_clip", return_value={"passed": True, "events_ok": True, "overall_score": 8.2, "issues": []}):
+             mock.patch("filmkit.pipeline.vlm_qc.evaluate_shot_clip", return_value={
+                 "passed": True, "events_ok": True, "overall_score": 8.2, "issues": [],
+                 "events_verified": [{"event": "gloved hand cycling steel bolt handle", "present": True}],
+             }):
             res = prod.render(spec, comfy_url="http://127.0.0.1:8188")
 
         assert len(res) == 1 and res[0]["qc_failed"] is False

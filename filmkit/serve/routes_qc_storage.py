@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import shutil
 import time
 import uuid
@@ -18,7 +17,7 @@ from fastapi.responses import FileResponse
 
 from filmkit import sfx as sfx_mod, video as vid
 from filmkit.pipeline import audio_sync, direction, keyframes as kf_mod
-from filmkit.pipeline.render_cache import file_digest
+from filmkit.pipeline.render_cache import file_digest, lock_output, publish_verified
 from filmkit.pipeline.verify import verify as verify_film
 from filmkit.serve import storage_gc, studio_qc
 from filmkit.serve.studio_schemas import ShotTrimReq, StorageCleanupReq
@@ -218,7 +217,14 @@ def register_qc_storage_routes(
         film_dir = (srv.root / "films" / slug).resolve()
         cache_dir = film_dir / "_fast_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            guard = lock_output(film_dir)
+        except SystemExit as exc:
+            raise HTTPException(status_code=409, detail="本集正在合成，请稍后再快封") from exc
+        with guard:
+            return _repack_locked(eid, proj, ep, shots, ff, fp, st, slug, film_dir, cache_dir)
 
+    def _repack_locked(eid, proj, ep, shots, ff, fp, st, slug, film_dir, cache_dir):
         asr_cache: dict[str, Any] = {}
         asr_cache_file = (srv.root / "assets" / slug / "qc_asr_cache.json").resolve()
         if asr_cache_file.is_file():
@@ -241,6 +247,15 @@ def register_qc_storage_routes(
                     detail=f"第 {idx} 镜尚未生成动态视频，秒级快封仅适用于全部已出动态片段的剧集",
                 )
             clip_paths.append((s, ap, rp))
+
+        spoken = any(str(s.get("dialogue") or "").strip() or s.get("dialogue_lines") for s in shots)
+        if spoken:
+            try:
+                cfg, _ = studio.compile_episode_config(srv.root, eid)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if cfg.get("tts") != "none" or cfg.get("redrive_dubbed_lips"):
+                raise HTTPException(status_code=409, detail="本集使用独立配音，快封无法保留配音和口型。请使用完整渲染，原成片已保留。")
 
         w0, h0 = vid.probe_resolution(clip_paths[0][1], ff, fp)
         w_out = w0 if w0 >= 320 else (768 if (ep.get("aspect") or "vertical") == "vertical" else 1344)
@@ -268,8 +283,6 @@ def register_qc_storage_routes(
             te_cut = max(0.0, float(s.get("trim_end") or 0.0))
             shot_kfs = kf_mod.normalize_keyframes(s.get("keyframes") or s.get("keyframes_json"))
             has_kf = kf_mod.has_active_keyframes(shot_kfs)
-            shot_gain = max(0.0, min(2.0, float(s.get("audio_gain") if s.get("audio_gain") is not None else 1.0)))
-            has_gain = abs(shot_gain - 1.0) >= 0.01
             ov_rel = str(s.get("product_overlay_path") or "").strip()
             ov_pos = str(s.get("product_overlay_pos") or "bottom_right").strip()
             ov_abs = (srv.root / ov_rel.lstrip("/")).resolve() if ov_rel else None
@@ -277,7 +290,7 @@ def register_qc_storage_routes(
             ov_sig = ""
             if has_ov and ov_abs is not None:
                 ov_sig = f":{ov_abs}:{file_digest(ov_abs)}:{ov_pos}"
-            kf_sig = f":kf={json.dumps(shot_kfs, separators=(',', ':'))}:g={shot_gain:.2f}" if (has_kf or has_gain) else ""
+            kf_sig = f":kf3={json.dumps(shot_kfs, separators=(',', ':'))}" if has_kf else ""
             has_dialogue = bool(str(s.get("dialogue") or "").strip() or s.get("dialogue_lines"))
             # 启用踩点的旧缓存可能已把超过 8 秒的镜头或对白尾音裁掉。
             allow_snap = ep_bpm > 0 and not direction.protected_timing(s)
@@ -333,27 +346,17 @@ def register_qc_storage_routes(
                     norm_tmp.unlink(missing_ok=True)
                 else:
                     vid.normalize_clip(ff, src_for_norm, seg, w_out, h_out, 30, crf=16, preset="fast", threads=4)
-                if has_kf or has_gain:
-                    seg_dur = float(vid.probe_duration(seg, ff, fp) or 3.0)
-                    kf_vf = kf_mod.compile_keyframe_vf(shot_kfs, w_out, h_out, seg_dur) if has_kf else ""
-                    gain_af = kf_mod.compile_audio_gain_af(shot_gain) if has_gain else ""
-                    if kf_vf or gain_af:
-                        kf_tmp = cache_dir / f"kf_{idx:02d}_{sig}.mp4"
-                        cmd_kf = [ff, "-y", "-v", "error", "-i", str(seg)]
-                        if kf_vf:
-                            cmd_kf += ["-vf", kf_vf, "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p"]
-                        else:
-                            cmd_kf += ["-c:v", "copy"]
-                        if gain_af and vid.has_audio(seg, ff, fp):
-                            cmd_kf += ["-af", gain_af, "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
-                        else:
-                            cmd_kf += ["-c:a", "copy"]
-                        cmd_kf.append(str(kf_tmp))
-                        vid.run(cmd_kf)
-                        if kf_tmp.is_file() and kf_tmp.stat().st_size > 4096:
-                            kf_tmp.replace(seg)
-                            if kf_vf:
-                                keyframes_applied += 1
+                if has_kf:
+                    kf_tmp = cache_dir / f"kf_{idx:02d}_{sig}.mp4"
+                    try:
+                        edited = kf_mod.apply_keyframes(ff, fp, seg, kf_tmp, shot_kfs)
+                        if edited != seg:
+                            edited.replace(seg)
+                            keyframes_applied += 1
+                    except Exception:
+                        # 不能将失败前的未应用曲线片段误作缓存命中。
+                        seg.unlink(missing_ok=True)
+                        raise
                 encoded_segs += 1
             norm_entries.append((s, seg, sig, rp))
 
@@ -414,6 +417,11 @@ def register_qc_storage_routes(
                         subs.append((round(cur_t + 0.12, 3), round(cur_t + max(0.5, dur - 0.15), 3), txt))
             if (s.get("overlay_text") or "").strip():
                 overlays.append((round(cur_t + 0.2, 3), round(cur_t + max(0.6, dur - 0.2), 3), str(s["overlay_text"]).strip()))
+            if (s.get("dialogue") or "").strip() or s.get("dialogue_lines"):
+                # 检查实际裁切后的片段，包括有音轨但整轨数字静音的情况。
+                volume = vid.probe_mean_volume_db(ff, final_seg)
+                if volume is None or volume <= -90.0:
+                    raise HTTPException(status_code=409, detail=f"第 {idx} 镜有对白但缺少有效原声。请换用有声素材或配音后完整渲染，原成片已保留。")
             segments.append(final_seg.name)
             durations.append(dur)
             cur_t += dur
@@ -494,16 +502,15 @@ def register_qc_storage_routes(
             cat_name = f"_cat_{cat_sig}.mp4"
             if not (cache_dir / cat_name).is_file():
                 vid.concat_video(ff, cache_dir, segments, cat_name)
-            transition_filter = vid.build_transition_filter(
-                durations, default_tr, tr_dur,
-                shot_transitions=shot_transitions if has_custom_tr else None,
-            )
+        transition_filter = vid.build_transition_filter(
+            durations, default_tr, tr_dur,
+            shot_transitions=shot_transitions if has_custom_tr else None,
+        )
 
         subs, _ = direction.retime_cues(subs, audio_durations, durations)
         overlays, _ = direction.retime_cues(overlays, audio_durations, durations)
 
-        has_any_speech = any((s.get("dialogue") or "").strip() for s in shots)
-        is_mv_no_speech = proj_preset == "music_video_rhythm" and not has_any_speech
+        is_mv_no_speech = proj_preset == "music_video_rhythm" and not spoken
         rt_tone = str(st.get("room_tone") or "auto").strip()
         will_build_rt = (not is_mv_no_speech) and bool(rt_tone) and rt_tone.lower() not in ("none", "off", "false", "0")
 
@@ -518,7 +525,8 @@ def register_qc_storage_routes(
             audio_segments=audio_segments,
             audio_durations=audio_durations,
             cut_overlaps=xfade_overlaps,
-            normalize_shots=True,
+            normalize_shots=bool(st.get("shot_loudness_match", True)),
+            shot_gains=[s.get("audio_gain") for s in shots],
         )
 
         # 点状 SFX 音效排轨（对齐完整渲染管线）
@@ -541,9 +549,8 @@ def register_qc_storage_routes(
         if sfx_items:
             sfx_track = vid.make_sfx_track(ff, cache_dir, sfx_items, f"_sfx_{cat_sig}.m4a", total=total)
 
-        raw_badge = (ep.get("title_banner") or proj.get("name") or ep.get("title") or "").strip()
-        top_badge = re.split(r"[，,。！？:：|\n]", raw_badge)[0][:12].strip() if is_viral_skit else ""
-        outro_badge_text = (ep.get("end_card") or "完整反转 · 全篇完").strip() if is_viral_skit else ""
+        top_badge = (ep.get("title_banner") or "").strip() if is_viral_skit else ""
+        outro_badge_text = (ep.get("end_card") or "").strip() if is_viral_skit else ""
         outro_badge = (
             (max(0.0, total - 2.3), max(0.4, total - 0.1), outro_badge_text)
             if (is_viral_skit and outro_badge_text and total >= 3.0)
@@ -552,7 +559,7 @@ def register_qc_storage_routes(
         use_karaoke = False if is_clean_film else bool(st.get("subtitle_karaoke", True))
         # 全片只保留单一对白字幕，不再默认叠加剧情解说贴片（overlays）或片头标题横幅
         show_extra_overlays = bool(ep.get("show_overlays", False))
-        title_banner = (ep.get("title_banner") or "").strip() or None if (show_extra_overlays and not is_clean_film and not is_viral_skit) else None
+        title_banner = (ep.get("title_banner") or "").strip() or None if (not is_clean_film and not is_viral_skit) else None
 
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
         ass_name = f"{slug}_fast_{int(time.time())}.ass"
@@ -621,7 +628,9 @@ def register_qc_storage_routes(
             raise HTTPException(status_code=500, detail=f"快封成片自检失败: {errs}")
 
         final_dst = film_dir / out_name
-        shutil.copy2(out_mp4, final_dst)
+        if (spoken or (final_dst.is_file() and vid.has_audio(final_dst, ff, fp))) and not vid.has_audio(out_mp4, ff, fp):
+            raise HTTPException(status_code=409, detail="快封结果缺少音轨，已保留原片。请使用完整渲染。")
+        publish_verified(out_mp4, final_dst)
         try:
             studio.update_episode(eid, title=ep["title"])
         except Exception:

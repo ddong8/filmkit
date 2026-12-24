@@ -1,6 +1,7 @@
 """filmkit pipeline: dialogue 段(从 make_film.py 拆出,行为不变)。
 """
 from .. import video as vid
+from ..speech import resolve_speaker, split_dialogue_speaker as _split_speaker, voice_age, voice_gender
 from pathlib import Path
 import asyncio
 import json
@@ -34,40 +35,8 @@ def voice_reference(cfg, speaker, config_path):
     return resolve_shot_asset(str(raw).strip(), config_path or Path.cwd() / "config.yaml")
 
 
-_REGIONAL_TO_MANDARIN_MAP: tuple[tuple[str, str], ...] = (
-    ("干啥呢", "干什么呢"),
-    ("干啥", "干什么"),
-    ("有啥", "有什么"),
-    ("没啥", "没什么"),
-    ("说啥", "说什么"),
-    ("做啥", "做什么"),
-    ("为啥", "为什么"),
-    ("啥事", "什么事"),
-    ("啥时候", "什么时候"),
-    ("啥意思", "什么意思"),
-    ("啥", "什么"),
-    ("咋整", "怎么办"),
-    ("咋办", "怎么办"),
-    ("咋回事", "怎么回事"),
-    ("咋了", "怎么了"),
-    ("咋", "怎么"),
-    ("俺们", "我们"),
-    ("俺", "我"),
-    ("咱俩", "我们俩"),
-    ("咱们", "我们"),
-    ("咱", "我"),
-    ("哪儿", "哪里"),
-    ("这儿", "这里"),
-    ("那儿", "那里"),
-    ("整明白", "弄明白"),
-    ("老鼻子", "很多"),
-    ("唠嗑", "聊天"),
-    ("稀罕", "喜欢"),
-)
-
-
 def sanitize_mandarin_dialogue_text(text: str, *, strict_mandarin: bool = True) -> str:
-    """语音克隆前清洗台词文本，确保仅保留标准普通话书面/口语表达，避免克隆时诱发方言口音或读音磕绊。"""
+    """仅移除表演标注。普通话要求由发音指令与听审控制，不能替换原句用词。"""
     s = (text or "").strip()
     if not s:
         return ""
@@ -78,12 +47,6 @@ def sanitize_mandarin_dialogue_text(text: str, *, strict_mandarin: bool = True) 
         "",
         s,
     )
-    if strict_mandarin:
-        for src, dst in _REGIONAL_TO_MANDARIN_MAP:
-            if src in s:
-                s = s.replace(src, dst)
-        # 去掉口语中易引发北方/东北腔的非必要句末孤立儿化（保留女儿/儿子/儿童/婴儿等词）
-        s = re.sub(r"(?<![女婴孤小男幼育产健])儿(?=[，。！？；、\s]|$)", "", s)
     return s.strip()
 
 
@@ -186,15 +149,6 @@ def _default_voice(speaker):
     return "zh-CN-YunxiNeural" if not speaker else "zh-CN-XiaoxiaoNeural"
 
 
-def _split_speaker(text):
-    """'王朗: 台词' -> ('王朗','台词');没冒号就全当台词。"""
-    for sep in ("：", ":"):
-        if sep in text:
-            s, l = text.split(sep, 1)
-            return s.strip(), l.strip()
-    return "", text
-
-
 def _wrap_subtitle_line(text, width=16):
     """长句按标点优先、字数兜底折行(字幕单行超 ~16 字会横向出屏)，连续标点如 `？！`/`……` 绝不劈开。"""
     if len(text) <= width:
@@ -243,7 +197,7 @@ def _dialogue_subtitle_text(shot):
     dial = shot.get("dialogue")
     if not dial:
         return None
-    if isinstance(dial, str):
+    if isinstance(dial, (str, dict)):
         dial = [dial]
     parts = []
     for d in dial:
@@ -251,7 +205,7 @@ def _dialogue_subtitle_text(shot):
             speaker, line = _split_speaker(d)
         else:
             speaker, line = d.get("speaker", ""), d.get("line", "")
-        line = (line or "").strip()
+        line = sanitize_mandarin_dialogue_text(line)
         if not line:
             continue
         text = f"{speaker}: {line}" if speaker else line
@@ -268,7 +222,7 @@ def _collect_dialogue_lines(shots):
             continue
         shot_acting = (shot.get("acting") or shot.get("instruct") or "").strip()
         shot_space = (shot.get("voice_space") or "").strip()
-        if isinstance(dial, str):
+        if isinstance(dial, (str, dict)):
             dial = [dial]
         for d in dial:
             if isinstance(d, str):
@@ -277,6 +231,8 @@ def _collect_dialogue_lines(shots):
             else:
                 speaker, line = d.get("speaker", ""), d.get("line", "")
                 extra = {k: v for k, v in d.items() if k not in ("speaker", "line") and v}
+            speaker = resolve_speaker(speaker or shot.get("speaker"), shot.get("cast"))
+            line = sanitize_mandarin_dialogue_text(line)
             if shot_acting and not extra.get("acting") and not extra.get("instruct"):
                 extra["acting"] = shot_acting
             if shot_space and not extra.get("voice_space"):
@@ -458,15 +414,18 @@ def _resolve_gemini_voice(voice_name, speaker):
     if v in GEMINI_TTS_VOICES:
         return v
     low = v.lower()
-    if any(k in low for k in ("xiaoyi", "xiaoxiao", "xiaobei", "xiaoni", "female", "女")):
+    if any(k in low for k in ("xiaoyi", "xiaoxiao", "xiaobei", "xiaoni", "xiaochen")):
         return "Achernar"
-    if any(k in low for k in ("yunyang", "old", "老")):
+    if "yunyang" in low:
         return "Algenib"
-    if any(k in low for k in ("yunjian", "yunxi", "yunxia", "male", "男")):
+    if any(k in low for k in ("yunjian", "yunxi", "yunxia")):
         return "Orus"
-    if speaker and any(k in speaker for k in ("女", "姐", "妹", "娘", "婆", "伞")):
+    if voice_gender(low, speaker) == "female":
         return "Achernar"
-    if speaker and any(k in speaker for k in ("老", "爷", "伯", "叔")):
+    years = voice_age(f"{low} {speaker or ''}")
+    if years:
+        return "Algenib" if years >= 60 else "Orus"
+    if re.search(r"\b(?:elderly|old man|grandfather)\b|爷爷|外公|老人|老年|年迈", f"{low} {speaker or ''}"):
         return "Algenib"
     return "Orus"
 
@@ -804,7 +763,7 @@ def prepare_lipsync_shot_audio(
 
 
 def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdir, ffmpeg, ffprobe,
-                         *, max_tempo: float = MAX_NATURAL_SPEECH_TEMPO, cut_overlaps=None):
+                         *, max_tempo: float = MAX_NATURAL_SPEECH_TEMPO, cut_overlaps=None, shot_gains=None):
     """把已合成的对白音频按整片时间轴排布,混成一条带广播级精修与空间声学的对白轨。
 
     kept_durations / kept_shot_indices:成片**实际保留**的镜头时长和原始 shot 索引
@@ -843,7 +802,9 @@ def build_dialogue_track(lines, files, kept_durations, kept_shot_indices, workdi
         eff_dur = dur / tempo
         cursor[idx] = start + eff_dur + 0.15
         space = (extra.get("voice_space") or "indoor_room").strip()
-        items.append((start, Path(path).relative_to(workdir).as_posix(), space, tempo))
+        item = (start, Path(path).relative_to(workdir).as_posix(), space, tempo)
+        gain = (shot_gains or {}).get(idx)
+        items.append(item if gain is None else (*item, gain))
 
     log(f"  对白 {len(items)} 句已排轨 (含广播级人声精修与空间声学)")
     return vid.make_dialogue_track(ffmpeg, workdir, items, "_dialogue.m4a", total=acc)

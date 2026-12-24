@@ -60,6 +60,14 @@ def _collect_referenced_paths(studio: Any, root: Path, *, strict: bool = False) 
                 for k in ("reference_path", "voice_ref_path", "lora_path"):
                     if c.get(k):
                         refs.add((root / str(c[k]).lstrip("/")).resolve())
+                if c.get("voice_ref_path"):
+                    from filmkit.pipeline.render_cache import read_record
+                    binding = (root / str(c["voice_ref_path"]).lstrip("/")).resolve().with_suffix(".anchor.json")
+                    if binding.is_file() and binding.is_relative_to(root.resolve()):
+                        refs.add(binding)
+                        clip = read_record(binding).get("clip")
+                        if isinstance(clip, str) and (root / clip).resolve().is_relative_to(root.resolve()):
+                            refs.add((root / clip).resolve())
                 for lp in c.get("lora_dataset") or []:
                     if lp:
                         refs.add((root / str(lp).lstrip("/")).resolve())

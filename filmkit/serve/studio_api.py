@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from filmkit.pipeline.budget import queued_peak_gb
+from filmkit.pipeline.voice_source import bind_studio_voice, studio_voice
 from filmkit.serve import engines
 from filmkit.serve.studio_store import StudioStore, is_qc_failed_source, make_slug, normalize_qc_fail_policy, qc_failed_shot_numbers
 
@@ -694,7 +695,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         suf = _safe_suffix(fname, ".wav")
         if suf not in (".wav", ".mp3", ".m4a", ".flac", ".ogg"):
             raise HTTPException(status_code=400, detail="参考人声仅支持 wav / mp3 / m4a / flac / ogg 格式")
-        rel = f"assets/{proj['slug']}/voices/{make_slug(c['name'], cid)}_{uuid.uuid4().hex[:6]}{suf}"
+        rel = f"assets/{proj['slug']}/voices/manual_{make_slug(c['name'], cid)}_{uuid.uuid4().hex[:6]}{suf}"
         target = (srv.root / rel).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
@@ -904,7 +905,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             "characters": chars,
             "scenes": scenes,
             "shots": shots,
-            "preview_version": studio.preview_version((s, s["active_candidate"] or {}) for s in shots),
+            "preview_version": studio.preview_version(((s, s["active_candidate"] or {}) for s in shots), ep["story_text"]),
             "last_task": srv.public_task(last_task) if last_task else None,
             "has_video": bool(video_file and video_file.is_file()),
         }
@@ -944,24 +945,20 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         chars = studio.list_characters(proj["id"])
         st = studio.get_settings()
         num_shots = max(2, min(24, int(body.shots)))
-        cont_summary = studio.format_continuity_prompt(proj["id"])
+        context, latest_episode = studio.writing_context(ep)
         t0 = time.time()
         wr_report: dict[str, Any] | None = None
         try:
             if body.use_writers_room is True:
                 from filmkit import writers_room as _wr
-                eps_all = studio.list_episodes(proj["id"])
-                ep_num = max(1, len(eps_all))
                 wr_res = _wr.run_writers_room(
                     body.story_text,
                     title=str(ep.get("title") or ""),
-                    episode_num=ep_num,
+                    **context,
                     genre=str(proj.get("preset") or proj.get("style") or ""),
                     num_scenes=max(3, min(6, (num_shots + 1) // 2)),
                     num_shots=num_shots,
                     characters=chars,
-                    story_ledger=studio.get_story_ledger(proj["id"]),
-                    continuity_summary=cont_summary,
                     engine=ep["engine"],
                     aspect=ep["aspect"],
                     output_format="studio_shots",
@@ -992,13 +989,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     "literary_script": wr_res["literary_script"],
                     "director_spec": spec,
                     "output_format": "studio_shots",
+                    "ledger_before": context["story_ledger"],
+                    "ledger_after": wr_res["updated_story_ledger"],
                 }
-                studio.update_story_ledger(proj["id"], wr_res["updated_story_ledger"], merge=False)
             else:
                 used_model, spec = engines.run_ai_breakdown(
                     body.story_text, num_shots, chars, ep["engine"], ep["aspect"], st,
                     preset=proj.get("preset", ""),
-                    continuity_summary=cont_summary,
+                    continuity_summary=context["continuity_summary"],
                 )
         except Exception as e:
             studio.record_usage(
@@ -1048,7 +1046,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     raise HTTPException(status_code=400, detail=f"第 {idx} 镜：{exc}") from exc
                 cal_dur = round(est_frames / 24.0, 2)
             else:
-                cal_dur = round(max(2.5, min(8.0, raw_dur)), 2)
+                cal_dur = round(max(0.4, min(10.0, raw_dur)), 2)
             shots_payload.append({
                 **shot_direction(raw),
                 "scene_id": str(raw.get("scene_id") or ""),
@@ -1074,8 +1072,17 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 "prompt": str(raw.get("prompt") or "").strip(),
             })
 
-        studio.update_episode(eid, story_text=body.story_text)
-        shots = studio.replace_episode_shots(eid, shots_payload, writers_room_report=wr_report or {})
+        if not shots_payload:
+            raise HTTPException(status_code=400, detail="未生成有效分镜，已保留原稿")
+        with studio.edit_transaction():
+            old_shots = studio.list_shots(eid)
+            if old_shots:
+                studio.save_script_revision(eid, method="ai_breakdown", summary="重新拆镜前的自动备份",
+                                            story_text=ep.get("story_text") or "", shots=old_shots)
+            studio.update_episode(eid, story_text=body.story_text)
+            shots = studio.replace_episode_shots(eid, shots_payload, writers_room_report=wr_report or {})
+        if wr_report and latest_episode:
+            studio.update_story_ledger(proj["id"], wr_report["ledger_after"], merge=False)
         out_payload = {
             "model": used_model,
             "project": studio.get_project(proj["id"]),
@@ -1289,6 +1296,13 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         )
         return {"shot": updated}
 
+    def _save_preview(shot, path, **changes):
+        with studio.edit_transaction():
+            current = studio.get_shot(shot["id"])
+            if not current or any(current.get(k) != shot.get(k) for k in ("dialogue", "acting", "emotion", "cast")):
+                raise HTTPException(status_code=409, detail="生成配音期间台词或表演已修改，请重新试听")
+            return studio.update_shot(shot["id"], tts_preview_path=path, **changes)
+
     @router.post("/shots/{sid}/tts-preview")
     async def shot_tts_preview(sid: str):
         shot = studio.get_shot(sid)
@@ -1300,20 +1314,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ep = studio.get_episode(shot["episode_id"])
         proj = studio.get_project(ep["project_id"])
         chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
-        speaker = ""
-        for sep in ("：", ":"):
-            if sep in text:
-                speaker = text.split(sep, 1)[0].strip()
-                break
+        speaker, _ = engines._split_dialogue_speaker(text, shot.get("cast"))
         c_info = chars.get(speaker) or {}
         voice = c_info.get("voice") or "zh-CN-YunxiNeural"
         rate = c_info.get("rate") or "+0%"
         pitch = c_info.get("pitch") or "+0Hz"
-        voice_ref_abs = (
-            (srv.root / c_info["voice_ref_path"].lstrip("/")).resolve()
-            if c_info.get("voice_ref_path")
-            else None
-        )
+        voice_ref_abs = studio_voice(srv.root, c_info)
         st = studio.get_settings()
         rel = f"assets/{proj['slug']}_{ep['slug']}/tts_{sid}_{uuid.uuid4().hex[:6]}.mp3"
         target = (srv.root / rel).resolve()
@@ -1334,7 +1340,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             action="shot_tts", engine=used_engine.split(":")[0], model=voice, target_id=sid,
             duration_ms=int((time.time() - t0) * 1000), status="ok", est_cost_usd=0.0
         )
-        updated = studio.update_shot(sid, tts_preview_path=rel)
+        updated = _save_preview(shot, rel)
         return {"shot": updated, "voice": voice, "engine": used_engine, "url": f"/api/assets?path={rel}&t={int(time.time())}"}
 
     def _resolve_worker_hosts(st_cfg: dict[str, Any]) -> list[str]:
@@ -1400,23 +1406,25 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         dial = (shot.get("dialogue") or "").strip()
         if not dial:
             return ""
-        spk_name, line = engines._split_dialogue_speaker(dial)
+        spk_name, line = engines._split_dialogue_speaker(dial, shot.get("cast"))
         if not line:
             return ""
-        if not spk_name and len(shot.get("cast") or []) == 1:
-            spk_name = str(shot["cast"][0]).strip()
         c_info = chars.get(spk_name)
-        if not c_info or c_info.get("voice_ref_path"):
+        if not c_info or studio_voice(srv.root, c_info, shot_id=shot["id"]):
             return ""
+        previous = c_info.get("voice_ref_path") or ""
         try:
             from filmkit import video as vid
             ffmpeg = vid.find_ffmpeg(None)
             ffprobe = vid.find_ffprobe(ffmpeg)
-            rel = f"assets/{proj['slug']}/voices/auto_{make_slug(spk_name, c_info['id'])}_{c_info['id'][:6]}.wav"
+            rel = f"assets/{proj['slug']}/voices/auto_{make_slug(spk_name, c_info['id'])}_{uuid.uuid4().hex[:10]}.wav"
             dst = (srv.root / rel).resolve()
             extracted = vid.extract_voice_anchor(ffmpeg, clip_abs, dst, ffprobe=ffprobe)
             if extracted:
-                studio.update_character(c_info["id"], voice_ref_path=rel)
+                bind_studio_voice(srv.root, dst, clip_abs, c_info, shot)
+                if not studio.capture_character_voice(c_info["id"], previous, rel):
+                    c_info.update(studio.get_character(c_info["id"]) or {})
+                    return ""
                 c_info["voice_ref_path"] = rel
                 return rel
         except Exception:
@@ -1433,7 +1441,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         proj = studio.get_project(ep["project_id"])
         chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
         dial = (shot.get("dialogue") or "").strip()
-        spk_name, _ = engines._split_dialogue_speaker(dial)
+        spk_name, _ = engines._split_dialogue_speaker(dial, shot.get("cast"))
         bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
         has_bgm = bool(bgm_rel and (srv.root / bgm_rel.lstrip("/")).resolve().is_file())
         full_prompt = _append_continuity_hint(
@@ -1468,10 +1476,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_i2v_{uuid.uuid4().hex[:6]}.mp4"
         target = (srv.root / rel).resolve()
         spk_char = chars.get(spk_name)
-        voice_ref_abs = (
-            (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
-            if (spk_char and spk_char.get("voice_ref_path")) else None
-        )
+        voice_ref_abs = studio_voice(srv.root, spk_char, shot_id=shot["id"])
         cast_set = set(shot.get("cast") or [])
         shot_char_loras = [
             c for c in chars.values()
@@ -1481,7 +1486,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         t0 = time.time()
         try:
             _, source = engines.animate_shot_i2v(
-                src_img, full_prompt, ep["aspect"], dur_val, st_exec, target,
+                src_img, full_prompt, ep["aspect"], dur_val, engines.shot_settings(st_exec, shot), target,
                 dialogue=dial,
                 acting=shot.get("acting") or "",
                 speaker_info=spk_char,
@@ -1546,33 +1551,26 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             text = (s.get("dialogue") or "").strip()
             if not text:
                 continue
-            speaker = ""
-            for sep in ("：", ":"):
-                if sep in text:
-                    speaker = text.split(sep, 1)[0].strip()
-                    break
+            speaker, _ = engines._split_dialogue_speaker(text, s.get("cast"))
             c_info = chars.get(speaker) or {}
             voice = c_info.get("voice") or "zh-CN-YunxiNeural"
             rate = c_info.get("rate") or "+0%"
             pitch = c_info.get("pitch") or "+0Hz"
-            voice_ref_abs = (
-                (srv.root / c_info["voice_ref_path"].lstrip("/")).resolve()
-                if c_info.get("voice_ref_path")
-                else None
-            )
+            voice_ref_abs = studio_voice(srv.root, c_info)
             rel = f"assets/{proj['slug']}_{ep['slug']}/tts_{s['id']}_{uuid.uuid4().hex[:6]}.mp3"
             target = (srv.root / rel).resolve()
             try:
                 await engines.synth_preview_tts(
                     text, voice, target, rate=rate, pitch=pitch, settings=st,
                     voice_ref_path=voice_ref_abs, voice_ref_text=c_info.get("voice_ref_text") or "",
+                    emotion=s.get("acting") or s.get("emotion") or "",
                 )
                 audio_sec = float(await asyncio.to_thread(vid.probe_duration, target, ffmpeg, ffprobe))
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"第 {s['sort_order']} 镜配音失败: {e}")
             # 开头 0.2s 缓冲 + 人声 + 尾部 0.45s 呼吸留白，至少 2.0s
             new_dur = max(2.0, round(audio_sec + 0.65, 1))
-            studio.update_shot(s["id"], duration=new_dur, tts_preview_path=rel)
+            _save_preview(s, rel, duration=new_dur)
             adjusted.append({
                 "shot_id": s["id"],
                 "sort_order": s["sort_order"],
@@ -1859,9 +1857,10 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_linkprev_{uuid.uuid4().hex[:6]}.jpg"
         dst = (srv.root / rel).resolve()
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if prev_cand.get("kind") == "clip":
+        if prev_cand.get("kind") in ("clip", "video"):
             ffmpeg = vid.find_ffmpeg(None)
-            vid.extract_last_frame(ffmpeg, src, dst)
+            vid.extract_last_frame(ffmpeg, src, dst, trim_start=prev_shot.get("trim_start") or 0,
+                                   trim_end=prev_shot.get("trim_end") or 0)
         else:
             shutil.copyfile(src, dst)
         updated = studio.add_shot_candidate(shot["id"], path=rel, kind="image", source="prev_last_frame")
@@ -1895,19 +1894,12 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         proj = studio.get_project(ep["project_id"])
         st = studio.get_settings()
         chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
-        speaker = ""
-        for sep in ("：", ":"):
-            if sep in text:
-                speaker = text.split(sep, 1)[0].strip()
-                break
+        speaker, _ = engines._split_dialogue_speaker(text, shot.get("cast"))
         c_info = chars.get(speaker) or {}
         voice = c_info.get("voice") or "zh-CN-YunxiNeural"
         rate = c_info.get("rate") or "+0%"
         pitch = c_info.get("pitch") or "+0Hz"
-        voice_ref_abs = (
-            (srv.root / c_info["voice_ref_path"].lstrip("/")).resolve()
-            if c_info.get("voice_ref_path") else None
-        )
+        voice_ref_abs = studio_voice(srv.root, c_info)
 
         # 复用已有试听音频或现合成一条配音
         audio_rel = (shot.get("tts_preview_path") or "").strip()
@@ -1920,7 +1912,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 voice_ref_path=voice_ref_abs, voice_ref_text=c_info.get("voice_ref_text") or "",
                 emotion=shot.get("acting") or "",
             )
-            studio.update_shot(sid, tts_preview_path=audio_rel)
+            _save_preview(shot, audio_rel)
 
         src_media = (srv.root / active["path"].lstrip("/")).resolve()
         out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{shot['sort_order']:02d}_lipsync_{uuid.uuid4().hex[:6]}.mp4"
@@ -2115,7 +2107,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             resolved_engines: dict[str, str] = {}
             for _s in targets:
                 _dial = (_s.get("dialogue") or "").strip()
-                _spk, _ = engines._split_dialogue_speaker(_dial)
+                _spk, _ = engines._split_dialogue_speaker(_dial, _s.get("cast"))
                 _crefs, _ = _resolve_shot_cast_refs(_s, chars, _spk)
                 resolved_engines[_s["id"]] = _resolve_shot_engine_for(
                     _s, proj, st_cfg,
@@ -2162,12 +2154,9 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 except Exception:
                     pass
             dial = (fresh.get("dialogue") or "").strip()
-            spk_name, _ = engines._split_dialogue_speaker(dial)
+            spk_name, _ = engines._split_dialogue_speaker(dial, fresh.get("cast"))
             spk_char = chars.get(spk_name)
-            voice_ref_abs = (
-                (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
-                if (spk_char and spk_char.get("voice_ref_path")) else None
-            )
+            voice_ref_abs = studio_voice(srv.root, spk_char, shot_id=fresh["id"])
             scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(fresh, proj)
             cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(fresh, chars, spk_name)
             active = fresh.get("active_candidate")
@@ -2202,7 +2191,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             t_shot = time.time()
             dur_s = float(fresh.get("duration") or 4.0)
             _, source = engines.animate_shot_i2v(
-                src_img, full_prompt, ep["aspect"], dur_s, st_exec, out_abs,
+                src_img, full_prompt, ep["aspect"], dur_s, engines.shot_settings(st_exec, fresh), out_abs,
                 dialogue=dial,
                 acting=fresh.get("acting") or "",
                 speaker_info=spk_char,
@@ -2262,6 +2251,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     "shot_scale": fr.get("shot_scale") or "",
                     "camera_angle": fr.get("camera_angle") or "",
                     "cast": fr.get("cast") or [],
+                    "must_show_events": fr.get("must_show_events") or [],
                 })
             total_dur = sum(x["duration"] for x in seg_payloads)
             ms_rel = f"assets/{proj['slug']}_{ep['slug']}/ms_{first['sort_order']:02d}_{len(group)}_{uuid.uuid4().hex[:6]}.mp4"
@@ -2293,9 +2283,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             finally:
                 ms_abs.unlink(missing_ok=True)
             results: list[tuple[dict[str, Any], Path, str]] = []
-            src_tagged = f"{source}+ms{len(group)}"
+            # 同场镜头的道具可能相似，只允许本镜切片证明本镜的必达动作。
+            source_tags = [
+                engines.verify_required_actions(
+                    clip, f"{source}+ms{len(group)}", engines.shot_settings(st_exec, payload),
+                    prompt=payload["prompt"], preset=proj.get("preset") or "chinese_viral_skit",
+                )[1]
+                for clip, payload in zip(slice_abs, seg_payloads)
+            ]
             per_ms_ms = int(((time.time() - t_ms) * 1000) / max(1, len(group)))
-            for seg, rel_p, abs_p in zip(group, slice_rels, slice_abs):
+            for seg, rel_p, abs_p, src_tagged in zip(group, slice_rels, slice_abs, source_tags):
                 studio.add_shot_candidate(seg["id"], path=rel_p, kind="clip", source=src_tagged)
                 studio.record_usage(
                     action="shot_i2v", engine=source.split(":")[0], model=src_tagged, target_id=seg["id"],
@@ -2559,7 +2556,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 total_shots += len(todo)
                 for _s in todo:
                     _d = (_s.get("dialogue") or "").strip()
-                    _sp, _ = engines._split_dialogue_speaker(_d)
+                    _sp, _ = engines._split_dialogue_speaker(_d, _s.get("cast"))
                     _cr, _ = _resolve_shot_cast_refs(_s, chars_init, _sp)
                     planned_engines.append(_resolve_shot_engine_for(
                         _s, proj, st_cfg,
@@ -2640,14 +2637,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             except Exception:
                                 pass
                         dial = (fresh.get("dialogue") or "").strip()
-                        spk_name, _ = engines._split_dialogue_speaker(dial)
+                        spk_name, _ = engines._split_dialogue_speaker(dial, fresh.get("cast"))
                         with chars_lock:
                             chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
                             spk_char = chars.get(spk_name)
-                        voice_ref_abs = (
-                            (srv.root / spk_char["voice_ref_path"].lstrip("/")).resolve()
-                            if (spk_char and spk_char.get("voice_ref_path")) else None
-                        )
+                        voice_ref_abs = studio_voice(srv.root, spk_char, shot_id=fresh["id"])
                         scene_ref_abs, last_frame_abs = _resolve_shot_scene_and_last_frame(fresh, proj)
                         cast_ref_paths, cast_ref_labels = _resolve_shot_cast_refs(fresh, chars, spk_name)
                         active = fresh.get("active_candidate")
@@ -2681,7 +2675,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                         t_ps = time.time()
                         dur_ps = float(fresh.get("duration") or 4.0)
                         _, source = engines.animate_shot_i2v(
-                            src_img, full_prompt, ep["aspect"], dur_ps, st_exec, out_abs,
+                            src_img, full_prompt, ep["aspect"], dur_ps, engines.shot_settings(st_exec, fresh), out_abs,
                             dialogue=dial,
                             acting=fresh.get("acting") or "",
                             speaker_info=spk_char,

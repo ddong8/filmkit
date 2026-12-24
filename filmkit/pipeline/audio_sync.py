@@ -401,16 +401,22 @@ def align_clauses_to_audio(
     return aligned
 
 
-_ACCENT_OK_VALUES = {"", "无", "无异常", "无明显口音", "正常", "自然", "标准", "none", "no", "ok", "n/a"}
+_ACCENT_OK_VALUES = {
+    "", "无", "无异常", "无问题", "正常", "自然", "自然清晰", "标准", "标准普通话", "普通话标准",
+    "普通话自然清晰", "none", "no", "ok", "n/a", "no accent", "standard mandarin",
+}
 
 
 def _accent_has_issue(accent_text: Any) -> bool:
     s = str(accent_text or "").strip().lower().strip("。.，,；;！! ")
-    if s in _ACCENT_OK_VALUES:
-        return False
-    if any(tok in s for tok in ("无明显", "无口音", "无异常", "无问题", "没有明显", "自然清晰", "标准普通话")):
-        return False
-    return bool(s)
+    # 每个判断都必须肯定正常，防止“不是标准普通话”或“无明显口音，但有方言腔”误过。
+    for clause in re.split(r"[。.，,；;！!、]+", s):
+        clause = clause.strip()
+        if clause not in _ACCENT_OK_VALUES and not re.fullmatch(
+            r"(?:无|没有)(?:明显)?(?:的)?(?:地方|地区|地域|方言|外语|外国)?(?:口音|方言|方言腔|异常|问题)", clause
+        ):
+            return True
+    return False
 
 
 def _load_gemini_key(explicit: str = "") -> str:
@@ -585,11 +591,11 @@ def evaluate_shot_audio(
     - 可注入 `asr_caller(clip_path, expected_line)` 用于离线单测。
     """
     st = settings or {}
-    clean_line = str(expected_line or "").strip()
-    if ":" in clean_line or "：" in clean_line:
-        parts = re.split(r"[:：]", clean_line, maxsplit=1)
-        if len(parts) == 2 and len(parts[0].strip()) <= 8:
-            clean_line = parts[1].strip()
+    from ..speech import split_dialogue_speaker
+    from .dialogue import sanitize_mandarin_dialogue_text
+
+    _, clean_line = split_dialogue_speaker(str(expected_line or ""))
+    clean_line = sanitize_mandarin_dialogue_text(clean_line)
     if not clean_line or not bool(st.get("asr_qc_enabled", True)):
         return {"passed": True, "skipped": True, "reason": "disabled_or_silent", "match_ratio": 1.0}
 
@@ -664,7 +670,7 @@ def evaluate_shot_audio(
         if missing:
             hints.append(f"Do not omit or clip: {missing}.")
         if voice_res and not voice_res.get("passed", True):
-            hints.append("Strictly preserve the exact vocal timbre, pitch register, and tone of the speaker's <Audio 1> voice reference.")
+            hints.append("Match only the speaker's vocal timbre from <Audio 1>. Use fresh phrasing and standard Mandarin tones.")
         fix_hint = " ".join(hints)
 
     out = {

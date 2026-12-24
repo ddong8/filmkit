@@ -1477,7 +1477,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               }
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             >
-              <option value="viral_skit">爆梗轻综艺版（30fps 手机感 + 顶部生活段子条 + 全篇完闭环，视频号爆梗首选）</option>
+              <option value="viral_skit">爆梗轻综艺版（30fps 手机感，默认只显示对白字幕）</option>
               <option value="clean_film">纯净电影版（去说话人前缀、无居中片头花字、无黑底尾卡自然淡出，适合视频号个人号）</option>
               <option value="standard">标准短剧包装版（保留角色高亮前缀、片头标题卡与片尾追更卡）</option>
             </select>

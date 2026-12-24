@@ -462,6 +462,59 @@ def generate_neural_foley_clip(
     return out_p if out_p.is_file() and out_p.stat().st_size > 2048 else None
 
 
+def cached_foley_clip(client, backend, ffmpeg, source, prompt, output, *, duration, seed, prefix):
+    """输入画面、声音指令、时长、随机种子和拟音文件都匹配才允许复用。"""
+    from .render_cache import digest, file_digest, read_record, write_record
+
+    source_hash = file_digest(source)
+    if not source_hash:
+        return None
+    key = digest([backend, source_hash, normalize_foley_prompt(prompt), duration, seed])
+    record = output.with_suffix(".json")
+    cached = read_record(record)
+    if cached.get("key") == key and cached.get("audio") and cached["audio"] == file_digest(output):
+        return output
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        staged = generate_neural_foley_clip(
+            client, ffmpeg, source, prompt, Path(tmp) / output.name,
+            duration=duration, seed=seed, prefix=prefix,
+        )
+        if not staged:
+            return None
+        staged.replace(output)
+    write_record(record, {"key": key, "audio": file_digest(output)})
+    return output
+
+
+def align_foley_clips(ffmpeg, parts, starts, durations, total, output):
+    """按最终画面入点放置动作音，绝不把越过切点的台词尾音计入下一镜的起点。"""
+    if not len(parts) == len(starts) == len(durations):
+        raise ValueError("拟音镜头数与时间线不一致")
+    inputs, filters, labels = [], [], []
+    for path, start, duration in zip(parts, starts, durations):
+        if path is None:
+            continue
+        i = len(labels)
+        dur = float(duration)
+        fade = min(0.03, dur / 2)
+        inputs.extend(["-i", str(path)])
+        labels.append(f"[fx{i}]")
+        filters.append(
+            f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"atrim=duration={dur:.6f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:d={fade:.6f},afade=t=out:st={dur - fade:.6f}:d={fade:.6f},"
+            f"adelay={round(48000 * max(0, start))}S:all=1[fx{i}]"
+        )
+    if not labels:
+        return None
+    filters.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0:duration=longest,"
+                   f"apad=whole_dur={total:.6f},atrim=duration={total:.6f}[fx]")
+    vid.run([ffmpeg, "-y", "-v", "error", *inputs, "-filter_complex", ";".join(filters),
+             "-map", "[fx]", "-c:a", "pcm_s16le", str(output)])
+    return output
+
+
 def mix_foley_under_dialogue(
     ffmpeg: str,
     dialogue_audio: Path,

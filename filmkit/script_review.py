@@ -22,6 +22,7 @@ import urllib.request
 from typing import Any, Callable
 
 from filmkit import cinematography as cine
+from filmkit.speech import split_dialogue_speaker
 
 SCRIPT_REVIEW_STATUSES = ("draft", "reviewing", "changes_requested", "approved")
 
@@ -65,10 +66,19 @@ def compute_script_hash(story_text: str, shots: list[dict[str, Any]]) -> str:
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
-def _count_spoken_units(dialogue: str) -> int:
-    txt = str(dialogue or "").strip()
-    # 剥离「角色名：」前缀，只算实际要念出口的字数
-    txt = re.sub(r"^[^：:]{1,12}[：:]", "", txt).strip()
+def synced_subtitle(old_dialogue: str, subtitle: str, dialogue: str) -> str:
+    """自动生成的原句和去角色名前缀两种字幕跟随改词，独立编辑的字幕原样保留。"""
+    old = str(old_dialogue or "").strip()
+    sub = str(subtitle or "").strip()
+    if sub and sub == old:
+        return str(dialogue or "").strip()
+    if sub and sub == split_dialogue_speaker(old)[1]:
+        return split_dialogue_speaker(dialogue)[1]
+    return subtitle or ""
+
+
+def _count_spoken_units(dialogue: str, cast=None) -> int:
+    _, txt = split_dialogue_speaker(dialogue, cast)
     return len(_SPEECH_CN_CHAR_RE.findall(txt))
 
 
@@ -154,7 +164,7 @@ def audit_script_deterministic(
         # ---------- 2. 台词语速与书面腔 ----------
         if line:
             spoken_count += 1
-            n_chars = _count_spoken_units(line)
+            n_chars = _count_spoken_units(line, s.get("cast"))
             cps = n_chars / max(0.8, dur - 0.35)
             if cps > 5.8 and n_chars >= 12:
                 scores["dialogue"] -= 14
@@ -198,9 +208,7 @@ def audit_script_deterministic(
                 )
             # 按角色机械语态卡检查禁词（OOC）
             cast_for_shot = [str(x).strip() for x in (s.get("cast") or []) if str(x).strip()]
-            spk_guess = str(s.get("speaker") or "").strip() or (cast_for_shot[0] if len(cast_for_shot) == 1 else "")
-            if not spk_guess and ("：" in line or ":" in line):
-                spk_guess = re.split(r"[：:]", line, maxsplit=1)[0].strip()
+            spk_guess = str(s.get("speaker") or "").strip() or split_dialogue_speaker(line, cast_for_shot)[0]
             if spk_guess:
                 for ch in chars:
                     if str(ch.get("name") or "").strip() == spk_guess:
@@ -633,10 +641,17 @@ def compute_script_diff(
 ) -> dict[str, Any]:
     """计算剧本修订前后的可读结构化差异（供前端高亮展示与人工确认）。"""
     shot_diffs: list[dict[str, Any]] = []
-    max_len = max(len(old_shots), len(new_shots))
-    for i in range(max_len):
-        o = old_shots[i] if i < len(old_shots) else None
-        n = new_shots[i] if i < len(new_shots) else None
+    old_by_id = {s["id"]: i for i, s in enumerate(old_shots) if s.get("id")}
+    aligned = any(s.get("id") in old_by_id for s in new_shots)
+    pairs = []
+    retained = set()
+    for i, row in enumerate(new_shots):
+        original = old_by_id.get(row.get("id")) if aligned else (i if i < len(old_shots) else None)
+        pairs.append((i, original, row))
+        retained.add(original)
+    pairs.extend((i, i, None) for i in range(len(old_shots)) if i not in retained)
+    for i, original, n in pairs:
+        o = old_shots[original] if original is not None else None
         if o is None and n is not None:
             shot_diffs.append({"shot_idx": i + 1, "change": "added", "after": {
                 "dialogue": n.get("dialogue", ""), "prompt": n.get("prompt", ""), "duration": n.get("duration", 3.5),
@@ -647,12 +662,19 @@ def compute_script_diff(
             }})
         elif o is not None and n is not None:
             fields_changed: dict[str, dict[str, Any]] = {}
-            for fk in ("dialogue", "subtitle", "prompt", "acting", "shot_scale", "camera_angle", "duration", "emotion"):
+            if i != original:
+                fields_changed["sort_order"] = {"before": original + 1, "after": i + 1}
+            for fk in ("dialogue", "subtitle", "prompt", "cast", "acting", "shot_scale", "camera_angle",
+                       "eyeline", "duration", "emotion"):
                 ov = o.get(fk)
                 nv = n.get(fk)
                 if fk == "duration":
-                    if abs(float(ov or 0) - float(nv or 0)) >= 0.15:
+                    if round(float(ov or 0), 2) != round(float(nv or 0), 2):
                         fields_changed[fk] = {"before": round(float(ov or 0), 2), "after": round(float(nv or 0), 2)}
+                elif fk == "cast" and (ov or []) != (nv or []):
+                    fields_changed[fk] = {"before": "、".join(map(str, ov or [])), "after": "、".join(map(str, nv or []))}
+                elif fk == "cast":
+                    continue
                 elif str(ov or "").strip() != str(nv or "").strip():
                     fields_changed[fk] = {"before": str(ov or ""), "after": str(nv or "")}
             if fields_changed:
@@ -664,6 +686,31 @@ def compute_script_diff(
         "changed_shots": len(shot_diffs),
         "shot_diffs": shot_diffs,
     }
+
+
+def _revision_sources(old_shots, proposed):
+    """按原镜号绑定导演和剪辑数据。旧模型不回传镜号时只匹配唯一原文或等长改稿。"""
+    by_id = {str(s.get("id") or i): s for i, s in enumerate(old_shots, 1)}
+    by_num = {str(i): s for i, s in enumerate(old_shots, 1)}
+    used = set()
+    positional = len(proposed) == len(old_shots) and not any(
+        k in raw for raw in proposed for k in ("shot_id", "id", "source_idx", "idx")
+    )
+    for idx, raw in enumerate(proposed):
+        if "shot_id" in raw or "id" in raw:
+            source = by_id.get(str(raw.get("shot_id", raw.get("id"))))
+        elif "source_idx" in raw or "idx" in raw:
+            source = by_num.get(str(raw.get("source_idx", raw.get("idx"))))
+        else:
+            matches = [s for s in old_shots if any(
+                raw.get(k) and raw[k] == s.get(k) for k in ("dialogue", "prompt")
+            )]
+            source = matches[0] if len(matches) == 1 else (old_shots[idx] if positional else None)
+        if source is None or id(source) in used:
+            yield {}
+        else:
+            used.add(id(source))
+            yield source
 
 
 def revise_script_with_feedback(
@@ -707,14 +754,15 @@ def revise_script_with_feedback(
         cur_json = json.dumps([
             {
                 "idx": i + 1,
+                "shot_id": str(s.get("id") or i + 1),
                 "duration": round(float(s.get("duration") or 4.0), 2),
                 "cast": list(s.get("cast") or []),
                 "dialogue": str(s.get("dialogue") or ""),
                 "subtitle": str(s.get("subtitle") or ""),
                 "prompt": str(s.get("prompt") or ""),
                 "acting": str(s.get("acting") or ""),
-                "shot_scale": str(s.get("shot_scale") or "medium"),
-                "camera_angle": str(s.get("camera_angle") or "eye_level"),
+                "shot_scale": str(s.get("shot_scale") or ""),
+                "camera_angle": str(s.get("camera_angle") or ""),
                 "emotion": str(s.get("emotion") or ""),
             }
             for i, s in enumerate(old_shots)
@@ -722,36 +770,46 @@ def revise_script_with_feedback(
         char_names = [str(c.get("name") or "") for c in (characters or []) if c.get("name")]
         prompt = (
             "你是资深中文短剧编剧与分镜导演。请严格按以下审定意见与人工批注，最小必要范围修订本集剧本与分镜（保留原有核心故事与已建档角色名，不删减必要剧情，可按需要补拆 1.5-2.2s 纯物理动作爆点短镜）。\n"
-            "严格返回紧凑 JSON：\n"
+            "所有原镜头保留原 shot_id（不随调整顺序改变），补插镜头的 shot_id 必须为空串。未要求修改时保留原时长和手工字幕，未指定的景别、机位仍留空。严格返回紧凑 JSON：\n"
             '{"summary": "一句话概括本次修订点", "story_text": "修订后的故事梗概", '
-            '"shots": [{"duration": 4.0, "cast": ["角色名"], "dialogue": "口语化自然台词或空", "subtitle": "对应字幕", '
+            '"shots": [{"shot_id": "原镜号或空串", "duration": 4.0, "cast": ["角色名"], "dialogue": "口语化自然台词或空", "subtitle": "对应字幕", '
             '"prompt": "具体英文或中文电影画面动作描述", "acting": "表演情绪", "shot_scale": "wide|medium_wide|medium|ots|closeup|extreme_closeup", '
             '"camera_angle": "eye_level|low_angle|high_angle|over_shoulder|dutch", "emotion": "setup|tension|climax|twist|reveal|heal"}]}\n\n'
             f"可用角色名：{char_names}\n"
             f"原故事梗概：{old_story[:1500]}\n"
-            f"原分镜 JSON：{cur_json[:6000]}\n"
+            f"原分镜 JSON：{cur_json}\n"
             f"需落实的审定与批注：\n{chr(10).join(fb_lines[:25])}\n"
         )
         llm_res = _invoke_llm_json(prompt, settings, llm_caller=llm_caller, timeout=45)
-        if llm_res and isinstance(llm_res.get("shots"), list) and llm_res["shots"]:
+        if (llm_res and isinstance(llm_res.get("shots"), list) and llm_res["shots"]
+                and all(isinstance(s, dict) for s in llm_res["shots"])):
             method = "llm"
             new_story = str(llm_res.get("story_text") or old_story).strip()
             rev_summary = str(llm_res.get("summary") or "按审定意见完成 AI 智能修订").strip()
-            for idx_n, raw_s in enumerate(llm_res["shots"]):
-                if not isinstance(raw_s, dict):
-                    continue
-                base_s = dict(old_shots[idx_n]) if idx_n < len(old_shots) else {}
+            for raw_s, source in zip(llm_res["shots"], _revision_sources(old_shots, llm_res["shots"])):
+                base_s = dict(source)
+                old_line = source.get("dialogue") or ""
+                line = str(raw_s["dialogue"] if raw_s.get("dialogue") is not None else old_line).strip()
+                old_sub = source.get("subtitle") or ""
+                sub = synced_subtitle(old_line, old_sub, line)
+                if raw_s.get("subtitle") is not None and raw_s["subtitle"] != old_sub:
+                    proposed = str(raw_s["subtitle"]).strip()
+                    if not old_sub or sub != old_sub or proposed not in (line, split_dialogue_speaker(line)[1]):
+                        sub = proposed
                 base_s.update({
-                    "duration": max(1.4, min(6.5, float(raw_s.get("duration") or base_s.get("duration") or 4.0))),
+                    "duration": max(0.4, min(max(10.0, float(source.get("duration") or 0)),
+                                              float(raw_s.get("duration") or source.get("duration") or 4.0))),
                     "cast": list(raw_s.get("cast") if isinstance(raw_s.get("cast"), list) else (base_s.get("cast") or [])),
-                    "dialogue": str(raw_s.get("dialogue") if raw_s.get("dialogue") is not None else (base_s.get("dialogue") or "")).strip(),
-                    "subtitle": str(raw_s.get("subtitle") if raw_s.get("subtitle") is not None else (raw_s.get("dialogue") or base_s.get("subtitle") or "")).strip(),
+                    "dialogue": line,
+                    "subtitle": sub,
                     "prompt": str(raw_s.get("prompt") or base_s.get("prompt") or "").strip(),
                     "acting": str(raw_s.get("acting") if raw_s.get("acting") is not None else (base_s.get("acting") or "")).strip(),
-                    "shot_scale": str(raw_s.get("shot_scale") or base_s.get("shot_scale") or "medium").strip(),
-                    "camera_angle": str(raw_s.get("camera_angle") or base_s.get("camera_angle") or "eye_level").strip(),
+                    "shot_scale": str(raw_s.get("shot_scale") or base_s.get("shot_scale") or ("" if source else "medium")).strip(),
+                    "camera_angle": str(raw_s.get("camera_angle") or base_s.get("camera_angle") or ("" if source else "eye_level")).strip(),
                     "emotion": str(raw_s.get("emotion") if raw_s.get("emotion") is not None else (base_s.get("emotion") or "")).strip(),
                 })
+                if any(base_s.get(k) != source.get(k) for k in ("dialogue", "cast", "acting", "emotion")):
+                    base_s["tts_preview_path"] = ""
                 new_shots.append(base_s)
 
     if not new_shots:
@@ -768,18 +826,21 @@ def revise_script_with_feedback(
                 cleaned = cleaned.strip("，, ")
                 if cleaned != line:
                     ns["dialogue"] = cleaned
-                    if ns.get("subtitle") == line:
-                        ns["subtitle"] = cleaned
+                    ns["subtitle"] = synced_subtitle(line, ns.get("subtitle") or "", cleaned)
+                    ns["tts_preview_path"] = ""
                     fixed_items.append(f"镜#{i}去书面腔")
-                n_chars = _count_spoken_units(cleaned)
+                n_chars = _count_spoken_units(cleaned, ns.get("cast"))
                 cur_dur = float(ns.get("duration") or 3.5)
                 if n_chars >= 10 and (n_chars / max(0.8, cur_dur - 0.35)) > 5.0:
-                    want_dur = min(6.0, round(n_chars / 4.2 + 0.5, 1))
+                    want_dur = min(10.0, round(n_chars / 4.2 + 0.5, 1))
                     if want_dur > cur_dur + 0.15:
                         ns["duration"] = want_dur
                         fixed_items.append(f"镜#{i}延至{want_dur:.1f}s")
             adjusted.append(ns)
         new_shots = cine.enforce_storyboard_diversity(adjusted)
+        for original, edited in zip(adjusted, new_shots):
+            if original.get("dialogue") or original.get("active_candidate") or float(original.get("duration") or 0) >= 6.5:
+                edited["duration"] = max(float(edited.get("duration") or 0), float(original.get("duration") or 3.5))
         rev_summary = (
             "离线确定性自动精修：" + "、".join(fixed_items[:6])
             if fixed_items

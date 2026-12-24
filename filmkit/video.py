@@ -12,6 +12,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from filmkit.speech import split_dialogue_speaker
+
 FFMPEG_HINTS = {
     "Windows": "winget install Gyan.FFmpeg  (或 scoop install ffmpeg)",
     "Darwin": "brew install ffmpeg-full",
@@ -328,18 +330,8 @@ def ass_timestamp(seconds):
 
 def strip_speaker_prefix(text):
     """剥离剧本式「角色名：」/「角色名:」前缀，保留纯电影对白字幕（降低视频号机审短剧组件误判率）。"""
-    raw = (text or "").strip()
-    if not raw:
-        return ""
-    lines = raw.splitlines()
-    first = lines[0]
-    for sep in ("：", ":"):
-        if sep in first:
-            spk, rest = first.split(sep, 1)
-            if 0 < len(spk.strip()) <= 10 and not re.search(r"[，。！？!?,.]", spk):
-                lines[0] = rest.strip()
-                break
-    return "\n".join(ln for ln in lines if ln.strip()).strip()
+    _, body = split_dialogue_speaker(text)
+    return "\n".join(ln for ln in body.splitlines() if ln.strip())
 
 
 def write_srt(path, entries, *, strip_speaker=False):
@@ -488,17 +480,8 @@ def _split_subtitle_chunks(text, start, end, pause_points=None):
         return [(start, end, raw)]
 
     # 提取开头角色名（如有），仅在第一句高亮显示，后续句保持干净紧凑
-    speaker_prefix = ""
-    body = raw
-    first_ln = raw.splitlines()[0] if raw else ""
-    for sep in ("：", ":"):
-        if sep in first_ln:
-            spk, rest_first = first_ln.split(sep, 1)
-            if 0 < len(spk.strip()) <= 8:
-                speaker_prefix = f"{spk.strip()}："
-                other_lns = raw.splitlines()[1:]
-                body = "\n".join([rest_first.strip(), *other_lns]).strip()
-                break
+    spk, body = split_dialogue_speaker(raw)
+    speaker_prefix = f"{spk}：" if spk else ""
 
     # 优先按显式换行拆；若只有一行则按中文标点簇拆（不劈开 `？！` / `……`）
     parts = [p.strip() for p in body.splitlines() if p.strip()]
@@ -794,36 +777,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             line_end = float(end) if li == len(flat_wrapped) - 1 else min(
                 float(end), line_cur + span_dur * (max(1, len(ln)) / total_chars)
             )
+            spk, body = split_dialogue_speaker(ln) if wi == 0 and not strip_speaker else ("", ln)
             if karaoke:
                 use_wt = ext_timings if (ext_timings and len(flat_wrapped) == 1) else None
-                body_for_k = ln
-                prefix_ass = ""
-                if wi == 0 and not strip_speaker:
-                    for sep in ("：", ":"):
-                        if sep in ln:
-                            spk, body = ln.split(sep, 1)
-                            if 0 < len(spk.strip()) <= 10:
-                                prefix_ass = f"{{\\kf8}}{_escape_ass(spk.strip())}："
-                                body_for_k = body.strip()
-                                break
+                prefix_ass = f"{{\\kf8}}{_escape_ass(spk)}：" if spk else ""
                 styled_lines.append(
-                    prefix_ass + _build_karaoke_ass_line(body_for_k, line_cur, line_end, word_timings=use_wt)
+                    prefix_ass + _build_karaoke_ass_line(body, line_cur, line_end, word_timings=use_wt)
+                )
+            elif spk:
+                styled_lines.append(
+                    f"{{\\c{p['accent']}}}{_escape_ass(spk)}：{{\\c{p['primary']}}}"
+                    f"{_highlight_ass_body(body, p['primary'], keywords=kw_list)}"
                 )
             else:
-                matched = False
-                if wi == 0 and not strip_speaker:
-                    for sep in ("：", ":"):
-                        if sep in ln:
-                            spk, body = ln.split(sep, 1)
-                            if 0 < len(spk.strip()) <= 10:
-                                styled_lines.append(
-                                    f"{{\\c{p['accent']}}}{_escape_ass(spk.strip())}：{{\\c{p['primary']}}}"
-                                    f"{_highlight_ass_body(body.strip(), p['primary'], keywords=kw_list)}"
-                                )
-                                matched = True
-                                break
-                if not matched:
-                    styled_lines.append(_highlight_ass_body(ln, p['primary'], keywords=kw_list))
+                styled_lines.append(_highlight_ass_body(ln, p['primary'], keywords=kw_list))
             line_cur = line_end
         joined = r"\N".join(styled_lines)
         ev_lines.append(
@@ -858,14 +825,23 @@ def build_ass_filter(ass_name, fontsdir=None):
     return ":".join(parts)
 
 
-def extract_last_frame(ffmpeg, src, dst):
+def extract_last_frame(ffmpeg, src, dst, *, trim_start=0.0, trim_end=0.0):
     """抽视频**最后一帧**存成图片,给下一镜当 first_frame(link_frames 衔接)。
 
-    用 -sseof 从片尾往前定位,只解码尾部,快。src/dst 相对调用方 cwd 解析。
+    只解码可见区间末尾，连续覆盖同一张图直至最后一帧。
     失败抛 FFmpegError。
     """
-    run([ffmpeg, "-y", "-sseof", "-0.1", "-i", str(src),
-         "-update", "1", "-frames:v", "1", "-q:v", "2", str(dst)],
+    if trim_end > 0:
+        duration = float(probe_duration(src, ffmpeg, find_ffprobe(ffmpeg)) or 0)
+        if not duration:
+            raise FFmpegError("无法确定上一镜裁切后的结束时间")
+        start, keep = clip_window(duration, trim_start, trim_end)
+        tail = min(1.0, keep)
+        seek = ["-ss", f"{start + keep - tail:.3f}", "-t", f"{tail:.3f}"]
+    else:
+        seek = ["-sseof", "-1"]
+    run([ffmpeg, "-y", *seek, "-i", str(src),
+         "-an", "-update", "1", "-q:v", "2", str(dst)],
         cwd=Path(src).parent)
     return dst
 
@@ -962,6 +938,11 @@ def make_dialogue_track(ffmpeg, workdir, items, out_name, total=None):
         sp_flt = VOICE_SPACE_FILTERS.get((space or "indoor_room").strip(), "")
         if sp_flt:
             parts.append(sp_flt)
+        if len(item) >= 5:
+            from .pipeline.keyframes import compile_audio_gain_af
+            gain = compile_audio_gain_af(item[4])
+            if gain:
+                parts.append(gain)
         parts.append(f"adelay={ms}|{ms}")
         chains.append(f"[{i}:a]{','.join(parts)}[d{i}]")
     labels = "".join(f"[d{i}]" for i in range(len(items)))
@@ -1955,6 +1936,17 @@ def harmonize_portrait_to_anchor(
     return dst_p, True
 
 
+def clip_window(duration, trim_start=0.0, trim_end=0.0):
+    """统一成片、预演、衔接帧的源片可见区间，返回开始时间和保留时长。"""
+    ts = max(0.0, float(trim_start or 0.0))
+    te = max(0.0, float(trim_end or 0.0))
+    if (ts <= 0.01 and te <= 0.01) or duration <= 0.5:
+        return 0.0, duration
+    ts = min(ts, duration - 0.4)
+    keep = max(0.4, duration - ts - te)
+    return (0.0, duration) if keep >= duration - 0.02 else (ts, keep)
+
+
 def trim_clip_bounds(
     ffmpeg,
     src_clip,
@@ -1970,15 +1962,11 @@ def trim_clip_bounds(
     """按秒数裁去单镜开头 (trim_start) 与结尾 (trim_end) 瑕疵帧，保留音画同步，返回 (out_path, new_dur, applied_bool)。"""
     src_p = Path(src_clip)
     dst_p = Path(out_path)
-    ts = max(0.0, float(trim_start or 0.0))
-    te = max(0.0, float(trim_end or 0.0))
     if ffprobe is None:
         ffprobe = find_ffprobe(ffmpeg)
     orig_dur = float(probe_duration(src_p, ffmpeg, ffprobe) or 0.0)
-    if (ts <= 0.01 and te <= 0.01) or orig_dur <= 0.5:
-        return src_p, orig_dur, False
-    keep_dur = max(0.4, orig_dur - ts - te)
-    if keep_dur >= orig_dur - 0.02:
+    ts, keep_dur = clip_window(orig_dur, trim_start, trim_end)
+    if keep_dur == orig_dur:
         return src_p, orig_dur, False
     dst_p.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_p.with_name(f".{dst_p.stem}_trimb_tmp{dst_p.suffix}")
@@ -2425,7 +2413,7 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
                  audio_segments=None, audio_durations=None,
                  shot_starts=None, cut_overlaps=None,
                  normalize_shots=True, shot_target_rms_db=-19.5,
-                 shot_target_lufs=-18.0):
+                 shot_target_lufs=-18.0, shot_gains=None):
     """拼原生音轨。每段先解码重写成**诚实的 PCM wav**(不足视频时长的补齐静音),
     再拼接。返回 out_name 或 None。
 
@@ -2463,6 +2451,12 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
                 if abs(gain_db) >= 0.8:
                     af_parts.append(f"volume={gain_db:+.2f}dB")
                     af_parts.append("alimiter=limit=0.95:attack=3:release=40")
+            # 在响度对齐之后执行剪辑师的增益，避免归一化抵消手工设置。
+            if shot_gains and index < len(shot_gains):
+                from .pipeline.keyframes import compile_audio_gain_af
+                gain = compile_audio_gain_af(shot_gains[index])
+                if gain:
+                    af_parts.append(gain)
             if duration > 0.25:
                 fade_out_st = max(0.0, duration - 0.040)
                 af_parts.append("afade=t=in:st=0:d=0.030")

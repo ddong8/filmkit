@@ -190,17 +190,18 @@ def write_qc_report(clip: Path, report: dict, *, attempts: int = 1) -> Path:
     return out
 
 
-def collect_qc_failures(clips) -> list[dict]:
-    """汇总一批镜头里质检未通过的那些（读 .qc.json）；没有报告的镜头视为未做质检，不计入。"""
-    from .vlm_qc import review_pending
+def collect_qc_failures(clips, *, shot=None) -> list[dict]:
+    """无报告默认视为未检查。指定必达动作的自生成镜头须保留逐项记录。"""
+    from .vlm_qc import review_pending, shot_events, unverified_events
 
     failed: list[dict] = []
+    required = shot_events(shot) if shot and not is_external_shot(shot) else []
     for c in clips:
         rp = qc_report_path(Path(c))
-        if not rp.is_file():
+        if not rp.is_file() and not required:
             continue
         try:
-            data = json.loads(rp.read_text(encoding="utf-8"))
+            data = json.loads(rp.read_text(encoding="utf-8")) if rp.is_file() else {"review_pending": True, "passed": False}
             if not isinstance(data, dict) or not ({"qc_failed", "passed"} & data.keys()):
                 raise ValueError("missing review status")
             checks = [data[k] for k in ("vlm", "asr") if k in data]
@@ -210,7 +211,14 @@ def collect_qc_failures(clips) -> list[dict]:
             data = {"review_pending": True, "vlm": {"issues": ["质检报告损坏，待复核"]}}
             checks = []
         pending = review_pending(data) or any(review_pending(check) for check in checks)
-        if pending or data.get("qc_failed") or data.get("passed") is False or any(check.get("passed") is False for check in checks):
+        if required and (missing := unverified_events(shot, data.get("vlm") or {})):
+            vision = data.get("vlm") or {}
+            if vision.get("events_ok") is not False:
+                pending = True
+                data["vlm"] = {**vision, "issues": ["缺少必达动作核验记录：" + "、".join(missing)]}
+        if pending or data.get("qc_failed") or data.get("passed") is False or any(
+            check.get("passed") is False or check.get("events_ok") is False for check in checks
+        ):
             failed.append({**data, "clip": str(c), "qc_failed": True, "review_pending": pending, "passed": False})
     return failed
 
@@ -222,7 +230,11 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
     import shutil
     from . import audio_sync as audio_sync_mod, face_lock as face_lock_mod, vlm_qc as vlm_qc_mod
 
+    events = vlm_qc_mod.shot_events(shot)
     raw_prompt = shot["prompt"]
+    if events:
+        from ..serve.engines import directed_action
+        raw_prompt = directed_action(shot)
     if "integrated_multimodal_description:" in raw_prompt or raw_prompt.startswith("For the target video"):
         base_text = raw_prompt
     else:
@@ -283,7 +295,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         ff_note = (", " + "+".join(anchor_notes)) if anchor_notes else ""
         log(f"shot{index:02d}: 生成中({engine}{ff_note}, {width}x{height}, {length} 帧)…")
 
-    do_vlm_qc = bool(eff_cfg.get("vlm_qc_enabled", False))
+    do_vlm_qc = bool(eff_cfg.get("vlm_qc_enabled", bool(events)))
     shot_dialogue = str(shot.get("dialogue") or "").strip()
     do_asr_qc = bool(eff_cfg.get("asr_qc_enabled", False)) and bool(shot_dialogue)
     max_qc_retries = max(0, min(2, int(eff_cfg.get("vlm_qc_max_retries", 1)))) if (do_vlm_qc or do_asr_qc) else 0
@@ -303,7 +315,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
             graph = _build_for(cur_text, cur_seed)
             run_graph(client, graph, cand_dest, cfg["timeout_generate"],
                       f"shot{index:02d} 生成" + (f" (QC重抽{attempt})" if attempt else ""), ffmpeg=ffmpeg)
-            if not do_vlm_qc and not do_asr_qc:
+            if not do_vlm_qc and not do_asr_qc and not events:
                 best_file = cand_dest
                 break
             qc = (
@@ -313,13 +325,14 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                     ref_face_paths=[Path(it[0]) for it in (ref_local_items or []) if it and it[0]],
                     prompt_context=raw_prompt,
                     preset=str(eff_cfg.get("preset_key") or ""),
+                    must_show_events=events,
                     settings=eff_cfg,
                     ffmpeg=ffmpeg,
                     vision_caller=vlm_qc_caller,
                     log=log,
                 )
                 if do_vlm_qc
-                else {"passed": True, "skipped": True, "reason": "disabled"}
+                else vlm_qc_mod.unchecked_events({"passed": True, "skipped": True, "reason": "disabled"}, events)
             )
             asr = (
                 audio_sync_mod.evaluate_shot_audio(

@@ -13,6 +13,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from filmkit.speech import resolve_speaker
+
 
 def build_pixel_face_crop(src_img: Path, out_path: Path) -> Path | None:
     """从真人/角色原照直接做纯像素级高清晰人脸特写裁切（零 AI 重绘），为 Gemini Omni reference_to_video 提供高分辨率五官细节。"""
@@ -98,6 +100,7 @@ def build_gemini_omni_prompt(
     parts: list[str] = [
         f"Format: strictly {orient_str} {ratio_str} video ({dims_str}, {res_clean}), {dur_sec} seconds, 24fps."
     ]
+    insert_only = "Insert detail only" in (prompt or "")
     if task == "image_to_video":
         if has_last_frame:
             parts.append("Use the first provided image strictly as the exact starting frame and transition smoothly into the second provided image as the ending frame.")
@@ -105,7 +108,7 @@ def build_gemini_omni_prompt(
             parts.append("Use the provided image strictly as the exact first frame throughout, preserving the subject identity, clothing, and background layout.")
     else:
         for label, slots, look in (char_ref_slots or []):
-            if not slots:
+            if not slots or insert_only:
                 continue
             if len(slots) == 1:
                 slot_phrase = f"the {_ordinal_word(slots[0])} reference photograph"
@@ -124,13 +127,18 @@ def build_gemini_omni_prompt(
     clean_prompt = (prompt or "").strip()
     if clean_prompt:
         parts.append(clean_prompt)
-    if (acting or "").strip():
+    if (acting or "").strip() and not insert_only:
         parts.append(f"Performance & facial expression: {acting.strip()}.")
     if (motion or "").strip():
         parts.append(f"Camera movement: {motion.strip()}, subtle organic handheld breathing.")
 
     spk_name, spoken_line = split_speaker_fn(dialogue)
-    if spoken_line:
+    from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
+    spoken_line = sanitize_mandarin_dialogue_text(spoken_line)
+    spk_name = resolve_speaker(spk_name or (speaker_info or {}).get("name"), other_cast)
+    if spoken_line and insert_only:
+        parts.append(f'{spk_name or "The speaker"} speaks off-screen in standard Mainland Mandarin Chinese: "{spoken_line}"')
+    elif spoken_line:
         v_desc = ""
         if speaker_info and (speaker_info.get("look") or speaker_info.get("role")):
             v_desc = f" matching {speaker_info.get('role') or speaker_info.get('name') or spk_name}"
@@ -142,7 +150,7 @@ def build_gemini_omni_prompt(
             f"zero foreign accent, and zero slurred dialect{v_desc}{space_clause}, with crisp synchronized lip movement: \"{spoken_line}\" "
             "Speak EVERY single Chinese character completely and clearly with no dropped or truncated words."
         )
-        listeners = [c for c in (other_cast or []) if c and c != spk_name]
+        listeners = [c.strip() for c in (other_cast or []) if spk_name and c and c.strip() != spk_name]
         if listeners:
             parts.append(
                 f"{', '.join(listeners)} listen and react naturally in complete silence without speaking."
@@ -157,11 +165,11 @@ def build_gemini_omni_prompt(
 
     from filmkit.serve import engines as _eng
     genre_rule = (_eng.GENRE_DIRECTING_RULES.get((preset or "").strip(), {}) or {}).get("shot")
-    if genre_rule:
+    if genre_rule and not insert_only:
         parts.append(genre_rule)
 
     is_stylized = (preset or "").strip().lower() in ("guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime")
-    if is_stylized:
+    if is_stylized or insert_only:
         parts.append("Consistent art direction across all frames, no text, no subtitles, no watermark.")
     else:
         from filmkit import cinematography as _cine
@@ -408,6 +416,7 @@ def animate_via_gemini_omni(
             raise last_err
 
         do_vlm_qc = bool(settings.get("vlm_qc_enabled", True)) if vlm_qc is None else bool(vlm_qc)
+        events = vlm_qc_mod.required_events(settings.get("must_show_events"))
         _, spoken_line = split_speaker_fn(dialogue)
         do_asr_qc = bool(settings.get("asr_qc_enabled", do_vlm_qc)) and bool(spoken_line) and (vlm_qc is not False)
         max_qc_retries = max(0, min(2, int(settings.get("vlm_qc_max_retries", 1)))) if (do_vlm_qc or do_asr_qc) else 0
@@ -420,12 +429,13 @@ def animate_via_gemini_omni(
         best_rank: tuple[bool, bool, float] | None = None
         best_tmp: Path | None = None
         best_issues: list[str] = []
+        best_report = None
         qc_suffix = ""
         try:
             for attempt in range(max_qc_retries + 1):
                 cand_file = raw_best if attempt == 0 else out_path.with_suffix(f".omni_qcr{attempt}.mp4")
                 _invoke_once(cur_prompt, cand_file)
-                if not do_vlm_qc and not do_asr_qc:
+                if not do_vlm_qc and not do_asr_qc and not events:
                     best_tmp = cand_file
                     break
                 qc = (
@@ -435,10 +445,11 @@ def animate_via_gemini_omni(
                         ref_face_paths=[Path(it[0]) for it in (char_items or []) if it and it[0]],
                         prompt_context=prompt,
                         preset=preset,
+                        must_show_events=events,
                         settings=settings,
                     )
                     if do_vlm_qc
-                    else {"passed": True, "skipped": True, "reason": "disabled"}
+                    else vlm_qc_mod.unchecked_events({"passed": True, "skipped": True, "reason": "disabled"}, events)
                 )
                 asr = (
                     audio_sync_mod.evaluate_shot_audio(cand_file, spoken_line, settings=settings)
@@ -452,7 +463,7 @@ def animate_via_gemini_omni(
                     if do_vlm_qc
                     else {"ok": True, "skipped": True, "dynamics_score": 0.75}
                 )
-                framing = {"motion": motion, "shot_scale": shot_scale}
+                framing = {"motion": motion, "shot_scale": shot_scale, "must_show_events": events}
                 decision = vlm_qc_mod.review_candidate(qc, asr, dyn, attempt=attempt, shot=framing)
                 if best_rank is None or decision.rank > best_rank:
                     best_rank = decision.rank
@@ -461,6 +472,11 @@ def animate_via_gemini_omni(
                     best_tmp = cand_file
                     qc_suffix = decision.suffix
                     best_issues = decision.issues
+                    if events:
+                        best_report = {
+                            "passed": decision.passed, "review_pending": decision.pending, "vlm": qc, "asr": asr,
+                            "issues": best_issues, "attempt": attempt,
+                        }
                 if decision.passed or decision.pending or attempt >= max_qc_retries:
                     break
                 next_prompt = base_prompt
@@ -474,6 +490,9 @@ def animate_via_gemini_omni(
                 cur_prompt = next_prompt
             if best_tmp and best_tmp != raw_best and best_tmp.is_file():
                 shutil.move(str(best_tmp), str(raw_best))
+            if best_report:
+                from filmkit.pipeline.shots import write_qc_report
+                write_qc_report(out_path, best_report, attempts=attempt + 1)
             if qc_suffix.endswith("!") and str(settings.get("qc_fail_policy") or "warn").strip().lower() == "block":
                 raw_best.unlink(missing_ok=True)
                 raise RuntimeError(

@@ -361,11 +361,11 @@ def test_series_workflow_api_end_to_end() -> None:
             p_code, p_raw = _req("GET", cdata["poster_url"])
             assert p_code == 200 and p_raw[:2] == b"\xff\xd8"
 
-            # 测试 4：一键确认剧情并触发超分（确认 story_confirmed 立即落库，未建分镜时返回清晰 400 提示）
+            # 测试 4：历史成片不能替代当前分镜的选片审查，超分失败不得误标已确认。
             cu_code, _ = _jreq("POST", f"/api/studio/episodes/{eid1}/confirm-and-upscale", {"auto_install_model": False})
-            assert cu_code in (200, 400)
+            assert cu_code == 400
             _, ep_check = _jreq("GET", f"/api/studio/episodes/{eid1}")
-            assert ep_check["episode"]["story_confirmed"] is True
+            assert not ep_check["episode"]["story_confirmed"] and not ep_check["episode"]["media_confirmed"]
         finally:
             srv.stop()
     print("[PASS] 6) Web 演播台一键续拍 + 多集合集 MP4 & 竖屏海报 + 一键确认超分 API 全通")

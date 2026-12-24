@@ -107,6 +107,12 @@ def review_take(shot: dict, record: dict) -> dict:
     pending = bool(record.get("review_pending")) or vlm_qc.review_pending(vision) or vlm_qc.review_pending(audio)
     if pending:
         reasons.append("在线质检未完成，待复核")
+    missing = vlm_qc.unverified_events(shot, vision)
+    if missing:
+        # 新评明确判失败时允许自动重拍；旧报告没有逐项证据时只能待复核。
+        reasons.append("缺少必达动作证据：" + "、".join(missing))
+        if vision.get("events_ok") is not False:
+            pending = True
     if vision and not vlm_qc.review_passed(vision):
         reasons.append("画面质检未通过")
     if audio and not vlm_qc.review_passed(audio):

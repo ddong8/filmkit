@@ -339,6 +339,10 @@ def compile_shot_cinematography(shot: dict[str, Any]) -> str:
     move = str(shot.get("camera_move") or shot.get("motion") or "locked_static").strip().lower()
     no_face = is_no_face_shot(shot)
     eyeline = "" if no_face else infer_eyeline(shot)
+    if no_face and scale not in ("wide", "extreme_closeup"):
+        scale = "extreme_closeup"
+    if no_face and angle == "over_shoulder":
+        angle = "high_angle"
 
     lens_default, scale_desc = SHOT_SCALE_LENS.get(scale, SHOT_SCALE_LENS["medium"])
     if no_face and scale == "extreme_closeup":
@@ -380,6 +384,7 @@ def audit_action_causality(shots: list[dict[str, Any]]) -> dict[str, Any]:
     当单镜时长 >= 4.0s 且同时塞入长台词（>=10 字）与高难度爆发物理动作（开火/枪口焰/断旗/爆炸）时，
     单一视频模型极易只顾对口型而漏演物理爆点；建议拆分为 1.5-2.4s 纯无声动作爆点短镜 + 反应镜。
     """
+    from filmkit.pipeline.vlm_qc import required_events
     shots = _flatten_scene_beats_for_audit(list(shots or []))
     overloaded: list[dict[str, Any]] = []
     fast_action_beats = 0
@@ -389,7 +394,7 @@ def audit_action_causality(shots: list[dict[str, Any]]) -> dict[str, Any]:
         line = str(s.get("line") or s.get("dialogue") or "").strip()
         clean_chars = re.sub(r"[\s，。！？、；：,.!?;:\"'（）()《》\-—…]+", "", line)
         dur = infer_duration_sec(s)
-        events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
+        events = required_events(s.get("must_show_events"))
         blob = " ".join([
             str(s.get("action") or s.get("prompt") or ""),
             *events,
@@ -1251,27 +1256,17 @@ _GADGET_HALLUCINATION_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"\b(?:police\s+|tactical\s+)?body[- ]?cam(?:era)?(?:\s+recorder)?\b", re.IGNORECASE),
         "tailored jacket front",
     ),
-    (
-        re.compile(r"\b(?:black\s+|handheld\s+)?walkie[- ]?talkies?\b", re.IGNORECASE),
-        "leather document folder",
-    ),
-    (
-        re.compile(
-            r"\b(?:handheld\s+|pocket\s+|digital\s+|miniature\s+|hidden\s+)?voice\s+recorders?\b",
-            re.IGNORECASE,
-        ),
-        "official stamped document",
-    ),
 )
 
 
 def clean_micro_acting_and_gadgets(text: str, *, allow_tactical: bool = False) -> str:
-    """剥离 LLM 机械临床标签（Baseline:/Gaze shift:/Physiological reaction:）并清洗易诱发保安对讲机幻觉的违和电子小道具词。"""
+    """清除表演标签和附带的衣襟设备提示，保留剧情中明确使用的录音笔、对讲机等道具。"""
     s = str(text or "").strip()
     if not s:
         return ""
     s = _CLINICAL_STAGE_PREFIX_RE.sub("", s)
-    if not allow_tactical:
+    clinical = bool(_CLINICAL_STAGE_PREFIX_RE.search(str(text)))
+    if clinical and not allow_tactical:
         for pat, rep in _GADGET_HALLUCINATION_SUBS:
             s = pat.sub(rep, s)
     s = re.sub(r"\s{2,}", " ", s).strip()
@@ -1543,6 +1538,7 @@ def build_multishot_scene_prompt(
     scene_pic = int(shot.get("_scene_ref_index") or 0)
     beats = list(shot.get("beats") or [])
     spk_order: list[str] = []
+    inserts_only = bool(beats) and all(b.get("no_face") for b in beats)
     for b in beats:
         sk = str(b.get("speaker") or "").strip()
         if sk and sk not in spk_order:
@@ -1587,7 +1583,7 @@ def build_multishot_scene_prompt(
         )
     if light_geo:
         head.append(light_geo.rstrip(".") + ".")
-    if refs:
+    if refs and not inserts_only:
         head.append(
             "Every character's face must match their reference picture exactly in every shot; "
             "ignore any room wall, window, candle, oil lamp, or background behind the person inside the reference pictures and stage every character strictly in the scene location below."
@@ -1615,7 +1611,8 @@ def build_multishot_scene_prompt(
         same_place = " in the same location" + (f" of <Picture {scene_pic}>" if scene_pic else "") + (f" ({lighting})" if lighting else "")
     parts: list[str] = []
     style = (style_base or "").strip()
-    inserts_only = bool(beats) and all(b.get("no_face") for b in beats)
+    if inserts_only:
+        style = strip_human_skin_clauses(style)
     eyeline_intro = "" if not spoken or inserts_only else (
         "Direct full-frontal camera-aligned cinematography on every speaking close-up and medium shot: "
         "place the lens at the scene partner's eye position for dialogue, with bright eye catchlights. "
@@ -1647,11 +1644,15 @@ def build_multishot_scene_prompt(
     )
     allow_tac = bool(shot.get("weapon_action") or shot.get("allow_tactical_gadgets"))
     previous_prop = str(shot.get("previous_prop_state") or "").strip()
+    from filmkit.pipeline.vlm_qc import required_events
+    scene_events = required_events(shot.get("must_show_events"))
+    if scene_events:
+        head.append("Show these required actions in the scene: " + "; ".join(scene_events) + ".")
     if previous_prop and not shot.get("break_continuity"):
         head.append(f"At the cut, preserve this prior prop state if visible: {previous_prop}.")
     for i, b in enumerate(beats):
         cam = clean_micro_acting_and_gadgets(str(b.get("camera") or "").strip(), allow_tactical=allow_tac)
-        raw_act = clean_micro_acting_and_gadgets(str(b.get("action") or "").strip(), allow_tactical=allow_tac)
+        raw_act = clean_micro_acting_and_gadgets(str(b.get("action") or "").strip(), allow_tactical=True)
         raw_micro = clean_micro_acting_and_gadgets(str(b.get("micro_acting") or "").strip(), allow_tactical=allow_tac)
         reaction = clean_micro_acting_and_gadgets(str(b.get("reaction") or "").strip(), allow_tactical=allow_tac)
         act = _face_stain_re.sub("eyes glistening softly with natural even skin tone", raw_act)
@@ -1735,8 +1736,11 @@ def build_multishot_scene_prompt(
                 seg += f"{who(listener)} stays silent; let the speaker's last words interrupt the listener's gesture before the cut. "
         if act:
             seg += act.rstrip(".") + ". "
-        if micro:
+        if micro and not b.get("no_face"):
             seg += micro.rstrip(".") + ". "
+        for event in required_events(b.get("must_show_events")):
+            if event not in seg:
+                seg += f"Show this action in this beat: {event}. "
         prop = str(b.get("prop_state") or (shot.get("prop_state") if len(beats) == 1 else "") or "").strip()
         if prop:
             seg += f"Visible prop continuity: {prop}. Preserve its design, material and color through any handover. "
@@ -1856,7 +1860,7 @@ def build_cinema_h3_prompt(
 
     action = clean_micro_acting_and_gadgets(
         str(shot.get("action") or shot.get("prompt") or "").strip(),
-        allow_tactical=bool(action_physics or shot.get("weapon_action") or shot.get("allow_tactical_gadgets")),
+        allow_tactical=True,
     )
     if not no_face and action:
         action = re.sub(r"\bwithout\s+blinking\b", "with calm natural blinks", action, flags=re.I)
@@ -1891,7 +1895,8 @@ def build_cinema_h3_prompt(
             "Action cut-on-impact clarity: keep crisp distinct hand silhouettes, natural five-finger anatomy, "
             "and rigid straight weapon geometry — zero rubbery bending or fused limbs. "
         )
-    events = [str(e).strip() for e in (shot.get("must_show_events") or []) if str(e).strip()]
+    from filmkit.pipeline.vlm_qc import required_events
+    events = required_events(shot.get("must_show_events"))
     events_guard = (
         f"Mandatory peak physical action that MUST visibly occur on screen before the clip ends: {'; '.join(events)}. "
         if events else ""

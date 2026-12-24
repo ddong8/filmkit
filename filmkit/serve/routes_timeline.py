@@ -364,14 +364,10 @@ def register_timeline_routes(router: APIRouter, srv: Any, studio: Any) -> None:
             ep_patch["bgm_volume"] = max(0.0, min(1.5, float(body.bgm_volume)))
         if body.duck_bgm is not None:
             ep_patch["duck_bgm"] = bool(body.duck_bgm)
-        if ep_patch:
-            studio.update_episode(eid, **ep_patch)
-
-        ep_shot_ids = {s["id"] for s in studio.list_shots(eid)}
-        updated_cnt = 0
+        changes: dict[str, dict[str, Any]] = {}
         for item in body.clips:
-            if item.shot_id not in ep_shot_ids:
-                raise HTTPException(status_code=403, detail=f"分镜 {item.shot_id} 不属于当前剧集")
+            if item.shot_id in changes:
+                raise HTTPException(status_code=400, detail="同一分镜不能重复提交")
             fields: dict[str, Any] = {}
             if item.trim_start is not None:
                 fields["trim_start"] = max(0.0, float(item.trim_start))
@@ -389,12 +385,26 @@ def register_timeline_routes(router: APIRouter, srv: Any, studio: Any) -> None:
                 fields["keyframes"] = item.keyframes
             if item.audio_gain is not None:
                 fields["audio_gain"] = max(0.0, min(2.0, float(item.audio_gain)))
-            if fields:
-                if studio.update_shot(item.shot_id, **fields):
-                    updated_cnt += 1
+            changes[item.shot_id] = fields
 
-        if body.shot_order:
-            studio.reorder_shots(eid, body.shot_order)
+        updated_cnt = 0
+        with studio.edit_transaction():
+            if not studio.get_episode(eid):
+                raise HTTPException(status_code=404, detail="剧集不存在")
+            current = [s["id"] for s in studio.list_shots(eid)]
+            ids = set(current)
+            if not changes.keys() <= ids:
+                raise HTTPException(status_code=403, detail="包含已删除或不属于当前剧集的分镜")
+            if body.shot_order and (set(body.shot_order) != ids or len(body.shot_order) != len(ids)):
+                raise HTTPException(status_code=409, detail="镜头顺序与当前分镜不符，请刷新后再保存")
+            if ep_patch:
+                studio.update_episode(eid, **ep_patch)
+            for sid, fields in changes.items():
+                if fields:
+                    studio.update_shot(sid, **fields)
+                    updated_cnt += 1
+            if body.shot_order and body.shot_order != current:
+                studio.reorder_shots(eid, body.shot_order)
 
         return {
             "ok": True,

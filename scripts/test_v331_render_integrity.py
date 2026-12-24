@@ -228,7 +228,7 @@ def test_story_version_tracks_ref_images_and_character_portraits(root):
 
 def test_production_cache_key_and_shots_anchor(root):
     from filmkit import production as prod
-    from filmkit.pipeline.render_cache import digest, read_record
+    from filmkit.pipeline.render_cache import digest, read_record, write_record
 
     film_dir = root / "prod_case"
     (film_dir / "keyframes").mkdir(parents=True)
@@ -263,7 +263,8 @@ def test_production_cache_key_and_shots_anchor(root):
     # 2) --shots 单镜重拍 shot 2 时，跳过的 shot 1 仍会提取声纹锚点并传给 shot 2
     shot1_raw = spec.raw_dir / "shot_01_raw.mp4"
     shot1_raw.write_bytes(b"fake-mp4-shot1")
-    (spec.raw_dir / "shot_01_meta.json").write_text('{"shot": 1, "qc_failed": false}', encoding="utf-8")
+    write_record(spec.raw_dir / "shot_01_meta.json",
+                 {"shot": 1, "qc_failed": False, "raw_digest": file_digest(shot1_raw)})
     captured_graph_calls = []
 
     class _FakeClient:

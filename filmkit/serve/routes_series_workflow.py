@@ -496,24 +496,16 @@ def register_series_workflow_routes(
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
-        # R-STORY-BEFORE-UPSCALE 硬门槛：一键确认并超分前，必须已有可审看的动态分镜或剧情成片
+        # 一键超分只用当前所选动态片。旧成片或未选候选均不能代替当前分镜。
         shots_now = studio.list_shots(eid)
-        has_playable_clips = any(
-            (cand.get("kind") in ("clip", "video") or str(cand.get("path") or "").lower().endswith((".mp4", ".mov", ".webm")))
+        if not shots_now or any(
+            (s.get("active_candidate") or {}).get("kind") not in ("clip", "video")
+            or s["active_candidate"]["id"] != s["active_candidate_id"]
             for s in shots_now
-            for cand in (s.get("candidates") or [])
-            if cand.get("id") == s.get("active_candidate_id")
-        )
-        proj_now = studio.get_project(ep["project_id"])
-        has_story_film = False
-        if proj_now:
-            from filmkit.publish.packager import resolve_episode_video
-            last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") and hasattr(srv, "store") else None
-            has_story_film = resolve_episode_video(srv.root, proj_now, ep, last_task) is not None
-        if not has_playable_clips and not has_story_film:
-            raise HTTPException(status_code=400, detail="请先生成并审看动态剧情分镜或剧情版成片，再执行确认剧情与 1080P 超分")
+        ):
+            raise HTTPException(status_code=400, detail="请为每一镜选择动态视频并审看后再执行 1080P 超分")
         try:
-            ep = studio.confirm_episode_story(eid, confirmed=True, expected_version=req.preview_version) or ep
+            ep = studio.confirm_episode_story(eid, confirmed=True, expected_version=req.preview_version, require_media=True) or ep
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=409, detail="预览后分镜或选用素材已变化，请复核新画面后再确认") from exc
         if not ep.get("media_confirmed"):

@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -157,7 +158,7 @@ from filmkit.pipeline.shots import (run_graph, generate_shot, collect_qc_failure
                                     qc_report_path, ShotQCFailed, upscale_shot, refresh_link_frame,
                                     is_external_shot, prepare_external_shot,
                                     resolve_shot_asset)
-from filmkit.pipeline.vlm_qc import is_qc_failed_source, review_candidate  # noqa: E402
+from filmkit.pipeline.vlm_qc import is_qc_failed_source, review_candidate, shot_events  # noqa: E402
 from filmkit.pipeline.lips import lips_shot, _mux_video_audio             # noqa: E402
 from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa: E402
                                        shot_dialogue_audio, prepare_lipsync_shot_audio,
@@ -167,7 +168,7 @@ from filmkit.pipeline.dialogue import (synth_dialogue_audio,              # noqa
                                        _dialogue_subtitle_text)
 from filmkit.pipeline.assemble import assemble                            # noqa: E402
 from filmkit.pipeline.direction import protected_timing                  # noqa: E402
-from filmkit.pipeline.budget import needs_generation, needs_lips, render_route, report as budget_report  # noqa: E402
+from filmkit.pipeline.budget import needs_generation, needs_lips, render_route, report as budget_report, shot_needs_lips  # noqa: E402
 
 
 def _candidate_request(cfg, shot, base_key, gen, *, preserve_selection=False):
@@ -175,14 +176,14 @@ def _candidate_request(cfg, shot, base_key, gen, *, preserve_selection=False):
     count = cfg.get("candidates", 1)
     pick = shot.get("pick", 1)
     key = digest((base_key, pick, count))
-    enabled = cfg.get("vlm_qc_enabled") or (cfg.get("asr_qc_enabled") and str(shot.get("dialogue") or "").strip())
+    enabled = cfg.get("vlm_qc_enabled", bool(shot_events(shot))) or (cfg.get("asr_qc_enabled") and str(shot.get("dialogue") or "").strip())
     if int(count) > 1 and "pick" not in shot and enabled and not is_external_shot(shot):
         if not (preserve_selection and read_record(RenderCache.record(gen)).get("input") == key):
             return None, digest((base_key, "auto-qc", count))
     return max(1, min(int(count), int(pick))), key
 
 
-def _best_qc_candidate(candidates):
+def _best_qc_candidate(candidates, *, shot=None):
     """按生成顺序稳定择优。旧超时满分不算实测，缺失报告不覆盖已有质检结果。"""
     skipped = {"passed": True, "skipped": True, "reason": "disabled"}
     ranked = {}
@@ -190,7 +191,7 @@ def _best_qc_candidate(candidates):
         path = qc_report_path(clip)
         if not path.is_file():
             continue
-        failures = collect_qc_failures([clip])
+        failures = collect_qc_failures([clip], shot=shot)
         report = failures[0] if failures else read_record(path)
         if "vlm" in report or "asr" in report:
             decision = review_candidate(report.get("vlm") or skipped, report.get("asr") or skipped)
@@ -368,7 +369,7 @@ def main():
     blocked_shots = []
 
     def guard_qc(index, clip):
-        failures = collect_qc_failures([clip])
+        failures = collect_qc_failures([clip], shot=cfg["shots"][index - 1])
         if not failures:
             return True
         report = failures[0]
@@ -524,9 +525,7 @@ def main():
     actual_dur = [0.0] * len(shots)
 
     def is_lip(shot):
-        if not shot.get("dialogue"):
-            return False
-        return do_lips
+        return do_lips and shot_needs_lips(shot)
 
     prev_first = None   # 上一镜尾帧在 ComfyUI input 里的文件名,喂给下一镜 first_frame
     stage = None
@@ -555,25 +554,15 @@ def main():
             ref2va_models = None
 
     def _shot_speaker(shot_obj):
-        dial_s = shot_obj.get("dialogue") or ""
-        if not isinstance(dial_s, str):
-            lines = _collect_dialogue_lines([shot_obj])
-            return lines[0][2] if lines else ""
-        dial_s = dial_s.strip()
-        if not dial_s:
-            return ""
-        for sep in ("：", ":"):
-            if sep in dial_s:
-                return dial_s.split(sep, 1)[0].strip()
-        c_list = shot_obj.get("cast") or []
-        return str(c_list[0]).strip() if len(c_list) == 1 else ""
+        lines = _collect_dialogue_lines([shot_obj])
+        return lines[0][2] if lines else ""
 
     def _inject_audio_ref_prompt(shot_obj):
         p_txt = shot_obj.get("prompt") or ""
         if "<Audio 1>" in p_txt:
             return shot_obj
         out_s = dict(shot_obj)
-        header = "Voice identity reference: The primary on-camera speaker (S1) strictly preserves the exact vocal timbre, pitch, and natural cadence of <Audio 1>.\n\n"
+        header = "Voice identity reference: The primary speaker (S1) clones ONLY the vocal timbre of <Audio 1>, speaking standard Mainland Mandarin Chinese with fresh phrasing and no regional accent.\n\n"
         out_s["prompt"] = header + p_txt
         return out_s
 
@@ -675,7 +664,7 @@ def main():
                     log(f"shot{index:02d}: 输入与产物一致，复用生成片")
                     if (has_ref2va_backend and cfg.get("auto_voice_anchor", True) and speaker
                             and speaker not in runtime_voice_refs and not is_external_shot(shot)
-                            and not collect_qc_failures([gen])):
+                            and not collect_qc_failures([gen], shot=shot)):
                         anchor = workdir / "voice_refs" / f"{speaker}.wav"
                         if vid.extract_voice_anchor(ffmpeg, gen, anchor, ffprobe=ffprobe):
                             runtime_voice_refs[speaker] = anchor
@@ -723,10 +712,10 @@ def main():
                             log(f"shot{index:02d}: CLI 单镜多引擎路由 -> {cli_eng} ({dur_s:.1f}s)…")
                             _, cli_src = _eng.animate_shot_i2v(
                                 shot_ff_local,
-                                str(shot.get("prompt") or ""),
+                                _eng.directed_action(shot),
                                 _shot_aspect_label(cfg),
                                 dur_s,
-                                cli_st,
+                                _eng.shot_settings(cli_st, shot),
                                 gen,
                                 dialogue=shot_dial,
                                 acting=str(shot.get("acting") or ""),
@@ -744,7 +733,7 @@ def main():
                                 shot_scale=str(shot.get("shot_scale") or ""),
                             )
                             log(f"shot{index:02d}: 云端路由生成完成 ({cli_src})")
-                            if is_qc_failed_source(cli_src):
+                            if is_qc_failed_source(cli_src) and not qc_report_path(gen).is_file():
                                 write_qc_report(gen, {
                                     "shot": index, "passed": False, "source": cli_src,
                                     "review_pending": "+pending!" in cli_src,
@@ -838,7 +827,7 @@ def main():
                                     prev_first = None
                                     continue
                                 if pick is None:
-                                    pick = _best_qc_candidate(valid)
+                                    pick = _best_qc_candidate(valid, shot=shot)
                                     log(f"  [qc] shot{index:02d} 按质检结果自动选用第 {pick} 个候选")
                                 chosen = valid[pick]
                                 if chosen in cache.valid:
@@ -854,7 +843,7 @@ def main():
                                 and spk_nm
                                 and spk_nm not in runtime_voice_refs
                                 and ready(gen)
-                                and not collect_qc_failures([gen])
+                                and not collect_qc_failures([gen], shot=shot)
                             ):
                                 anchor_wav = workdir / "voice_refs" / f"{spk_nm}.wav"
                                 if vid.extract_voice_anchor(ffmpeg, gen, anchor_wav, ffprobe=ffprobe):
@@ -1059,8 +1048,9 @@ def main():
 
     if not segments:
         sys.exit("没有可拼接的片段。")
-    if len(segments) < len(shots):
-        log(f"  ! 只有 {len(segments)}/{len(shots)} 镜可用,先出个残片;补跑缺的镜后再跑一次即可。")
+    partial = len(segments) < len(shots)
+    if partial:
+        log(f"  ! 只有 {len(segments)}/{len(shots)} 镜可用，仅输出局部预览，保留原成片及字幕。")
 
     # 对白混音:用各镜**实际**时长定位每句,别让声音溢出到下一镜的脸
     dialogue_builder = None
@@ -1068,7 +1058,8 @@ def main():
     if dial_lines:
         def dialogue_builder(overlaps):
             return build_dialogue_track(dial_lines, dial_files, kept_durations, kept_shot_indices,
-                                        workdir, ffmpeg, ffprobe, cut_overlaps=overlaps)
+                                        workdir, ffmpeg, ffprobe, cut_overlaps=overlaps,
+                                        shot_gains={i: shots[i - 1].get("audio_gain") for i in kept_shot_indices})
         pause_map = collect_shot_speech_pauses(dial_lines, dial_files, kept_durations,
                                                kept_shot_indices, ffmpeg, ffprobe)
         subtitle_pauses = []
@@ -1095,28 +1086,39 @@ def main():
             else:
                 subtitle_pauses.append([])
 
+    from filmkit.pipeline.render_cache import publish_verified
+    staging_stem = f".render-{uuid.uuid4().hex}"
     try:
         out = assemble(cfg, workdir, ffmpeg, ffprobe, segments, kept_durations, subtitles,
+                       staging_stem=staging_stem,
                        dialogue_builder=dialogue_builder, subtitle_pauses=subtitle_pauses,
                        kept_shot_indices=kept_shot_indices)
     except vid.FFmpegError as e:
         sys.exit(str(e))
-    log(f"成片 -> {out}  ({out.stat().st_size // 1024 // 1024}M)")
-    log("=== 完成 ===")
 
     # 出片后自动质量自检:音轨完整性(对白是否被切)+ 结尾人声截断
     from filmkit.pipeline.verify import verify
     ok, errors, warnings = verify(out, ffmpeg, ffprobe)
     for w in warnings:
         log(f"  ! 自检 warning: {w}")
-    if errors:
+    if not ok or errors:
         for e in errors:
             log(f"  ! 自检 FAIL: {e}")
+        for ext in ("mp4", "ass", "srt"):
+            (workdir / f"{staging_stem}.{ext}").unlink(missing_ok=True)
         sys.exit("成片自检未通过,修复后重跑(镜头产物都在,只重做拼接)。")
-    if not do_upscale and not args.proxy and len(segments) == len(shots):
+    dest_stem = cfg["title"] + ("_partial" if partial else "")
+    out = publish_verified(out, workdir / f"{dest_stem}{'' if partial else '_final'}.mp4")
+    for ext in ("ass", "srt"):
+        sidecar = workdir / f"{staging_stem}.{ext}"
+        if sidecar.is_file():
+            sidecar.replace(workdir / f"{dest_stem}.{ext}")
+    if not do_upscale and not args.proxy and not partial:
         write_record(workdir / f".{cfg['title']}.draft.json",
                      {"version": version, "film": file_digest(out)})
     log("  自检通过:可播放、音轨完整" + ("(有 warning,见上)" if warnings else ""))
+    log(f"{'局部预览' if partial else '成片'} -> {out}  ({out.stat().st_size // 1024 // 1024}M)")
+    log("=== 完成 ===")
 
 
 if __name__ == "__main__":

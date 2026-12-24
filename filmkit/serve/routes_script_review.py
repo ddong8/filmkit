@@ -16,6 +16,7 @@ from filmkit import lorebook as lb_mod
 from filmkit import script_review as sr_mod
 from filmkit import video as vid
 from filmkit import writers_room as wr_mod
+from filmkit.pipeline.voice_source import studio_voice
 from filmkit.serve import engines
 from filmkit.serve.studio_schemas import ExportScriptReq, LorebookEntryReq, StoryLedgerPatchReq, WritersRoomReq, shot_direction
 
@@ -48,6 +49,7 @@ class ScriptReviseReq(BaseModel):
     use_llm: bool = True
     dry_run: bool = False
     resolve_annotations: bool = True
+    preview_token: str | None = None
 
 
 class AnimaticReq(BaseModel):
@@ -106,24 +108,25 @@ async def build_zero_gpu_animatic(
         subs: list[tuple[float, float, str]] = []
         overlays: list[tuple[float, float, str]] = []
         tts_count = 0
+        warnings: list[str] = []
         cur_t = 0.0
 
         for idx, s in enumerate(shots, 1):
-            base_dur = max(1.2, min(8.0, float(s.get("duration") or 3.5)))
+            base_dur = max(0.4, float(s.get("duration") or 3.5))
             line = str(s.get("dialogue") or "").strip()
             sub_txt = str(s.get("subtitle") or line or "").strip()
             audio_p: Path | None = None
 
             # 1) 优先复用已有试听配音；开启 synth_tts 时按需快速合成（失败安全回落静音，绝不阻塞预演）
             prev_rel = str(s.get("tts_preview_path") or "").strip()
-            if prev_rel:
+            if prev_rel and line:
                 cand_a = (root / prev_rel.lstrip("/")).resolve()
                 if cand_a.is_file() and cand_a.stat().st_size > 1024:
                     audio_p = cand_a
             if audio_p is None and synth_tts and line:
-                spk, spoken = engines._split_dialogue_speaker(line)
+                spk, spoken = engines._split_dialogue_speaker(line, s.get("cast"))
                 if spoken:
-                    cinfo = chars.get(spk) or (chars.get((s.get("cast") or [""])[0]) if s.get("cast") else None) or {}
+                    cinfo = chars.get(spk) or {}
                     voice_id = str(cinfo.get("voice") or "zh-CN-YunxiNeural")
                     tts_out = work / f"tts_{idx:02d}.mp3"
                     try:
@@ -135,22 +138,30 @@ async def build_zero_gpu_animatic(
                                 rate=str(cinfo.get("rate") or "+0%"),
                                 pitch=str(cinfo.get("pitch") or "+0Hz"),
                                 settings=st_cfg,
-                                voice_ref_path=(root / str(cinfo["voice_ref_path"]).lstrip("/")) if cinfo.get("voice_ref_path") else None,
-                                acting=str(s.get("acting") or ""),
+                                voice_ref_path=studio_voice(root, cinfo),
+                                voice_ref_text=str(cinfo.get("voice_ref_text") or ""),
+                                emotion=str(s.get("acting") or s.get("emotion") or ""),
                             ),
                             timeout=18.0,
                         )
                         if tts_out.is_file() and tts_out.stat().st_size > 1024:
                             audio_p = tts_out
-                            tts_count += 1
                     except Exception:
                         audio_p = None
 
+            if audio_p is not None:
+                try:
+                    a_dur = float(vid.probe_duration(audio_p, ff, fp) or 0.0)
+                    if a_dur <= 0.0:
+                        audio_p = None
+                except (OSError, ValueError, vid.FFmpegError):
+                    audio_p = None
             dur = base_dur
             if audio_p is not None:
-                a_dur = float(vid.probe_duration(audio_p, ff, fp) or 0.0)
+                if audio_p.parent == work:
+                    tts_count += 1
                 if a_dur > 0.2:
-                    dur = max(base_dur, min(9.5, round(a_dur + 0.35, 2)))
+                    dur = max(base_dur, round(a_dur + 0.35, 2))
 
             # 2) 视频底图：有已生成候选则直接用（图走轻推镜，视频直裁），无图则生成深炭灰纯分镜卡
             seg = work / f"seg_{idx:02d}.mp4"
@@ -159,21 +170,32 @@ async def build_zero_gpu_animatic(
             act_file = (root / act_rel.lstrip("/")).resolve() if act_rel else None
             has_visual = bool(act_file and act_file.is_file() and act_file.stat().st_size > 1024)
 
-            if has_visual and act.get("kind") == "clip":
-                cmd = [
-                    ff, "-y", "-v", "error", "-i", str(act_file),
-                    "-t", f"{dur:.3f}",
-                    "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps=24,format=yuv420p",
-                ]
+            clip = has_visual and act.get("kind") in ("clip", "video")
+            native_audio = clip and audio_p is None and vid.has_audio(act_file, ff, fp)
+            if synth_tts and line and audio_p is None:
+                fallback = "沿用原声" if native_audio else "本镜静音"
+                warnings.append(f"第 {idx} 镜配音不可用，{fallback}")
+            if act_rel and not has_visual:
+                warnings.append(f"第 {idx} 镜素材不可用，已用分镜卡代替")
+            if clip:
+                start, keep = vid.clip_window(float(vid.probe_duration(act_file, ff, fp) or 0),
+                                              s.get("trim_start"), s.get("trim_end"))
+                cmd = [ff, "-y", "-v", "error"]
+                if keep:
+                    cmd += ["-ss", f"{start:.3f}", "-t", f"{keep:.3f}"]
+                cmd += ["-i", str(act_file)]
                 if audio_p is not None:
                     cmd += ["-i", str(audio_p), "-map", "0:v", "-map", "1:a",
                             "-af", f"apad=whole_dur={dur:.3f},atrim=0:{dur:.3f},aformat=sample_rates=48000:channel_layouts=stereo"]
-                elif vid.has_audio(act_file, ff, fp):
+                elif native_audio:
                     cmd += ["-map", "0:v", "-map", "0:a",
                             "-af", f"apad=whole_dur={dur:.3f},atrim=0:{dur:.3f},aformat=sample_rates=48000:channel_layouts=stereo"]
                 else:
                     cmd += ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={dur:.3f}", "-map", "0:v", "-map", "1:a"]
-                cmd += ["-c:v", "libx264", "-crf", "24", "-preset", "ultrafast", "-c:a", "aac", "-b:a", "128k", "-shortest", str(seg)]
+                vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps=24,"
+                      f"tpad=stop_mode=clone:stop_duration={dur:.3f},format=yuv420p")
+                cmd += ["-t", f"{dur:.3f}", "-vf", vf, "-c:v", "libx264", "-crf", "24",
+                        "-preset", "ultrafast", "-c:a", "aac", "-b:a", "128k", "-shortest", str(seg)]
                 vid.run(cmd)
             else:
                 if has_visual and act_file is not None:
@@ -228,6 +250,8 @@ async def build_zero_gpu_animatic(
                     bgm_file = str(bp)
 
         sub_flt = vid.build_ass_filter(ass_name) if vid.has_subtitles_filter(ff) else None
+        if not sub_flt:
+            warnings.append("当前 FFmpeg 缺少字幕滤镜，预演未烧录字幕和镜号")
         rendered = vid.finalize(
             ff, work, "_cat.mp4", "animatic_out.mp4",
             subtitle_filter=sub_flt,
@@ -258,6 +282,7 @@ async def build_zero_gpu_animatic(
         "duration_sec": round(cur_t, 2),
         "shot_count": len(shots),
         "tts_synthesized": tts_count,
+        "warnings": warnings,
         "size_bytes": out_mp4.stat().st_size,
         "updated_at": time.time(),
     }
@@ -425,6 +450,8 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
 
     @router.post("/episodes/{eid}/script-review/revise")
     def revise_episode_script(eid: str, body: ScriptReviseReq | None = None):
+        from filmkit.pipeline.render_cache import digest
+
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
@@ -432,47 +459,45 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         shots = studio.list_shots(eid)
         if not shots:
             raise HTTPException(status_code=400, detail="请先拆解或添加至少 1 条分镜后再执行修订")
-        chars = studio.list_characters(ep["project_id"])
         latest = studio.get_latest_script_review(eid)
         anns = studio.list_script_annotations(eid)
-        st_cfg = studio.get_settings()
+        def version(episode, rows, latest_review, annotations):
+            return digest([episode, rows, latest_review, annotations, req_b.instruction, req_b.use_llm])
 
-        revised = sr_mod.revise_script_with_feedback(
-            ep, shots,
-            findings=(latest or {}).get("findings") or [],
-            annotations=anns,
-            instruction=req_b.instruction,
-            characters=chars,
-            settings=st_cfg,
-            use_llm=req_b.use_llm,
-        )
-        if req_b.dry_run:
-            return {
-                "dry_run": True,
-                "method": revised["method"],
-                "summary": revised["summary"],
-                "story_text": revised["story_text"],
-                "shots": revised["shots"],
-                "diff": revised["diff"],
-            }
+        source_hash = version(ep, shots, latest, anns)
+        revised = None
+        if req_b.preview_token is None:
+            # 直接修订兼容旧客户端，耗时模型调用始终在写事务外。
+            revised = sr_mod.revise_script_with_feedback(
+                ep, shots, findings=(latest or {}).get("findings") or [], annotations=anns,
+                instruction=req_b.instruction, characters=studio.list_characters(ep["project_id"]),
+                settings=studio.get_settings(), use_llm=req_b.use_llm,
+            )
+        with studio.edit_transaction():
+            current = version(studio.get_episode(eid), studio.list_shots(eid),
+                              studio.get_latest_script_review(eid), studio.list_script_annotations(eid))
+            if current != source_hash:
+                raise HTTPException(status_code=409, detail="修订期间原稿或批注已变化，请重新预览")
+            if req_b.preview_token is not None:
+                revised = studio.take_revision_preview(eid, req_b.preview_token, source_hash)
+                if not revised:
+                    raise HTTPException(status_code=409, detail="修订预览已过期或原稿已变化，请重新预览")
+            if req_b.dry_run:
+                token = studio.save_revision_preview(eid, source_hash, revised)
+                return {"dry_run": True, "preview_token": token, **revised}
 
-        # 先保存修改前快照供随时对比与一键回滚
-        rev_rec = studio.save_script_revision(
-            eid,
-            method=revised["method"],
-            summary=revised["summary"],
-            story_text=ep.get("story_text", ""),
-            shots=shots,
-            diff=revised["diff"],
-        )
-        if revised["story_text"] != ep.get("story_text", ""):
-            studio.update_episode(eid, story_text=revised["story_text"])
-        new_shots = studio.replace_episode_shots(eid, revised["shots"])
-        studio.set_script_review_decision(eid, "reviewing")
-        if req_b.resolve_annotations:
-            for a in anns:
-                if a.get("status") == "open":
-                    studio.update_script_annotation(a["id"], status="resolved")
+            rev_rec = studio.save_script_revision(
+                eid, method=revised["method"], summary=revised["summary"],
+                story_text=ep.get("story_text", ""), shots=shots, diff=revised["diff"],
+            )
+            if revised["story_text"] != ep.get("story_text", ""):
+                studio.update_episode(eid, story_text=revised["story_text"])
+            new_shots = studio.replace_episode_shots(eid, revised["shots"], restore_state=True)
+            studio.set_script_review_decision(eid, "reviewing")
+            if req_b.resolve_annotations:
+                for a in anns:
+                    if a.get("status") == "open":
+                        studio.update_script_annotation(a["id"], status="resolved")
 
         return {
             "dry_run": False,
@@ -492,19 +517,19 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         rev = studio.get_script_revision(rev_id)
         if not rev or rev.get("episode_id") != eid:
             raise HTTPException(status_code=404, detail="修订快照不存在")
-        cur_shots = studio.list_shots(eid)
-        # 回滚前自动备份当前版本，确保非破坏性操作
-        studio.save_script_revision(
-            eid,
-            method="rollback_backup",
-            summary=f"回滚至 {rev_id} 前的自动备份",
-            story_text=ep.get("story_text", ""),
-            shots=cur_shots,
-            diff=sr_mod.compute_script_diff(ep.get("story_text", ""), cur_shots, rev["story_text"], rev["shots"]),
-        )
-        studio.update_episode(eid, story_text=rev["story_text"])
-        restored = studio.replace_episode_shots(eid, rev["shots"])
-        studio.set_script_review_decision(eid, "reviewing")
+        with studio.edit_transaction():
+            ep = studio.get_episode(eid)
+            if not ep:
+                raise HTTPException(status_code=404, detail="剧集不存在")
+            cur_shots = studio.list_shots(eid)
+            studio.save_script_revision(
+                eid, method="rollback_backup", summary=f"回滚至 {rev_id} 前的自动备份",
+                story_text=ep.get("story_text", ""), shots=cur_shots,
+                diff=sr_mod.compute_script_diff(ep.get("story_text", ""), cur_shots, rev["story_text"], rev["shots"]),
+            )
+            studio.update_episode(eid, story_text=rev["story_text"])
+            restored = studio.replace_episode_shots(eid, rev["shots"], restore_state=True)
+            studio.set_script_review_decision(eid, "reviewing")
         return {
             "ok": True,
             "rolled_back_to": rev_id,
@@ -554,42 +579,20 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         chars = studio.list_characters(proj["id"])
         st_cfg = studio.get_settings()
         ledger = studio.get_story_ledger(proj["id"])
-        lore_entries = studio.get_lorebook(proj["id"]) if hasattr(studio, "get_lorebook") else []
-        cont_summary = studio.format_continuity_prompt(proj["id"])
-        eps_all = studio.list_episodes(proj["id"])
-        ep_num = max(1, len(eps_all))
+        context, latest_episode = studio.writing_context(ep)
         out_fmt = "h3_scenes" if req_b.output_format == "h3_scenes" else "studio_shots"
-
-        # 自动提取上一集结构指纹（防连续两集三板斧复刻）、历史高分原声锚点与全季弧光大纲
-        other_eps = [e for e in eps_all if e.get("id") != eid]
-        prev_fp = None
-        prev_shot_groups: list[list[dict[str, Any]]] = []
-        for oe in other_eps[:3]:
-            o_shots = studio.list_shots(oe["id"])
-            if o_shots:
-                prev_shot_groups.append(o_shots)
-                if prev_fp is None:
-                    prev_fp = wr_mod.extract_episode_structure_fingerprint(oe, o_shots)
-        style_exemplars = wr_mod.extract_style_exemplars(prev_shot_groups, limit=6)
-        _, _, _, _, season_plan = _collect_project_context(studio, proj["id"])
 
         t0 = time.time()
         try:
             res = wr_mod.run_writers_room(
                 story_in,
                 title=(req_b.title or ep.get("title") or "").strip(),
-                episode_num=ep_num,
+                **context,
                 genre=str(proj.get("preset") or proj.get("style") or ""),
                 num_scenes=max(2, min(8, int(req_b.num_scenes or 5))),
                 num_shots=max(4, min(24, int(req_b.shots or 12))),
                 pitch_count=req_b.pitch_count,
                 characters=chars,
-                story_ledger=ledger,
-                lorebook_entries=lore_entries,
-                continuity_summary=cont_summary,
-                prev_fingerprint=prev_fp,
-                season_plan=season_plan,
-                style_exemplars=style_exemplars,
                 engine=ep.get("engine") or "h3",
                 aspect=ep.get("aspect") or "vertical",
                 output_format=out_fmt,
@@ -679,7 +682,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                         raise HTTPException(status_code=400, detail=f"第 {idx} 镜：{exc}") from exc
                     cal_dur = round(est_f / 24.0, 2)
                 else:
-                    cal_dur = round(max(2.0, min(7.0, raw_dur)), 2)
+                    cal_dur = round(max(0.4, min(10.0, raw_dur)), 2)
                 shots_payload.append({
                     **shot_direction(raw),
                     "scene_id": str(raw.get("scene_id") or ""),
@@ -707,10 +710,13 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             if res.get("episode_title") and (not ep.get("title") or ep.get("title", "").startswith("第")):
                 ep_patch["title"] = res["episode_title"]
             studio.update_episode(eid, **ep_patch)
+            if req_b.update_ledger:
+                wr_summary_doc.update(ledger_before=context["story_ledger"], ledger_after=res["updated_story_ledger"])
             new_shots = studio.replace_episode_shots(eid, shots_payload, writers_room_report=wr_summary_doc)
             studio.set_script_review_decision(eid, "reviewing")
             if req_b.update_ledger:
-                updated_ledger = studio.update_story_ledger(proj["id"], res["updated_story_ledger"], merge=False) or ledger
+                if latest_episode:
+                    updated_ledger = studio.update_story_ledger(proj["id"], res["updated_story_ledger"], merge=False) or ledger
                 new_lore = res.get("new_lore_entries") or []
                 if new_lore and hasattr(studio, "update_lorebook"):
                     studio.update_lorebook(proj["id"], new_lore, merge=True)
@@ -788,8 +794,8 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         if not proj:
             raise HTTPException(status_code=404, detail="项目不存在")
         req_b = body or ExportScriptReq()
-        eps_sorted = sorted(studio.list_episodes(proj["id"]), key=lambda e: float(e.get("created_at") or 0.0))
-        inferred_num = next((i for i, e in enumerate(eps_sorted, 1) if e["id"] == eid), len(eps_sorted) or 1)
+        previous, _ = studio.episode_history(proj["id"], eid)
+        inferred_num = len(previous) + 1
         ep_num = max(1, int(req_b.episode_num or inferred_num))
         chars = studio.list_characters(proj["id"])
         wr_doc = ep.get("writers_room_report") if isinstance(ep.get("writers_room_report"), dict) else {}

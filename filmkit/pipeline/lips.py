@@ -24,16 +24,15 @@ def _has_multitalk_multi_model(client) -> bool:
 
 
 def _extract_speaker_hint(shot: dict) -> str:
+    from ..speech import resolve_speaker, split_dialogue_speaker
+
     dial = shot.get("dialogue")
     if isinstance(dial, list) and dial:
         dial = dial[0]
-    if isinstance(dial, dict):
-        return (dial.get("speaker") or "").strip()
+    speaker = dial.get("speaker") if isinstance(dial, dict) else ""
     if isinstance(dial, str):
-        for sep in ("：", ":"):
-            if sep in dial:
-                return dial.split(sep, 1)[0].strip()
-    return (shot.get("speaker") or "").strip()
+        speaker, _ = split_dialogue_speaker(dial)
+    return resolve_speaker(speaker or shot.get("speaker"), shot.get("cast"))
 
 def _mux_video_audio(ffmpeg, video, audio_src, dest, ffprobe=None):
     """把 audio_src 的音轨接到 video 上(视频流 copy)。

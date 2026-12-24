@@ -199,7 +199,7 @@
 - 代码: `filmkit/production.py#_assemble`, `filmkit/production.py#_build_studio_shots_payload`, `filmkit/pipeline/assemble.py#assemble`, `filmkit/serve/routes_qc_storage.py#register_qc_storage_routes`
 - 测试: `scripts/test_v380_google_models_and_acting.py#test_single_dialogue_subtitle_only_default`
 - 要求: `FILMKIT_ENABLE_OVERLAY_OUTRO` @ `filmkit/production.py`; `show_extra_overlays = bool(cfg.get("show_overlays", False))` @ `filmkit/pipeline/assemble.py`; `show_extra_overlays = bool(ep.get("show_overlays", False))` @ `filmkit/serve/routes_qc_storage.py`
-- 说明: 1) 全片成片只保留底部单一对白字幕样式（`cinema_sub` 白字黑边），不叠加顶部/画面中的剧情解说文字贴片（`overlay` / `overlay_text`）及片尾“全篇完”“第一集完”“大结局”等完结花字（`outro`）；2) `filmkit/production.py` 默认关闭 `overlay` 和 `outro`（仅在显式设置 `FILMKIT_ENABLE_OVERLAY_OUTRO=1` 时启用），且同步到 Studio 的分镜 `overlay_text` 一律置空；3) `filmkit/pipeline/assemble.py` 与 `filmkit/serve/routes_qc_storage.py` 默认关闭 `overlays`（仅在显式 `show_overlays=True` 时启用），同时保留显式 `viral_skit` 预设兼容，避免误伤历史去短剧指纹测试。
+- 说明: 1) 全片成片只保留底部单一对白字幕样式（`cinema_sub` 白字黑边），不叠加顶部/画面中的剧情解说文字贴片（`overlay` / `overlay_text`）及片尾“全篇完”“第一集完”“大结局”等完结花字（`outro`）；2) `filmkit/production.py` 默认关闭 `overlay` 和 `outro`（仅在显式设置 `FILMKIT_ENABLE_OVERLAY_OUTRO=1` 时启用），且同步到 Studio 的分镜 `overlay_text` 一律置空；3) `filmkit/pipeline/assemble.py` 与 `filmkit/serve/routes_qc_storage.py` 默认关闭 `overlays`（仅在显式 `show_overlays=True` 时启用），`viral_skit` 保留原帧率与字幕样式，仅使用用户明确填写的标题或片尾，不再从项目名推断标题或自动添加结束语。
 
 ### R-SCENE-MODE-NO-STIFF 制片默认用整场戏拍法，杜绝表情动作运镜呆板与拼凑感
 - 来源: 用户 2026-12-21「人物表情、动作以及运镜都好呆板啊。拼凑感太强了」「根本达不到持械入宋的水准」「后续拍其它剧集也会出现这个情况吗」「全部优化」「全部最优」「全部补全」

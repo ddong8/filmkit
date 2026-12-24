@@ -86,6 +86,8 @@ def test_voice_sample_cannot_follow_rejected_or_replaced_material(tmp_path, monk
     clip.write_bytes(b"v01")
     approved = {"shot": 1, "judge": {"passed": True}, "asr": {"passed": True}}
     shot = {"idx": 1}
+    assert not prod._anchor_source_ok(shot, approved, clip)
+    approved["raw_digest"] = prod.file_digest(clip)
     assert prod._anchor_source_ok(shot, approved, clip)
     for change in ({"asr_ok": False}, {"asr": {"passed": True, "degraded": True}},
                    {"judge": {"passed": False}}, {"asr": {"passed": True, "skipped": True}},
@@ -112,7 +114,8 @@ def test_story_edit_decisions_bound_to_review(tmp_path):
                          h3_prompt=Mock(), film_dir=tmp_path)
     spec.raw_dir.mkdir()
     (spec.raw_dir / "shot_01_raw.mp4").write_bytes(b"video")
-    write_record(spec.raw_dir / "shot_01_meta.json", {"shot": 1, "qc_failed": False})
+    write_record(spec.raw_dir / "shot_01_meta.json", {"shot": 1, "qc_failed": False,
+                                                     "raw_digest": prod.file_digest(spec.raw_dir / "shot_01_raw.mp4")})
     story = prod._story_mp4_path(spec)
     story.write_bytes(b"story")
     plan = {"version": 1, "fps": 24, "transition": "", "clips": [{"idx": 1}], "edits": []}

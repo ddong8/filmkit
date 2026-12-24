@@ -78,10 +78,14 @@ def needs_generation(cfg, wanted=None):
     return False
 
 
+def shot_needs_lips(shot):
+    return bool(shot.get("dialogue") and shot.get("lip_sync", True) and not shot.get("no_face"))
+
+
 def needs_lips(cfg, wanted=None):
     """演播台、调度器和 CLI 共用同一口型开关。"""
     return bool(cfg.get("lip_sync") or cfg.get("redrive_dubbed_lips")) and any(
-        shot.get("dialogue") for i, shot in enumerate(cfg.get("shots") or [], 1) if wanted is None or i in wanted
+        shot_needs_lips(shot) for i, shot in enumerate(cfg.get("shots") or [], 1) if wanted is None or i in wanted
     )
 
 

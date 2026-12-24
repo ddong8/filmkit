@@ -53,6 +53,12 @@ const CAT_LABELS: Record<string, string> = {
   cinematography: "分镜",
 };
 
+const CHANGE_LABELS: Record<string, string> = {
+  added: "新增", removed: "删除", modified: "修改",
+  dialogue: "台词", subtitle: "字幕", prompt: "画面", cast: "角色", acting: "表演", emotion: "情绪",
+  shot_scale: "景别", camera_angle: "机位", eyeline: "视线", duration: "时长（秒）", sort_order: "镜序",
+};
+
 export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauthorized }: Props) {
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<ScriptReviewState | null>(null);
@@ -68,7 +74,9 @@ export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauth
 
   // 一键修订与 Diff 预览
   const [revInstruction, setRevInstruction] = useState("");
-  const [previewDiff, setPreviewDiff] = useState<{ summary: string; method: string; diff: ScriptReviewDiff } | null>(null);
+  const [previewDiff, setPreviewDiff] = useState<{
+    summary: string; method: string; diff: ScriptReviewDiff; token: string; story?: string; episode: string;
+  } | null>(null);
   const [synthTtsAnimatic, setSynthTtsAnimatic] = useState(true);
 
   const loadState = useCallback(async () => {
@@ -177,15 +185,20 @@ export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauth
 
   const handleRevise = (dryRun: boolean) =>
     runAction(dryRun ? "revise-dry" : "revise-apply", async () => {
+      if (!dryRun && (!previewDiff?.token || previewDiff.episode !== episodeId)) return;
+      if (dryRun) setPreviewDiff(null);
       const res = await studioApi.reviseScript(episodeId, {
         instruction: revInstruction.trim(),
         use_llm: true,
         dry_run: dryRun,
+        preview_token: dryRun ? undefined : previewDiff?.token,
         resolve_annotations: true,
       });
       if (dryRun) {
-        setPreviewDiff({ summary: res.summary, method: res.method, diff: res.diff });
-        setMsg({ text: `修订预览已生成（改动 ${res.diff.changed_shots} 镜），确认无误可点「应用修订」`, ok: true });
+        if (!res.preview_token) throw new Error("未收到有效预览，请重新生成修订预览");
+        setPreviewDiff({ summary: res.summary, method: res.method, diff: res.diff, token: res.preview_token,
+          story: res.story_text, episode: episodeId });
+        setMsg({ text: `修订预览已生成（改动 ${res.diff.changed_shots} 镜），确认无误可点「应用预览并留快照」`, ok: true });
       } else {
         setPreviewDiff(null);
         setRevInstruction("");
@@ -208,9 +221,10 @@ export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauth
     runAction("animatic", async () => {
       const res = await studioApi.generateAnimatic(episodeId, { synth_tts: synthTtsAnimatic, with_bgm: true });
       setState(res.state);
+      const warnings = res.animatic.warnings || [];
       setMsg({
-        text: `0-GPU 有声分镜预演已生成（${res.animatic.duration_sec || 0}s，共 ${res.animatic.shot_count || shots.length} 镜）`,
-        ok: true,
+        text: [`分镜预演已生成（${res.animatic.duration_sec || 0}s，共 ${res.animatic.shot_count || shots.length} 镜）`, ...warnings].join("。"),
+        ok: !warnings.length,
       });
     });
 
@@ -495,7 +509,8 @@ export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauth
               <div className="space-y-1.5 border-t border-slate-800 pt-2">
                 <input
                   value={revInstruction}
-                  onChange={(e) => setRevInstruction(e.target.value)}
+                  disabled={Boolean(busy)}
+                  onChange={(e) => { setRevInstruction(e.target.value); setPreviewDiff(null); }}
                   placeholder="可选追加全局改稿指令（留空则按以上审定问题与未解决批注修订）"
                   className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100"
                 />
@@ -507,33 +522,34 @@ export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauth
                     className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:border-blue-500 disabled:opacity-45"
                   >
                     <Wand2 className="h-3 w-3 shrink-0" />
-                    {busy === "revise-dry" ? "生成 Diff 中…" : "预览修订 Diff"}
+                    {busy === "revise-dry" ? "生成预览中…" : "预览修订"}
                   </button>
                   <button
                     type="button"
-                    disabled={Boolean(busy) || shots.length === 0}
+                    disabled={Boolean(busy) || !previewDiff?.token || previewDiff.episode !== episodeId}
                     onClick={() => handleRevise(false)}
                     className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-45"
                   >
                     <Sparkles className="h-3 w-3 shrink-0" />
-                    {busy === "revise-apply" ? "应用中…" : "一键应用修订并留快照"}
+                    {busy === "revise-apply" ? "应用中…" : "应用预览并留快照"}
                   </button>
                 </div>
 
-                {previewDiff && (
+                {previewDiff && previewDiff.episode === episodeId && (
                   <div className="rounded border border-blue-800/60 bg-slate-950 p-2 text-[11px]">
                     <div className="font-medium text-blue-300">
-                      预览修订（{previewDiff.method}）：{previewDiff.summary}（变动 {previewDiff.diff.changed_shots} 镜）
+                    {previewDiff.method === "llm" ? "AI 修订预览" : "离线修订预览"} · {previewDiff.summary}（变动 {previewDiff.diff.changed_shots} 镜）
                     </div>
-                    <div className="mt-1 max-h-28 space-y-1 overflow-y-auto text-[10px] text-slate-300">
+                    <div className="mt-1 max-h-56 space-y-1 overflow-y-auto break-words text-[11px] text-slate-300">
+                      {previewDiff.diff.story_changed && <div>新梗概　{previewDiff.story}</div>}
                       {previewDiff.diff.shot_diffs.map((d) => (
                         <div key={`${d.shot_idx}-${d.change}`} className="rounded bg-slate-900 px-1.5 py-1">
-                          <span className="font-mono text-amber-300">镜#{d.shot_idx} [{d.change}]</span>{" "}
+                          <span className="font-mono text-amber-300">第 {d.shot_idx} 镜 · {CHANGE_LABELS[d.change] || d.change}</span>{" "}
                           {d.fields
                             ? Object.entries(d.fields)
-                                .map(([k, v]) => `${k}: ${String(v.before).slice(0, 28)} -> ${String(v.after).slice(0, 28)}`)
-                                .join(" | ")
-                            : d.after?.prompt?.slice(0, 50) || ""}
+                                .map(([k, v]) => <div key={k}>{CHANGE_LABELS[k] || k}　{String(v.before) || "空"} → {String(v.after) || "空"}</div>)
+                            : [d.after?.dialogue || d.before?.dialogue, d.after?.prompt || d.before?.prompt,
+                               `${d.after?.duration ?? d.before?.duration} 秒`].filter(Boolean).join("　")}
                         </div>
                       ))}
                     </div>

@@ -10,11 +10,13 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from filmkit.pipeline.vlm_qc import is_qc_failed_source
+from filmkit.pipeline.voice_source import studio_voice
 from filmkit.serve.studio_schemas import shot_direction
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_\-]+")
@@ -23,6 +25,13 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS episode_reviews (
     episode_id TEXT PRIMARY KEY,
     selection_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS script_revision_previews (
+    id TEXT PRIMARY KEY,
+    episode_id TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    revised_json TEXT NOT NULL,
+    created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS projects (
     id             TEXT PRIMARY KEY,
@@ -517,12 +526,15 @@ class StudioStore:
         self.db_path = db_path
         self._asset_root = self._data_root().resolve()
         self._lock = threading.RLock()
+        self._editing = False
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         from filmkit.serve.store import backup_before_schema
         shot_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(shots)")}
         if shot_columns and "direction_json" not in shot_columns:
             backup_before_schema(self._conn, db_path, "shots_direction")
+        elif self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='episode_reviews'").fetchone():
+            backup_before_schema(self._conn, db_path, "script_revision_previews")
         else:
             backup_before_schema(self._conn, db_path, "episode_reviews")
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -837,7 +849,7 @@ class StudioStore:
             self._conn.commit()
         return norm
 
-    def format_continuity_prompt(self, pid: str) -> str:
+    def format_continuity_prompt(self, pid: str, *, ledger=None) -> str:
         c = self.get_project_continuity(pid)
         lines: list[str] = []
         if c["time_of_day"] or c["weather"]:
@@ -857,7 +869,7 @@ class StudioStore:
         if c["notes"]:
             lines.append(f"- Continuity Notes: {c['notes']}")
         from filmkit import writers_room as _wr
-        ld_txt = _wr.format_story_ledger_prompt(c.get("story_ledger"))
+        ld_txt = _wr.format_story_ledger_prompt(c.get("story_ledger") if ledger is None else ledger)
         if ld_txt:
             lines.append(ld_txt)
         return "\n".join(lines)
@@ -865,6 +877,51 @@ class StudioStore:
     def get_story_ledger(self, pid: str) -> dict[str, Any]:
         from filmkit import writers_room as _wr
         return _wr.normalize_story_ledger(self.get_project_continuity(pid).get("story_ledger"))
+
+    def episode_history(self, pid, eid):
+        episodes = sorted(self.list_episodes(pid), key=lambda e: (e["created_at"], e["id"]))
+        index = next(i for i, episode in enumerate(episodes) if episode["id"] == eid)
+        return list(reversed(episodes[:index])), episodes[index + 1:]
+
+    def writing_context(self, ep):
+        """旧集重写只用之前已发生的剧情。全季大纲仍保留后续计划。"""
+        from filmkit import writers_room as wr
+        pid = ep["project_id"]
+        previous, later = self.episode_history(pid, ep["id"])
+        number = len(previous) + 1
+        groups = []
+        fingerprint = None
+        for episode in previous[:3]:
+            rows = self.list_shots(episode["id"])
+            if rows:
+                groups.append(rows)
+                if fingerprint is None:
+                    fingerprint = wr.extract_episode_structure_fingerprint(episode, rows)
+        ledger = self.get_story_ledger(pid)
+        prior_report = (previous[0].get("writers_room_report") or {}) if previous else {}
+        prior = prior_report.get("ledger_after") or (ep.get("writers_room_report") or {}).get("ledger_before")
+        if prior is not None and (later or ep.get("writers_room_report")):
+            ledger = wr.normalize_story_ledger(prior)
+        else:
+            # 老项目没有按集快照，至少隔离有明确集号的历史事实。
+            def before(value):
+                tag = re.match(r"^(?:ep\s*|第\s*)?(\d+)(?:集|\b)", str(value or "").strip(), re.I)
+                return not tag or int(tag[1]) < number
+
+            ledger["episode_log"] = [x for x in ledger["episode_log"] if before(x)]
+            ledger["trope_cooldown"] = [x for x in ledger["trope_cooldown"] if before(x.get("ep"))]
+            ledger["open_hooks"] = [x for x in ledger["open_hooks"] if before(x.get("planted_ep"))]
+            for hook in ledger["paid_off_hooks"]:
+                if before(hook["planted_ep"]) and not before(hook["resolved_ep"]) and hook["planted_ep"]:
+                    ledger["open_hooks"].append({k: hook[k] for k in ("id", "setup", "planted_ep", "urgency")})
+            ledger["paid_off_hooks"] = [x for x in ledger["paid_off_hooks"] if before(x["resolved_ep"]) and before(x["planted_ep"])]
+        return {
+            "episode_num": number, "story_ledger": ledger,
+            "lorebook_entries": [x for x in self.get_lorebook(pid) if x["episode_num"] < number],
+            "continuity_summary": self.format_continuity_prompt(pid, ledger=ledger),
+            "prev_fingerprint": fingerprint, "season_plan": self.get_season_plan(pid) if hasattr(self, "get_season_plan") else {},
+            "style_exemplars": wr.extract_style_exemplars(groups, limit=6),
+        }, not later
 
     def update_story_ledger(self, pid: str, data: dict[str, Any], *, merge: bool = True, episode_tag: str = "") -> dict[str, Any] | None:
         if not self.get_project(pid):
@@ -944,7 +1001,7 @@ class StudioStore:
             for e in eps:
                 eid = e["id"]
                 self._conn.execute("DELETE FROM shots WHERE episode_id=?", (eid,))
-                for tbl in ("episode_reviews", "publish_jobs", "script_reviews", "script_annotations", "script_revisions"):
+                for tbl in ("episode_reviews", "publish_jobs", "script_reviews", "script_annotations", "script_revisions", "script_revision_previews"):
                     self._conn.execute(f"DELETE FROM {tbl} WHERE episode_id=?", (eid,))
                 self._conn.execute("DELETE FROM batch_jobs WHERE scope_key=?", (f"episode:{eid}",))
             chars = self._conn.execute("SELECT id FROM characters WHERE project_id=?", (pid,)).fetchall()
@@ -1037,6 +1094,16 @@ class StudioStore:
             self._conn.execute(f"UPDATE characters SET {sql} WHERE id=?", (*updates.values(), cid))
             self._conn.commit()
         return self.get_character(cid)
+
+    def capture_character_voice(self, cid: str, previous: str, path: str) -> bool:
+        """采样期间用户上传的音色和并发镜头已选定的基准始终优先。"""
+        with self._lock:
+            updated = self._conn.execute(
+                "UPDATE characters SET voice_ref_path=?, updated_at=? WHERE id=? AND voice_ref_path=?",
+                (path, time.time(), cid, previous),
+            )
+            self._conn.commit()
+            return updated.rowcount == 1
 
     def delete_character(self, cid: str) -> bool:
         with self._lock:
@@ -1192,6 +1259,21 @@ class StudioStore:
         return out
 
     # ---------- Episodes ----------
+    @contextmanager
+    def edit_transaction(self):
+        """时间线、剧本修订可组合多次写入，只在最外层提交或回滚。"""
+        with self._lock:
+            if self._editing:
+                yield
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._editing = True
+                try:
+                    yield
+                finally:
+                    self._editing = False
+
     def _data_root(self) -> Path:
         root = self.db_path.parent
         return root.parent if root.name == ".filmkit_serve" else root
@@ -1239,17 +1321,17 @@ class StudioStore:
         return digest(stamp)[:16] if stamp else "missing"
 
     @staticmethod
-    def preview_version(shots):
-        """只绑定浏览器展示的分镜和选用素材，不包含未选备份的文件状态。"""
+    def preview_version(shots, story_text=""):
+        """绑定剧情正文、分镜和选用素材，不包含未选备份的文件状态。"""
         from filmkit.pipeline.render_cache import digest
         ignored = {"updated_at", "tts_preview_path", "candidates", "active_candidate", "active_candidate_id"}
-        return digest({
+        return digest([str(story_text or "").strip(), {
             shot["id"]: ({k: v for k, v in shot.items() if k not in ignored},
                          active.get("id"), active.get("revision"))
             for shot, active in shots
-        })
+        }])
 
-    def _review_snapshot(self, rows, expected_version=None):
+    def _review_snapshot(self, rows, expected_version=None, story_text=""):
         from filmkit.pipeline.render_cache import SourceDigests
         sources = SourceDigests()
         selection = {}
@@ -1270,7 +1352,7 @@ class StudioStore:
                     active["revision"] = self.candidate_revision(stamp)
                 preview.append((self._hydrate_shot(row), active))
             selection[row["id"]] = item
-        if expected_version is not None and self.preview_version(preview) != expected_version:
+        if expected_version is not None and self.preview_version(preview, story_text) != expected_version:
             raise ValueError("预览后分镜或选用素材已变化，请复核新画面后再确认")
         return selection
 
@@ -1287,7 +1369,7 @@ class StudioStore:
     def _selection_matches(self, reviewed, selections, *, verify_files=False, sources=None, stamps=None):
         """浏览时核对文件状态，旧快照和变化文件比对内容。超分前始终校验 SHA-256。"""
         from filmkit.pipeline.render_cache import SourceDigests
-        if not isinstance(reviewed, dict) or len(reviewed) != len(selections):
+        if not selections or not isinstance(reviewed, dict) or len(reviewed) != len(selections):
             return False
         if verify_files and sources is None:
             sources = SourceDigests()
@@ -1297,8 +1379,9 @@ class StudioStore:
             item = reviewed.get(row["id"])
             if not isinstance(item, dict) or item.get("origin") != (active.get("origin_id") or active.get("id", "")):
                 return False
-            if not active:
-                continue
+            # 剧情可以在首帧阶段确认，超分必须逐镜有明确选用并复核过的动态片。
+            if active.get("kind") not in ("clip", "video") or active.get("id") != row["active_candidate_id"]:
+                return False
             if not active.get("path") or not isinstance(item.get("files"), list) or not item["files"]:
                 return False
             try:
@@ -1310,7 +1393,7 @@ class StudioStore:
                     if not stamp:
                         return False
                     saved = item.get("stamps")
-                    if isinstance(saved, dict) and saved.get(active["id"]) == list(stamp):
+                    if isinstance(saved, dict) and saved.get(active["id"]) in (stamp, list(stamp)):
                         continue
                     path = self._candidate_path(active["path"])
                     if not path:
@@ -1441,7 +1524,7 @@ class StudioStore:
             self._conn.commit()
         return self.get_episode(eid)
 
-    def update_episode(self, eid: str, *, expected_version: str | None = None, **fields) -> dict[str, Any] | None:
+    def update_episode(self, eid: str, *, expected_version: str | None = None, require_media=False, **fields) -> dict[str, Any] | None:
         allowed = {"title", "slug", "aspect", "engine", "transition", "transition_duration",
                    "subtitle_preset", "title_banner", "end_card", "duck_bgm", "bgm_volume",
                    "bgm_path", "story_text", "last_task_id",
@@ -1456,6 +1539,8 @@ class StudioStore:
         if "story_text" in updates and "script_review_status" not in updates:
             cur_ep = self.get_episode(eid)
             if cur_ep and str(cur_ep.get("story_text") or "").strip() != str(updates["story_text"] or "").strip():
+                updates["story_confirmed"] = False
+                updates["story_confirmed_at"] = 0.0
                 if cur_ep.get("script_review_status") == "approved":
                     updates["script_review_status"] = "draft"
                     updates["script_approved_at"] = 0.0
@@ -1477,12 +1562,14 @@ class StudioStore:
         if updates.get("story_confirmed"):
             # 大视频逐字节校验期间允许其他页面读写。提交时在同一事务内复查分镜和文件状态。
             with self._lock:
-                previous = self._conn.execute("SELECT updated_at FROM episodes WHERE id=?", (eid,)).fetchone()
+                previous = self._conn.execute("SELECT updated_at, story_text FROM episodes WHERE id=?", (eid,)).fetchone()
                 if not previous:
                     return None
                 rows = self._selection_rows(eid, full=expected_version is not None)
-            selection = self._review_snapshot(rows, expected_version)
-        with self._lock, self._conn:
+            selection = self._review_snapshot(rows, expected_version, previous["story_text"])
+            if require_media and not self._selection_matches(selection, self._selections(rows)):
+                raise ValueError("请逐镜选择可用的动态视频后再确认超分")
+        with self.edit_transaction():
             if selection is None:
                 self._conn.execute(f"UPDATE episodes SET {sql} WHERE id=?", (*updates.values(), eid))
             else:
@@ -1499,11 +1586,12 @@ class StudioStore:
                                    (eid, json.dumps(selection)))
         return self.get_episode(eid)
 
-    def confirm_episode_story(self, eid: str, confirmed: bool = True, *, expected_version=None) -> dict[str, Any] | None:
+    def confirm_episode_story(self, eid: str, confirmed: bool = True, *, expected_version=None, require_media=False) -> dict[str, Any] | None:
         """打上或撤销「剧情已确认」标记（R-STORY-BEFORE-UPSCALE 硬门槛）。"""
         return self.update_episode(
             eid,
             expected_version=expected_version,
+            require_media=require_media,
             story_confirmed=bool(confirmed),
             story_confirmed_at=time.time() if confirmed else 0.0,
         )
@@ -1511,7 +1599,7 @@ class StudioStore:
     def delete_episode(self, eid: str) -> bool:
         with self._lock:
             self._conn.execute("DELETE FROM shots WHERE episode_id=?", (eid,))
-            for tbl in ("episode_reviews", "publish_jobs", "script_reviews", "script_annotations", "script_revisions"):
+            for tbl in ("episode_reviews", "publish_jobs", "script_reviews", "script_annotations", "script_revisions", "script_revision_previews"):
                 self._conn.execute(f"DELETE FROM {tbl} WHERE episode_id=?", (eid,))
             self._conn.execute("DELETE FROM batch_jobs WHERE scope_key=?", (f"episode:{eid}",))
             cur = self._conn.execute("DELETE FROM episodes WHERE id=?", (eid,))
@@ -1563,10 +1651,11 @@ class StudioStore:
             return self._hydrate_shot(row) if row else None
 
     def replace_episode_shots(self, episode_id: str, shots_data: list[dict[str, Any]], *,
+                              restore_state: bool = False,
                               writers_room_report: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         now = time.time()
         ids = []
-        with self._lock, self._conn:
+        with self.edit_transaction():
             self._conn.execute("DELETE FROM shots WHERE episode_id=?", (episode_id,))
             # 覆盖分镜意味着剧情发生变更，自动重置「剧情已确认」与前置「剧本审定通过」标记
             self._conn.execute(
@@ -1578,7 +1667,9 @@ class StudioStore:
                 (now, episode_id),
             )
             for idx, s in enumerate(shots_data, 1):
-                sid = uuid.uuid4().hex[:10]
+                # 仅服务端同集快照可带回镜号与素材，普通拆镜和新增镜头始终使用新号。
+                restore = restore_state and s.get("episode_id") == episode_id and bool(s.get("id"))
+                sid = s["id"] if restore else uuid.uuid4().hex[:10]
                 ids.append(sid)
                 self._conn.execute(
                     "INSERT INTO shots(id,episode_id,sort_order,shot_type,duration,motion,cast_json,"
@@ -1594,7 +1685,9 @@ class StudioStore:
                         s.get("dialogue") or "",
                         s.get("subtitle") or "",
                         s.get("prompt") or "",
-                        "", "[]", "",
+                        (s.get("active_candidate_id") or "") if restore else "",
+                        json.dumps(s.get("candidates") or [], ensure_ascii=False) if restore else "[]",
+                        (s.get("tts_preview_path") or "") if restore else "",
                         s.get("transition") or "",
                         s.get("sfx") or "",
                         s.get("fx") or "",
@@ -1618,6 +1711,14 @@ class StudioStore:
                         now,
                     ),
                 )
+                if restore:
+                    self._conn.execute(
+                        "UPDATE shots SET trim_start=?,trim_end=?,keyframes_json=?,audio_gain=?,"
+                        "driving_video_path=?,inpaint_mask_json=? WHERE id=?",
+                        (s.get("trim_start", 0), s.get("trim_end", 0),
+                         json.dumps(s.get("keyframes") or [], ensure_ascii=False), s.get("audio_gain", 1.0),
+                         s.get("driving_video_path") or "", s.get("inpaint_mask_json") or "", sid),
+                    )
             if writers_room_report is not None:
                 # 报告与该次应用产生的镜号一起提交，重排后仍能找回原机位。
                 report = {**writers_room_report, "applied_shot_ids": ids} if writers_room_report else {}
@@ -1733,9 +1834,14 @@ class StudioStore:
             return self.get_shot(sid)
         now = time.time()
         updates["updated_at"] = now
-        with self._lock:
+        with self.edit_transaction():
             ep_row = self._conn.execute("SELECT * FROM shots WHERE id=?", (sid,)).fetchone()
             if ep_row:
+                if "dialogue" in updates and "subtitle" not in updates:
+                    from filmkit.script_review import synced_subtitle
+                    updates["subtitle"] = synced_subtitle(ep_row["dialogue"], ep_row["subtitle"], updates["dialogue"])
+                if any(k in updates and updates[k] != ep_row[k] for k in ("dialogue", "acting", "emotion", "cast_json")):
+                    updates["tts_preview_path"] = ""
                 previous = json.loads(ep_row["direction_json"] or "{}")
                 if "motion" in updates and updates["motion"] != ep_row["motion"] and "camera" not in direction:
                     # 旧导演文案的推镜提示不能与用户重新指定的固定镜头同时送出。
@@ -1762,7 +1868,6 @@ class StudioStore:
                 self._invalidate_story_confirmed_locked(ep_row["episode_id"], now)
             if script_changed and ep_row:
                 self._invalidate_script_approval_locked(ep_row["episode_id"], now)
-            self._conn.commit()
         return self.get_shot(sid)
 
     def add_shot_candidate(self, sid: str, *, path: str, kind: str, source: str,
@@ -1814,7 +1919,7 @@ class StudioStore:
 
     def reorder_shots(self, episode_id: str, shot_ids: list[str]) -> list[dict[str, Any]]:
         now = time.time()
-        with self._lock, self._conn:
+        with self.edit_transaction():
             for idx, sid in enumerate(shot_ids, 1):
                 self._conn.execute(
                     "UPDATE shots SET sort_order=?, updated_at=? WHERE id=? AND episode_id=?",
@@ -1986,7 +2091,7 @@ class StudioStore:
             return self.get_script_annotation(aid)
         updates["updated_at"] = time.time()
         sql = ", ".join(f"{k}=?" for k in updates)
-        with self._lock, self._conn:
+        with self.edit_transaction():
             self._conn.execute(f"UPDATE script_annotations SET {sql} WHERE id=?", (*updates.values(), aid))
         return self.get_script_annotation(aid)
 
@@ -1994,6 +2099,33 @@ class StudioStore:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM script_annotations WHERE id=?", (aid,))
             return cur.rowcount > 0
+
+    def save_revision_preview(self, eid: str, source_hash: str, revised: dict) -> str:
+        """暂存预览供不同请求精确应用，不写入正式修订历史。"""
+        token = uuid.uuid4().hex
+        now = time.time()
+        with self.edit_transaction():
+            self._conn.execute(
+                "DELETE FROM script_revision_previews WHERE created_at<? OR id IN "
+                "(SELECT id FROM script_revision_previews ORDER BY created_at DESC LIMIT -1 OFFSET 63)",
+                (now - 3600,),
+            )
+            self._conn.execute(
+                "INSERT INTO script_revision_previews VALUES(?,?,?,?,?)",
+                (token, eid, source_hash, json.dumps(revised, ensure_ascii=False), now),
+            )
+        return token
+
+    def take_revision_preview(self, eid: str, token: str, source_hash: str) -> dict | None:
+        with self.edit_transaction():
+            row = self._conn.execute(
+                "SELECT revised_json FROM script_revision_previews WHERE id=? AND episode_id=? "
+                "AND source_hash=? AND created_at>=?", (token, eid, source_hash, time.time() - 3600),
+            ).fetchone()
+            if not row:
+                return None
+            self._conn.execute("DELETE FROM script_revision_previews WHERE id=?", (token,))
+            return json.loads(row[0])
 
     def save_script_revision(
         self,
@@ -2007,7 +2139,7 @@ class StudioStore:
     ) -> dict[str, Any]:
         rev_id = uuid.uuid4().hex[:10]
         now = time.time()
-        with self._lock, self._conn:
+        with self.edit_transaction():
             self._conn.execute(
                 "INSERT INTO script_revisions(id,episode_id,method,summary,story_text,shots_json,diff_json,created_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",
@@ -2744,12 +2876,13 @@ class StudioStore:
         voice_refs: dict[str, str] = {}
         voice_ref_texts: dict[str, str] = {}
         for c in chars:
-            if c.get("voice_ref_path"):
-                voice_refs[c["name"]] = str((root / c["voice_ref_path"].lstrip("/")).resolve())
+            voice_path = studio_voice(root, c)
+            if voice_path:
+                voice_refs[c["name"]] = str(voice_path)
             if (c.get("voice_ref_text") or "").strip():
                 voice_ref_texts[c["name"]] = str(c["voice_ref_text"]).strip()
-            if tts_engine == "cosyvoice" and c.get("voice_ref_path"):
-                voices[c["name"]] = str((root / c["voice_ref_path"].lstrip("/")).resolve())
+            if tts_engine == "cosyvoice" and voice_path:
+                voices[c["name"]] = str(voice_path)
             elif c.get("voice"):
                 voices[c["name"]] = c["voice"]
             if c.get("rate") and c["rate"] != "+0%":
@@ -2771,6 +2904,7 @@ class StudioStore:
 
         spoken_shots_total = 0
         spoken_shots_h3_clip = 0
+        spoken_shots_native_generation = 0
         spoken_shots_clip = 0
 
         compiled_shots = []
@@ -2823,6 +2957,10 @@ class StudioStore:
                     raise ValueError(f"第 {idx} 镜：{exc}") from exc
                 if item["length"] > 362:
                     item["context_windows"] = True
+            if s.get("keyframes"):
+                item["keyframes"] = s["keyframes"]
+            if s.get("audio_gain") is not None and s["audio_gain"] != 1.0:
+                item["audio_gain"] = s["audio_gain"]
             if s.get("transition"):
                 item["transition"] = s["transition"]
             if s.get("sfx"):
@@ -2878,7 +3016,7 @@ class StudioStore:
                 item["subtitle"] = s["subtitle"]
             if s.get("prompt") or s.get("prop_state") or s.get("must_show_events") or s.get("reaction"):
                 if engine == "h3" and "clip" not in item:
-                    spk_name, _ = eng._split_dialogue_speaker(dial_str)
+                    spk_name, _ = eng._split_dialogue_speaker(dial_str, s.get("cast"))
                     shot_vref = voice_refs.get(spk_name) if spk_name else None
                     if shot_vref and Path(shot_vref).is_file():
                         item["voice_ref"] = shot_vref
@@ -2887,7 +3025,7 @@ class StudioStore:
                         style=proj.get("style") or "",
                         shot_scale=s.get("shot_scale") or "",
                         camera_angle=s.get("camera_angle") or "",
-                        eyeline="at_prop" if s.get("no_face") else s.get("eyeline") or "",
+                        eyeline="" if s.get("no_face") else s.get("eyeline") or "",
                         motion=s.get("motion") or "",
                         dialogue=dial_str,
                         acting=s.get("acting") or "",
@@ -2902,6 +3040,10 @@ class StudioStore:
                     )
                 else:
                     item["prompt"] = eng.directed_action(s)
+            if dial_str and "clip" not in item and "image" not in item:
+                route = item.get("engine_override") or st.get("video_i2v_engine")
+                if engine == "h3" or route in ("gemini_omni", "volc_ark_audio"):
+                    spoken_shots_native_generation += 1
             compiled_shots.append(item)
 
         # 原生音画智能判断：
@@ -2919,7 +3061,9 @@ class StudioStore:
                 or (spoken_shots_total > 0 and spoken_shots_h3_clip == spoken_shots_total)
             )
         )
-        replacing_native_speech = bool(explicit_clone_override and spoken_shots_h3_clip > 0)
+        replacing_native_speech = bool(
+            explicit_clone_override and (spoken_shots_h3_clip or spoken_shots_native_generation)
+        )
         effective_tts = tts_engine
         if use_native_dialogue:
             effective_tts = "none"
@@ -2935,16 +3079,14 @@ class StudioStore:
         natural_audio_glue = proj_preset != "suspense_anime"
         trim_dead_air = bool(ep.get("trim_dead_air", use_native_dialogue and proj_preset != "suspense_anime"))
 
-        # R-STORY-BEFORE-UPSCALE 硬门槛：仅当本集「剧情已确认」且开启超分开关时才允许进超分趟；
-        # 并且已确认的 external 动态片段（含 clip）同样开放超分入口
+        # R-STORY-BEFORE-UPSCALE：首帧或纯文本即便已确认剧情，也必须先看过生成的动态片。
         story_confirmed = bool(ep.get("story_confirmed", False))
-        has_video_clips = any("clip" in sh for sh in compiled_shots)
         from filmkit.pipeline.render_cache import SourceDigests, story_version
         sources = SourceDigests()
         allow_upscale = (
             story_confirmed
             and bool(st.get("upscale_enabled", False))
-            and (engine != "external" or has_video_clips)
+            and all(sh.get("clip") for sh in compiled_shots)
             and self.media_reviewed(episode_id, verify_files=True, sources=sources)
         )
         export_profile = (ep.get("export_profile") or "standard").strip().lower()
@@ -3044,9 +3186,8 @@ class StudioStore:
         if is_viral_skit:
             cfg["output_fps"] = 30
             cfg["video_fade_out"] = 0.0
-            raw_badge = (ep.get("title_banner") or proj.get("name") or ep.get("title") or "").strip()
-            cfg["top_badge"] = re.split(r"[，,。！？:：|\n]", raw_badge)[0][:12].strip()
-            cfg["outro_badge"] = (ep.get("end_card") or "完整反转 · 全篇完").strip()
+            cfg["top_badge"] = (ep.get("title_banner") or "").strip()
+            cfg["outro_badge"] = (ep.get("end_card") or "").strip()
         elif is_clean_film:
             cfg["video_fade_out"] = 0.6
         if engine == "h3":

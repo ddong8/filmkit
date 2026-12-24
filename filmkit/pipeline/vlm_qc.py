@@ -42,16 +42,18 @@ def review_pending(result: dict[str, Any] | None) -> bool:
     """兼容旧的超时满分记录和语音检查的异常记录。未配置与主动关闭单独处理。"""
     if not result:
         return False
+    if result.get("review_pending"):
+        return True
     reason = str(result.get("reason") or "").strip().lower()
     if reason in {"disabled", "disabled_or_silent", "no_api_key"}:
         return False
-    return bool(result.get("degraded") or result.get("review_pending")
+    return bool(result.get("degraded")
                 or reason.startswith("error:") or reason == "invalid_payload")
 
 
 def review_passed(result: dict[str, Any] | None) -> bool:
     """质检门禁结果。显式跳过与无配置可通行，但不计入实测分。"""
-    return bool(result and result.get("passed") and not review_pending(result))
+    return bool(result and result.get("passed") and result.get("events_ok", True) and not review_pending(result))
 
 
 def review_score(result: dict[str, Any] | None) -> float:
@@ -89,6 +91,11 @@ def review_candidate(
     face_failed = face_failed or bool(framing)
     pending = review_pending(qc) or review_pending(asr)
     passed = review_passed(qc) and review_passed(asr) and not face_failed and not dyn.get("stiff_flag")
+    missing = unverified_events(shot or {}, qc)
+    if missing:
+        passed = False
+        if qc.get("events_ok") is not False:
+            pending = True
     tags = []
     v_score = review_score(qc)
     a_ratio = float(asr.get("match_ratio") or 0.0)
@@ -110,6 +117,8 @@ def review_candidate(
             score += (float(dyn["dynamics_score"]) - 0.72) * 2.0
         score -= 1.2 * (int(bool(dyn.get("stiff_flag"))) + int(face_failed))
     issues = [str(msg) for report in (qc, asr, dyn) for msg in report.get("issues") or []]
+    if missing and qc.get("events_ok") is not False:
+        issues.append("缺少必达动作核验记录：" + "、".join(missing))
     if framing:
         issues.append(framing)
     if pending and not issues:
@@ -904,6 +913,55 @@ GENRE_QC_CRITERIA: dict[str, str] = {
 }
 
 
+def required_events(events) -> list[str]:
+    """按镜头顺序去重，兼容旧脚本中的单条字符串。"""
+    if isinstance(events, str):
+        events = [events]
+    if not isinstance(events, (list, tuple)):
+        return []
+    return list(dict.fromkeys(e.strip() for e in events if isinstance(e, str) and e.strip()))
+
+
+def shot_events(shot: dict[str, Any]) -> list[str]:
+    """整场与逐拍要求一并核对，兼容未在顶层汇总动作的制片脚本。"""
+    events = required_events(shot.get("must_show_events"))
+    for beat in shot.get("beats") or []:
+        if isinstance(beat, dict):
+            events.extend(required_events(beat.get("must_show_events")))
+    return list(dict.fromkeys(events))
+
+
+def unverified_events(shot: dict[str, Any], vision: dict[str, Any]) -> list[str]:
+    """包括复用旧缓存时，汇总结论不能代替逐个动作的肯定判断。"""
+    required = shot_events(shot)
+    if not required:
+        return []
+    items = vision.get("events_verified")
+    if not isinstance(items, list):
+        return required
+    verified: dict[str, list[bool]] = {}
+    for item in items:
+        if isinstance(item, dict):
+            label = str(item.get("event") or "").strip()
+            verified.setdefault(label, []).append(item.get("present") is True)
+    missing = [e for e in required if verified.get(e) != [True]]
+    if missing:
+        return missing
+    if (len(items) != len(required) or vision.get("all_events_present", True) is not True
+            or vision.get("events_ok", True) is not True or vision.get("skipped")):
+        return required
+    return []
+
+
+def unchecked_events(result: dict[str, Any], events) -> dict[str, Any]:
+    """保留未验证的动作和待复核标志，禁止用未运行的质检为必达动作背书。"""
+    required = required_events(events)
+    if required:
+        result.update(passed=False, events_ok=False, events_verified=[], missing_events=required, review_pending=True)
+        result.setdefault("issues", []).append("待核实必达动作：" + "、".join(required))
+    return result
+
+
 def build_qc_prompt_context(
     prompt_context: str = "",
     preset: str = "",
@@ -918,13 +976,14 @@ def build_qc_prompt_context(
     extra = GENRE_QC_CRITERIA.get((preset or "").strip().lower(), "")
     if extra:
         parts.append(extra)
-    events = [str(e).strip() for e in (must_show_events or []) if str(e).strip()]
+    events = required_events(must_show_events)
     if events:
         ev_lines = "\n".join(f"- {e}" for e in events)
-        parts.append(
+        parts.insert(0,
             "[Mandatory Visual Action Verification]\n"
             "Verify whether EVERY ONE of these required physical events visibly appears in the sampled clip frames:\n"
             f"{ev_lines}\n"
+            'Copy each event label exactly, once per item. Use false for anything not clearly visible. '
             'Return `"events_verified": [{"event": "...", "present": true/false, "evidence": "..."}]` and '
             '`"all_events_present": true/false`. If ANY listed event is NOT visibly shown, set `"all_events_present": false`.'
         )
@@ -1039,26 +1098,18 @@ def _score_dict_to_result(
         fix_hint = (fix_hint + " Preserve supplied artwork or show the plain reverse of the prop. "
                     "Keep the action visible without invented lettering.").strip()
 
-    req_events = [str(e).strip() for e in (must_show_events or []) if str(e).strip()]
+    req_events = required_events(must_show_events)
     raw_ev = data.get("events_verified")
     events_verified = [x for x in raw_ev if isinstance(x, dict)] if isinstance(raw_ev, list) else []
     missing_events: list[str] = []
     events_ok = True
     if req_events:
-        for item in events_verified:
-            if item.get("present") is False:
-                ev_txt = str(item.get("event") or "").strip()
-                if ev_txt and ev_txt not in missing_events:
-                    missing_events.append(ev_txt)
-        if data.get("all_events_present") is False or (not events_verified and "all_events_present" not in data):
-            events_ok = False
-            if not missing_events:
-                missing_events = list(req_events)
-        elif missing_events:
-            events_ok = False
+        # 总结字段不能替代逐项核验，重复、缺项、字符串 "true"、矛盾结果均不能放行。
+        missing_events = unverified_events({"must_show_events": req_events}, data)
+        events_ok = not missing_events
         if not events_ok:
             passed = False
-            issues.append("未演出必达物理动作：" + "、".join(missing_events))
+            issues.append("未演出必达物理动作或未逐项核实：" + "、".join(missing_events))
             action_fix = "Visibly execute the mandatory physical action on screen: " + "; ".join(missing_events)
             fix_hint = f"{fix_hint} {action_fix}".strip() if fix_hint else action_fix
 
@@ -1116,6 +1167,7 @@ def evaluate_shot_clip(
     ref_face_paths 传入同框的全部角色参考照时，每个角色都要单独达标（任一角色不像或被挤出画面即不通过）。
     """
     st = settings or {}
+    req_events = required_events(must_show_events if must_show_events is not None else st.get("must_show_events"))
     face_id_res = None
     refs: list[Path] = []
     for rp in ([ref_face_path] if ref_face_path else []) + list(ref_face_paths or []):
@@ -1142,7 +1194,7 @@ def evaluate_shot_clip(
                 out["skipped"] = False
                 out["issues"] = [_face_issue_text(face_id_res)]
                 out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
-        return out
+        return unchecked_events(out, req_events)
     threshold = float(min_score if min_score is not None else st.get("vlm_qc_min_score", DEFAULT_VLM_QC_MIN_SCORE))
     # 已注入调用方时不读取宿主机密钥，也不向在线模型列表发起探测。
     provider, api_key, base_url, model = (
@@ -1158,9 +1210,8 @@ def evaluate_shot_clip(
             if not passed_flag:
                 out["issues"] = [_face_issue_text(face_id_res)]
                 out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
-        return out
+        return unchecked_events(out, req_events)
 
-    req_events = [str(e).strip() for e in (must_show_events or []) if str(e).strip()]
     with tempfile.TemporaryDirectory(prefix="filmkit_qcstrip_") as td:
         strip_jpg = Path(td) / "qc_strip.jpg"
         try:
@@ -1218,7 +1269,7 @@ def evaluate_shot_clip(
             }
             if face_id_res:
                 out_err["face_id"] = face_id_res
-            return out_err
+            return unchecked_events(out_err, req_events)
 
 
 def motion_reroll_hint(dyn: dict[str, Any], *, has_speech: bool, shot: dict | None = None) -> str:

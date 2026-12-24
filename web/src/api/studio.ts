@@ -641,6 +641,7 @@ export interface ScriptAnimaticInfo {
   duration_sec?: number;
   shot_count?: number;
   tts_synthesized?: number;
+  warnings?: string[];
 }
 
 export interface ScriptReviewState {
@@ -1987,10 +1988,12 @@ export const studioApi = {
 
   reviseScript: (
     eid: string,
-    payload: { instruction?: string; use_llm?: boolean; dry_run?: boolean; resolve_annotations?: boolean }
+    payload: { instruction?: string; use_llm?: boolean; dry_run?: boolean; resolve_annotations?: boolean; preview_token?: string }
   ) =>
     req<{
       dry_run: boolean;
+      preview_token?: string;
+      story_text?: string;
       method: string;
       summary: string;
       diff: ScriptReviewDiff;

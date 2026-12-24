@@ -231,13 +231,15 @@ def inspect_episode_qc(
     ffprobe = vid.find_ffprobe(ffmpeg)
     chars_by_name = {str(c.get("name") or "").strip(): c for c in (characters or []) if c.get("name")}
     # 角色声纹基准：优先用角色资产里的 voice_ref_path，否则自动用该角色在本集第一镜有声动态片作为基准
+    from filmkit.pipeline.voice_source import studio_voice
+    from filmkit.pipeline.render_cache import read_record
     speaker_anchors: dict[str, Path] = {}
+    anchor_origins: dict[str, str] = {}
     for nm, c in chars_by_name.items():
-        vr = str(c.get("voice_ref_path") or "").strip()
-        if vr:
-            vp = (root / vr.lstrip("/")).resolve()
-            if vp.is_file():
-                speaker_anchors[nm] = vp
+        vp = studio_voice(root, c)
+        if vp and vp.is_file():
+            speaker_anchors[nm] = vp
+            anchor_origins[nm] = read_record(vp.with_suffix(".anchor.json")).get("shot", "")
 
     shot_items: list[dict[str, Any]] = []
     ready_clips = 0
@@ -277,16 +279,17 @@ def inspect_episode_qc(
             qc_failed_cnt += 1
 
         dial = str(s.get("dialogue") or "").strip()
-        spk_name, _ = engines._split_dialogue_speaker(dial)
-        if is_vid and abs_p and spk_name and spk_name not in speaker_anchors:
-            speaker_anchors[spk_name] = abs_p
+        spk_name, line = engines._split_dialogue_speaker(dial, s.get("cast"))
+        anchor = speaker_anchors.get(spk_name)
+        if anchor == abs_p or anchor_origins.get(spk_name) == s["id"]:
+            anchor = None
 
         cache_key = f"{s['id']}:{rel_p}"
         asr_info = asr_cache.get(cache_key)
         if run_asr and is_vid and abs_p and dial:
             asr_info = audio_sync.evaluate_shot_audio(
                 abs_p, dial, settings=settings, ffmpeg=ffmpeg, asr_caller=asr_caller,
-                voice_anchor_path=speaker_anchors.get(spk_name) if (spk_name and speaker_anchors.get(spk_name) != abs_p) else None,
+                voice_anchor_path=anchor,
             )
             if not asr_info.get("skipped"):
                 asr_cache[cache_key] = asr_info
@@ -296,6 +299,9 @@ def inspect_episode_qc(
             if asr_info.get("passed"):
                 asr_passed += 1
 
+        if (is_vid and abs_p and spk_name and line and spk_name not in speaker_anchors and not qc_failed
+                and (not asr_info or (not asr_info.get("skipped") and vlm_qc.review_passed(asr_info)))):
+            speaker_anchors[spk_name] = abs_p
         bio_entry = dict(bio_cache.get(cache_key) or {})
         # 多角色 ArcFace 相似度 + 在画率检查（按需触发，无 FaceFusion 环境时 fail-open）
         if run_face and is_vid and abs_p:
@@ -330,7 +336,8 @@ def inspect_episode_qc(
 
         # 跨镜声纹一致性检查（零外置大模型，几十毫秒级）
         if run_voice and is_vid and abs_p and spk_name:
-            anc = speaker_anchors.get(spk_name)
+            anc = anchor
+            bio_entry.pop("voice_timbre", None)
             if anc and anc.is_file() and anc != abs_p:
                 v_min = float(settings.get("voice_qc_min_sim") or audio_sync.DEFAULT_VOICE_SIM_MIN)
                 vt = audio_sync.compute_voice_timbre_similarity(ffmpeg, anc, abs_p, min_sim=v_min)

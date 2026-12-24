@@ -45,7 +45,7 @@ from filmkit import graphs, sfx as sfx_mod
 from filmkit import video as vid
 from filmkit.comfy import ComfyClient, ComfyUnreachable
 from filmkit.pipeline import direction, vlm_qc
-from filmkit.pipeline.render_cache import RenderCache, digest, file_digest, lock_output, read_record, write_record
+from filmkit.pipeline.render_cache import RenderCache, copy_verified, digest, file_digest, lock_output, read_record, write_record
 
 ROOT = Path(__file__).resolve().parent.parent
 KUBECONFIG = Path(os.environ.get("FILMKIT_KUBECONFIG") or (Path.home() / ".kube" / "config-nas.yaml"))
@@ -744,15 +744,19 @@ def scene_qc_context(shot: dict[str, Any]) -> str:
     wins = cine.scene_beat_windows(shot)
     def blocking(beat):
         prop = beat.get("prop_state") or shot.get("prop_state") or ""
-        return (f"Action: {str(beat.get('action') or '')[:140]}. "
-                f"Speaker: {beat.get('speaker', '')}, listener: {beat.get('listener', '')}, "
+        previous = shot.get("previous_prop_state") if beats and beat is beats[0] and not shot.get("break_continuity") else ""
+        action = str(beat.get("action") or "")[:140]
+        reaction = str(beat.get("reaction") or (beat.get("micro_acting") if shot.get("reaction_cut") else "") or "")
+        return (f"Action: {action}. Speaker: {beat.get('speaker', '')}, listener: {beat.get('listener', '')}, "
                 f"line: {str(beat.get('line') or '')[:65]}. "
-                f"Check prop appearance and ownership: {str(prop)[:100]}.")
+                + (f"Check the reaction: {reaction[:130]}. " if reaction and reaction not in action else "")
+                + (f"Prior prop if visible: {str(previous)[:120]}. " if previous else "")
+                + (f"Check prop appearance and ownership: {str(prop)[:160]}." if prop else ""))
     if len(wins) <= 1:
         b0 = beats[0] if beats else {}
         sc0 = str(b0.get("scale") or shot.get("shot_scale") or "").strip().lower()
         two_note = (
-            " This is a planned TWO-SHOT with two characters in the same frame: only the active speaker delivers dialogue while the second character naturally listens or holds a poised reaction beside them — do NOT penalize performance_score for the silent co-actor listening calmly."
+            " Planned TWO-SHOT. Only the speaker talks. Allow quiet listening but check for a motivated response. Flag a rigid, unchanging grin, mimed speech or a reaction opposite to the action."
             if sc0 == "two_shot"
             else ""
         )
@@ -879,12 +883,30 @@ def pick_best(tries: list[dict[str, Any]]) -> dict[str, Any]:
     return max(tries, key=_candidate_rank_key)
 
 
+def _review_raw(shot: dict, record: dict, clip: Path, *, actual: str | None = None) -> dict:
+    """新片双重核验。旧片至少需一份可追溯指纹，不能证明是同一原片的报告待人工复核。"""
+    checked = direction.review_take(shot, record)
+    sidecar = RenderCache.record(clip)
+    bindings = [record["raw_digest"]] if "raw_digest" in record else []
+    if sidecar.is_file():
+        bindings.append(read_record(sidecar).get("output"))
+    if bindings and actual is None:
+        actual = file_digest(clip)
+    if bindings and actual and all(expected == actual for expected in bindings):
+        return checked
+    reason = "原片与质检记录不匹配" if bindings else "旧质检缺少原片指纹"
+    reasons = [*checked["judge"]["reasons"], f"{reason}，需重新检查画面和台词，待复核"]
+    return {**checked, "raw_mismatch": True, "qc_failed": True, "review_pending": True,
+            "judge": {**checked["judge"], "passed": False, "reasons": reasons}}
+
+
 def collect_failed(spec: FilmSpec) -> list[dict[str, Any]]:
     out = []
     for s in spec.shots:
         mf = spec.raw_dir / f"shot_{s['idx']:02d}_meta.json"
-        if mf.is_file() or (spec.raw_dir / f"shot_{s['idx']:02d}_raw.mp4").is_file():
-            m = direction.review_take(s, read_record(mf))
+        clip = spec.raw_dir / f"shot_{s['idx']:02d}_raw.mp4"
+        if mf.is_file() or clip.is_file():
+            m = _review_raw(s, read_record(mf), clip)
             if m.get("qc_failed"):
                 out.append(m)
     return out
@@ -1168,23 +1190,50 @@ def _shot_cache_spec(s: dict[str, Any]) -> dict[str, Any]:
 
 
 def _anchor_source_ok(shot, record, clip):
-    checked = direction.review_take(shot, record)
+    checked = _review_raw(shot, record, clip)
     audio = checked.get("asr") or {}
     timbre = checked.get("voice_timbre") or {}
     if (checked["qc_failed"] or checked["review_pending"] or checked.get("asr_ok") is False
             or audio.get("skipped") or not isinstance(timbre, dict) or timbre.get("passed") is False):
         return False
-    expected = read_record(RenderCache.record(clip)).get("output")
-    return not expected or expected == file_digest(clip)
+    return clip.is_file()
+
+
+def initial_anchor_ok(anchor_dir: Path, speaker: str, path: Path) -> bool:
+    """手工音色可直接指定。本集自动样本仅按镜序恢复，跨集样本需要可追溯至已审源片。"""
+    path = path.resolve()
+    if path.parent.name == "voices" and path.name.startswith("auto_") and path.suffix == ".wav":
+        from filmkit.pipeline.voice_source import studio_voice
+        if len(path.parents) < 4 or path.parents[2].name != "assets":
+            return False
+        root = path.parents[3]
+        return studio_voice(root, {"voice_ref_path": path.relative_to(root).as_posix()}) == path
+    sidecar = path.with_suffix(".anchor.json")
+    if not (path.parent.name == "voice_anchors" and path.name.endswith("_voice_anchor.wav")) and not sidecar.exists():
+        return True
+    if path.parent == anchor_dir.resolve() or path.name != f"{speaker}_voice_anchor.wav":
+        return False
+    meta = read_record(sidecar)
+    match = re.fullmatch(r"shot_(\d+)_raw\.mp4", str(meta.get("clip") or ""))
+    if not match or meta.get("speaker") != speaker or not meta.get("wav") or meta["wav"] != file_digest(path):
+        return False
+    raw = path.parent.parent / "clips_raw"
+    clip = raw / match.group()
+    record = read_record(raw / f"shot_{match[1]}_meta.json")
+    return (_anchor_source_ok({"idx": int(match[1])}, record, clip)
+            and meta.get("source") == digest((file_digest(clip), meta.get("window"))))
 
 
 def _voice_sample(ff, fp, clip, dest, window=None):
     """自动声纹仅绑定已审原片中的对应发言区间，手工指定的角色声纹由 initial_anchors 管理。"""
     key = digest((file_digest(clip), window))
     meta = dest.with_suffix(".anchor.json")
+    source = {"source": key, "clip": clip.name, "window": window, "speaker": dest.stem.removesuffix("_voice_anchor")}
     old = read_record(meta)
     if (old.get("source") == key and old.get("wav") and old["wav"] == file_digest(dest)
-            and dest.stat().st_size > 16_000):
+            and dest.stat().st_size > 16_000 and old.get("speaker", source["speaker"]) == source["speaker"]):
+        if "speaker" not in old:
+            write_record(meta, {**source, "wav": old["wav"]})
         return True
     with tempfile.TemporaryDirectory(dir=dest.parent) as wd:
         src = clip
@@ -1200,7 +1249,7 @@ def _voice_sample(ff, fp, clip, dest, window=None):
                 or not wav.is_file() or wav.stat().st_size <= 16_000):
             return False
         wav.replace(dest)
-        write_record(meta, {"source": key, "wav": file_digest(dest)})
+        write_record(meta, {**source, "wav": file_digest(dest)})
         return True
 
 
@@ -1247,8 +1296,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     anchors_remote: dict[str, str] = {}
     anchors_local: dict[str, Path] = {}
     for spk, ap in spec.initial_anchors.items():
-        if Path(ap).is_file():
-            anchors_remote[spk] = _upload(spec, client, Path(ap), f"{spec.slug}_anchor_{spk}.wav")
+        if Path(ap).is_file() and initial_anchor_ok(spec.anchor_dir, spk, Path(ap)):
+            anchors_remote[spk] = _upload(spec, client, Path(ap), f"{spec.slug}_anchor_{spk}{Path(ap).suffix}")
             anchors_local[spk] = Path(ap)
     # 自动声纹按镜号顺序从已通过的素材恢复，防止首镜引用自己的旧声音。
 
@@ -1478,7 +1527,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
             m = read_record(meta_file)
-            if m:
+            if m and not _review_raw(s, m, out_raw, actual=cache.valid[out_raw]).get("raw_mismatch"):
                 log(f"[s{idx:02d}] CACHED scene qc_failed={bool(m.get('qc_failed'))}")
                 _extract_scene_anchors(s, out_raw, m)
                 return direction.review_take(s, m)
@@ -1486,7 +1535,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             cache.archive.mkdir(parents=True, exist_ok=True)
             meta_file.replace(cache.archive / meta_file.name)
         line_text = str(s.get("line") or "").strip()
-        must_events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
+        must_events = vlm_qc.shot_events(s)
 
         def _run_and_score_scene_take(
             run_cfg: dict[str, Any], eff_prompt: str, seed: int, cand: Path, tag: str, attempt_no: int, *,
@@ -1749,6 +1798,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             for t in tries
         ]
         cache.commit(out_raw, with_latent=bool(best_lat))
+        best["raw_digest"] = cache.valid[out_raw]
         write_record(meta_file, best)
         log(f"[s{idx:02d}] PICKED scene {best.get('tag') or ('try' + str(best['attempt']))} {'⚠ 仍未通过质检' if best['qc_failed'] else '合格'} {best['candidates']}")
         _extract_scene_anchors(s, out_raw, best)
@@ -1776,7 +1826,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 else:
                     _extract_anchor(s, out_raw, m)
             if meta_file.is_file():
-                results.append(direction.review_take(s, m))
+                results.append(_review_raw(s, m, out_raw))
             continue
 
         if cine.is_scene_shot(s):
@@ -1821,7 +1871,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
             m = read_record(meta_file)
-            if m:
+            if m and not _review_raw(s, m, out_raw, actual=cache.valid[out_raw]).get("raw_mismatch"):
                 log(f"[s{idx:02d}] CACHED qc_failed={bool(m.get('qc_failed'))}")
                 _extract_anchor(s, out_raw, m)
                 results.append(direction.review_take(s, m))
@@ -1831,7 +1881,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             meta_file.replace(cache.archive / meta_file.name)
         tries: list[dict[str, Any]] = []
         last_fix_hint = ""
-        must_events = [str(e).strip() for e in (s.get("must_show_events") or []) if str(e).strip()]
+        must_events = vlm_qc.shot_events(s)
         for attempt in range(max(1, spec.max_tries)):
             seed = int(s["seed"]) + attempt * 7919
             cand = spec.cand_dir / f"shot_{idx:02d}_t{attempt}.mp4"
@@ -1911,6 +1961,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             for t in tries
         ]
         cache.commit(out_raw)
+        best["raw_digest"] = cache.valid[out_raw]
         write_record(meta_file, best)
         flag = "⚠ 仍未通过质检，已标记 qc_failed" if best["qc_failed"] else "合格"
         log(f"[s{idx:02d}] PICKED try{best['attempt']} {flag} {best['candidates']}")
@@ -2356,49 +2407,32 @@ def _assemble(
             nf_dir = spec.film_dir / "_neural_foley"
             nf_dir.mkdir(parents=True, exist_ok=True)
             generated_cnt = 0
-            for si, (s_i, seg_i, dur_i, want_nf) in enumerate(zip(spec.shots, segments, audio_durations, eligible_flags)):
+            for s_i, seg_i, dur_i, want_nf in zip(spec.shots, segments, durations, eligible_flags):
                 if not want_nf:
                     nf_parts.append(None)
                     continue
                 out_f = nf_dir / f"shot_{int(s_i['idx']):02d}_{_fb}.m4a"
                 seg_path = _resolve_work_audio(seg_i)
-                if not (out_f.is_file() and out_f.stat().st_size > 2048):
-                    if not seg_path or not seg_path.is_file():
-                        log(f"[NEURAL FOLEY] 跳过：找不到分段视频 {seg_i}（解析路径={seg_path}）")
-                        nf_parts = []
-                        break
-                    fp_txt = str(s_i.get("sound") or s_i.get("location") or "realistic cinema environmental foley, subtle footsteps and cloth rustle").strip()
-                    try:
-                        res_f = audio_post.generate_neural_foley_clip(
-                            _fc, ff, seg_path, fp_txt, out_f,
-                            duration=float(dur_i), seed=int(s_i.get("seed") or 42) + 17,
-                            prefix=f"{spec.slug}_s{int(s_i['idx']):02d}_foley",
-                        )
-                    except Exception as exc:
-                        log(f"[NEURAL FOLEY] 场 {int(s_i['idx']):02d} {_fb} 失败并跳过: {exc}")
-                        res_f = None
-                    if not res_f:
-                        nf_parts = []
-                        break
-                generated_cnt += 1
-                nf_parts.append(out_f)
+                if not seg_path or not seg_path.is_file():
+                    log(f"[NEURAL FOLEY] 跳过：找不到分段视频 {seg_i}（解析路径={seg_path}）")
+                    nf_parts.append(None)
+                    continue
+                fp_txt = str(s_i.get("sound") or s_i.get("location") or "realistic cinema environmental foley, subtle footsteps and cloth rustle").strip()
+                try:
+                    res_f = audio_post.cached_foley_clip(
+                        _fc, _fb, ff, seg_path, fp_txt, out_f,
+                        duration=float(dur_i), seed=int(s_i.get("seed") or 42) + 17,
+                        prefix=f"{spec.slug}_s{int(s_i['idx']):02d}_foley",
+                    )
+                except Exception as exc:
+                    log(f"[NEURAL FOLEY] 场 {int(s_i['idx']):02d} {_fb} 失败并跳过: {exc}")
+                    res_f = None
+                generated_cnt += int(bool(res_f))
+                nf_parts.append(res_f)
             if generated_cnt > 0 and len(nf_parts) == len(segments):
-                # 逐场对神经拟音做精确时长对齐与 30ms 边界柔和淡入淡出（有对白场填纯静音），消除切场爆音且绝不污染台词
-                nf_smooth: list[Path] = []
-                for nfi, (nfp, dur_i) in enumerate(zip(nf_parts, audio_durations)):
-                    dur_f = max(0.2, float(dur_i))
-                    out_sm = work / f"_nf_sm_{nfi:02d}.wav"
-                    if nfp is None:
-                        vid.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{dur_f:.3f}", "-c:a", "pcm_s16le", str(out_sm)])
-                    else:
-                        fo_st = max(0.0, dur_f - 0.030)
-                        af_sm = f"apad=whole_dur={dur_f:.3f},atrim=0:{dur_f:.3f},afade=t=in:st=0:d=0.030,afade=t=out:st={fo_st:.3f}:d=0.030"
-                        vid.run([ff, "-y", "-v", "error", "-i", str(nfp), "-af", af_sm, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out_sm)])
-                    nf_smooth.append(out_sm)
-                nf_list = work / "_nf_concat.txt"
-                nf_list.write_text("\n".join(f"file '{p.resolve()}'" for p in nf_smooth), encoding="utf-8")
-                nf_cat = work / "_neural_foley_full.wav"
-                vid.run([ff, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(nf_list), "-c:a", "pcm_s16le", str(nf_cat)])
+                nf_cat = audio_post.align_foley_clips(
+                    ff, nf_parts, shot_starts, durations, total, work / "_neural_foley_full.wav",
+                )
                 mixed_nf = work / "_cat_audio_adr_foley.wav"
                 audio_post.mix_foley_under_dialogue(ff, native_audio_path, nf_cat, mixed_nf, foley_volume=0.30)
                 if mixed_nf.is_file() and mixed_nf.stat().st_size > 4096:
@@ -2466,12 +2500,28 @@ def _assemble(
     return Path(out_mp4), total
 
 
+def _cast_labels(spec: FilmSpec) -> dict[str, str]:
+    """早期制片脚本使用英文名，定妆描述能唯一对应角色库时沿用库里的中文名。"""
+    by_look: dict[str, set[str]] = {}
+    for role in spec.characters_meta:
+        if role.get("look") and role.get("name"):
+            by_look.setdefault(str(role["look"]), set()).add(str(role["name"]))
+    labels = {}
+    for shot in spec.shots:
+        for key, look in (shot.get("cast_desc") or {}).items():
+            names = by_look.get(str(look))
+            if names and len(names) == 1:
+                labels[key] = next(iter(names))
+    return labels
+
+
 def _build_studio_shots_payload(spec: FilmSpec, *, prefer_1080p: bool = False) -> list[dict[str, Any]]:
     """为演播台全分镜同步构建真实分镜列表（含单镜视频路径、台词、景别、机位、情绪与时长）。"""
     from filmkit import cinematography as cine
 
     up_matte = spec.film_dir / "clips_1080p_matte"
     out: list[dict[str, Any]] = []
+    labels = _cast_labels(spec)
     for s in spec.shots:
         idx = int(s["idx"])
         clip_1080 = up_matte / f"shot_{idx:02d}_sr1080_matte.mp4"
@@ -2480,21 +2530,42 @@ def _build_studio_shots_payload(spec: FilmSpec, *, prefer_1080p: bool = False) -
         source = "h3_1080p_matte" if (chosen_clip == clip_1080 and clip_1080.is_file()) else "h3_768p_raw"
         meta = read_record(spec.raw_dir / f"shot_{idx:02d}_meta.json")
         if meta or chosen_clip is not None:
-            checked = direction.review_take(s, meta)
+            checked = _review_raw(s, meta, clip_raw)
             if checked["qc_failed"]:
                 source += "+pending!" if checked["review_pending"] else "+failed!"
-        details = {k: s[k] for k in ("reaction_cut", "must_show_events", "prop_state", "break_continuity",
+        beats = s.get("beats") or []
+        scene = {**beats[0], **s} if len(beats) == 1 else s
+        names = {**(s.get("cast_names") or {}), **labels}
+
+        def display(text: str) -> str:
+            return re.sub(r"\{([\w-]+)\}", lambda m: names.get(m[1], m[0]), text)
+
+        roles = {k: names.get(scene[k], scene[k]) for k in ("speaker", "focus", "listener") if scene.get(k)}
+        speaker = roles.get("speaker", "")
+        line = str(scene.get("line") or scene.get("dialogue") or "").strip()
+        if speaker and line.startswith((speaker + "：", speaker + ":")):
+            line = line[len(speaker) + 1:].strip()
+        dialogue = f"{speaker}：{line}" if speaker and line and len(beats) == 1 else line
+        action = str(scene.get("action") or scene.get("prompt") or "").strip()
+        if not action and beats:
+            action = " ".join(str(b.get("action") or "") for b in beats).strip()
+        details = {k: scene[k] for k in ("reaction_cut", "must_show_events", "prop_state", "break_continuity",
                                       "continue_action", "prop_refs", "no_face", "reaction_duration",
-                                      "max_face_scale_change", "allow_scale_change") if s.get(k) is not None}
+                                      "max_face_scale_change", "allow_scale_change", "offscreen", "voice_over",
+                                      "location", "continuity_id", "eyeline", "chain_tail", "chain_tail_frames")
+                   if scene.get(k) is not None}
+        for key in ("reaction", "camera"):
+            if scene.get(key):
+                details[key] = display(str(scene[key]))
         out.append({
-            **details,
+            **details, **roles,
             "idx": idx,
-            "speaker": str(s.get("speaker") or ""),
-            "cast": list(s.get("refs") or ([s["speaker"]] if s.get("speaker") else [])),
-            "dialogue": str(s.get("line") or s.get("dialogue") or ""),
-            "subtitle": str(s.get("line") or s.get("dialogue") or ""),
-            "prompt": str(s.get("action") or s.get("prompt") or ""),
-            "acting": str(s.get("tone") or s.get("acting") or ""),
+            "speaker": speaker,
+            "cast": [names.get(k, k) for k in (s.get("refs") or ([speaker] if speaker else []))],
+            "dialogue": dialogue,
+            "subtitle": line,
+            "prompt": display(action),
+            "acting": str(scene.get("tone") or scene.get("acting") or ""),
             "overlay_text": "",
             "shot_scale": cine.infer_shot_scale(s),
             "camera_angle": cine.infer_camera_angle(s),
@@ -2557,10 +2628,10 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     w_768, h_768 = spec.resolution_768p()
     out_mp4, total = _assemble(spec, sources, w_out=w_768, h_out=h_768, work=spec.work_dir("768p"), out_name=out_name, crf=16, sub_outline=10)
     final_local = spec.film_dir / out_name
-    shutil.copy2(out_mp4, final_local)
+    copy_verified(out_mp4, final_local)
     spec.artifact_dir.mkdir(parents=True, exist_ok=True)
     if spec.artifact_dir.resolve() != spec.film_dir.resolve():
-        shutil.copy2(out_mp4, spec.artifact_dir / out_name)
+        copy_verified(out_mp4, spec.artifact_dir / out_name)
     build_sheets(spec, final_local)
     write_record(spec.film_dir / ".story_edit.json", read_record(spec.work_dir("768p") / "edit_plan.json"))
     write_record(spec.film_dir / ".story_draft.json", _story_snapshot(spec, final_local))
@@ -2935,9 +3006,9 @@ def upscale(
     out_mp4, total = _assemble(spec, sources, w_out=w_1080, h_out=h_1080, work=work, out_name=out_name,
                               crf=15, sub_outline=12, approved_plan=approved_plan)
     final_local = spec.film_dir / out_name
-    shutil.copy2(out_mp4, final_local)
+    copy_verified(out_mp4, final_local)
     if spec.artifact_dir.resolve() != spec.film_dir.resolve():
-        shutil.copy2(out_mp4, spec.artifact_dir / out_name)
+        copy_verified(out_mp4, spec.artifact_dir / out_name)
     _deoil_compare_sheet(spec, up_raw, up_matte, work)
     _final_sheet(spec, final_local, total, f"{spec.slug}_1080p_final_check.jpg", work / "_sheets")
     if publish:
@@ -3298,6 +3369,8 @@ def preflight(spec: FilmSpec) -> None:
             if res_ang and res_ang.is_file():
                 log(f"  [ANGLE34] {k} 3/4侧脸参考图就绪 -> {ang_p.name}")
     for spk, ap in spec.initial_anchors.items():
+        if not initial_anchor_ok(spec.anchor_dir, spk, Path(ap)):
+            continue
         assert Path(ap).is_file() and Path(ap).stat().st_size > 16_000, f"缺少声纹锚点 {spk}: {ap}"
     ff = vid.find_ffmpeg(None)
     assert vid.has_subtitles_filter(ff), "ffmpeg 不带 libass 字幕滤镜"
@@ -3386,7 +3459,13 @@ def rescore(spec: FilmSpec) -> list[dict[str, Any]]:
         mf = spec.raw_dir / f"shot_{idx:02d}_meta.json"
         if not raw.is_file():
             continue
-        m = json.loads(mf.read_text(encoding="utf-8")) if mf.is_file() else {}
+        m = read_record(mf)
+        raw_digest = file_digest(raw)
+        checked = _review_raw(s, m, raw, actual=raw_digest)
+        if checked.get("raw_mismatch"):
+            log(f"[s{idx:02d}] 无法核实原片，不能沿用旧画面和台词质检结果，仅重新查脸无法放行")
+            out.append(checked)
+            continue
         keys = spec.face_refs_for(s)
         vision = m.get("vlm") or {}
         vlm_ok = vlm_qc.review_passed(vision)
@@ -3402,7 +3481,8 @@ def rescore(spec: FilmSpec) -> list[dict[str, Any]]:
         # 仅显式重新评分可替换旧的综合结论，在线检查状态从保留的原始记录重新判定。
         m.pop("qc_failed", None)
         m.pop("review_pending", None)
-        m.update({"shot": idx, "identity": ident, "face_keys": keys, "judge": judge, "vlm_ok": vlm_ok, "asr_ok": asr_ok})
+        m.update({"shot": idx, "raw_digest": raw_digest, "identity": ident, "face_keys": keys,
+                  "judge": judge, "vlm_ok": vlm_ok, "asr_ok": asr_ok})
         m = direction.review_take(s, m)
         judge = m["judge"]
         if mf.is_file():
@@ -3450,12 +3530,14 @@ def expand_scene_beats_for_review(shots: list[dict[str, Any]], cn_names: dict[st
                 act = act.replace("{" + k + "}", nm)
             spk = str(b.get("speaker") or "")
             focus = str(b.get("focus") or spk)
-            for k in (focus, spk):
+            for k in (str(b.get("listener") or ""), focus, spk):
                 if k and k not in in_beat_keys and not b.get("no_face"):
                     in_beat_keys.insert(0, k)
             cast_list = [] if b.get("no_face") else [cn.get(k) or names.get(k, k) for k in in_beat_keys]
             out.append({
-                "idx": n, "speaker": spk, "line": str(b.get("line") or ""), "tone": str(b.get("tone") or ""),
+                "idx": n, "speaker": cn.get(spk) or names.get(spk, spk), "line": str(b.get("line") or ""), "tone": str(b.get("tone") or ""),
+                "listener": cn.get(b.get("listener")) or names.get(b.get("listener"), b.get("listener") or ""),
+                "reaction": b.get("reaction") or "", "prop_state": b.get("prop_state") or s.get("prop_state") or "",
                 "action": f"{cam}. {act}".strip(". "), "duration": round(en - st, 2),
                 "shot_scale": str(b.get("scale") or "") or cine.infer_shot_scale({"action": cam}),
                 "eyeline": str(b.get("eyeline") or "") or ("at_prop" if b.get("no_face") else ("each_other" if len(cast_list) >= 2 else "off_right")),
@@ -3482,12 +3564,7 @@ def review_script(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
     if use_llm:
         load_gemini_credentials()
     # 整场戏的角色 key → 角色圣经中文名（按定妆描述对齐），避免审稿把英文名误报为未建档角色
-    cn_names: dict[str, str] = {}
-    for s in spec.shots:
-        for k, desc in dict(s.get("cast_desc") or {}).items():
-            for m in spec.characters_meta or []:
-                if str(m.get("look") or "") == str(desc) and m.get("name"):
-                    cn_names[k] = str(m["name"])
+    cn_names = _cast_labels(spec)
     report = sr_mod.audit_script_smart(
         ep_meta, expand_scene_beats_for_review(spec.shots, cn_names),
         characters=spec.characters_meta or None,

@@ -130,6 +130,9 @@ def test_cloud_only_and_mixed_route_budget(queue, studio, monkeypatch):
          patch.object(sys, "argv", ["make_film.py", str(cfg_path), "--check"]):
         make_film.main()
     cfg.update(redrive_dubbed_lips=True)
+    # 本镜最初是空镜，后加台词仍保留剪辑台关闭口型的选择。
+    assert cfg["shots"][0]["lip_sync"] is False and budget.queued_peak_gb(cfg) == 0
+    cfg["shots"][0]["lip_sync"] = True
     assert budget.queued_peak_gb(cfg) == budget.LIPS_PEAK_GB
     client = SimpleNamespace(has_node=lambda node: True, combo_options=lambda *args: [])
     with patch("filmkit.pipeline.preflight._check_lips_models") as lips:

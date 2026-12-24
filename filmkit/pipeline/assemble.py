@@ -1,20 +1,33 @@
 """filmkit pipeline: assemble 段(从 make_film.py 拆出,行为不变)。
 """
 from .. import video as vid
-from . import direction
+from . import direction, keyframes
 from pathlib import Path
 from .common import log, MIN_BYTES
 
 def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
-             dialogue_track=None, subtitle_pauses=None, kept_shot_indices=None, *, dialogue_builder=None):
+             dialogue_track=None, subtitle_pauses=None, kept_shot_indices=None, *, dialogue_builder=None,
+             staging_stem=None):
     """拼接 + 混音 + 烧字幕 + 可选商业追更片尾卡。segments 是相对 workdir 的路径。"""
     segments = list(segments)
+    subtitle_stem = staging_stem or cfg["title"]
     durations = [float(d) for d in durations]
     raw_shots = direction.timeline_shots(cfg.get("shots") or [], len(segments), kept_shot_indices)
     cleanup_extra = []
     # 保留原始音轨来源与原长，供真语音 L-Cut 提前切画时延续说话人完整尾音
     audio_segments = list(segments)
     audio_durations = list(durations)
+    for i, shot in enumerate(raw_shots):
+        if not shot.get("keyframes"):
+            continue
+        source = workdir / segments[i]
+        edited = keyframes.apply_keyframes(
+            ffmpeg, ffprobe, source, workdir / f"_kf_{i:02d}.mp4", shot["keyframes"],
+            crf=cfg.get("crf", 18), preset=cfg.get("preset", "medium"), threads=cfg.get("encode_threads", 1),
+        )
+        if edited != source:
+            segments[i] = edited.name
+            cleanup_extra.append(edited.name)
 
     # 1) 同场景跨镜统一光色调色（消除相邻镜头白平衡一冷一暖、曝光一明一暗的拼盘感）
     scene_cm_mode = cfg.get("scene_color_match", True)
@@ -123,17 +136,11 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         )
         durations = adjusted_durs
         total = sum(durations)
-        transition = None
-    else:
-        transition = vid.build_transition_filter(
-            durations,
-            cfg.get("transition", "fade"),
-            float(cfg.get("transition_duration", 0.35)),
-            shot_transitions=shot_transitions if has_custom_tr else None,
-        )
-        if transition:
-            tr_desc = "逐镜定制(硬切/闪白/淡化)" if has_custom_tr else f"{cfg.get('transition')} {cfg.get('transition_duration', 0.35)}s"
-            log(f"  转场:{tr_desc}")
+    # 叠化已改变剪辑点。闪白、淡黑等单流效果要跟随新时间轴。
+    transition = vid.build_transition_filter(
+        durations, default_tr, float(cfg.get("transition_duration", 0.35)),
+        shot_transitions=shot_transitions if has_custom_tr else None,
+    )
 
     # 同一条最终时间轴驱动独立配音、字幕和气口。镜内语速保留原始口型时长。
     if dialogue_builder is not None:
@@ -170,10 +177,10 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     use_karaoke = (bool(raw_karaoke) if raw_karaoke is not None else (not is_clean_film))
     if subtitles or title_banner or overlays or top_badge or outro_badge:
         if subtitles:
-            srt_name = f"{cfg['title']}.srt"   # 留着,想单独发字幕文件时能直接用
+            srt_name = f"{subtitle_stem}.srt"
             vid.write_srt(workdir / srt_name, subtitles, strip_speaker=strip_speaker)
         if sub_preset and sub_preset != "classic_srt" and sub_preset in vid.SUBTITLE_PRESETS:
-            ass_name = f"{cfg['title']}.ass"
+            ass_name = f"{subtitle_stem}.ass"
             vid.write_ass(
                 workdir / ass_name,
                 subtitles,
@@ -193,7 +200,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             )
             subtitle_filter = vid.build_ass_filter(ass_name, cfg.get("fontsdir"))
             profile_tag = (
-                "爆梗轻综艺版·顶部贴条+完整闭环" if is_viral_skit
+                "爆梗轻综艺版" if is_viral_skit
                 else ("纯净电影版·去说话人前缀" if is_clean_film else "音频气口对齐+抖音安全区")
             )
             log(f"  字幕模板: ASS 动态花字 ({sub_preset}, {profile_tag}"
@@ -203,7 +210,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 + (f" + 片头卡「{title_banner}」" if title_banner else "")
                 + (f" + 规则徽章 {len(overlays)} 处" if (overlays and not is_clean_film and not is_viral_skit) else ""))
         elif subtitles:
-            subtitle_filter = vid.build_subtitle_filter(f"{cfg['title']}.srt", style, cfg.get("fontsdir"))
+            subtitle_filter = vid.build_subtitle_filter(f"{subtitle_stem}.srt", style, cfg.get("fontsdir"))
 
     # 点状 SFX / 毫秒级 Foley 音效贴片轨:按每镜起始时间或精确镜内偏移排轨 (48kHz 真立体声)
     sfx_track = None
@@ -280,6 +287,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             audio_durations=audio_durations,
             cut_overlaps=xfade_overlaps,
             normalize_shots=bool(cfg.get("shot_loudness_match", True)),
+            shot_gains=[s.get("audio_gain") for s in raw_shots],
         )
         if native:
             glue_notes = []
@@ -309,7 +317,10 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                     (raw_shots[si] if (si < len(raw_shots) and isinstance(raw_shots[si], dict)) else {})
                     for si in range(len(segments))
                 ]
-                eligible_flags = [audio_post.should_run_neural_foley_for_shot(sh) for sh in shot_dicts]
+                eligible_flags = [
+                    i < len(raw_shots) and audio_post.should_run_neural_foley_for_shot(sh)
+                    for i, sh in enumerate(shot_dicts)
+                ]
                 if not any(eligible_flags):
                     log("  帧级神经拟音: 自动跳过（全部镜头含原生对白，已屏蔽 MMAudio 防外语乱语）")
                     _fc, _fb = None, None
@@ -321,43 +332,34 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                     except Exception:
                         _fc, _fb = None, None
                 if _fc and _fb:
-                    nf_smooth: list[Path] = []
-                    generated_cnt = 0
-                    for si, (seg_i, dur_i, sh_i, want_nf) in enumerate(zip(segments, audio_durations, shot_dicts, eligible_flags)):
-                        dur_f = max(0.2, float(dur_i))
-                        sm_f = workdir / f"_nf_sm_{si:02d}.wav"
+                    from itertools import accumulate
+
+                    nf_parts = []
+                    for seg_i, dur_i, sh_i, want_nf in zip(segments, raw_vid_durations, shot_dicts, eligible_flags):
                         if not want_nf:
-                            vid.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{dur_f:.3f}", "-c:a", "pcm_s16le", str(sm_f)])
-                            nf_smooth.append(sm_f)
-                            cleanup_extra.append(sm_f.name)
+                            nf_parts.append(None)
                             continue
                         fp_txt = str(sh_i.get("sound") or sh_i.get("prompt") or "realistic cinema environmental foley").strip()[:220]
-                        raw_f = workdir / f"_nf_raw_{si:02d}_{_fb}.m4a"
+                        shot_no = sh_i["idx"]
+                        raw_f = workdir / "_neural_foley" / f"shot_{shot_no:02d}_{_fb}.m4a"
                         try:
-                            res_f = audio_post.generate_neural_foley_clip(
-                                _fc, ffmpeg, workdir / seg_i, fp_txt, raw_f,
-                                duration=float(dur_i), seed=100 + si * 17, prefix=f"studio_s{si + 1:02d}_foley",
+                            res_f = audio_post.cached_foley_clip(
+                                _fc, _fb, ffmpeg, workdir / seg_i, fp_txt, raw_f,
+                                duration=float(dur_i), seed=100 + (shot_no - 1) * 17, prefix=f"studio_s{shot_no:02d}_foley",
                             )
                         except Exception as exc:
-                            log(f"  帧级神经拟音 ({_fb}) 镜头 {si + 1} 失败并跳过: {exc}")
+                            log(f"  帧级神经拟音 ({_fb}) 镜头 {shot_no} 失败并跳过: {exc}")
                             res_f = None
-                        if not res_f:
-                            nf_smooth = []
-                            break
-                        fo_st = max(0.0, dur_f - 0.030)
-                        af_sm = f"apad=whole_dur={dur_f:.3f},atrim=0:{dur_f:.3f},afade=t=in:st=0:d=0.030,afade=t=out:st={fo_st:.3f}:d=0.030"
-                        vid.run([ffmpeg, "-y", "-v", "error", "-i", str(raw_f), "-af", af_sm, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(sm_f)])
-                        nf_smooth.append(sm_f)
-                        generated_cnt += 1
-                        cleanup_extra += [raw_f.name, sm_f.name]
-                    if generated_cnt > 0 and len(nf_smooth) == len(segments):
-                        nf_list = workdir / "_nf_concat.txt"
-                        nf_list.write_text("\n".join(f"file '{p.resolve()}'" for p in nf_smooth), encoding="utf-8")
-                        nf_cat = workdir / "_neural_foley_full.m4a"
-                        vid.run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(nf_list), "-c:a", "aac", "-b:a", "192k", str(nf_cat)])
+                        nf_parts.append(res_f)
+                    generated_cnt = sum(bool(p) for p in nf_parts)
+                    if generated_cnt:
+                        starts = list(accumulate(durations, initial=0.0))[:-1]
+                        nf_cat = audio_post.align_foley_clips(
+                            ffmpeg, nf_parts, starts, raw_vid_durations, total, workdir / "_neural_foley_full.wav",
+                        )
                         nf_mixed = workdir / "_cat_audio_nf.m4a"
                         audio_post.mix_foley_under_dialogue(ffmpeg, workdir / native, nf_cat, nf_mixed, foley_volume=0.30)
-                        cleanup_extra += [nf_list.name, nf_cat.name]
+                        cleanup_extra.append(nf_cat.name)
                         if nf_mixed.is_file() and nf_mixed.stat().st_size > 4096:
                             native = nf_mixed.name
                             cleanup_extra.append(nf_mixed.name)
@@ -406,7 +408,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             except Exception as e:
                 log(f"  ! 连续底噪生成跳过: {e}")
 
-    out_name = f"{cfg['title']}_final.mp4"
+    out_name = f"{staging_stem}.mp4" if staging_stem else f"{cfg['title']}_final.mp4"
     # 有对白时把原生音效压低(给人声让位);没对白时原生音效就是主音,保持原声。
     native_volume = cfg.get("native_volume", 0.6) if dialogue_track else 1.0
     if "video_fade_out" in cfg:

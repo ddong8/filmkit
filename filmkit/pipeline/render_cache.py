@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -76,6 +77,30 @@ def write_record(path, record):
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
+
+
+def publish_verified(staged: Path, target: Path) -> Path:
+    """调用者持有输出目录锁。备份失败时保留原片，读者始终只能读到完整文件。"""
+    if staged == target or not staged.is_file() or not staged.stat().st_size:
+        raise ValueError("合成临时文件无效")
+    if target.is_file():
+        versions = target.parent / ".versions"
+        versions.mkdir(exist_ok=True)
+        backup = versions / f"{target.stem}-{uuid.uuid4().hex}{target.suffix}"
+        try:
+            os.link(target, backup)
+        except OSError:
+            shutil.copy2(target, backup)
+    return staged.replace(target)
+
+
+def copy_verified(source: Path, target: Path) -> Path:
+    """制片工作目录与交付目录可能跨卷，在目标目录落好完整副本再发布。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".stage-") as tmp:
+        staged = Path(tmp) / target.name
+        shutil.copy2(source, staged)
+        return publish_verified(staged, target)
 
 
 def lock_output(workdir):
@@ -177,6 +202,15 @@ def story_version(cfg, config_path, *, sources=None):
     return digest(([cfg.get(k) for k in fields], assets))
 
 
+def _legacy_rewrote_line(cfg, text, speaker):
+    """只淘汰旧普通话清洗规则曾改字的台词和参考转写，不影响其余已录好的句子。"""
+    if not cfg.get("mandarin_strict_clone", True):
+        return False
+    ref_text = (cfg.get("voice_ref_texts") or {}).get(speaker or "") or ""
+    pattern = r"[啥咋俺咱]|[哪这那]儿|整明白|老鼻子|唠嗑|稀罕|(?<![女婴孤小男幼育产健])儿(?=[，。！？；、\s]|$)"
+    return bool(re.search(pattern, text) or re.search(pattern, str(ref_text)))
+
+
 def _dialogue_keys(cfg, mode, lines, config_path, sources):
     """顺序和并发度不决定音色。只把本句使用的角色、参考音频和表演参数纳入键。"""
     settings = (mode, cfg.get("tts_model"), cfg.get("tts_base_url"), cfg.get("mandarin_strict_clone", True))
@@ -195,7 +229,10 @@ def _dialogue_keys(cfg, mode, lines, config_path, sources):
                 (cfg.get("voice_rates") or {}).get(spk_key),
                 (cfg.get("voice_pitches") or {}).get(spk_key),
             )
-        keys.append(digest((settings, speakers[spk_key], text, extra)))
+        params = (settings, speakers[spk_key], text, extra)
+        if _legacy_rewrote_line(cfg, text, speaker):
+            params += ("verbatim",)
+        keys.append(digest(params))
     return keys
 
 
@@ -255,6 +292,7 @@ def dialogue_tracks(workdir, cfg, config_path, required, synth=None, *, synth_ba
     if not isinstance(saved, list) or not all(isinstance(item, dict) for item in saved):
         saved = []
     if (len(saved) == len(lines) and all("key" not in item for item in saved)
+            and not any(_legacy_rewrote_line(cfg, text, speaker) for _, text, speaker, _ in lines)
             and _legacy_dialogue_matches(cfg, mode, lines, config_path, sources, record.get("input"))):
         for item, key in zip(saved, keys):
             item["key"] = key
@@ -342,7 +380,7 @@ class RenderCache:
         } and not k.startswith(("upscale_", "timeout_", "lips_", "lip_", "_", "tts_"))}
         spec = {k: v for k, v in shot.items() if k not in {
             "pick", "subtitle", "trim_start", "trim_end", "product_overlay", "product_overlay_pos",
-            "transition", "speaker_side", "lip_sync",
+            "transition", "speaker_side", "lip_sync", "keyframes", "audio_gain",
         }}
         sources = [self.sources(p) for p, _ in refs]
         for value in [shot.get("first_frame"), shot.get("last_frame"), shot.get("scene_reference"),
