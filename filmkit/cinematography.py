@@ -1296,9 +1296,9 @@ def _beat_weight(
     chars = count_spoken_cn_chars(line)
     if not chars:
         return min_silent_sec
-    # 首尾起落与句内停顿占用真实时间，不能在已经填满的发声窗口外另许气口。
+    # 首尾起落与句内停顿占用真实时间（2.4 字/秒已包含常规停顿，仅追加紧凑句内气口缓冲避免单镜被过度拉长诱发后段漂移）。
     pauses = len(re.findall(r"[，、；。！？,;!?…—]+(?=.+)", line))
-    return max(min_spoken_sec, chars / max(1.6, target_cps) + 0.65 + min(0.5, pauses * 0.18))
+    return max(min_spoken_sec, chars / max(1.6, target_cps) + 0.65 + min(0.24, pauses * 0.08))
 
 
 def plan_scene_takes(

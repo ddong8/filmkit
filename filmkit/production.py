@@ -816,6 +816,45 @@ def _dynamics_rank_bonus(dyn: dict[str, Any] | None) -> float:
     return round(bonus, 4)
 
 
+def _fast_take_acceptable(shot: dict[str, Any], rec: dict[str, Any]) -> bool:
+    """快速版（--fast）高质快拍早停判据：
+    1) 完整过审或待人工复核直接停；
+    2) 默认模式下（除非设置 FILMKIT_FAST_STRICT_PASS=1），只要台词/声纹通过、无表演/机位硬伤（direction.acting_faults）、
+       无必达动作缺失/文字乱码、VLM >= 6.2 且主配角人脸与在画率均过底线，即免跑第二遍省 ~45% GPU 耗时。
+    """
+    if (rec.get("judge") or {}).get("passed") or rec.get("review_pending"):
+        return True
+    if os.environ.get("FILMKIT_FAST_STRICT_PASS", "0").strip().lower() in ("1", "true", "on"):
+        return False
+    if not bool(rec.get("asr_ok", True)):
+        return False
+    vlm = rec.get("vlm") or {}
+    if not vlm.get("skipped"):
+        if vlm_qc.review_score(vlm) < 6.2:
+            return False
+        if vlm.get("garbled_prop_text") is True:
+            return False
+        if vlm_qc.unverified_events(shot, vlm):
+            return False
+    if direction.acting_faults(shot, rec.get("dynamics") or {}):
+        return False
+    per_beats = list((rec.get("identity") or {}).get("per_beat") or [])
+    for pb in per_beats:
+        if pb.get("skipped"):
+            continue
+        sc = str(pb.get("scale") or "").strip().lower()
+        id_floor = 0.50 if sc in ("wide", "medium_wide") else (0.54 if sc in ("two_shot", "ots") else 0.60)
+        pres_floor = 0.34 if sc in ("wide", "medium_wide") else (0.42 if sc == "two_shot" else 0.50)
+        if float(pb.get("mean") or 0.0) < id_floor or float(pb.get("presence") or 0.0) < pres_floor:
+            return False
+        for cs in pb.get("costars") or []:
+            if cs.get("skipped"):
+                continue
+            if float(cs.get("mean") or 0.0) < 0.44 or float(cs.get("presence") or 0.0) < 0.34:
+                return False
+    return True
+
+
 def _is_high_score_draft(rec: dict[str, Any]) -> bool:
     """Turbo 草稿早停门禁：已通过全部硬质检且 VLM>=7.2、ArcFace>=0.72、GNM>=0.88 且无僵硬/口型异常时提前进入精拍。"""
     if not (rec.get("judge", {}).get("passed") and rec.get("asr_ok") and rec.get("vlm_ok")):
@@ -1705,7 +1744,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 last_fix_hint = direction.correction(rec)
                 fast_vlm_score = vlm_qc.review_score(rec.get("vlm"))
                 fast_id_mean = float(rec["judge"]["primary_mean"])
-                if rec["judge"]["passed"] or rec.get("review_pending"):
+                if _fast_take_acceptable(s, rec):
                     break
                 if attempt + 1 < max_fast:
                     log(
