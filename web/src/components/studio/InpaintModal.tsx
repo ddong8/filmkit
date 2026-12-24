@@ -282,6 +282,7 @@ export function InpaintModal({
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
               className="max-h-[46dvh] max-w-full cursor-crosshair touch-none rounded border border-slate-800"
             />
           </div>

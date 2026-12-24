@@ -818,7 +818,7 @@ def build_qc_prompt_context(
     parts: list[str] = []
     base = (prompt_context or "").strip()
     if base:
-        parts.append(base)
+        parts.append(base[:2400])
     extra = GENRE_QC_CRITERIA.get((preset or "").strip().lower(), "")
     if extra:
         parts.append(extra)
@@ -853,7 +853,7 @@ def _call_gemini_vision(api_key: str, model: str, strip_jpg: Path, prompt_contex
     b64 = base64.b64encode(strip_jpg.read_bytes()).decode("ascii")
     user_text = _QC_SYSTEM_PROMPT
     if prompt_context:
-        user_text += f"\n\nIntended shot description:\n{prompt_context[:1800]}"
+        user_text += f"\n\nIntended shot description:\n{prompt_context[:4800]}"
     api_base = (os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
     url = f"{api_base}/v1beta/models/{model}:generateContent"
     payload = {
@@ -886,7 +886,7 @@ def _call_openai_compat_vision(
     b64 = base64.b64encode(strip_jpg.read_bytes()).decode("ascii")
     user_text = _QC_SYSTEM_PROMPT
     if prompt_context:
-        user_text += f"\n\nIntended shot description:\n{prompt_context[:1800]}"
+        user_text += f"\n\nIntended shot description:\n{prompt_context[:4800]}"
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     payload = {
         "model": model,
@@ -947,7 +947,7 @@ def _score_dict_to_result(
                 ev_txt = str(item.get("event") or "").strip()
                 if ev_txt and ev_txt not in missing_events:
                     missing_events.append(ev_txt)
-        if data.get("all_events_present") is False:
+        if data.get("all_events_present") is False or (not events_verified and "all_events_present" not in data):
             events_ok = False
             if not missing_events:
                 missing_events = list(req_events)

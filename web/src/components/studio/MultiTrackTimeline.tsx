@@ -113,6 +113,32 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
     [layoutClips, selectedShotId]
   );
 
+  const liveSubtitles = useMemo(
+    () =>
+      layoutClips
+        .map((c) => ({
+          shot_id: c.shot_id,
+          start: c.start,
+          end: c.start + c.duration,
+          text: (c.subtitle || c.dialogue || "").trim(),
+        }))
+        .filter((s) => Boolean(s.text)),
+    [layoutClips]
+  );
+
+  const liveSfxMarkers = useMemo(
+    () =>
+      layoutClips
+        .filter((c) => Boolean((c.sfx || "").trim()))
+        .map((c) => ({
+          shot_id: c.shot_id,
+          sort_order: c.sort_order,
+          time: c.start,
+          name: (c.sfx || "").trim(),
+        })),
+    [layoutClips]
+  );
+
   const trackWidth = Math.max(640, Math.ceil(totalDuration * pxPerSec) + 80);
 
   const previewSrc = useMemo(() => {
@@ -332,8 +358,14 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
                 hlsUrl={previewHlsUrl}
                 fallbackSrc={previewSrc}
                 playsInline
+                onPlay={() => setPlaying(true)}
+                onPause={() => setPlaying(false)}
                 onTimeUpdate={(e) => {
-                  if (data?.has_video) setPlayhead(e.currentTarget.currentTime);
+                  if (data?.has_video) {
+                    setPlayhead(e.currentTarget.currentTime);
+                  } else if (selectedClip) {
+                    setPlayhead(selectedClip.start + e.currentTarget.currentTime);
+                  }
                 }}
                 onEnded={() => setPlaying(false)}
                 className="max-h-60 w-full object-contain"
@@ -983,7 +1015,7 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
 
             {/* Track 3: 字幕块轨 */}
             <div className="relative h-10 border-b border-slate-800 bg-slate-950/60">
-              {(data?.subtitles || []).map((sub, si) => {
+              {liveSubtitles.map((sub, si) => {
                 const left = sub.start * pxPerSec;
                 const w = Math.max(28, (sub.end - sub.start) * pxPerSec);
                 const active = selectedClip?.shot_id === sub.shot_id;
@@ -1056,7 +1088,7 @@ export function MultiTrackTimeline({ episodeId, onUnauthorized, onChanged }: Pro
               )}
 
               {/* 点状 SFX 音效标记针 */}
-              {(data?.sfx_markers || []).map((m, mi) => (
+              {liveSfxMarkers.map((m, mi) => (
                 <div
                   key={`${m.shot_id}-${mi}`}
                   style={{ left: `${m.time * pxPerSec}px` }}

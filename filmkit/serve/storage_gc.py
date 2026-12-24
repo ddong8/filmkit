@@ -57,17 +57,30 @@ def _collect_referenced_paths(studio: Any, root: Path, *, strict: bool = False) 
             if p.get("bgm_path"):
                 refs.add((root / str(p["bgm_path"]).lstrip("/")).resolve())
             for c in studio.list_characters(p["id"]):
-                for k in ("reference_path", "voice_ref_path"):
+                for k in ("reference_path", "voice_ref_path", "lora_path"):
                     if c.get(k):
                         refs.add((root / str(c[k]).lstrip("/")).resolve())
+                for lp in c.get("lora_dataset") or []:
+                    if lp:
+                        refs.add((root / str(lp).lstrip("/")).resolve())
             for sc in studio.list_scenes(p["id"]):
-                if sc.get("image_path"):
-                    refs.add((root / str(sc["image_path"]).lstrip("/")).resolve())
+                for k in ("reference_path", "image_path"):
+                    if sc.get(k):
+                        refs.add((root / str(sc[k]).lstrip("/")).resolve())
+            if hasattr(studio, "list_props"):
+                for pr in studio.list_props(p["id"]):
+                    if pr.get("reference_path"):
+                        refs.add((root / str(pr["reference_path"]).lstrip("/")).resolve())
             for ep in studio.list_episodes(p["id"]):
                 if ep.get("bgm_path"):
                     refs.add((root / str(ep["bgm_path"]).lstrip("/")).resolve())
+                if hasattr(studio, "list_publish_jobs"):
+                    for pj in studio.list_publish_jobs(ep["id"]):
+                        for k in ("video_path", "cover_path"):
+                            if pj.get(k):
+                                refs.add((root / str(pj[k]).lstrip("/")).resolve())
                 for sh in studio.list_shots(ep["id"]):
-                    for k in ("tts_preview_path", "last_frame_path"):
+                    for k in ("tts_preview_path", "last_frame_path", "product_overlay_path", "driving_video_path"):
                         if sh.get(k):
                             refs.add((root / str(sh[k]).lstrip("/")).resolve())
                     for cand in sh.get("candidates") or []:

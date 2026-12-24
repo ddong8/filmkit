@@ -1820,6 +1820,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     ) -> None:
         try:
             _track_resume(state, fn_name, body)
+            _persist_batch(kind, key, state)
             threading.Thread(target=target, daemon=True).start()
         except BaseException as exc:
             _fail_batch_startup(kind, key, state, exc)
@@ -2548,6 +2549,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         total_shots = 0
         planned_engines: list[str] = []
         for ep in target_eps:
+            _enforce_script_approval_gate(ep["id"])
             shots = studio.list_shots(ep["id"])
             todo = [
                 s for s in shots
@@ -2937,6 +2939,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                         out[f"{scope}:{key}"] = {"scope": scope, "id": key, **st["resume"]}
         return out
 
+    resume_boot_done = threading.Event()
+
     def _resume_sync_loop() -> None:
         last = None
         while not getattr(srv, "_stopping", False):
@@ -2953,7 +2957,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                for k, v in abandoned.items() if v.get("resume")}
                     if entries:
                         _resume_after_restart(entries, 0)
-                if cur != last and not foreign_running:
+                if cur != last and not foreign_running and (resume_boot_done.is_set() or bool(cur)):
                     resume_file.parent.mkdir(parents=True, exist_ok=True)
                     tmp = resume_file.with_suffix(f".{uuid.uuid4().hex}.tmp")
                     tmp.write_text(_json.dumps(cur, ensure_ascii=False), encoding="utf-8")
@@ -2971,43 +2975,62 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 time.sleep(0.5)
 
     def _resume_after_restart(entries: dict[str, dict[str, Any]], wait_sec: float) -> None:
-        time.sleep(wait_sec)  # 等云算力状态从持久化文件接回来
         try:
-            ready = (srv.compute.get_status() or {}).get("status") == "ready"
-        except Exception:
-            ready = False
-        cur_i2v = (studio.get_settings().get("video_i2v_engine") or "comfy_h3").strip()
-        for ent in entries.values():
-            scope = f"{ent.get('scope')}:{ent.get('id')}"
-            current = studio.get_batch_job(scope)
-            if current and not current.get("interrupted"):
-                continue
-            fn_name = ent.get("fn") or ""
-            fn_body = resume_fns.get(fn_name)
-            if not fn_body:
-                continue
-            fn, model = fn_body
-            body_d = {**(ent.get("body") or {}), "force": False}
-            jobs = batch_jobs if ent.get("scope") == "episode" else project_batch_jobs
-            cloud_no_gpu = (
-                fn_name in ("batch_animate_episode", "batch_animate_project_episodes")
-                and cur_i2v in ("gemini_omni", "openai_compat")
-            )
-            if not ready and not cloud_no_gpu:
-                scope_kind = "episode" if ent.get("scope") == "episode" else "project"
-                with batch_lock:
-                    jobs[ent["id"]] = {
-                        "running": False, "mode": "", "total": 0, "done": 0, "succeeded": 0, "failed": 0,
-                        "errors": ["上次批量因演播台更新中断，云算力未就绪没有自动续跑；启动算力后再点一次批量即可接着做（已完成的会跳过）"],
-                        "interrupted": True, "updated_at": time.time(),
-                    }
-                    _persist_batch(scope_kind, ent["id"], jobs[ent["id"]])
-                continue
+            time.sleep(wait_sec)  # 等云算力状态从持久化文件接回来
             try:
-                fn(ent["id"], model(**body_d))
-                srv.log(f"  已自动续跑更新前中断的批量任务 {ent['fn']} {ent['id']}")
-            except Exception as e:
-                srv.log(f"  续跑批量任务 {ent['fn']} {ent['id']} 失败: {e}")
+                ready = _is_comfy_ready(studio.get_settings()) or (srv.compute.get_status() or {}).get("status") == "ready"
+            except Exception:
+                ready = False
+            cur_i2v = (studio.get_settings().get("video_i2v_engine") or "comfy_h3").strip()
+            for ent in entries.values():
+                scope = f"{ent.get('scope')}:{ent.get('id')}"
+                current = studio.get_batch_job(scope)
+                if current and not current.get("interrupted"):
+                    continue
+                fn_name = ent.get("fn") or ""
+                fn_body = resume_fns.get(fn_name)
+                if not fn_body:
+                    continue
+                fn, model = fn_body
+                body_d = {**(ent.get("body") or {}), "force": False}
+                jobs = batch_jobs if ent.get("scope") == "episode" else project_batch_jobs
+                cur_t2i = (studio.get_settings().get("t2i_engine") or "").strip()
+                cloud_no_gpu = (
+                    (fn_name == "batch_generate_episode" and cur_t2i in ("gemini_imagen", "openai_compat"))
+                    or (
+                        fn_name in ("batch_animate_episode", "batch_animate_project_episodes")
+                        and cur_i2v in ("gemini_omni", "openai_compat")
+                    )
+                )
+                if not ready and not cloud_no_gpu:
+                    scope_kind = "episode" if ent.get("scope") == "episode" else "project"
+                    prev_st = dict(current or {})
+                    prev_errs = list(prev_st.get("errors") or [])
+                    msg_offline = "上次批量因演播台更新中断，云算力未就绪没有自动续跑；启动算力后再点一次批量即可接着做（已完成的会跳过）"
+                    if msg_offline not in prev_errs:
+                        prev_errs.append(msg_offline)
+                    with batch_lock:
+                        jobs[ent["id"]] = {
+                            "mode": "",
+                            "total": 0,
+                            "done": 0,
+                            "succeeded": 0,
+                            "failed": 0,
+                            **prev_st,
+                            "running": False,
+                            "errors": prev_errs[-50:],
+                            "interrupted": True,
+                            "updated_at": time.time(),
+                        }
+                        _persist_batch(scope_kind, ent["id"], jobs[ent["id"]])
+                    continue
+                try:
+                    fn(ent["id"], model(**body_d))
+                    srv.log(f"  已自动续跑更新前中断的批量任务 {ent['fn']} {ent['id']}")
+                except Exception as e:
+                    srv.log(f"  续跑批量任务 {ent['fn']} {ent['id']} 失败: {e}")
+        finally:
+            resume_boot_done.set()
 
     try:
         pending_resume = _json.loads(resume_file.read_text(encoding="utf-8")) if resume_file.is_file() else {}
@@ -3019,6 +3042,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             args=(pending_resume, float(os.environ.get("FILMKIT_RESUME_WAIT_SEC") or 45)),
             daemon=True,
         ).start()
+    else:
+        resume_boot_done.set()
     threading.Thread(target=_resume_sync_loop, daemon=True).start()
 
     from filmkit.serve.routes_admin import register_admin_routes

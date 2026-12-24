@@ -161,11 +161,11 @@ def _enhance_via_remote_gpu(
                 return None
             enh_wav = td_p / "enh48.wav"
             enh_wav.write_bytes(base64.b64decode(data["audio_b64"]))
-            # 与原音轨少量现场环境声做自然融合，避免纯降噪后出现真空断层感，再叠加电影 ADR EQ 压限
+            # 与原音轨少量立体声现场环境/空间反射做自然融合（对原轨挖空 300~3400Hz 人声主频以彻底消除相位梳状滤波与底噪回灌），再叠加电影 ADR EQ 压限
             b = max(0.0, min(0.5, float(ambient_blend)))
             fc = (
                 f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={1.0 - b * 0.45:.3f},{vocal_eq}[enh];"
-                f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,volume={b:.3f}[orig];"
+                f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,bandreject=f=1100:t=h:w=1800,volume={b:.3f}[orig];"
                 "[enh][orig]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[out]"
             )
             vid.run([
@@ -230,7 +230,7 @@ def polish_cinema_dialogue_audio(
                     b = max(0.0, min(0.5, float(ambient_blend)))
                     fc = (
                         f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={1.0 - b * 0.45:.3f},{vocal_eq}[enh];"
-                        f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,volume={b:.3f}[orig];"
+                        f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,bandreject=f=1100:t=h:w=1800,volume={b:.3f}[orig];"
                         "[enh][orig]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[out]"
                     )
                     vid.run([

@@ -152,12 +152,17 @@ export function StoryboardStudio({
   useEffect(() => {
     setBannerDraft(detail?.episode?.title_banner || "");
     setRenameEpTitle(detail?.episode?.title || "");
+    setStoryText(detail?.episode?.story_text ?? "");
     setRenamingEp(false);
     setConfirmDeleteEp(false);
     if (detail) {
       setShowAiBox((detail.shots?.length ?? 0) === 0);
     }
-  }, [detail?.episode?.id, detail?.episode?.title_banner, detail?.episode?.title]);
+  }, [detail?.episode?.id, detail?.episode?.title_banner, detail?.episode?.title, detail?.episode?.story_text]);
+
+  useEffect(() => {
+    setStyleDraft(project.style || "");
+  }, [project.id, project.style]);
 
   useEffect(() => {
     if (!episode?.id || shots.length < 2) {
@@ -1620,7 +1625,7 @@ export function StoryboardStudio({
                 key={`${episode.id}:${episodeVideoSrc}`}
                 controls
                 playsInline
-                hlsUrl={`/api/studio/episodes/${episode.id}/hls/master.m3u8`}
+                hlsUrl={`/api/studio/episodes/${episode.id}/hls/master.m3u8?v=${encodeURIComponent(episodeVideoSrc)}`}
                 fallbackSrc={episodeVideoSrc}
                 onError={() => {
                   const fallback = `/api/studio/episodes/${episode.id}/video?t=${Date.now()}`;
@@ -1681,8 +1686,14 @@ export function StoryboardStudio({
               <label className="mb-1 block text-xs text-slate-400">故事梗概或小说章节正文</label>
               <textarea
                 rows={4}
-                value={storyText || episode?.story_text || ""}
+                value={storyText}
                 onChange={(e) => setStoryText(e.target.value)}
+                onBlur={async () => {
+                  if (episode && storyText !== (episode.story_text || "")) {
+                    await studioApi.patchEpisode(episode.id, { story_text: storyText });
+                    await onRefreshAll();
+                  }
+                }}
                 placeholder="粘贴本集小说或剧情大纲，Gemini 会结合角色库自动拆出连续分镜、中文对白与英文画面 Prompt…"
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
               />
@@ -2248,9 +2259,15 @@ export function StoryboardStudio({
                       disabled={
                         busyShotId === `i2v-${shot.id}` ||
                         (!shot.candidates.some((c) => c.kind === "image") &&
-                          !isVolcArkVideo &&
                           !(
-                            videoI2vEngine === "gemini_omni" &&
+                            shot.engine_override && shot.engine_override !== "auto"
+                              ? shot.engine_override === "openai_compat" && isVolcArkVideo
+                              : isVolcArkVideo
+                          ) &&
+                          !(
+                            (shot.engine_override && shot.engine_override !== "auto"
+                              ? shot.engine_override
+                              : videoI2vEngine) === "gemini_omni" &&
                             (Boolean(shot.scene_id) ||
                               (shot.cast || []).some((nm) =>
                                 characters.some((ch) => ch.name === nm && Boolean(ch.reference_path))
@@ -2263,7 +2280,9 @@ export function StoryboardStudio({
                       <Film className="h-3.5 w-3.5 shrink-0" />
                       {busyShotId === `i2v-${shot.id}`
                         ? "生成视频…"
-                        : videoI2vEngine === "gemini_omni"
+                        : (shot.engine_override && shot.engine_override !== "auto"
+                            ? shot.engine_override
+                            : videoI2vEngine) === "gemini_omni"
                         ? "锁脸转动态"
                         : "转动态"}
                     </button>
@@ -2335,6 +2354,7 @@ export function StoryboardStudio({
                       </button>
                     </div>
                     <input
+                      key={`dlg-${shot.id}-${shot.dialogue}`}
                       defaultValue={shot.dialogue}
                       onBlur={(e) => {
                         if (e.target.value !== shot.dialogue) {
@@ -2352,6 +2372,7 @@ export function StoryboardStudio({
                   <div>
                     <label className="mb-1 block text-xs text-slate-400">画面描述 Prompt（英文，供 AI 生图 / Google Flow / ComfyUI）</label>
                     <textarea
+                      key={`pmt-${shot.id}-${shot.prompt}`}
                       rows={4}
                       defaultValue={shot.prompt}
                       onBlur={(e) => {

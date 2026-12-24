@@ -1031,6 +1031,13 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
     t = str(tone or "").strip()
     tl = t.lower()
     clean_vs = _FLAT_VOICE_ADJS_RE.sub("natural conversational", str(voice_spec or "").strip())
+    # 剥离全集跨场情绪转折弧线子句（如 "arrogant early on cracking into hoarse panic later"），避免单句同时收到两种矛盾声线指令
+    clean_vs = re.sub(
+        r",?\s*[^,;.]*?\b(?:early\s+on|at\s+first)\b[^,;.]*?\b(?:cracking|snapping|shifting|turning|breaking)\s+into\b[^,;.]*?(?=,|;|$)",
+        "",
+        clean_vs,
+        flags=re.IGNORECASE,
+    )
     clean_vs = re.sub(r"\s{2,}", " ", clean_vs).strip(" ,")
     if not clean_vs:
         clean_vs = "expressive mainland Chinese film actor voice speaking natural conversational Mandarin, zero regional accent"
@@ -1554,7 +1561,8 @@ def build_multishot_scene_prompt(
         raw_micro = clean_micro_acting_and_gadgets(str(b.get("micro_acting") or "").strip(), allow_tactical=allow_tac)
         act = _face_stain_re.sub("eyes glistening softly with natural even skin tone", raw_act)
         micro = _face_stain_re.sub("eyes glisten softly with natural even skin tone", raw_micro)
-        for k in refs + spk_order:
+        all_char_keys = list(dict.fromkeys([*refs, *spk_order, *list(names.keys())]))
+        for k in all_char_keys:
             act = act.replace("{" + k + "}", who(k))
             cam = cam.replace("{" + k + "}", who(k))
             micro = micro.replace("{" + k + "}", who(k))
@@ -1568,30 +1576,39 @@ def build_multishot_scene_prompt(
         seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
         b_eye = str(b.get("eyeline") or "").strip().lower()
         b_scale = str(b.get("scale") or b.get("shot_scale") or "").strip().lower()
+        if len(beats) == 1:
+            seg += "Single continuous unbroken camera take from first frame to final frame with zero mid-shot jump cuts or sudden scale jumps. "
         if b_scale == "two_shot":
             seg += (
-                "Two-character same-frame staging: both characters appear visibly together in the same vertical frame "
-                "interacting in shared physical space while the active speaker's face and eyes remain clearly angled toward the camera lens. "
+                "Two-character same-frame staging: keep both characters visibly together in the same 35mm vertical frame throughout the entire shot "
+                "interacting naturally in shared space while the speaking character's face and eyes face clearly toward the camera lens. "
             )
         line = str(b.get("line") or "").strip()
         spk = str(b.get("speaker") or "").strip()
         cam_low = cam.lower()
         is_explicit_non_frontal = (
             bool(b.get("no_face"))
-            or b_eye in ("profile_left", "profile_right", "at_prop")
-            or b_scale in ("wide", "ots", "extreme_closeup")
+            or b_eye in ("profile_left", "profile_right", "at_prop", "each_other")
+            or b_scale in ("wide", "ots", "extreme_closeup", "two_shot")
             or "over-the-shoulder" in cam_low
             or "over the shoulder" in cam_low
             or "profile" in cam_low
         )
         want_frontal_speak = bool(line and spk and not is_explicit_non_frontal)
-        if b_eye == "to_camera" or want_frontal_speak:
+        if b_scale == "two_shot":
+            if (b_eye == "to_camera" or (line and spk)) and not b.get("no_face"):
+                seg += (
+                    "Natural dual-character frontal clarity within the 35mm two-shot: active speaker's face and eyes face clearly toward the camera lens "
+                    "with bright catchlights and natural blinking while the co-star listens and reacts dynamically with natural breathing and living micro-expressions "
+                    "in the same frame without cropping to a solo close-up. "
+                )
+        elif not is_explicit_non_frontal and (b_eye == "to_camera" or want_frontal_speak):
             seg += "Direct full-frontal straight-on framing facing squarely into the camera lens: full front face symmetrical to the lens and both eyes aligned directly straight at the camera while speaking, bright eye catchlights, vivid living micro-expressions and natural blinking. "
             if act and want_frontal_speak:
                 act = _oblique_re.sub("faces squarely straight toward the camera", act)
-        elif b_eye == "near_axis":
+        elif b_eye == "near_axis" and not is_explicit_non_frontal:
             seg += "Direct front-facing framing: full front face angled squarely toward the camera with both eyes aligned straight toward the lens, bright catchlights and vivid facial micro-expressions. "
-        elif b_eye in EYELINE_DIRECTIVES and b_eye not in ("each_other", "at_prop"):
+        elif b_eye in EYELINE_DIRECTIVES and b_eye not in ("each_other", "at_prop", "to_camera"):
             seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
         elif b_scale == "closeup" and not b.get("no_face") and "profile" not in cam_low and "over-the-shoulder" not in cam_low:
             seg += "Direct front-facing clarity with full front face and both eyes facing squarely toward the camera lens. "

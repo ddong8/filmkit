@@ -342,9 +342,9 @@ def align_clauses_to_audio(
         real_span = speech_end - speech_start
         used_pauses: set[float] = set()
         for k in range(1, n):
-            # 以 ASR 边界按比例投影到真实语音窗口作为基准
+            # 以 ASR 边界按比例投影到真实语音窗口作为基准（保留首尾短句的真实比例，不再被 0.15~0.85 硬推偏移）
             rel = (segs[k][0] - asr_first) / asr_span
-            est = speech_start + max(0.15, min(0.85, rel)) * real_span
+            est = speech_start + max(0.03, min(0.97, rel)) * real_span
             best_p = None
             best_dist = 0.65
             for pt in pauses:
@@ -368,11 +368,12 @@ def align_clauses_to_audio(
         g_st, g_en = float(intervals[gi][1]), float(intervals[gi + 1][0])
         if g_en - g_st >= 1.25:
             silent_gaps.append((g_st, g_en))
-    if not silent_gaps and len(segs) >= 2:
+    if len(segs) >= 2:
         for gi in range(len(segs) - 1):
             g_st, g_en = float(segs[gi][1]), float(segs[gi + 1][0])
-            if g_en - g_st >= 1.25:
+            if g_en - g_st >= 1.35 and not any(min(g_en, eg_en) > max(g_st, eg_st) for eg_st, eg_en in silent_gaps):
                 silent_gaps.append((g_st, g_en))
+        silent_gaps.sort(key=lambda gp: gp[0])
 
     aligned: list[tuple[float, float, str]] = []
     next_forced_start: float | None = None

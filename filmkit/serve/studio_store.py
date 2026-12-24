@@ -939,7 +939,15 @@ class StudioStore:
         with self._lock, self._conn:
             eps = self._conn.execute("SELECT id FROM episodes WHERE project_id=?", (pid,)).fetchall()
             for e in eps:
-                self._conn.execute("DELETE FROM shots WHERE episode_id=?", (e["id"],))
+                eid = e["id"]
+                self._conn.execute("DELETE FROM shots WHERE episode_id=?", (eid,))
+                for tbl in ("episode_reviews", "publish_jobs", "script_reviews", "script_annotations", "script_revisions"):
+                    self._conn.execute(f"DELETE FROM {tbl} WHERE episode_id=?", (eid,))
+                self._conn.execute("DELETE FROM batch_jobs WHERE scope_key=?", (f"episode:{eid}",))
+            chars = self._conn.execute("SELECT id FROM characters WHERE project_id=?", (pid,)).fetchall()
+            for ch in chars:
+                self._conn.execute("DELETE FROM lora_jobs WHERE character_id=?", (ch["id"],))
+            self._conn.execute("DELETE FROM batch_jobs WHERE scope_key=?", (f"project:{pid}",))
             self._conn.execute("DELETE FROM episodes WHERE project_id=?", (pid,))
             self._conn.execute("DELETE FROM characters WHERE project_id=?", (pid,))
             self._conn.execute("DELETE FROM scenes WHERE project_id=?", (pid,))
@@ -1500,7 +1508,9 @@ class StudioStore:
     def delete_episode(self, eid: str) -> bool:
         with self._lock:
             self._conn.execute("DELETE FROM shots WHERE episode_id=?", (eid,))
-            self._conn.execute("DELETE FROM episode_reviews WHERE episode_id=?", (eid,))
+            for tbl in ("episode_reviews", "publish_jobs", "script_reviews", "script_annotations", "script_revisions"):
+                self._conn.execute(f"DELETE FROM {tbl} WHERE episode_id=?", (eid,))
+            self._conn.execute("DELETE FROM batch_jobs WHERE scope_key=?", (f"episode:{eid}",))
             cur = self._conn.execute("DELETE FROM episodes WHERE id=?", (eid,))
             self._conn.commit()
             return cur.rowcount > 0
@@ -2120,20 +2130,26 @@ class StudioStore:
             }
 
         shots = self.list_shots(ep["id"])
-        if not shots:
+        dur_val = round(float(duration or 0.0), 2)
+        if len(shots) != 1:
             shots = self.replace_episode_shots(ep["id"], [{
-                "shot_type": "clip", "duration": round(float(duration or 0.0), 2), "motion": "none",
+                "shot_type": "clip", "duration": dur_val, "motion": "none",
                 "dialogue": note or "整片成片", "subtitle": title or "", "prompt": f"external film {rel_path}",
             }])
+        else:
+            self.confirm_episode_story(ep["id"], confirmed=False)
         shot = shots[0]
         same = next((c for c in shot["candidates"] if c.get("path") == rel_path), None)
         if same:
             with self._lock:
                 self._conn.execute(
-                    "UPDATE shots SET active_candidate_id=?, updated_at=? WHERE id=?", (same["id"], time.time(), shot["id"])
+                    "UPDATE shots SET active_candidate_id=?, duration=CASE WHEN ?>0 THEN ? ELSE duration END, updated_at=? WHERE id=?",
+                    (same["id"], dur_val, dur_val, time.time(), shot["id"]),
                 )
                 self._conn.commit()
         else:
+            if dur_val > 0:
+                self.update_shot(shot["id"], duration=dur_val)
             self.add_shot_candidate(shot["id"], path=rel_path, kind="clip", source=note or "external_film")
         if is_1080p_master:
             self.confirm_episode_story(ep["id"], confirmed=True)

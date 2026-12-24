@@ -160,7 +160,8 @@ def test_clean_micro_acting_and_two_shot_prompt() -> None:
         }],
     })
     assert "Two-character same-frame staging" in prompt
-    assert "Direct full-frontal straight-on framing facing squarely into the camera lens" in prompt
+    assert "Natural dual-character frontal clarity within the 35mm two-shot" in prompt
+    assert "without cropping to a solo close-up" in prompt
     assert "Baseline:" not in prompt
     assert "walkie-talkie" not in prompt.lower()
 

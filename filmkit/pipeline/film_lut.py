@@ -174,22 +174,22 @@ def build_luminous_porcelain_chains(
     3) 轻度眼神/发丝微锐化（只保眼睫与唇线清透锐度，不拉粗毛孔）。
     """
     op = max(0.0, min(0.25, float(glow_opacity)))
-    # 中性清净提亮曲线（严控 R/G/B 通道均衡，杜绝紫红/品红偏色，只做干净白皙通透提亮 + 零颗粒）
-    base_grade = (
+    # 中性清净提亮曲线（全程留在单一 gbrp RGB 空间一次完成 curves -> Pro-Mist 柔光混合，避免中途 eq 触发额外 YUV420p 色度下采样往返）
+    rgb_curves = (
         "curves=master='0/0 0.14/0.155 0.45/0.512 0.68/0.748 0.86/0.898 1/1'"
         ":r='0/0 0.50/0.504 1/1'"
         ":g='0/0 0.50/0.502 1/1'"
-        ":b='0/0 0.50/0.506 1/1',"
-        "eq=saturation=0.985:contrast=1.01"
+        ":b='0/0 0.50/0.506 1/1'"
     )
+    yuv_tail = "format=yuv420p,eq=saturation=0.985:contrast=1.01,unsharp=3:3:0.22:3:3:0.0"
     if op <= 0.005:
-        return [f"{in_label}{base_grade},unsharp=3:3:0.22:3:3:0.0{out_label}"]
+        return [f"{in_label}format=gbrp,{rgb_curves},{yuv_tail}{out_label}"]
     return [
-        f"{in_label}{base_grade},format=gbrp,split=2[_lp_base][_lp_glow_in]",
+        f"{in_label}format=gbrp,{rgb_curves},split=2[_lp_base][_lp_glow_in]",
         (
             "[_lp_glow_in]"
             "lutrgb=r='clip((val-162)*2.15,0,255)':g='clip((val-162)*2.15,0,255)':b='clip((val-160)*2.15,0,255)',"
             f"gblur=sigma={float(glow_sigma):.1f}[_lp_glow]"
         ),
-        f"[_lp_base][_lp_glow]blend=all_mode=screen:all_opacity={op:.3f},format=yuv420p,unsharp=3:3:0.22:3:3:0.0{out_label}",
+        f"[_lp_base][_lp_glow]blend=all_mode=screen:all_opacity={op:.3f},{yuv_tail}{out_label}",
     ]

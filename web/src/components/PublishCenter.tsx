@@ -30,6 +30,7 @@ interface Props {
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   prepared: { label: "待推送", cls: "border-slate-700 bg-slate-950 text-slate-300" },
   queued: { label: "排队中", cls: "border-blue-800 bg-blue-950/60 text-blue-300" },
+  dispatched: { label: "代理执行中", cls: "border-blue-700 bg-blue-950/70 text-blue-200" },
   downloading: { label: "拉取素材", cls: "border-blue-800 bg-blue-950/60 text-blue-300" },
   uploading: { label: "上传填表中", cls: "border-blue-700 bg-blue-950/70 text-blue-200" },
   awaiting_user: { label: "需本机扫码/验证", cls: "border-amber-600 bg-amber-950/70 text-amber-200" },
@@ -38,7 +39,7 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   failed: { label: "失败", cls: "border-red-700 bg-red-950/60 text-red-300" },
 };
 
-const ACTIVE_STATES = new Set(["queued", "downloading", "uploading", "awaiting_user"]);
+const ACTIVE_STATES = new Set(["queued", "dispatched", "downloading", "uploading", "awaiting_user"]);
 
 export function PublishCenter({
   episodes,
@@ -88,6 +89,8 @@ export function PublishCenter({
           }
           return next;
         });
+      } else {
+        setOverview(null);
       }
     } catch (err) {
       if (err instanceof UnauthorizedError) onUnauthorized();
@@ -171,13 +174,25 @@ export function PublishCenter({
         .split(/[\s,，#]+/)
         .map((x) => x.trim())
         .filter(Boolean);
-      await studioApi.patchPublishJob(job.id, {
+      const res = await studioApi.patchPublishJob(job.id, {
         title: ed.title,
         description: ed.description,
         tags,
         mode: ed.mode,
         scheduled_at: ed.scheduled_at,
       });
+      if (res?.job) {
+        setDraftEdits((prev) => ({
+          ...prev,
+          [res.job.id]: {
+            title: res.job.title,
+            description: res.job.description,
+            tagsText: (res.job.tags || []).join(" "),
+            scheduled_at: res.job.scheduled_at || "",
+            mode: res.job.mode === "publish" ? "publish" : "draft",
+          },
+        }));
+      }
       await loadAll();
       setNotice({ text: "发布文案与定时设置已保存", ok: true });
     } catch (err) {
@@ -380,7 +395,7 @@ export function PublishCenter({
 
           <button
             type="button"
-            disabled={busy === "batch" || !agent?.online || preparedCount === 0}
+            disabled={busy === "batch" || preparedCount === 0}
             onClick={handleDispatchBatch}
             className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-950/60 px-4 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-40 sm:w-auto"
           >
@@ -604,7 +619,7 @@ export function PublishCenter({
                       </button>
                       <button
                         type="button"
-                        disabled={busy === `dispatch-${job.id}` || !agent?.online}
+                        disabled={busy === `dispatch-${job.id}`}
                         onClick={() => handleDispatchOne(job, Boolean(job.already_published))}
                         className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-40"
                       >

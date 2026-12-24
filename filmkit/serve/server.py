@@ -327,13 +327,19 @@ class _SecurityAndGZipMiddleware:
 def _stream_file_response(request: Request, p: Path, ctype: str, download_name: str | None = None):
     st = p.stat()
     size = st.st_size
-    etag = f'W/"{st.st_mtime_ns:x}-{size:x}"'
+    etag = f'"{st.st_mtime_ns:x}-{size:x}"'
+    weak_etag = f"W/{etag}"
     last_mod = email.utils.formatdate(st.st_mtime, usegmt=True)
     rng = request.headers.get("range")
+    # RFC 9110 If-Range 校验：若底层视频已重新转码或覆盖（ETag/Last-Modified 变化），回退 200 返回完整新文件防错位解码崩溃
+    if rng:
+        if_range = (request.headers.get("if-range") or "").strip()
+        if if_range and if_range not in (etag, weak_etag, last_mod):
+            rng = None
     # 非 Range 请求支持 ETag / If-Modified-Since 304 协商缓存，大幅节省移动端重复预览带宽
     if not rng and download_name is None:
         inm = (request.headers.get("if-none-match") or "").strip()
-        if inm and (inm == etag or inm == "*"):
+        if inm and (inm in (etag, weak_etag, "*")):
             return Response(
                 status_code=304,
                 headers={"ETag": etag, "Last-Modified": last_mod, "Cache-Control": "private, max-age=300, must-revalidate"},
@@ -369,6 +375,9 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     if download_name:
         headers["Content-Disposition"] = f'attachment; filename="{download_name}"'
+
+    if request.method == "HEAD":
+        return Response(status_code=status, media_type=ctype, headers=headers)
 
     def iter_chunks():
         with open(p, "rb") as f:
@@ -430,6 +439,14 @@ def create_app(srv: "FilmServer") -> FastAPI:
                 uid = str(parsed.get("id") or "root")
                 if uid == "root":
                     return default_admin
+                if uid == "pub_dl" and request.method in ("GET", "HEAD") and request.url.path.startswith("/api/assets"):
+                    return {
+                        "id": "pub_dl",
+                        "username": "pub_dl",
+                        "display_name": "发布代理只读拉取令牌",
+                        "role": "viewer",
+                        "tenant_id": str(parsed.get("tid") or "default"),
+                    }
                 live_u = srv.studio.get_user(uid)
                 if live_u and live_u.get("active"):
                     return live_u
@@ -709,7 +726,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @app.get("/api/film", dependencies=[Depends(require_auth)])
+    @app.api_route("/api/film", methods=["GET", "HEAD"], dependencies=[Depends(require_auth)])
     def serve_film(request: Request, id: str = Query(""), download: int = Query(0)):
         if not _ID.match(id):
             raise HTTPException(status_code=400, detail="需要合法 id")
@@ -835,7 +852,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
             "size": size,
         }
 
-    @app.get("/api/assets", dependencies=[Depends(require_auth)])
+    @app.api_route("/api/assets", methods=["GET", "HEAD"], dependencies=[Depends(require_auth)])
     def serve_asset(request: Request, path: str = Query("")):
         rel = path.lstrip("/")
         if not rel:

@@ -1364,15 +1364,44 @@ class ColabComputeManager:
         return parsed
 
     # ---------- 后台监控 & 闲置自动关机 ----------
+    def touch_activity(self) -> None:
+        now = time.time()
+        with self._lock:
+            if now > self._state.get("last_active_at", 0.0):
+                self._state["last_active_at"] = now
+
     def _has_active_comfy_tasks(self) -> bool:
-        if not self.scheduler:
-            return False
-        if hasattr(self.scheduler, "has_active_comfy_tasks"):
+        if self.scheduler:
+            if hasattr(self.scheduler, "has_active_comfy_tasks"):
+                try:
+                    if bool(self.scheduler.has_active_comfy_tasks()):
+                        return True
+                except Exception:
+                    pass
+            elif bool(self.scheduler.running_tasks()):
+                return True
+        # 同时检查演播台 batch_jobs（单集批量转动态/批量超分/项目跨集连拍均在线程池直连 ComfyUI，不进 queue.db）
+        if self.studio and hasattr(self.studio, "list_batch_jobs"):
             try:
-                return bool(self.scheduler.has_active_comfy_tasks())
+                for kind in ("episode", "project"):
+                    jobs = self.studio.list_batch_jobs(kind) or {}
+                    if any(isinstance(v, dict) and v.get("running") for v in jobs.values()):
+                        return True
             except Exception:
-                return False
-        return bool(self.scheduler.running_tasks())
+                pass
+        # 仅在即将做闲置判定且配置了真实远端 comfy_url 时，顺带核对远端 ComfyUI /queue 是否有在跑工作流，防误杀外部脚本连拍
+        with self._lock:
+            comfy_url = str(self._state.get("comfy_url") or "").strip().rstrip("/")
+        if comfy_url and self._driver is None:
+            try:
+                with urllib.request.urlopen(f"{comfy_url}/queue", timeout=4) as r:
+                    if r.status == 200:
+                        q = json.loads(r.read().decode("utf-8"))
+                        if (q.get("queue_running") or []) or (q.get("queue_pending") or []):
+                            return True
+            except Exception:
+                pass
+        return False
 
     def _probe_health(self) -> dict[str, Any] | None:
         with self._lock:

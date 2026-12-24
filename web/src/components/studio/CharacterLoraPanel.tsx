@@ -198,7 +198,7 @@ export function CharacterLoraPanel({ character, onUnauthorized, onChanged }: Pro
                         await loadInfo();
                         await onChanged();
                       }}
-                      className="absolute right-0 top-0 rounded-bl bg-slate-950/85 p-0.5 text-rose-400 opacity-0 group-hover:opacity-100"
+                      className="absolute right-0 top-0 rounded-bl bg-slate-950/85 p-1 text-rose-400 opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
                     >
                       <Trash2 className="h-2.5 w-2.5" />
                     </button>

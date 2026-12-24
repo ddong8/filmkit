@@ -129,9 +129,14 @@ async def build_zero_gpu_animatic(
                     try:
                         await asyncio.wait_for(
                             engines.synth_preview_tts(
-                                spoken, voice_id, st_cfg, tts_out,
+                                spoken,
+                                voice_id,
+                                tts_out,
                                 rate=str(cinfo.get("rate") or "+0%"),
                                 pitch=str(cinfo.get("pitch") or "+0Hz"),
+                                settings=st_cfg,
+                                voice_ref_path=(root / str(cinfo["voice_ref_path"]).lstrip("/")) if cinfo.get("voice_ref_path") else None,
+                                acting=str(s.get("acting") or ""),
                             ),
                             timeout=18.0,
                         )

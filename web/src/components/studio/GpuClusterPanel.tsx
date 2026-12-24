@@ -23,15 +23,18 @@ export function GpuClusterPanel({ onUnauthorized }: Props) {
   const [controlToken, setControlToken] = useState("");
   const [priority, setPriority] = useState(100);
   const [caps, setCaps] = useState<string[]>(["h3", "seedvr2", "facefusion"]);
+  const [forbidden, setForbidden] = useState(false);
 
   const load = async () => {
     setLoading(true);
     try {
       const r = await studioApi.listGpuNodes();
+      setForbidden(false);
       setNodes(r.nodes || []);
       setMonitor(r.monitor ?? null);
     } catch (err) {
       if (err instanceof UnauthorizedError) onUnauthorized();
+      else if (err instanceof Error && /403|管理员|权限/.test(err.message)) setForbidden(true);
     } finally {
       setLoading(false);
     }
@@ -40,6 +43,8 @@ export function GpuClusterPanel({ onUnauthorized }: Props) {
   useEffect(() => {
     load();
   }, []);
+
+  if (forbidden) return null;
 
   const handleProbe = async () => {
     setProbing(true);

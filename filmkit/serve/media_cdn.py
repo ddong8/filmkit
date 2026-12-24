@@ -236,6 +236,26 @@ def s3_put_file(cfg: S3Config, local_path: Path, object_key: str, *, timeout: fl
     return clean_key
 
 
+_HLS_LOCKS_GUARD = __import__("threading").Lock()
+_HLS_TARGET_LOCKS: dict[str, __import__("threading").Lock] = {}
+
+
+def _hls_lock_for(hls_dir: Path):
+    import threading
+    key = str(hls_dir.resolve())
+    with _HLS_LOCKS_GUARD:
+        lk = _HLS_TARGET_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _HLS_TARGET_LOCKS[key] = lk
+            if len(_HLS_TARGET_LOCKS) > 256:
+                for old_k in list(_HLS_TARGET_LOCKS.keys())[:128]:
+                    old_lk = _HLS_TARGET_LOCKS.get(old_k)
+                    if old_lk is not None and not old_lk.locked():
+                        _HLS_TARGET_LOCKS.pop(old_k, None)
+        return lk
+
+
 def ensure_hls_stream(
     ffmpeg: str,
     src_mp4: Path,
@@ -245,62 +265,67 @@ def ensure_hls_stream(
     max_short_side: int = 720,
     ffprobe: str | None = None,
 ) -> dict[str, Any]:
-    """将成片 MP4 打包为移动端秒拖的 2 秒分片自适应 HLS（master.m3u8 + index.m3u8 + seg_*.ts），按源文件指纹缓存。"""
+    """将成片 MP4 打包为移动端秒拖的 2 秒分片自适应 HLS（master.m3u8 + index.m3u8 + seg_{sig}_*.ts），按源文件纳秒指纹与互斥锁原子缓存。"""
     src = Path(src_mp4)
     if not src.is_file():
         raise FileNotFoundError(f"成片不存在: {src}")
     hls_dir = Path(hls_dir)
     hls_dir.mkdir(parents=True, exist_ok=True)
 
-    st = src.stat()
-    sig = hashlib.sha256(f"{src}:{st.st_size}:{int(st.st_mtime)}:{segment_time}:{max_short_side}".encode("utf-8")).hexdigest()[:16]
-    sig_file = hls_dir / ".hls_sig"
-    master_p = hls_dir / "master.m3u8"
-    index_p = hls_dir / "index.m3u8"
+    with _hls_lock_for(hls_dir):
+        st = src.stat()
+        sig = hashlib.sha256(f"{src}:{st.st_size}:{st.st_mtime_ns}:{segment_time}:{max_short_side}".encode("utf-8")).hexdigest()[:16]
+        seg_prefix = f"seg_{sig[:8]}_"
+        sig_file = hls_dir / ".hls_sig"
+        master_p = hls_dir / "master.m3u8"
+        index_p = hls_dir / "index.m3u8"
 
-    if sig_file.is_file() and master_p.is_file() and index_p.is_file() and sig_file.read_text(encoding="utf-8").strip() == sig:
-        segs = sorted(p.name for p in hls_dir.glob("seg_*.ts"))
-        return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": segs, "cached": True}
+        if sig_file.is_file() and master_p.is_file() and index_p.is_file() and sig_file.read_text(encoding="utf-8").strip() == sig:
+            segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}*.ts"))
+            if segs:
+                return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": segs, "cached": True}
 
-    # 清理旧分片
-    for old in list(hls_dir.glob("seg_*.ts")) + [master_p, index_p]:
-        old.unlink(missing_ok=True)
-
-    fp = ffprobe or vid.find_ffprobe(ffmpeg)
-    w, h = vid.probe_resolution(src, ffmpeg, fp)
-    if w >= 120 and h >= 120:
-        short_side = min(w, h)
-        if short_side > max_short_side:
-            scale_expr = f"scale={max_short_side}:-2" if w <= h else f"scale=-2:{max_short_side}"
+        fp = ffprobe or vid.find_ffprobe(ffmpeg)
+        w, h = vid.probe_resolution(src, ffmpeg, fp)
+        if w >= 120 and h >= 120:
+            short_side = min(w, h)
+            if short_side > max_short_side:
+                scale_expr = f"scale={max_short_side}:-2" if w <= h else f"scale=-2:{max_short_side}"
+            else:
+                scale_expr = f"scale={w - (w % 2)}:{h - (h % 2)}"
         else:
-            scale_expr = f"scale={w - (w % 2)}:{h - (h % 2)}"
-    else:
-        scale_expr = f"scale={max_short_side}:-2"
+            scale_expr = f"scale={max_short_side}:-2"
 
-    seg_pat = str(hls_dir / "seg_%03d.ts")
-    vid.run([
-        str(ffmpeg), "-y", "-v", "error", "-i", str(src),
-        "-vf", scale_expr,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
-        "-f", "hls", "-hls_time", str(max(1, int(segment_time))),
-        "-hls_playlist_type", "vod",
-        "-hls_segment_filename", seg_pat,
-        str(index_p),
-    ])
+        tmp_index = hls_dir / f".index.{sig[:8]}.tmp.m3u8"
+        seg_pat = str(hls_dir / f"{seg_prefix}%03d.ts")
+        vid.run([
+            str(ffmpeg), "-y", "-v", "error", "-i", str(src),
+            "-vf", scale_expr,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+            "-f", "hls", "-hls_time", str(max(1, int(segment_time))),
+            "-hls_playlist_type", "vod",
+            "-hls_segment_filename", seg_pat,
+            str(tmp_index),
+        ])
 
-    w_out, h_out = (max_short_side, int(round(max_short_side * 16 / 9))) if (w <= h) else (int(round(max_short_side * 16 / 9)), max_short_side)
-    master_p.write_text(
-        "#EXTM3U\n"
-        "#EXT-X-VERSION:3\n"
-        f"#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION={w_out}x{h_out}\n"
-        "index.m3u8\n",
-        encoding="utf-8",
-    )
-    sig_file.write_text(sig, encoding="utf-8")
-    segs = sorted(p.name for p in hls_dir.glob("seg_*.ts"))
-    return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": segs, "cached": False}
+        w_out, h_out = (max_short_side, int(round(max_short_side * 16 / 9))) if (w <= h) else (int(round(max_short_side * 16 / 9)), max_short_side)
+        tmp_index.replace(index_p)
+        master_p.write_text(
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            f"#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION={w_out}x{h_out}\n"
+            "index.m3u8\n",
+            encoding="utf-8",
+        )
+        sig_file.write_text(sig, encoding="utf-8")
+        # 原子更新完成后再清理旧版本分片，避免并发读 404
+        for old in hls_dir.glob("seg_*.ts"):
+            if not old.name.startswith(seg_prefix):
+                old.unlink(missing_ok=True)
+        segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}*.ts"))
+        return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": segs, "cached": False}
 
 
 def sync_episode_to_cdn(

@@ -127,7 +127,9 @@ function DramaPosterCard({ drama, rank, resumeEntry, onClick }: PosterCardProps)
         </h3>
         <p className="mt-0.5 line-clamp-1 text-[13px] text-[#848494]">
           {resumeEntry
-            ? `看到第 ${resumeEntry.episodeNum} 集 · ${formatDuration(resumeEntry.currentTime)}`
+            ? resumeEntry.isCompilation || resumeEntry.episodeNum <= 0
+              ? `看到完整合集 · ${formatDuration(resumeEntry.currentTime)}`
+              : `看到第 ${resumeEntry.episodeNum} 集 · ${formatDuration(resumeEntry.currentTime)}`
             : drama.synopsis}
         </p>
       </div>
@@ -379,8 +381,8 @@ export function CinemaHome({
             : "border-b border-[#181822] bg-[#0B0B10]/90 backdrop-blur-md"
         }`}
       >
-        <div className="mx-auto flex h-16 max-w-[1520px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
-          <div className="flex min-w-0 items-center gap-6">
+        <div className="mx-auto flex h-16 max-w-[1520px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6 lg:px-8">
+          <div className="flex min-w-0 items-center gap-4 sm:gap-6">
             <a
               href="/"
               onClick={(e) => {
@@ -391,10 +393,10 @@ export function CinemaHome({
                 setQuery("");
                 window.scrollTo({ top: 0, behavior: "smooth" });
               }}
-              className="flex shrink-0 items-center gap-2.5 text-[#F6F4EF] transition-opacity duration-150 hover:opacity-90"
+              className="flex shrink-0 items-center gap-2 text-[#F6F4EF] transition-opacity duration-150 hover:opacity-90 sm:gap-2.5"
             >
               <BrandApertureMark />
-              <span className="text-[19px] font-bold tracking-[-0.02em]">原帧影视</span>
+              <span className="text-[17px] font-bold tracking-[-0.02em] sm:text-[19px]">原帧影视</span>
             </a>
 
             <nav aria-label="主导航" className="hidden items-center gap-1 xl:flex">
@@ -530,7 +532,18 @@ export function CinemaHome({
               </button>
 
               {historyOpen && (
-                <div className="absolute right-0 top-11 z-50 w-72 rounded-lg border border-[#262634] bg-[#13131B] p-3 shadow-2xl sm:w-80">
+                <>
+                  <div
+                    aria-hidden="true"
+                    className="fixed inset-0 z-40"
+                    onClick={() => setHistoryOpen(false)}
+                  />
+                  <div
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setHistoryOpen(false);
+                    }}
+                    className="fixed left-3 right-3 top-16 z-50 rounded-lg border border-[#262634] bg-[#13131B] p-3 shadow-2xl sm:absolute sm:left-auto sm:right-0 sm:top-11 sm:w-80"
+                  >
                   <div className="mb-2.5 flex items-center justify-between border-b border-[#20202C] pb-2">
                     <span className="text-[13px] font-medium text-[#F6F4EF]">最近观看</span>
                     {validHistory.length > 0 && (
@@ -571,14 +584,17 @@ export function CinemaHome({
                               {drama.name}
                             </div>
                             <div className="mt-0.5 text-[12px] text-[#8E8E9E] tabular-nums">
-                              第 {ep.episode_num} 集 · {formatDuration(entry.currentTime)}
+                              {ep.is_compilation || ep.episode_num <= 0
+                                ? `完整合集 · ${formatDuration(entry.currentTime)}`
+                                : `第 ${ep.episode_num} 集 · ${formatDuration(entry.currentTime)}`}
                             </div>
                           </div>
                         </button>
                       ))}
                     </div>
                   )}
-                </div>
+                  </div>
+                </>
               )}
             </div>
 
@@ -757,7 +773,9 @@ export function CinemaHome({
                         <Play className="h-4 w-4 fill-current" />
                         <span>
                           {featuredProgress
-                            ? `继续观看第 ${featuredProgress.episodeNum} 集`
+                            ? featuredProgress.isCompilation || featuredProgress.episodeNum <= 0
+                              ? "继续观看完整合集"
+                              : `继续观看第 ${featuredProgress.episodeNum} 集`
                             : "立即播放"}
                         </span>
                       </button>

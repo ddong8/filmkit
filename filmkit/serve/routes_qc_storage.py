@@ -666,8 +666,15 @@ def register_qc_storage_routes(
 
         final_dst = film_dir / out_name
         shutil.copy2(out_mp4, final_dst)
-        # 清理本次瞬态快封字幕与过量历史中间拼接缓存，防止 PVC 长期膨胀
         try:
+            studio.update_episode(eid, title=ep["title"])
+        except Exception:
+            pass
+        # 清理本次瞬态快封字幕、旧流缓存与过量历史中间拼接缓存，防止 PVC 长期膨胀或旧流残留
+        try:
+            (film_dir / "_cdn_manifest.json").unlink(missing_ok=True)
+            shutil.rmtree(film_dir / "_hls", ignore_errors=True)
+            shutil.rmtree(film_dir / ".stream", ignore_errors=True)
             ass_path.unlink(missing_ok=True)
             for pat in ("_cat_*.mp4", "_aud_*.m4a", "_sfx_*.m4a", f"{slug}_fast_*.ass"):
                 stale = sorted(cache_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)

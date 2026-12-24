@@ -18,10 +18,12 @@ import { fetchPublicCatalog, readCachedPublicCatalog, type PublicCatalog, type P
 import {
   isVolcArkVideoSettings,
   studioApi,
+  type Character,
   type Episode,
   type EpisodeDetail,
   type PresetInfo,
   type Project,
+  type SceneAsset,
   type VoiceOption,
 } from "./api/studio";
 import { LoginModal } from "./components/LoginModal";
@@ -83,6 +85,8 @@ export function App() {
   const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [activeEpId, setActiveEpId] = useState<string | null>(null);
   const [epDetail, setEpDetail] = useState<EpisodeDetail | null>(null);
+  const [fallbackChars, setFallbackChars] = useState<Character[]>([]);
+  const [fallbackScenes, setFallbackScenes] = useState<SceneAsset[]>([]);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [presets, setPresets] = useState<Record<string, PresetInfo>>({});
   const [videoI2vEngine, setVideoI2vEngine] = useState<"auto" | "comfy_h3" | "comfy_wan22" | "gemini_omni" | "openai_compat">("comfy_h3");
@@ -199,6 +203,8 @@ export function App() {
           setEpisodes([]);
           setActiveEpId(null);
           setEpDetail(null);
+          setFallbackChars([]);
+          setFallbackScenes([]);
           return;
         }
         const { episodes: elist } = await studioApi.listEpisodes(pid);
@@ -215,8 +221,17 @@ export function App() {
           const det = await studioApi.getEpisode(eid);
           if (seq !== loadSeqRef.current || epSeq !== epSeqRef.current) return;
           setEpDetail(det);
+          setFallbackChars(det.characters || []);
+          setFallbackScenes(det.scenes || []);
         } else {
           setEpDetail(null);
+          const [chRes, scRes] = await Promise.all([
+            studioApi.listCharacters(pid).catch(() => ({ characters: [] as Character[] })),
+            studioApi.listScenes(pid).catch(() => ({ scenes: [] as SceneAsset[] })),
+          ]);
+          if (seq !== loadSeqRef.current) return;
+          setFallbackChars(chRes.characters || []);
+          setFallbackScenes(scRes.scenes || []);
         }
       } catch (err) {
         if (err instanceof UnauthorizedError) handleUnauthorized();
@@ -313,7 +328,7 @@ export function App() {
       if (timer !== null) window.clearTimeout(timer);
       if (es) es.close();
     };
-  }, [authenticated, selectedTaskId, refreshTasks]);
+  }, [isStudioRoute, authenticated, selectedTaskId, refreshTasks]);
 
   async function handleCreateProject() {
     if (!newProjName.trim()) return;
@@ -433,9 +448,9 @@ export function App() {
       shortLabel: "资产",
       group: "produce",
       icon: Users,
-      badge: (epDetail?.characters.length || 0) + (epDetail?.scenes?.length || 0),
+      badge: ((epDetail?.characters ?? fallbackChars).length || 0) + ((epDetail?.scenes ?? fallbackScenes).length || 0),
     },
-    { key: "theater", label: "渲染与成片", shortLabel: "成片", group: "produce", icon: Film, badge: runningCount || tasks.length },
+    { key: "theater", label: "渲染与成片", shortLabel: "成片", group: "produce", icon: Film, badge: runningCount > 0 ? runningCount : undefined },
     { key: "publish", label: "多平台分发", shortLabel: "分发", group: "operate", icon: Send },
     { key: "analytics", label: "数据与成本", shortLabel: "数据", group: "operate", icon: BarChart3 },
     { key: "settings", label: "引擎设置", shortLabel: "设置", group: "operate", icon: Settings },
@@ -473,27 +488,48 @@ export function App() {
 
   // 公开放映前厅（主页与沉浸播放器，免登录直达）
   if (!isStudioRoute) {
-    if ((route.mode === "watch" || route.mode === "drama") && activeWatchTarget) {
+    if (route.mode === "watch" || route.mode === "drama") {
+      if (activeWatchTarget) {
+        return (
+          <Suspense
+            fallback={
+              <div className="flex min-h-[100dvh] items-center justify-center bg-[#08080B] text-sm text-[#9A9AA8]">
+                正在进入放映厅…
+              </div>
+            }
+          >
+            <TheaterPlayer
+              drama={activeWatchTarget.drama}
+              initialEpisodeId={activeWatchTarget.episodeId}
+              allDramas={catalog?.dramas ?? []}
+              history={watchHistory}
+              onProgressUpdated={setWatchHistory}
+              onBackHome={() => navigate("/")}
+              onSwitchDrama={handleOpenWatch}
+              onEpisodeUrlChange={(eid) => navigate(`/watch/${encodeURIComponent(eid)}`, { replace: true })}
+              onOpenStudio={() => navigate("/studio")}
+            />
+          </Suspense>
+        );
+      }
+      if (catalogLoading || (!catalog && !catalogError)) {
+        return (
+          <div className="flex min-h-[100dvh] items-center justify-center bg-[#08080B] text-sm text-[#9A9AA8]">
+            正在进入放映厅…
+          </div>
+        );
+      }
       return (
-        <Suspense
-          fallback={
-            <div className="flex min-h-[100dvh] items-center justify-center bg-[#08080B] text-sm text-[#9A9AA8]">
-              正在进入放映厅…
-            </div>
-          }
-        >
-          <TheaterPlayer
-            drama={activeWatchTarget.drama}
-            initialEpisodeId={activeWatchTarget.episodeId}
-            allDramas={catalog?.dramas ?? []}
-            history={watchHistory}
-            onProgressUpdated={setWatchHistory}
-            onBackHome={() => navigate("/")}
-            onSwitchDrama={handleOpenWatch}
-            onEpisodeUrlChange={(eid) => navigate(`/watch/${encodeURIComponent(eid)}`, { replace: true })}
-            onOpenStudio={() => navigate("/studio")}
-          />
-        </Suspense>
+        <div className="flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-[#08080B] px-6 text-center text-[#F6F4EF]">
+          <p className="text-base font-medium">该短剧不存在或暂未公开上映</p>
+          <button
+            type="button"
+            onClick={() => navigate("/")}
+            className="rounded-md bg-[#E12D39] px-5 py-2 text-sm font-medium text-[#F6F4EF] transition-colors duration-150 hover:bg-[#C81E2B]"
+          >
+            返回放映主页
+          </button>
+        </div>
       );
     }
 
@@ -865,9 +901,10 @@ export function App() {
 
           {nav === "characters" && activeProject && (
             <CharacterBible
+              key={activeProject.id}
               projectId={activeProject.id}
-              characters={epDetail?.characters || []}
-              scenes={epDetail?.scenes || []}
+              characters={epDetail?.characters ?? fallbackChars}
+              scenes={epDetail?.scenes ?? fallbackScenes}
               voices={voices}
               onChanged={() => loadStudio(activeProjId, activeEpId)}
               onUnauthorized={handleUnauthorized}

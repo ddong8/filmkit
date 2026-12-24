@@ -64,11 +64,57 @@
   }
 }
 
-/* 制作中心全局黑曜石+朱砂红商业质感视觉统一层（覆盖子面板旧 slate/blue 默认灰蓝，零渐变色） */
+/* 制作中心全局黑曜石+朱砂红商业质感视觉统一层（通过 Tailwind v4 CSS 变量直接映射所有透明度/伪类，零渐变色、零彩虹色块） */
 .studio-shell {
   background-color: #0a0a0d;
   color: #f6f4ef;
   accent-color: #e12d39;
+  --color-slate-950: #0c0c11;
+  --color-slate-900: #121218;
+  --color-slate-800: #1b1b25;
+  --color-slate-700: #2b2b38;
+  --color-slate-600: #3d3d4e;
+  --color-slate-500: #6c6c7c;
+  --color-slate-400: #8e8e9e;
+  --color-slate-300: #c2c0cc;
+  --color-slate-200: #e4e2dc;
+  --color-slate-100: #f6f4ef;
+  --color-blue-950: #1a1419;
+  --color-blue-900: #281920;
+  --color-blue-800: #3a262e;
+  --color-blue-700: #5c2833;
+  --color-blue-600: #e12d39;
+  --color-blue-500: #c81e2b;
+  --color-blue-400: #e12d39;
+  --color-blue-300: #f2d5d8;
+  --color-blue-200: #f7e4e6;
+  --color-violet-950: #1a1419;
+  --color-violet-900: #281920;
+  --color-violet-800: #3a262e;
+  --color-violet-700: #5c2833;
+  --color-violet-600: #e12d39;
+  --color-violet-500: #c81e2b;
+  --color-violet-400: #e12d39;
+  --color-violet-300: #f2d5d8;
+  --color-violet-200: #f7e4e6;
+  --color-sky-950: #171720;
+  --color-sky-900: #22222e;
+  --color-sky-800: #2e2e3e;
+  --color-sky-700: #424256;
+  --color-sky-600: #e12d39;
+  --color-sky-500: #c81e2b;
+  --color-sky-400: #e12d39;
+  --color-sky-300: #e4e2dc;
+  --color-sky-200: #f6f4ef;
+  --color-cyan-950: #171720;
+  --color-cyan-900: #22222e;
+  --color-cyan-800: #2e2e3e;
+  --color-cyan-700: #424256;
+  --color-cyan-600: #e12d39;
+  --color-cyan-500: #c81e2b;
+  --color-cyan-400: #d8a85a;
+  --color-cyan-300: #e4e2dc;
+  --color-cyan-200: #f6f4ef;
 }
 .studio-shell .bg-slate-950,
 .studio-shell .bg-slate-950\/90,

@@ -4,6 +4,7 @@ export interface WatchProgressEntry {
   dramaName: string;
   episodeId: string;
   episodeNum: number;
+  isCompilation?: boolean;
   episodeTitle: string;
   posterUrl: string;
   currentTime: number;

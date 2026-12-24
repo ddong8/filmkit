@@ -44,12 +44,29 @@ export function PerformanceDriveModal({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const unmountedRef = useRef(false);
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
       streamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
+
+  useEffect(() => {
+    if (recording && liveCamRef.current && streamRef.current) {
+      liveCamRef.current.srcObject = streamRef.current;
+      liveCamRef.current.play().catch(() => {});
+    }
+  }, [recording]);
 
   const uploadFile = async (file: File) => {
     setUploading(true);
@@ -76,15 +93,24 @@ export function PerformanceDriveModal({
         liveCamRef.current.play().catch(() => {});
       }
       chunksRef.current = [];
-      const mr = new MediaRecorder(stream);
+      const preferMp4 =
+        typeof MediaRecorder !== "undefined" &&
+        typeof MediaRecorder.isTypeSupported === "function" &&
+        !MediaRecorder.isTypeSupported("video/webm") &&
+        MediaRecorder.isTypeSupported("video/mp4");
+      const mime = preferMp4 ? "video/mp4" : "video/webm";
+      const mr = preferMp4 ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
       mr.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunksRef.current.push(ev.data);
       };
       mr.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
-        const blob = new Blob(chunksRef.current, { type: "video/webm" });
-        const file = new File([blob], `selfie_drive_${Date.now()}.webm`, { type: "video/webm" });
+        if (unmountedRef.current || chunksRef.current.length === 0) return;
+        const actualMime = mr.mimeType || mime;
+        const ext = actualMime.includes("mp4") ? "mp4" : "webm";
+        const blob = new Blob(chunksRef.current, { type: actualMime });
+        const file = new File([blob], `selfie_drive_${Date.now()}.${ext}`, { type: actualMime });
         await uploadFile(file);
       };
       mediaRecorderRef.current = mr;

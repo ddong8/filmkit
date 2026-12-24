@@ -4,6 +4,7 @@
 - 取消:终止本任务进程树，再按本次运行的 client_id 撤回自己的 ComfyUI 工作流
 - 退出码 0 = 成功;收到取消 = canceled;其它 = failed(取 tail 末尾做错误摘要)
 """
+import json
 import os
 import signal
 import subprocess
@@ -167,19 +168,32 @@ class Worker:
                 self._comfy_hosts.add(h if "://" in h else f"http://{h}")
         try:
             db = self.root / ".filmkit_serve" / "studio.db"
-            if db.is_file() and not child_env.get("FILMKIT_TTS_API_KEY"):
+            if db.is_file():
                 sconn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
                 try:
                     sconn.execute("PRAGMA busy_timeout=5000")
-                    row_k = sconn.execute("SELECT value FROM settings WHERE key='tts_api_key'").fetchone()
-                    if row_k and row_k[0]:
-                        val_k = str(row_k[0]).strip().strip('"')
-                        if val_k:
-                            child_env["FILMKIT_TTS_API_KEY"] = val_k
+                    key_map = {
+                        "tts_api_key": "FILMKIT_TTS_API_KEY",
+                        "video_api_key": "FILMKIT_VIDEO_API_KEY",
+                        "llm_api_key": "GEMINI_API_KEY",
+                    }
+                    rows_k = sconn.execute(
+                        "SELECT key, value_json FROM settings WHERE key IN ('tts_api_key', 'video_api_key', 'llm_api_key')"
+                    ).fetchall()
+                    for k_name, raw_vj in rows_k:
+                        env_name = key_map.get(str(k_name))
+                        if not env_name or child_env.get(env_name) or not raw_vj:
+                            continue
+                        try:
+                            parsed_v = json.loads(raw_vj)
+                        except Exception:
+                            parsed_v = str(raw_vj).strip().strip('"')
+                        if isinstance(parsed_v, str) and parsed_v.strip():
+                            child_env[env_name] = parsed_v.strip()
                 finally:
                     sconn.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._emit(f"[worker] 读取 studio.db 密钥配置跳过: {exc}")
         cmd = [self.python, str(script_path),
                str(config_path), "--host", task["host"], "--workdir", task["workdir"]]
         if self.cancel_event.is_set():

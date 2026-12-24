@@ -4,6 +4,7 @@ import {
   Check,
   Clapperboard,
   Maximize2,
+  Minimize2,
   Pause,
   Play,
   Share2,
@@ -12,6 +13,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { AdaptiveVideo } from "../studio/AdaptiveVideo";
 import {
   formatDuration,
   type PublicDrama,
@@ -74,10 +76,12 @@ export function TheaterPlayer({
   const [buffering, setBuffering] = useState(false);
   const [copied, setCopied] = useState(false);
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastSavedRef = useRef<number>(0);
+  const pendingSeekRef = useRef<{ time: number; resumePlay: boolean } | null>(null);
 
   useEffect(() => {
     const idx = resolveInitialIndex();
@@ -117,6 +121,7 @@ export function TheaterPlayer({
         dramaName: drama.name,
         episodeId: episode.id,
         episodeNum: episode.episode_num,
+        isCompilation: Boolean(episode.is_compilation),
         episodeTitle: episode.title,
         posterUrl: episode.poster_url,
         currentTime: Math.min(cur, dur),
@@ -140,29 +145,41 @@ export function TheaterPlayer({
     [drama.episodes, onEpisodeUrlChange]
   );
 
-  // 切集或切换画质时自动尝试平滑起播并恢复上次进度（同一集）
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  // 切集或切换画质时自动尝试平滑起播并恢复上次进度（切画质精准恢复当前秒数）
   useEffect(() => {
     const v = videoRef.current;
     if (!v || !episode) return;
     v.playbackRate = speed;
     v.muted = muted;
+    const pending = pendingSeekRef.current;
+    pendingSeekRef.current = null;
     const saved = getDramaProgress(history, drama.id);
-    const resumeAt =
-      saved && saved.episodeId === episode.id && saved.currentTime > 3 && saved.currentTime < (saved.duration || 9999) - 3
-        ? saved.currentTime
-        : 0;
+    const resumeAt = pending
+      ? pending.time
+      : saved && saved.episodeId === episode.id && saved.currentTime > 3 && saved.currentTime < (saved.duration || 9999) - 3
+      ? saved.currentTime
+      : 0;
+    const shouldPlay = pending ? pending.resumePlay : true;
     const onLoadedMeta = () => {
       setDuration(v.duration || episode.duration_sec || 0);
-      if (resumeAt > 0 && Math.abs(v.currentTime - resumeAt) > 2) {
+      if (resumeAt > 0 && Math.abs(v.currentTime - resumeAt) > 0.5) {
         try {
           v.currentTime = resumeAt;
         } catch {
           // ignore
         }
       }
-      v.play().catch(() => {
-        setPlaying(false);
-      });
+      if (shouldPlay) {
+        v.play().catch(() => {
+          setPlaying(false);
+        });
+      }
     };
     v.addEventListener("loadedmetadata", onLoadedMeta, { once: true });
     return () => v.removeEventListener("loadedmetadata", onLoadedMeta);
@@ -318,7 +335,13 @@ export function TheaterPlayer({
             >
               <button
                 type="button"
-                onClick={() => setQuality("auto")}
+                onClick={() => {
+                  if (quality !== "auto") {
+                    const v = videoRef.current;
+                    pendingSeekRef.current = { time: v?.currentTime || currentTime, resumePlay: Boolean(v && !v.paused) };
+                    setQuality("auto");
+                  }
+                }}
                 className={`rounded px-2 py-1 font-medium transition-colors duration-150 sm:px-2.5 ${
                   quality === "auto"
                     ? "bg-[#262634] text-[#F6F4EF]"
@@ -329,7 +352,13 @@ export function TheaterPlayer({
               </button>
               <button
                 type="button"
-                onClick={() => setQuality("hd")}
+                onClick={() => {
+                  if (quality !== "hd") {
+                    const v = videoRef.current;
+                    pendingSeekRef.current = { time: v?.currentTime || currentTime, resumePlay: Boolean(v && !v.paused) };
+                    setQuality("hd");
+                  }
+                }}
                 className={`rounded px-2 py-1 font-medium transition-colors duration-150 sm:px-2.5 ${
                   quality === "hd"
                     ? "bg-[#262634] text-[#F6F4EF]"
@@ -378,18 +407,25 @@ export function TheaterPlayer({
       <div className="mx-auto flex max-w-[1600px] flex-col lg:flex-row">
         {/* 主放映舞台 */}
         <div ref={stageRef} className="flex min-w-0 flex-1 flex-col bg-[#050507]">
-          <div className="relative flex flex-1 items-center justify-center px-0 py-0 sm:px-4 sm:py-4 lg:min-h-[calc(100dvh-10.5rem)] lg:py-5">
+          <div
+            className={`relative flex flex-1 items-center justify-center ${
+              isFullscreen ? "h-full w-full p-0" : "px-0 py-0 sm:px-4 sm:py-4 lg:min-h-[calc(100dvh-10.5rem)] lg:py-5"
+            }`}
+          >
             <div
               className={`relative flex items-center justify-center overflow-hidden bg-black ${
-                isLandscape
+                isFullscreen
+                  ? "h-full w-full"
+                  : isLandscape
                   ? "w-full max-w-5xl sm:rounded-md"
                   : "w-full max-w-[430px] sm:rounded-md lg:h-[calc(100dvh-12.5rem)] lg:w-auto"
               }`}
             >
-              <video
+              <AdaptiveVideo
                 ref={videoRef}
                 key={`${episode.id}-${quality}`}
-                src={videoSrc}
+                hlsUrl={quality === "auto" ? episode.hls_url : undefined}
+                fallbackSrc={videoSrc}
                 poster={episode.hero_poster_url}
                 preload="metadata"
                 playsInline
@@ -424,7 +460,9 @@ export function TheaterPlayer({
                   }
                 }}
                 className={
-                  isLandscape
+                  isFullscreen
+                    ? "h-full max-h-screen w-full cursor-pointer object-contain"
+                    : isLandscape
                     ? "max-h-[76dvh] w-full cursor-pointer object-contain"
                     : "max-h-[72dvh] w-full cursor-pointer object-contain lg:h-full lg:max-h-[calc(100dvh-12.5rem)] lg:w-auto"
                 }
@@ -582,10 +620,10 @@ export function TheaterPlayer({
                 <button
                   type="button"
                   onClick={toggleFullscreen}
-                  aria-label="全屏观看"
+                  aria-label={isFullscreen ? "退出全屏" : "全屏观看"}
                   className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#252531] bg-[#16161F] text-[#D8D6D0] transition-colors duration-150 hover:border-[#424254]"
                 >
-                  <Maximize2 className="h-4 w-4" />
+                  {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
                 </button>
               </div>
             </div>

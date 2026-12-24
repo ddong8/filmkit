@@ -562,6 +562,13 @@ def export_h3_production_script(
                         beat_refs.append(rk)
                 if not beat_refs and not bool(b.get("no_face")):
                     beat_refs = sc_refs[:1]
+                b_scale_raw = str(b.get("scale") or "medium").strip().lower()
+                if b_scale_raw == "ots":
+                    default_eye = "each_other"
+                elif b_scale_raw in ("wide", "extreme_closeup"):
+                    default_eye = "near_axis"
+                else:
+                    default_eye = "to_camera" if line_s else "near_axis"
                 beat_item: dict[str, Any] = {
                     "at": 0.0,
                     "scale": str(b.get("scale") or "medium").strip(),
@@ -589,14 +596,16 @@ def export_h3_production_script(
                     beat_len = 158   # 6.58s 完整叙事对白镜 (k=9)
                 else:
                     beat_len = 175   # 7.29s 高能反杀长句镜 (k=10)
+                loc_txt = str(sc.get("location") or "").strip()
+                loc_slug = re.sub(r"\W+", "_", loc_txt.lower()).strip("_")[:28] or f"loc{si:02d}"
                 shot_entry: dict[str, Any] = {
                     "idx": shot_seq,
                     "seed": 80000 + ep_n * 100 + shot_seq,
                     "length": beat_len,
                     "refs": beat_refs,
                     "scene_id": f"{film_slug}_s{si:02d}_b{bi:02d}",
-                    "color_group": f"{film_slug}_loc{si:02d}",
-                    "location": str(sc.get("location") or "").strip(),
+                    "color_group": f"{film_slug}_{loc_slug}",
+                    "location": loc_txt,
                     "lighting": str(sc.get("lighting") or "cinematic natural motivated lighting with clear facial readability").strip(),
                     "emotion": str(sc.get("emotion") or "tension").strip(),
                     "sound": str(sc.get("sound") or "realistic cinematic environmental foley, footsteps and cloth rustle").strip(),
@@ -638,7 +647,13 @@ def export_h3_production_script(
                     micro = micro.replace(cn, "{" + rk + "}")
                 raw_eye = str(b.get("eyeline") or "").strip()
                 has_line = bool(str(b.get("line") or "").strip())
-                default_eye = "to_camera" if has_line else "near_axis"
+                b_scale_raw = str(b.get("scale") or "medium").strip().lower()
+                if b_scale_raw == "ots":
+                    default_eye = "each_other"
+                elif b_scale_raw in ("wide", "extreme_closeup"):
+                    default_eye = "near_axis"
+                else:
+                    default_eye = "to_camera" if has_line else "near_axis"
                 beat_item = {
                     "at": round(float(b.get("at") or 0.0) * at_scale, 2),
                     "scale": str(b.get("scale") or "medium").strip(),
@@ -659,13 +674,16 @@ def export_h3_production_script(
                     beat_item["line"] = line_s
                     beat_item["tone"] = str(b.get("tone") or "restrained, sharp").strip()
                 beats_out.append(beat_item)
+            loc_txt = str(sc.get("location") or "").strip()
+            loc_slug = re.sub(r"\W+", "_", loc_txt.lower()).strip("_")[:28] or f"loc{si:02d}"
             shot_entry = {
                 "idx": int(sc.get("idx") or si),
                 "seed": 80000 + ep_n * 100 + si,
                 "length": length_snapped,
                 "refs": sc_refs,
                 "scene_id": f"{film_slug}_s{si:02d}",
-                "location": str(sc.get("location") or "").strip(),
+                "color_group": f"{film_slug}_{loc_slug}",
+                "location": loc_txt,
                 "lighting": "cinematic dramatic practical lighting with clear facial readability",
                 "emotion": str(sc.get("emotion") or "tension").strip(),
                 "sound": str(sc.get("sound") or "realistic cinematic environmental foley, footsteps and cloth rustle").strip(),

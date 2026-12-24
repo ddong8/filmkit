@@ -829,23 +829,25 @@ def h3_reference_graph(
         if not init_video_name:
             graph.pop("73", None)
         latent_in = ["74", 0]
+    eff_steps = max(6, int(round(int(cfg["steps"]) * denoise_val))) if use_latent_refine else int(cfg["steps"])
     graph.update({
         "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
         "8": {"class_type": "KSamplerSelect",
               "inputs": {"sampler_name": cfg.get("sampler", "res_multistep")}},
         "9": {"class_type": "BasicScheduler",
               "inputs": {"model": model_out, "scheduler": cfg.get("scheduler", "simple"),
-                         "steps": cfg["steps"], "denoise": denoise_val}},
+                         "steps": eff_steps, "denoise": denoise_val}},
         "11": {"class_type": "BasicGuider", "inputs": {"model": model_out, "conditioning": cond_out}},
         "12": {"class_type": "SamplerCustomAdvanced",
                "inputs": {"noise": ["7", 0], "guider": ["11", 0], "sampler": ["8", 0],
                           "sigmas": ["9", 0], "latent_image": latent_in}},
         "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}},
-        "14": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}},
         "17": {"class_type": "CreateVideo",
                "inputs": {"images": ["13", 0], "fps": float(cfg["fps"]), "audio": audio_out, "bit_depth": 8}},
         "18": _save_video(["17", 0], filename_prefix, cfg.get("gen_crf")),
     })
+    if audio_out == ["14", 0]:
+        graph["14"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}}
     if save_video_latent:
         # 从 MiniMax-H3 NestedTensor 音画潜变量里拆出纯 24 通道视频 Latent 落盘，供确认剧情后零编码损耗直超 1080P
         graph["12s"] = {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["12", 0]}}
@@ -907,10 +909,25 @@ def h3_latent_upscale_graph(
     graph["5"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond_inputs}
 
     model_out = ["1", 0]
+    lora_entries = []
+    for item in list(cfg.get("loras") or []):
+        if isinstance(item, str) and item.strip():
+            lora_entries.append((item.strip(), 1.0))
+        elif isinstance(item, dict) and str(item.get("name") or "").strip():
+            lora_entries.append((str(item["name"]).strip(), float(item.get("strength", 1.0))))
+        elif isinstance(item, (tuple, list)) and len(item) >= 1 and str(item[0] or "").strip():
+            lora_entries.append((str(item[0]).strip(), float(item[1]) if len(item) >= 2 and item[1] is not None else 1.0))
     if cfg.get("lora"):
-        graph["15l"] = {"class_type": "LoraLoaderModelOnly",
-                        "inputs": {"model": model_out, "lora_name": cfg["lora"], "strength_model": float(cfg.get("lora_strength", 1.0))}}
-        model_out = ["15l", 0]
+        single_name = str(cfg["lora"]).strip()
+        if single_name and all(n != single_name for n, _ in lora_entries):
+            lora_entries.append((single_name, float(cfg.get("lora_strength", 1.0))))
+    for li, (lname, lstr) in enumerate(lora_entries):
+        nid = "15l" if (li == 0 and len(lora_entries) == 1) else f"15l_{li}"
+        graph[nid] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {"model": model_out, "lora_name": lname, "strength_model": float(lstr)},
+        }
+        model_out = [nid, 0]
     if cfg.get("h3_sol_attn"):
         sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
         graph["16sol"] = {

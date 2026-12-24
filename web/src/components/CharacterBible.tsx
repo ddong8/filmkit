@@ -264,6 +264,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
               >
                 <div className="flex items-center justify-between gap-2">
                   <input
+                    key={`scn-name-${sc.id}-${sc.name}`}
                     defaultValue={sc.name}
                     onBlur={(e) => {
                       const v = e.target.value.trim();
@@ -326,6 +327,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
                 </div>
 
                 <textarea
+                  key={`scn-desc-${sc.id}-${sc.description}`}
                   rows={2}
                   defaultValue={sc.description}
                   onBlur={(e) => {
@@ -606,6 +608,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
             </div>
 
             <textarea
+              key={`chr-look-${c.id}-${c.look}`}
               rows={2}
               defaultValue={c.look}
               onBlur={(e) => {
@@ -615,6 +618,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
               className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-blue-500"
             />
             <input
+              key={`chr-vtxt-${c.id}-${c.voice_ref_text || ""}`}
               defaultValue={c.voice_ref_text || ""}
               onBlur={(e) => {
                 if (e.target.value !== (c.voice_ref_text || "")) {
@@ -630,6 +634,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
               </summary>
               <div className="mt-2 space-y-2">
                 <input
+                  key={`chr-vc-motive-${c.id}-${c.voice_card?.secret_motive || ""}`}
                   defaultValue={c.voice_card?.secret_motive || ""}
                   onBlur={(e) =>
                     handleUpdate(c.id, { voice_card: { ...(c.voice_card || {}), secret_motive: e.target.value } })
@@ -638,6 +643,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
                   className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
                 />
                 <input
+                  key={`chr-vc-syntax-${c.id}-${c.voice_card?.speech_syntax || ""}`}
                   defaultValue={c.voice_card?.speech_syntax || ""}
                   onBlur={(e) =>
                     handleUpdate(c.id, { voice_card: { ...(c.voice_card || {}), speech_syntax: e.target.value } })
@@ -646,6 +652,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
                   className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
                 />
                 <input
+                  key={`chr-vc-deflect-${c.id}-${c.voice_card?.deflection_tactic || ""}`}
                   defaultValue={c.voice_card?.deflection_tactic || ""}
                   onBlur={(e) =>
                     handleUpdate(c.id, { voice_card: { ...(c.voice_card || {}), deflection_tactic: e.target.value } })
@@ -654,6 +661,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
                   className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
                 />
                 <input
+                  key={`chr-vc-forbid-${c.id}-${(c.voice_card?.forbidden_words || []).join("，")}`}
                   defaultValue={(c.voice_card?.forbidden_words || []).join("，")}
                   onBlur={(e) =>
                     handleUpdate(c.id, {
@@ -667,6 +675,7 @@ export function CharacterBible({ projectId, characters, scenes, voices, onChange
                   className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
                 />
                 <textarea
+                  key={`chr-vc-anchor-${c.id}-${(c.voice_card?.anchor_lines || []).join("|")}`}
                   rows={2}
                   defaultValue={(c.voice_card?.anchor_lines || []).join("\n")}
                   onBlur={(e) =>

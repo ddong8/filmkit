@@ -1066,7 +1066,8 @@ def concat_video_xfade(
             cur_label = next_label
             cur_end = offset + d_cur
             overlaps.append(ov)
-            adjusted.append(max(0.1, d_cur - ov))
+            adjusted[-1] = max(0.1, adjusted[-1] - ov)
+            adjusted.append(d_cur)
         else:
             next_label = f"[vx{i}]" if i < n - 1 else "[vout]"
             chains.append(f"{cur_label}[v{i}]concat=n=2:v=1:a=0{next_label}")
@@ -1871,14 +1872,16 @@ def match_face_lock_color_and_stabilize(
 
 
 def probe_clip_yuv_stats(ffmpeg, clip_path, *, max_samples: int = 4):
-    """用纯 FFmpeg signalstats 快速采样镜头 Y/U/V 均值 (YAVG, UAVG, VAVG)，零额外依赖，供跨镜统一光色调色使用。"""
+    """用纯 FFmpeg signalstats 快速在镜头全时段均匀采样 Y/U/V 均值 (YAVG, UAVG, VAVG)，零额外依赖，供跨镜统一光色调色使用。"""
     clip_path = Path(clip_path)
     if not clip_path.is_file():
         return None
+    dur = probe_duration(clip_path, ffmpeg) or 4.0
+    sample_fps = max(0.15, min(2.0, float(max(1, int(max_samples))) / max(1.0, float(dur))))
     proc = subprocess.run(
         [
             ffmpeg, "-hide_banner", "-v", "info", "-i", str(clip_path),
-            "-vf", f"fps=1,scale=160:-2,signalstats,metadata=print:file=-",
+            "-vf", f"fps={sample_fps:.4f},scale=160:-2,signalstats,metadata=print:file=-",
             "-frames:v", str(max(1, int(max_samples))),
             "-f", "null", "-",
         ],
@@ -2230,9 +2233,13 @@ def match_scene_color_anchor(
         return target_clip, False
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # 锚定黑位 Y=16 与白位 Y=235 的二次中间调传递函数（纯黑与纯白偏移恒为 0，杜绝黑场抬灰起雾与高光染偏）
     vf = (
         f"format=yuv420p,"
-        f"lutyuv=y='clip(val+{dy:.2f},16,235)':u='clip(val+{du:.2f},16,240)':v='clip(val+{dv:.2f},16,240)'"
+        f"lutyuv="
+        f"y='clip(val+{dy:.2f}*4*clip((val-16)/219,0,1)*(1-clip((val-16)/219,0,1)),16,235)':"
+        f"u='clip(val+{du:.2f}*4*clip((val-16)/224,0,1)*(1-clip((val-16)/224,0,1)),16,240)':"
+        f"v='clip(val+{dv:.2f}*4*clip((val-16)/224,0,1)*(1-clip((val-16)/224,0,1)),16,240)'"
     )
     tmp_out = out_path.with_name(f".{out_path.stem}_cm_tmp{out_path.suffix}")
     cmd = [
@@ -2416,6 +2423,7 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
                  jcut_sec=0.0, lcut_sec=0.0,
                  shot_audio_bridges=None, lip_sync_flags=None,
                  audio_segments=None, audio_durations=None,
+                 shot_starts=None, cut_overlaps=None,
                  normalize_shots=True, shot_target_rms_db=-19.5,
                  shot_target_lufs=-18.0):
     """拼原生音轨。每段先解码重写成**诚实的 PCM wav**(不足视频时长的补齐静音),
@@ -2467,13 +2475,30 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
         run(args, cwd=workdir)
         pieces.append(piece)
 
-    total_dur = sum(vid_durs)
+    has_xfade_overlaps = bool(
+        (shot_starts is not None and len(shot_starts) == len(vid_durs))
+        or any(float(ov or 0.0) > 0.01 for ov in (cut_overlaps or []))
+    )
+    if shot_starts is not None and len(shot_starts) == len(vid_durs):
+        computed_starts = [max(0.0, float(s)) for s in shot_starts]
+    else:
+        computed_starts = []
+        cur_end_a = 0.0
+        for idx_s, d_s in enumerate(vid_durs):
+            ov_s = float(cut_overlaps[idx_s]) if (cut_overlaps and idx_s < len(cut_overlaps)) else 0.0
+            st_s = max(0.0, cur_end_a - ov_s)
+            computed_starts.append(st_s)
+            cur_end_a = st_s + d_s
+    total_dur = (computed_starts[-1] + vid_durs[-1]) if computed_starts else sum(vid_durs)
+    out_is_wav = str(out_name).lower().endswith(".wav")
+    out_codec = ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"] if out_is_wav else ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
     has_true_lcut_overhang = any((ad - vd) > 0.05 for ad, vd in zip(src_durs, vid_durs))
     j_default = max(0.0, min(0.55, float(jcut_sec or 0.0)))
     l_default = max(0.0, min(0.65, float(lcut_sec or 0.0)))
     has_bridges = bool(
         len(pieces) >= 2 and (
-            has_true_lcut_overhang
+            has_xfade_overlaps
+            or has_true_lcut_overhang
             or j_default >= 0.06
             or l_default >= 0.06
             or any(str(b or "").strip().lower() in ("jcut", "lcut", "jlcut", "crossfade") for b in (shot_audio_bridges or []))
@@ -2484,11 +2509,7 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
         inputs = []
         chains = []
         mix_labels = []
-        starts = []
-        clock = 0.0
-        for d in vid_durs:
-            starts.append(clock)
-            clock += d
+        starts = list(computed_starts)
 
         n = len(pieces)
         for i, (piece, dur, v_dur, ok) in enumerate(zip(pieces, src_durs, vid_durs, flags)):
@@ -2617,7 +2638,7 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
                 *inputs,
                 "-filter_complex", ";".join(chains),
                 "-map", "[a]",
-                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name,
+                *out_codec, out_name,
             ], cwd=workdir)
             return out_name
 
@@ -2637,11 +2658,11 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
             "-f", "lavfi", "-t", f"{total_dur:.3f}",
             "-i", f"anoisesrc=color=pink:sample_rate=48000:amplitude={amp:.5f}",
             "-filter_complex", fc, "-map", "[a]",
-            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name,
+            *out_codec, out_name,
         ], cwd=workdir)
     else:
         run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "_alist.txt",
-             "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name], cwd=workdir)
+             *out_codec, out_name], cwd=workdir)
     return out_name
 
 

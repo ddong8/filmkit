@@ -1486,15 +1486,20 @@ def _animate_via_comfy_h3(
     }
     if extra_loras:
         cfg["loras"] = list(extra_loras)
-    # 若本地 films/_loras 与远端 ComfyUI 均存在对应角色 LoRA，自动装配并注入触发词（免手工配置）
+    # 若本地 films/_loras 与远端 ComfyUI 均存在对应同项目角色 LoRA，自动装配并注入触发词（严禁空前缀跨剧盲配）
     if use_ref2va and bool(settings.get("h3_auto_character_loras", True)) and char_ref_items:
         from filmkit.pipeline import h3_lora_trainer as _hlt
-        lora_dir = Path(str(settings.get("lora_dir") or (Path(__file__).resolve().parents[2] / "films" / "_loras")))
+        default_ld = Path(os.environ.get("FILMKIT_ROOT") or Path(__file__).resolve().parents[2]) / "films" / "_loras"
+        lora_dir = Path(str(settings.get("lora_dir") or default_ld))
         proj_pref = str(settings.get("character_lora_prefix") or settings.get("project_slug") or "").strip()
         char_keys = [Path(cp).stem.replace("char_", "") for cp, _ in char_ref_items if cp]
-        auto_loras, auto_trigs = _hlt.resolve_auto_character_loras(
-            char_keys, lora_dir, proj_pref,
-            strength=float(settings.get("character_lora_strength", 0.72) or 0.72),
+        auto_loras, auto_trigs = (
+            _hlt.resolve_auto_character_loras(
+                char_keys, lora_dir, proj_pref,
+                strength=float(settings.get("character_lora_strength", 0.72) or 0.72),
+            )
+            if proj_pref
+            else ([], [])
         )
         if auto_loras:
             remote_loras: set[str] = set()
@@ -2247,6 +2252,10 @@ def animate_shot_i2v(
         )
     if not image_path or not image_path.is_file():
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
+    h3_extra_loras: list[Any] = []
+    for cl in list(character_loras or []):
+        if isinstance(cl, dict) and cl.get("path"):
+            h3_extra_loras.append({"name": Path(str(cl["path"])).name, "strength": float(cl.get("strength", 0.75) or 0.75)})
     return _animate_via_comfy_h3(
         image_path, prompt, aspect, duration, settings, out_path,
         dialogue=dialogue,
@@ -2267,6 +2276,7 @@ def animate_shot_i2v(
         vlm_qc=vlm_qc,
         comfy_host=comfy_host,
         shot_scale=shot_scale,
+        extra_loras=(h3_extra_loras or None),
     )
 
 

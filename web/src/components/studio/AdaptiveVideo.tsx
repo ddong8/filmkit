@@ -22,13 +22,11 @@ interface AdaptiveVideoProps extends Omit<VideoHTMLAttributes<HTMLVideoElement>,
 export const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
   function AdaptiveVideo({ hlsUrl, fallbackSrc, onModeChange, onError, ...rest }, forwardedRef) {
     const innerRef = useRef<HTMLVideoElement | null>(null);
-    const [useFallback, setUseFallback] = useState(false);
+    const sourceKey = `${hlsUrl || ""}|${fallbackSrc}`;
+    const [failedKey, setFailedKey] = useState("");
+    const useFallback = failedKey === sourceKey;
 
     useImperativeHandle(forwardedRef, () => innerRef.current as HTMLVideoElement, []);
-
-    useEffect(() => {
-      setUseFallback(false);
-    }, [hlsUrl, fallbackSrc]);
 
     useEffect(() => {
       const video = innerRef.current;
@@ -90,7 +88,7 @@ export const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
                 // ignore
               }
               hlsInstance = null;
-              setUseFallback(true);
+              setFailedKey(sourceKey);
             }
           });
           onModeChange?.("hls-js");
@@ -112,7 +110,7 @@ export const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
           hlsInstance = null;
         }
       };
-    }, [hlsUrl, fallbackSrc, useFallback, onModeChange]);
+    }, [hlsUrl, fallbackSrc, sourceKey, useFallback, onModeChange]);
 
     return (
       <video
@@ -121,7 +119,7 @@ export const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
         {...rest}
         onError={(e) => {
           if (hlsUrl && !useFallback) {
-            setUseFallback(true);
+            setFailedKey(sourceKey);
           }
           onError?.(e);
         }}

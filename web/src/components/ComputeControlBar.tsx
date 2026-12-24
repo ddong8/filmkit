@@ -102,15 +102,17 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
     return () => clearInterval(t);
   }, [authenticated, state?.status, open, fetchStatus]);
 
-  async function runAction(tag: string, fn: () => Promise<{ compute: ComputeState }>) {
+  async function runAction(tag: string, fn: () => Promise<{ compute: ComputeState }>): Promise<boolean> {
     setBusyAction(tag);
     setErrMsg("");
     try {
       const res = await fn();
       setState(res.compute);
+      return true;
     } catch (err) {
-      if (err instanceof UnauthorizedError) return onUnauthorized();
-      setErrMsg(err instanceof Error ? err.message : "操作失败");
+      if (err instanceof UnauthorizedError) onUnauthorized();
+      else setErrMsg(err instanceof Error ? err.message : "操作失败");
+      return false;
     } finally {
       setBusyAction("");
     }
@@ -257,6 +259,9 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
                                 const r = await studioApi.computeStopSession(s.name, s.endpoint);
                                 setState(r.compute);
                                 setAccount(r.account);
+                              } catch (err) {
+                                if (err instanceof UnauthorizedError) onUnauthorized();
+                                else setErrMsg(err instanceof Error ? err.message : "释放实例失败");
                               } finally {
                                 setBusyAction("");
                               }
@@ -504,7 +509,9 @@ export function ComputeControlBar({ authenticated, onUnauthorized }: Props) {
                       onClick={() =>
                         runAction("bind", () =>
                           studioApi.computeBind(bindComfyUrl, bindCtrlUrl, bindCtrlToken)
-                        ).then(() => setShowBind(false))
+                        ).then((ok) => {
+                          if (ok) setShowBind(false);
+                        })
                       }
                       className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50"
                     >

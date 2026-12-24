@@ -336,7 +336,17 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                     "SELECT (SELECT COUNT(*) FROM projects), (SELECT COALESCE(MAX(updated_at),0) FROM projects), "
                     "(SELECT COUNT(*) FROM episodes), (SELECT COALESCE(MAX(updated_at),0) FROM episodes)"
                 ).fetchone()
-            return "|".join(str(x) for x in (row or ()))
+            q_sig = ""
+            if getattr(srv, "store", None) is not None and hasattr(srv.store, "_conn"):
+                try:
+                    with srv.store._lock:
+                        q_row = srv.store._conn.execute(
+                            "SELECT COUNT(*), COALESCE(MAX(finished_at),0) FROM tasks WHERE status='succeeded'"
+                        ).fetchone()
+                    q_sig = "|".join(str(x) for x in (q_row or ()))
+                except Exception:
+                    q_sig = ""
+            return "|".join(str(x) for x in (row or ())) + (f"|{q_sig}" if q_sig else "")
         except Exception:
             return str(time.time())
 
@@ -572,7 +582,7 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
             },
         )
 
-    @router.get("/episodes/{eid}/play")
+    @router.api_route("/episodes/{eid}/play", methods=["GET", "HEAD"])
     def public_episode_play(request: Request, eid: str, quality: str = Query("auto")):
         proj, ep, src = _public_episode_and_video(eid)
         slug = f"{proj['slug']}_{ep['slug']}"
@@ -581,7 +591,13 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
             try:
                 man = json.loads(man_p.read_text(encoding="utf-8"))
                 mp4_u = str(man.get("mp4_url") or "").strip()
-                if mp4_u:
+                synced_at = float(man.get("synced_at") or 0.0)
+                has_pub_domain = bool(str(man.get("public_base_url") or "").strip())
+                # 私有桶预签名链接默认 24h 过期：仅在有效期内（<=22h）且清单不早于当前成片时才 302 跳转，否则自动走本地流
+                is_fresh_cdn = man_p.stat().st_mtime >= src.stat().st_mtime and (
+                    has_pub_domain or (synced_at > 0 and (time.time() - synced_at) < 79200)
+                )
+                if mp4_u and is_fresh_cdn:
                     return RedirectResponse(url=mp4_u, status_code=302)
             except Exception:
                 pass
@@ -592,7 +608,7 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                 target = ready
         return stream_file_fn(request, target, "video/mp4")
 
-    @router.get("/episodes/{eid}/hls/{asset_name}")
+    @router.api_route("/episodes/{eid}/hls/{asset_name}", methods=["GET", "HEAD"])
     def public_episode_hls(eid: str, asset_name: str):
         if not _SAFE_HLS_NAME.match(asset_name):
             raise HTTPException(status_code=400, detail="非法 HLS 文件名")

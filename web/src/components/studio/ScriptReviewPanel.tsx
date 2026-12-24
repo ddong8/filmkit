@@ -263,7 +263,7 @@ export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauth
           </button>
           <button
             type="button"
-            disabled={Boolean(busy) || statusKey === "approved"}
+            disabled={Boolean(busy) || (statusKey === "approved" && Boolean(state?.script_approved_fresh))}
             onClick={() => handleDecision("approved")}
             className="inline-flex items-center gap-1 rounded border border-emerald-700/70 bg-emerald-950/60 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:border-emerald-500 disabled:opacity-45"
           >

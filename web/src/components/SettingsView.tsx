@@ -1135,33 +1135,6 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
                 />
               </div>
-              <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-200 sm:col-span-2">
-                <input
-                  type="checkbox"
-                  checked={form.voice_qc_enabled ?? true}
-                  onChange={(e) => setForm({ ...form, voice_qc_enabled: e.target.checked })}
-                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
-                />
-                <span className="min-w-0">跨镜声纹音色一致性门禁（纯声学 MFCC13 + 基频比对，拦截同角色跨镜变声）</span>
-              </label>
-              <div>
-                <label className="mb-1 block text-[11px] text-slate-400">声纹相似度门槛 (0.45~0.90)</label>
-                <input
-                  type="number"
-                  step={0.02}
-                  min={0.45}
-                  max={0.9}
-                  disabled={!(form.voice_qc_enabled ?? true)}
-                  value={form.voice_qc_min_sim ?? 0.62}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      voice_qc_min_sim: Math.max(0.45, Math.min(0.9, Number(e.target.value) || 0.62)),
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
-                />
-              </div>
             </div>
           </div>
           <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
@@ -1841,6 +1814,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             onClick={async () => {
               setNotice(null);
               try {
+                await studioApi.updateSettings(form);
                 const r = await studioApi.probeCdn();
                 setNotice({
                   text: r.ok
@@ -1855,7 +1829,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             }}
             className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-cyan-300 hover:border-cyan-500"
           >
-            测试 S3/MinIO 连通
+            保存并测试 S3/MinIO 连通
           </button>
         </div>
         <p className="text-xs leading-relaxed text-slate-400">

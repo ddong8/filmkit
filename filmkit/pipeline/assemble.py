@@ -221,6 +221,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         )
     )
     xfade_overlaps = [0.0] * len(durations)
+    raw_vid_durations = list(durations)
     if use_xfade:
         log(f"拼接 {len(segments)} 镜({total:.1f}s，启用 FFmpeg xfade 真叠化转场)…")
         _, adjusted_durs, xfade_overlaps = vid.concat_video_xfade(
@@ -297,8 +298,6 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 else:
                     vid.write_srt(workdir / f"{cfg['title']}.srt", subtitles, strip_speaker=strip_speaker)
         durations = adjusted_durs
-        # 同步扣除 xfade 重叠量到音频时间轴，防止音频比叠化后的画面逐镜漂移
-        audio_durations = [max(0.1, float(ad) - float(ov)) for ad, ov in zip(audio_durations, xfade_overlaps)]
         total = sum(durations)
         transition = None
     else:
@@ -377,7 +376,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     native = None
     if mode in ("mix", "native"):
         native = vid.concat_audio(
-            ffmpeg, workdir, segments, durations, "_cat_audio.m4a", ffprobe,
+            ffmpeg, workdir, segments, raw_vid_durations, "_cat_audio.wav", ffprobe,
             room_tone=bool(cfg.get("natural_audio_glue", False)) and not will_build_room_tone,
             jcut_sec=jcut_sec,
             lcut_sec=lcut_sec,
@@ -385,6 +384,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             lip_sync_flags=lip_sync_flags,
             audio_segments=audio_segments,
             audio_durations=audio_durations,
+            cut_overlaps=xfade_overlaps,
             normalize_shots=bool(cfg.get("shot_loudness_match", True)),
         )
         if native:
@@ -400,7 +400,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             if bool(cfg.get("cinema_audio_polish", True)) and os.environ.get("FILMKIT_CINEMA_AUDIO_POLISH", "1") not in ("0", "false", "off"):
                 ctrl_u = str(cfg.get("control_url") or os.environ.get("FILMKIT_CONTROL_URL") or "").strip()
                 ctrl_t = str(cfg.get("control_token") or os.environ.get("FILMKIT_CONTROL_TOKEN") or "").strip()
-                adr_out = workdir / "_cat_audio_adr.m4a"
+                adr_out = workdir / "_cat_audio_adr.wav"
                 ap_res = audio_post.polish_cinema_dialogue_audio(
                     ffmpeg, workdir / native, adr_out, control_url=ctrl_u, control_token=ctrl_t,
                 )
