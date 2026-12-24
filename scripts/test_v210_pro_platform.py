@@ -330,8 +330,9 @@ def test_full_pro_platform():
                 code, master_raw, _ = _req(admin_op, base, "GET", f"/api/studio/episodes/{eid_team}/hls/master.m3u8")
                 assert code == 200 and b"#EXTM3U" in master_raw and b"index.m3u8" in master_raw
                 code, idx_raw, _ = _req(admin_op, base, "GET", f"/api/studio/episodes/{eid_team}/hls/index.m3u8")
-                assert code == 200 and b"seg_000.ts" in idx_raw
-                code, ts_raw, _ = _req(admin_op, base, "GET", f"/api/studio/episodes/{eid_team}/hls/seg_000.ts")
+                first_seg = next((ln.strip() for ln in idx_raw.decode("utf-8", errors="replace").splitlines() if ln.strip().endswith("_000.ts")), "")
+                assert code == 200 and first_seg.startswith("seg_"), idx_raw
+                code, ts_raw, _ = _req(admin_op, base, "GET", f"/api/studio/episodes/{eid_team}/hls/{first_seg}")
                 assert code == 200 and len(ts_raw) > 1024 and ts_raw[0] == 0x47  # MPEG-TS sync byte
 
                 # 配置 Mock S3 + 公网 CDN 域名并探测 + 同步
@@ -354,7 +355,7 @@ def test_full_pro_platform():
                 man = sync_res["manifest"]
                 assert man["uploaded_files"] >= 4
                 assert any(k.endswith("master.m3u8") for k in s3_store.keys())
-                assert any(k.endswith("seg_000.ts") for k in s3_store.keys())
+                assert any(k.endswith(first_seg) for k in s3_store.keys())
                 assert all("filmkit-backups" not in k for k in s3_store.keys())
                 assert all(h.startswith("AWS4-HMAC-SHA256 Credential=test_ak/") for h in s3_auths)
 

@@ -66,7 +66,7 @@ class GpuNodePatchReq(BaseModel):
     enabled: bool | None = None
 
 
-_SAFE_HLS_NAME = re.compile(r"^(?:master\.m3u8|index\.m3u8|seg_\d{3,5}\.ts)$")
+_SAFE_HLS_NAME = re.compile(r"^(?:master\.m3u8|index\.m3u8|seg_(?:[0-9a-f]{6,16}_)?\d{3,5}\.ts)$")
 
 
 def _require_admin(request: Request) -> dict[str, Any]:

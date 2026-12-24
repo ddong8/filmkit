@@ -1588,7 +1588,7 @@ def build_multishot_scene_prompt(
         cam_low = cam.lower()
         is_explicit_non_frontal = (
             bool(b.get("no_face"))
-            or b_eye in ("profile_left", "profile_right", "at_prop", "each_other")
+            or b_eye in ("profile_left", "profile_right", "at_prop")
             or b_scale in ("wide", "ots", "extreme_closeup", "two_shot")
             or "over-the-shoulder" in cam_low
             or "over the shoulder" in cam_low
