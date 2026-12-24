@@ -3010,7 +3010,7 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
         if transition_filter:
             chains.append(f"{cur_lbl}{transition_filter}[v_tr]")
             cur_lbl = "[v_tr]"
-        chains.extend(film_lut.build_luminous_porcelain_chains(cur_lbl, "[v_lporc]", glow_opacity=0.11, glow_sigma=6.5))
+        chains.extend(film_lut.build_luminous_porcelain_chains(cur_lbl, "[v_lporc]", glow_opacity=0.0, glow_sigma=6.5))
         post_chain = ",".join(x for x in (subtitle_filter, vfade_filter, fps_filter) if x)
         if post_chain:
             chains.append(f"[v_lporc]{post_chain}[v]")
@@ -3102,9 +3102,9 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
 
     if do_duck:
         if duck_source == "dialogue":
-            chains.append("[bg_raw][dl_sc]sidechaincompress=threshold=0.025:ratio=6:attack=20:release=280[bg_duck]")
+            chains.append("[bg_raw][dl_sc]sidechaincompress=threshold=0.032:ratio=3.0:attack=30:release=420[bg_duck]")
         else:
-            chains.append("[bg_raw][na_sc]sidechaincompress=threshold=0.030:ratio=5:attack=25:release=320[bg_duck]")
+            chains.append("[bg_raw][na_sc]sidechaincompress=threshold=0.035:ratio=2.5:attack=35:release=450[bg_duck]")
         labels.insert(0, "[bg_duck]")
 
     if labels:

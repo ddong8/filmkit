@@ -460,8 +460,8 @@ def _h3_context_model(graph, cfg, model_out, length):
     return ["16w", 0]
 
 
-def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_frame=None, *, last_frame=None, loras=None):
-    """文生视频(带原生立体声):H3 扩散 + 视频/音频双 VAE 解码 -> SaveVideo。
+def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_frame=None, *, last_frame=None, loras=None, save_video_latent=False):
+    """文生视频/原生首尾帧生视频(带原生立体声):H3 fl2va 扩散 + 视频/音频双 VAE 解码 -> SaveVideo。
 
     first_frame:上一镜尾帧或本镜首帧(已上传 ComfyUI input 的文件名)，接入 MiniMaxH3ImageToVideo.first_frame。
     last_frame: 可选尾帧锚点，接入 MiniMaxH3ImageToVideo.last_frame，实现首尾双帧强锁防镜头后段漂移。
@@ -509,6 +509,29 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
         }
         model_out = ["15c", 0]
     model_out = _h3_context_model(graph, cfg, model_out, length)
+    if cfg.get("h3_spectrum") and int(cfg.get("steps", 24)) >= 13:
+        sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}
+        graph["15s"] = {
+            "class_type": "SpectrumApplyMiniMaxH3",
+            "inputs": {
+                "model": model_out,
+                "enabled": True,
+                "blend_weight": float(sp.get("blend_weight", 0.50)),
+                "degree": int(sp.get("degree", 1)),
+                "ridge_lambda": float(sp.get("ridge_lambda", 0.10)),
+                "window_size": float(sp.get("window_size", 2.0)),
+                "flex_window": float(sp.get("flex_window", 0.75)),
+                "warmup_steps": int(sp.get("warmup_steps", 1)),
+                "tail_actual_steps": int(sp.get("tail_actual_steps", 1)),
+                "max_history": int(sp.get("max_history", 8)),
+                "debug": bool(sp.get("debug", False)),
+                "history_storage": str(sp.get("history_storage", "system_ram")),
+                "bootstrap_first_forecast": bool(sp.get("bootstrap_first_forecast", True)),
+                "offline_smoothing_replay": bool(sp.get("offline_smoothing_replay", True)),
+                "audio_blend_weight": float(sp.get("audio_blend_weight", 0.0)),
+            },
+        }
+        model_out = ["15s", 0]
     if cfg.get("shift_video") or cfg.get("shift_audio"):
         graph["15"] = {"class_type": "MiniMaxH3SigmaShift",
                        "inputs": {"model": model_out,
@@ -529,6 +552,9 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
                "inputs": {"images": ["11", 0], "fps": float(cfg["fps"]), "audio": ["12", 0], "bit_depth": 8}},
         "14": _save_video(["13", 0], filename_prefix, cfg.get("gen_crf")),
     })
+    if save_video_latent:
+        graph["10s"] = {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["10", 0]}}
+        graph["19"] = {"class_type": "SaveLatent", "inputs": {"samples": ["10s", 0], "filename_prefix": f"latents/{filename_prefix}"}}
     return graph
 
 

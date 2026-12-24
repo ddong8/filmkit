@@ -106,7 +106,7 @@ def test_luminous_porcelain_promist_ffmpeg_real_render_and_brightening() -> None
     fp = vid.build_film_mastering_filter("luminous_porcelain")
     assert fp and "curves=" in fp and "noise=" not in fp and "vignette=" not in fp
 
-    chains = film_lut.build_luminous_porcelain_chains("[0:v]", "[v_out]")
+    chains = film_lut.build_luminous_porcelain_chains("[0:v]", "[v_out]", glow_opacity=0.11)
     assert any("blend=all_mode=screen" in c for c in chains) and any("gblur=sigma=" in c for c in chains)
 
     with tempfile.TemporaryDirectory(prefix="fk_v51_porcelain_") as td:

@@ -339,7 +339,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
         "style": (
             "polished contemporary mainland Chinese short-drama and viral comedy cinematography shot on cinema prime lenses, "
             f"{CHINESE_LOCALIZATION_PROMPT}, "
-            "clean soft diffused frontal key lighting illuminating fair clear luminous skin and bright eye catchlights, "
+            "clean soft diffused cinema key lighting illuminating fair clear luminous skin and bright eye catchlights, "
             "tactile realistic fabrics and authentic contemporary Chinese settings matching the plot, "
             "vivid lively micro-expressions and crisp comedic timing, true high-clarity live-action photography"
         ),
@@ -351,7 +351,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
         "style": (
             "high-budget contemporary mainland Chinese S+ streaming television drama shot on 35mm, 50mm, and 85mm cinema prime lenses, "
             f"{CHINESE_LOCALIZATION_PROMPT}, "
-            "flattering soft diffused frontal key light with clean fill illuminating fair clear translucent skin and crisp eye catchlights, "
+            "flattering soft diffused cinema key light with clean fill illuminating fair clear translucent skin and crisp eye catchlights, "
             "natural refined facial texture without muddy shadows or harsh blotches, "
             "atmospheric Chinese interiors and locations with foreground depth, nuanced live-action micro-expressions, true high-clarity cinema photography"
         ),
@@ -364,7 +364,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
             "high-end contemporary Chinese urban romance television cinematography (S+ streaming commercial aesthetic), "
             "shot on 50mm and 85mm cinema portrait primes, "
             f"{CHINESE_LOCALIZATION_PROMPT}, "
-            "clean soft diffused frontal beauty key light with gentle subsurface translucent fair porcelain skin glow, "
+            "clean soft diffused cinema beauty key light with gentle subsurface translucent fair porcelain skin glow, "
             "bright sparkling eye catchlights, refined natural makeup and clean modern styling, "
             "chic atmospheric urban apartments, cafes, and offices with soft bokeh depth, tender expressive micro-expressions, crisp high-clarity live-action footage"
         ),
@@ -596,7 +596,7 @@ def resolve_shot_video_engine(
 _SCALE_PROMPT_MAP = {
     "wide": "wide establishing shot, full environment visible",
     "medium_wide": "knee-up framing with room for physical movement and gestures",
-    "two_shot": "two-shot of both scene partners interacting in shared space, hands visible, speaker frontal",
+    "two_shot": "two-shot of both scene partners interacting naturally in shared space, hands visible",
     "medium": "medium waist-up shot, clear body language",
     "closeup": "tight close-up portrait, expressive eyes and facial emotion",
     "extreme_closeup": "extreme macro close-up detail shot, intense dramatic focus",

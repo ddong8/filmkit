@@ -556,7 +556,7 @@ def register_qc_storage_routes(
             if (is_viral_skit and outro_badge_text and total >= 3.0)
             else None
         )
-        use_karaoke = False if is_clean_film else bool(st.get("subtitle_karaoke", True))
+        use_karaoke = True if is_viral_skit else (False if is_clean_film else bool(st.get("subtitle_karaoke", False)))
         # 全片只保留单一对白字幕，不再默认叠加剧情解说贴片（overlays）或片头标题横幅
         show_extra_overlays = bool(ep.get("show_overlays", False))
         title_banner = (ep.get("title_banner") or "").strip() or None if (not is_clean_film and not is_viral_skit) else None
@@ -580,7 +580,11 @@ def register_qc_storage_routes(
         if is_mv_no_speech:
             bgm_vol = max(bgm_vol, 0.78)
         eff_duck_bgm = False if is_mv_no_speech else bool(ep.get("duck_bgm", True))
-        bgm_flt = vid.build_emotion_bgm_filter(durations[: len(shots)], [s.get("emotion") or "" for s in shots], auto_arc=not is_mv_no_speech)
+        bgm_flt = (
+            vid.build_emotion_bgm_filter(durations[: len(shots)], [s.get("emotion") or "" for s in shots], auto_arc=True)
+            if (bool(st.get("bgm_emotion_curve", False)) and not is_mv_no_speech)
+            else None
+        )
 
         rt_str = None
         if will_build_rt:

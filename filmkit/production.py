@@ -148,7 +148,7 @@ class FilmSpec:
     bgm_file: Path = Path()
     bgm_prompt: str = ""
     bgm_volume: float = 0.24
-    room_tone: str = "warm_indoor"
+    room_tone: str = "none"
     color_anchor_shot: int | None = None
     max_tries: int = 2
     costar_min_id: float = 0.50
@@ -180,7 +180,7 @@ class FilmSpec:
     upscale_engine: str = "seedvr2"
     allow_long_scene_windows: bool = False
     output_fps: int = 24
-    cinema_audio_polish: bool = True
+    cinema_audio_polish: bool = False
     multi_angle_refs: bool = True
     auto_angle_refs: bool = False
     h3_spectrum: str = "auto"
@@ -189,7 +189,7 @@ class FilmSpec:
     draft_latent_refine: bool = True
     draft_refine_denoise: float = 0.52
     draft_early_stop: bool = True
-    scene_color_match: bool = True
+    scene_color_match: bool = False
     scene_color_match_strength: float = 0.38
     auto_character_loras: bool = True
     lora_dir: Path = field(default_factory=lambda: ROOT / "films" / "_loras")
@@ -260,7 +260,7 @@ class FilmSpec:
             bgm_file=Path(g("BGM_FILE") or (film_dir / "score.mp3")),
             bgm_prompt=str(g("BGM_PROMPT") or ""),
             bgm_volume=float(g("BGM_VOLUME", 0.24)),
-            room_tone=str(g("ROOM_TONE") or "warm_indoor"),
+            room_tone=str(g("ROOM_TONE") or "none"),
             color_anchor_shot=g("COLOR_ANCHOR_SHOT", None),
             max_tries=int(g("MAX_TRIES", 2)),
             costar_min_id=float(g("COSTAR_MIN_ID", 0.50)),
@@ -292,7 +292,7 @@ class FilmSpec:
             upscale_engine=str(g("UPSCALE_ENGINE") or os.environ.get("FILMKIT_UPSCALE_ENGINE") or "seedvr2").strip().lower(),
             allow_long_scene_windows=bool(g("ALLOW_LONG_SCENE_WINDOWS", False)),
             output_fps=max(12, min(60, int(g("OUTPUT_FPS", int(os.environ.get("FILMKIT_OUTPUT_FPS") or 24))))),
-            cinema_audio_polish=bool(g("CINEMA_AUDIO_POLISH", True)),
+            cinema_audio_polish=bool(g("CINEMA_AUDIO_POLISH", os.environ.get("FILMKIT_CINEMA_AUDIO_POLISH", "0") in ("1", "true", "on"))),
             multi_angle_refs=bool(g("MULTI_ANGLE_REFS", True)),
             auto_angle_refs=bool(g("AUTO_ANGLE_REFS", False)),
             h3_spectrum=str(g("H3_SPECTRUM") or os.environ.get("FILMKIT_H3_SPECTRUM") or "auto").strip().lower(),
@@ -301,7 +301,7 @@ class FilmSpec:
             draft_latent_refine=bool(g("DRAFT_LATENT_REFINE", os.environ.get("FILMKIT_DRAFT_LATENT_REFINE", "1") not in ("0", "false", "off"))),
             draft_refine_denoise=max(0.20, min(1.0, float(g("DRAFT_REFINE_DENOISE", float(os.environ.get("FILMKIT_DRAFT_REFINE_DENOISE") or 0.52))))),
             draft_early_stop=bool(g("DRAFT_EARLY_STOP", os.environ.get("FILMKIT_DRAFT_EARLY_STOP", "1") not in ("0", "false", "off"))),
-            scene_color_match=bool(g("SCENE_COLOR_MATCH", os.environ.get("FILMKIT_SCENE_COLOR_MATCH", "1") not in ("0", "false", "off"))),
+            scene_color_match=bool(g("SCENE_COLOR_MATCH", os.environ.get("FILMKIT_SCENE_COLOR_MATCH", "0") in ("1", "true", "on"))),
             scene_color_match_strength=max(0.0, min(0.85, float(g("SCENE_COLOR_MATCH_STRENGTH", 0.38)))),
             auto_character_loras=bool(g("AUTO_CHARACTER_LORAS", os.environ.get("FILMKIT_AUTO_CHAR_LORAS", "1") not in ("0", "false", "off"))),
             lora_dir=Path(g("LORA_DIR") or os.environ.get("FILMKIT_LORA_DIR") or (ROOT / "films" / "_loras")),
@@ -1321,6 +1321,15 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         if sol_vae:
             models["video_vae"] = sol_vae
             log(f"[COMFY READY] 已启用高速蒸馏 Sol-H3-VAE ({sol_vae})")
+    fl2va_models: dict[str, Any] | None = None
+    try:
+        _fl_m, _ = graphs.resolve_all(client, {"engine": "h3", "diffusion": "pruned_bf16", "encoder": "int8"}, with_upscale=False)
+        if _fl_m and "fl2va" in str(_fl_m.get("diffusion") or "").lower():
+            fl2va_models = dict(_fl_m)
+            if models.get("video_vae"):
+                fl2va_models["video_vae"] = models["video_vae"]
+    except Exception:
+        fl2va_models = None
     fast_turbo_env = os.environ.get("FILMKIT_FAST_TURBO", "0").strip().lower() in ("1", "true", "on")
     want_turbo = bool(fast_turbo_env or spec.draft_takes > 0 or spec.turbo_lora or any(int(s.get("draft_takes") or 0) > 0 for s in spec.shots))
     turbo_lora_name = graphs.resolve_lora_model(client, wanted=(spec.turbo_lora or "turbo_fusion")) if want_turbo else None
@@ -1328,6 +1337,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     fun_control_patch = graphs.resolve_h3_fun_controlnet(client) if want_ctrl else None
     log(
         f"[COMFY READY] ref2va={models['diffusion']} enc={models['encoder']}"
+        + (f" fl2va={fl2va_models['diffusion']}" if fl2va_models else "")
         + (f" turbo_lora={turbo_lora_name}" if turbo_lora_name else "")
         + (f" fun_ctrl={fun_control_patch}" if fun_control_patch else "")
     )
@@ -1421,14 +1431,22 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         """整场戏：一次生成 10~15 秒，内含原生多镜头切换、多人同框对戏与多说话人声纹；按镜头分段查脸。"""
         from filmkit import cinematography as cine
         refs = [k for k in (s.get("refs") or []) if k in spec.ref_files]
-        ref_names = [uploaded[k] for k in refs]
-        ref_locals: list[Path] = [spec.ref_files[k] for k in refs]
         ff_local = _resolve_shot_first_frame(spec, s)
+        # 与原版《离婚冷静期》对齐：单拍镜已有专属电影首帧 first_frame 时，默认不再同时把正面定妆照塞进 ref_image_names
+        # 避免正面证件照与多视角首帧打架诱发 180 度翻轴或中段跳切特写（声纹锁 ref_audio_names 仍完整保留）
+        first_frame_only = bool(
+            ff_local is not None
+            and len(s.get("beats") or []) <= 1
+            and not bool(s.get("keep_ref_images_with_first_frame", False))
+        )
+        ref_names = [] if first_frame_only else [uploaded[k] for k in refs]
+        ref_locals: list[Path] = [] if first_frame_only else [spec.ref_files[k] for k in refs]
         first_beat_scale = str(((s.get("beats") or [{}])[0]).get("scale") or s.get("shot_scale") or "").strip().lower()
-        # 已有电影构图首帧的宽景/双人/过肩镜默认不额外塞大脸裁切图，防止把宽构图猛拉成中段跳切特写
         allow_face_closeups = (
-            bool(s["face_closeups"]) if "face_closeups" in s
-            else (bool(spec.face_closeup_refs) and not (ff_local and first_beat_scale in ("wide", "medium_wide", "two_shot", "ots")))
+            False if first_frame_only else (
+                bool(s["face_closeups"]) if "face_closeups" in s
+                else (bool(spec.face_closeup_refs) and not (ff_local and first_beat_scale in ("wide", "medium_wide", "two_shot", "ots")))
+            )
         )
         face_idx: dict[str, int] = {}
         if allow_face_closeups:
@@ -1447,12 +1465,12 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 ref_locals.append(fr)
                 face_idx[k] = len(ref_names)
         angle_idx: dict[str, int] = {}
-        _scene_needs_side_ref = any(
+        _scene_needs_side_ref = (not first_frame_only) and (any(
             str(b.get("scale") or b.get("shot_scale") or "").strip().lower() in ("ots", "two_shot", "medium_wide")
             or str(b.get("eyeline") or "").strip().lower() in ("profile_left", "profile_right", "off_left", "off_right", "each_other")
             or "over-the-shoulder" in str(b.get("camera") or "").lower()
             for b in (s.get("beats") or [])
-        ) or os.environ.get("FILMKIT_FORCE_ANGLE34", "0").strip().lower() in ("1", "true", "on")
+        ) or os.environ.get("FILMKIT_FORCE_ANGLE34", "0").strip().lower() in ("1", "true", "on"))
         if bool(s.get("multi_angle_refs", spec.multi_angle_refs)) and _scene_needs_side_ref:
             for k in refs:
                 if len(ref_names) >= 8:
@@ -1567,11 +1585,29 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     inp_src_remote = _upload(spec, client, inp_src_local, f"{spec.slug}_s{idx:02d}_inpsrc.mp4")
                     inp_mask_remote = _upload(spec, client, inp_mask_local, f"{spec.slug}_s{idx:02d}_inpmask.mp4")
         s_prompt = {**s, "_audio_speakers": spk_list, "_scene_ref_index": scene_idx, "_face_ref_index": face_idx,
-                    "_angle_ref_index": angle_idx, "_motion_ref_descs": motion_descs, "_has_tail_guide": bool(guide_vid_remote)}
+                    "_angle_ref_index": angle_idx, "_motion_ref_descs": motion_descs, "_has_tail_guide": bool(guide_vid_remote),
+                    "_first_frame_only": first_frame_only}
         prompt = spec.h3_prompt(s_prompt, has_voice_anchor=bool(spk_list))
         if prop_notes:
             prompt = " ".join(prop_notes) + "\n" + prompt
         ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}") if ff_local else None
+        # 原生首帧路由（对齐原版《离婚冷静期》）：
+        # 1) 单拍首帧镜无外挂声纹/动作视频/尾帧引导/ControlNet 且云端装有 fl2va 时，走原生 MiniMaxH3ImageToVideo (fl2va)，零跳切零变脸；
+        # 2) 若需走 ref2va（带声纹锁或云端无 fl2va），严禁把 ref_images 传空还悬空写 <Picture 1>：
+        #    直接把专属电影首帧 ff_remote 实打实绑进 ref_images=[ff_remote]（使 <Picture 1> 精确指向多视角首帧本身，杜绝男变女/换衣跳切）。
+        use_fl2va = bool(
+            first_frame_only
+            and ff_remote
+            and fl2va_models
+            and not aud_names
+            and not motion_names
+            and not guide_vid_remote
+            and not ctrl_remote
+            and not inp_mask_remote
+            and not bool(s.get("force_ref2va", False))
+        )
+        eff_ref_names = ([ff_remote] if (first_frame_only and ff_remote and not use_fl2va) else list(ref_names))
+        active_models = fl2va_models if use_fl2va else models
         shot_cfg = dict(cfg)
         if s.get("loras"):
             shot_cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(s.get("loras") or []))
@@ -1579,7 +1615,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         if s.get("context_windows"):
             shot_cfg["context_windows"] = s["context_windows"]
         sources = [*ref_locals, *[anchors_local[k] for k in spk_list], *motion_locals, guide_vid_local, ctrl_local, inp_src_local, inp_mask_local, ff_local]
-        key = digest((shot_cfg, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
+        key = digest((shot_cfg, active_models, "fl2va" if use_fl2va else "ref2va", eff_ref_names, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
             m = read_record(meta_file)
@@ -1606,10 +1642,10 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             use_lat_ref = bool((init_video_path or init_latent_path) and float(refine_denoise) < 0.99)
             cand_key = digest((key, run_cfg, seed, eff_prompt, round(float(refine_denoise), 3) if use_lat_ref else 1.0, init_vid_digest, init_lat_digest))
             if not cache.check(cand, cand_key):
-                # --highvram 下 LoRA 补丁版 UNET 与原生无 LoRA UNET 切换会同时驻留两份 38GB 权重导致 OOM；切换时先自动 /free 卸载旧克隆
+                # --highvram 下 LoRA 补丁版 UNET 与原生无 LoRA UNET 或 fl2va/ref2va 切换会同时驻留两份 38GB 权重导致 OOM；切换时先自动 /free 卸载旧克隆
                 if hasattr(client, "ensure_model_clean"):
                     lora_sig = json.dumps(run_cfg.get("loras") or run_cfg.get("lora") or "", sort_keys=True, ensure_ascii=False)
-                    client.ensure_model_clean(f"h3:{models['diffusion']}:loras={lora_sig}")
+                    client.ensure_model_clean(f"h3:{active_models['diffusion']}:loras={lora_sig}")
                 # 长场（>=328 帧）提交前若后端空闲则做一次轻量显存碎片回收（不卸载已加载权重），消除连续长镜 CUDA OOM 重试
                 if int(s.get("length") or 0) >= 328 and hasattr(client, "free_cache_if_idle"):
                     client.free_cache_if_idle()
@@ -1620,28 +1656,36 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                         init_vid_remote = _upload(spec, client, init_video_path, f"{spec.slug}_s{idx:02d}_{tag}_init.mp4")
                     if init_latent_path and init_latent_path.is_file() and init_latent_path.stat().st_size > 1024:
                         init_lat_remote = _upload(spec, client, init_latent_path, f"{spec.slug}_s{idx:02d}_{tag}_init.latent")
-                g = graphs.h3_reference_graph(
-                    run_cfg, models, eff_prompt, seed, int(s["length"]), ref_names, f"{spec.slug}_s{idx:02d}_{tag}",
-                    ref_audio_names=(aud_names or None), first_frame=ff_remote, last_frame=None,
-                    ref_video_names=(motion_names or None),
-                    ref_video_audio_names=(motion_audio_flags if any(motion_audio_flags) else None),
-                    guide_video_name=guide_vid_remote, guide_frame_idx=0, guide_with_audio=True,
-                    control_video_name=ctrl_remote, control_model_patch=(fun_control_patch if (ctrl_remote or inp_mask_remote) else None),
-                    control_strength=float(s.get("control_strength", 0.85)),
-                    control_start=float(s.get("control_start", 0.0)),
-                    control_end=float(s.get("control_end", 0.85)),
-                    inpaint_source_video=inp_src_remote, inpaint_mask_video=inp_mask_remote,
-                    save_video_latent=bool(save_latent and can_save_latent),
-                    init_video_name=init_vid_remote,
-                    init_latent_name=init_lat_remote,
-                    refine_denoise=(float(refine_denoise) if use_lat_ref else 1.0),
-                )
+                if use_fl2va and not use_lat_ref:
+                    g = graphs.h3_graph(
+                        run_cfg, active_models, eff_prompt, seed, int(s["length"]), f"{spec.slug}_s{idx:02d}_{tag}",
+                        first_frame=ff_remote, last_frame=None,
+                        save_video_latent=bool(save_latent and can_save_latent),
+                    )
+                else:
+                    g = graphs.h3_reference_graph(
+                        run_cfg, models, eff_prompt, seed, int(s["length"]), eff_ref_names, f"{spec.slug}_s{idx:02d}_{tag}",
+                        ref_audio_names=(aud_names or None), first_frame=ff_remote, last_frame=None,
+                        ref_video_names=(motion_names or None),
+                        ref_video_audio_names=(motion_audio_flags if any(motion_audio_flags) else None),
+                        guide_video_name=guide_vid_remote, guide_frame_idx=0, guide_with_audio=True,
+                        control_video_name=ctrl_remote, control_model_patch=(fun_control_patch if (ctrl_remote or inp_mask_remote) else None),
+                        control_strength=float(s.get("control_strength", 0.85)),
+                        control_start=float(s.get("control_start", 0.0)),
+                        control_end=float(s.get("control_end", 0.85)),
+                        inpaint_source_video=inp_src_remote, inpaint_mask_video=inp_mask_remote,
+                        save_video_latent=bool(save_latent and can_save_latent),
+                        init_video_name=init_vid_remote,
+                        init_latent_name=init_lat_remote,
+                        refine_denoise=(float(refine_denoise) if use_lat_ref else 1.0),
+                    )
                 t0 = time.time()
                 for _oom_try in range(2):
                     try:
                         pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
                         sol_tag = f"+solattn({float(run_cfg['h3_sol_attn'].get('tau', 1.0)):.1f})" if isinstance(run_cfg.get("h3_sol_attn"), dict) else ("+solattn" if run_cfg.get("h3_sol_attn") else "")
-                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={refs}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
+                        eng_tag = "+fl2va" if (use_fl2va and not use_lat_ref) else ("+ff_ref" if first_frame_only else "")
+                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={['ff'] if (first_frame_only and not use_fl2va) else ([] if use_fl2va else refs)}{eng_tag}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
                             f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
                         entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                         break
@@ -1952,13 +1996,24 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 else prompt
             )
             if not cache.check(cand, digest((key, seed, eff_prompt))):
-                g = graphs.h3_reference_graph(
-                    cfg, models, eff_prompt, seed, int(s.get("length", 141)), ref_names, f"{spec.slug}_s{idx:02d}_t{attempt}",
-                    ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote, last_frame=lf_remote,
-                )
+                use_shot_fl2va = bool(ff_remote and fl2va_models and not anc_name and not bool(s.get("keep_ref_images_with_first_frame", False)) and not bool(s.get("force_ref2va", False)))
+                shot_eff_refs = ([ff_remote] if (ff_remote and not ref_names and "<Picture 1>" in eff_prompt) else ref_names)
+                if hasattr(client, "ensure_model_clean"):
+                    _m_tag = (fl2va_models["diffusion"] if use_shot_fl2va else models["diffusion"])
+                    client.ensure_model_clean(f"h3:{_m_tag}:shot")
+                if use_shot_fl2va:
+                    g = graphs.h3_graph(
+                        cfg, fl2va_models, eff_prompt, seed, int(s.get("length", 141)), f"{spec.slug}_s{idx:02d}_t{attempt}",
+                        first_frame=ff_remote, last_frame=lf_remote,
+                    )
+                else:
+                    g = graphs.h3_reference_graph(
+                        cfg, models, eff_prompt, seed, int(s.get("length", 141)), shot_eff_refs, f"{spec.slug}_s{idx:02d}_t{attempt}",
+                        ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote, last_frame=lf_remote,
+                    )
                 t0 = time.time()
                 pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                log(f"[s{idx:02d}] SUBMIT try{attempt} spk={s.get('speaker','')} refs={shot_ref_keys} anchor={bool(anc_name)} ff={bool(ff_remote)} lf={bool(lf_remote)} seed={seed} pid={pid}")
+                log(f"[s{idx:02d}] SUBMIT try{attempt} spk={s.get('speaker','')} eng={'fl2va' if use_shot_fl2va else 'ref2va'} refs={shot_ref_keys} anchor={bool(anc_name)} ff={bool(ff_remote)} lf={bool(lf_remote)} seed={seed} pid={pid}")
                 entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=1800)
                 outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
                 assert outs, "ComfyUI 没有产出"
@@ -2246,7 +2301,7 @@ def _assemble(
     scene_keys = [str(s.get("color_group") or s.get("location") or s.get("scene_id") or "").strip().lower() for s in spec.shots]
     distinct_scenes = {k for k in scene_keys if k}
     cm_strength = float(spec.scene_color_match_strength or 0.38)
-    if spec.scene_color_match and len(distinct_scenes) >= 2:
+    if (spec.scene_color_match or spec.color_anchor_shot) and len(distinct_scenes) >= 2:
         groups: dict[str, list[int]] = {}
         for si, sk in enumerate(scene_keys):
             if sk:
@@ -2420,7 +2475,7 @@ def _assemble(
 
     native_audio = vid.concat_audio(
         ff, work, segments, durations, "_cat_audio.wav", fp,
-        room_tone=False, jcut_sec=0.10, lcut_sec=0.14, lip_sync_flags=lip_flags,
+        room_tone=False, jcut_sec=0.0, lcut_sec=0.0, lip_sync_flags=lip_flags,
         shot_audio_bridges=[str(s.get("audio_bridge") or "") for s in spec.shots],
         audio_segments=ac_audio_segments, audio_durations=audio_durations,
         shot_starts=shot_starts, cut_overlaps=cut_overlaps, normalize_shots=True,
@@ -2529,18 +2584,21 @@ def _assemble(
         )
         if foley_track:
             log(f"[FOLEY] 已精确时间轴合成 {len(foley_timeline)} 条动作音效 -> {foley_track.name}")
-    rt_path = work / "_room_tone.m4a"
-    sfx_mod.build_continuous_room_tone(ff, rt_path, tone=spec.room_tone, total_sec=total + 2.0)
+    rt_tone = str(spec.room_tone or "none").strip().lower()
+    rt_path: Path | None = None
+    if rt_tone not in ("", "none", "off", "false", "0"):
+        rt_path = work / "_room_tone.m4a"
+        sfx_mod.build_continuous_room_tone(ff, rt_path, tone=rt_tone, total_sec=total + 2.0)
     bgm = _ensure_bgm(spec, api_key, ff, total)
     if spec.audio_vacuum:
         vac_pts = vid.infer_bgm_vacuum_points(spec.shots, shot_starts, durations)
         bgm_flt = vid.build_emotion_bgm_filter(
-            durations, shot_emotions, auto_arc=True, vacuum_points=vac_pts, auto_vacuum=True,
+            durations, shot_emotions, auto_arc=False, vacuum_points=vac_pts, auto_vacuum=True,
         )
         if vac_pts:
             log(f"[AUDIO VACUUM] 反转/高潮前 BGM 抽空留白点: {vac_pts}")
     else:
-        bgm_flt = vid.build_emotion_bgm_filter(durations, shot_emotions, auto_arc=True, auto_vacuum=False)
+        bgm_flt = None
     eff_mastering = spec.film_finish or "none"
     if eff_mastering != "none":
         log(f"[FILM FINISH] 启用统一电影胶片母带调色与光学收口: {eff_mastering} (output_fps={spec.output_fps}fps)")
@@ -2550,7 +2608,8 @@ def _assemble(
         subtitle_filter=vid.build_ass_filter(ass_name), native_audio=native_audio,
         sfx_audio=(str(foley_track) if foley_track else None),
         bgm=str(bgm) if bgm else None, bgm_volume=spec.bgm_volume, native_volume=1.0, duck_bgm=True,
-        bgm_emotion_filter=bgm_flt, bgm_vocal_pocket=True, room_tone_audio=str(rt_path), room_tone_volume=0.04,
+        bgm_emotion_filter=bgm_flt, bgm_vocal_pocket=True,
+        room_tone_audio=(str(rt_path) if rt_path else None), room_tone_volume=(0.04 if rt_path else 0.0),
         fade_out=aud_fade_out, video_fade_out=vid_fade_out, total=total, crf=crf, preset="medium", threads=6,
         loudnorm=True, target_lufs=-15.0, film_finish=False, film_mastering=eff_mastering,
         output_fps=int(spec.output_fps or 24), strip_metadata=True,

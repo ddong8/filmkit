@@ -165,7 +165,7 @@ def build_luminous_porcelain_chains(
     in_label: str,
     out_label: str,
     *,
-    glow_opacity: float = 0.11,
+    glow_opacity: float = 0.0,
     glow_sigma: float = 6.5,
 ) -> list[str]:
     """构造 Seedance/Kling 对标级「清透白皙人像 Pro」光学母带滤镜段：

@@ -281,8 +281,8 @@ def test_server_end_to_end() -> None:
             assert code == 200 and ov_res["shot"]["product_overlay_pos"] == "top_right"
             assert ov_res["shot"]["product_overlay_path"].endswith(".png")
 
-            # 校验 compile_episode_config 正确编译 product_overlay / bpm / auto mastering
-            srv.studio.update_settings({"film_mastering": "auto"})
+            # 校验 compile_episode_config 正确编译 product_overlay / bpm / auto mastering（本用例显式开启跨镜光色对齐）
+            srv.studio.update_settings({"film_mastering": "auto", "scene_color_match": True})
             # 给两镜放真实动态片段（镜 1 偏暗，镜 2 偏亮，触发跨镜光色对齐）
             slug = f"{created['project']['slug']}_{created['default_episode']['slug']}"
             c1_rel = f"assets/{slug}/s01.mp4"

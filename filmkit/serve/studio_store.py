@@ -375,7 +375,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "vlm_qc_enabled": True,                  # 热卡在线 VLM 视觉质检：每镜生成完自动抽帧打分，画风漂移/假表情/镜内硬切时趁热卡当场重抽
     "vlm_qc_model": "auto",
     "vlm_qc_network_retries": 1,             # 仅重试现有素材评分，不生成新视频
-    "vlm_qc_min_score": 7.0,                 # 在线质检最低及格分（0~10）
+    "vlm_qc_min_score": 6.3,                 # 在线质检最低及格分（0~10）
     "vlm_qc_max_retries": 1,                 # 单镜热卡自动重抽上限（0~2）
     "qc_fail_policy": "block_render",        # 重抽用完仍未过质检：block_render（保留素材标红，合成成片/批量超分前拦截，默认）| warn（只提示）| block（生成时直接丢弃）
     "asr_qc_enabled": True,                  # 热卡原生对白 ASR 听写质检：校验标准普通话清晰度与台词完整性，不达标自动重抽
@@ -396,19 +396,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "face_lock_angle_adaptive": True,        # 大角度/远近景自适应掩码（box+occlusion+region）与景别权重收敛
     "face_lock_skip_if_sim_ge": 0.75,        # 原生 512 维 ArcFace 已达该阈值时自动跳过 256px 换脸防五官畸变（0=始终强制换脸）
     "face_lock_facefusion_dir": "",          # FaceFusion 安装目录（留空自动查找 ~/.filmkit/facefusion）
-    "audio_jcut_sec": 0.25,                  # 电影级 J-Cut 声画前导时长（秒，0=关闭；正面口型镜零漂移保护）
-    "audio_lcut_sec": 0.30,                  # 电影级 L-Cut 声音延尾时长（秒，0=关闭；自然衔接下一镜画面）
-    "bgm_emotion_curve": True,               # 动态三幕/逐镜 BGM 情绪音量包络（铺垫/留白/反转自动起伏）
+    "audio_jcut_sec": 0.0,                   # 电影级 J-Cut 声画前导时长（秒，0=关闭，避免普通切镜人声抢话叠音）
+    "audio_lcut_sec": 0.0,                   # 电影级 L-Cut 声音延尾时长（秒，0=关闭；反应镜仍由 true_lcut_enabled 精准衔接）
+    "bgm_emotion_curve": False,              # 动态三幕/逐镜 BGM 情绪音量包络（默认关闭，避免背景乐随标签频繁忽大忽小）
     "bgm_vocal_pocket": True,                # BGM 人声 2.2kHz 频段雕刻让位 + 短乐无缝自动循环
-    "scene_color_match": True,               # 同场景跨镜曝光与白平衡自动对齐（消除冷暖跳变）
+    "scene_color_match": False,              # 同场景跨镜曝光与白平衡自动对齐（默认关闭，避免按远景第1镜把特写肤色拉灰）
     "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
     "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
     "film_mastering": "auto",                # 整片电影母带封装：auto（现代人像默认走 luminous_porcelain 1/8柔光清透，古装走 clean_digital，悬疑漫剧走 cinema_35mm）| luminous_porcelain | luminous_portrait | natural_2383 | cinema_35mm | natural_doc | clean_digital | none
     "portrait_look": "auto",                 # 人物肤质与面光审美档位：auto（现代默认白皙通透，边塞/战损自动保留电影粗粝）| luminous_fair | natural_balanced | gritty_cinema
-    "room_tone": "auto",                     # 同场景连续底噪：auto | warm_indoor | office_ac | street_distant | night_quiet | rain_window | hall_air | none
-    "room_tone_volume": 0.06,                # 连续底噪音量（0.0~0.25，极轻隐形黏合切镜）
-    "subtitle_karaoke": True,                # 词级卡点渐亮字幕（纯净电影模式自动克制，短剧竖屏自动开启）
+    "room_tone": "none",                     # 同场景连续底噪：none（保留 H3 原生现场底噪，不二次叠加合成粉噪）| auto | warm_indoor | office_ac | street_distant | night_quiet | rain_window | hall_air
+    "room_tone_volume": 0.04,                # 连续底噪音量（0.0~0.25，开启时极轻黏合切镜）
+    "subtitle_karaoke": False,               # 词级卡点渐亮字幕（默认关闭，保持纯净影视单行字幕高级感）
     "adapt_video_to_speech": True,           # 台词长于画面时无感微缓速延展画面匹配配音，避免人声加速发赶或切镜截断
     "face_id_qc_enabled": True,              # 生物特征人脸余弦相似度门禁（装有 InsightFace 或 FaceFusion 时严格拦截变脸）
     "face_id_min_sim": 0.55,                 # 人脸向量余弦相似度最低阈值（0.35~0.85）
@@ -451,7 +451,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "h3_sol_attn_enabled": False,                  # 可选启用 NVIDIA SolAttentionPatch Triton 稀疏注意力加速
     "h3_save_video_latent": True,                  # 生成时随片落盘 24 通道原始视频 Latent 供零损直超 1080P
     "h3_auto_character_loras": True,               # 自动按出场角色装配 films/_loras 下已练好的 H3 角色 LoRA 与触发词
-    "cinema_audio_polish": True,                   # 演播台母带封装默认启用电影 ADR 对白精修（ClearerVoice+NovaSR/FFmpeg ADR）
+    "cinema_audio_polish": False,                  # 演播台母带封装可选电影 ADR 对白精修（默认关闭，保留 H3 原生自然现场对白）
     "neural_foley": True,                          # 演播台母带封装支持 ComfyUI MMAudio v2 / HunyuanVideo-Foley 帧级神经拟音
     "writers_room_enabled": True,                  # 多智能体编剧室（3路提案 -> 结构师 -> IBSEN飙戏 -> DSR自由起稿 -> 双层对白 -> 去AI味精修 -> 6维裁判 -> 视听导演）
     "writers_room_pitch_count": 3,                 # Stage 1a 差异化提案头脑风暴路数（1~3，3=智斗/险逃/背刺择优）
@@ -3142,21 +3142,21 @@ class StudioStore:
             "face_lock_temporal_blend": float(st.get("face_lock_temporal_blend", 0.0) or 0.0),
             "face_lock_angle_adaptive": bool(st.get("face_lock_angle_adaptive", True)),
             "face_lock_skip_if_sim_ge": float(st.get("face_lock_skip_if_sim_ge", 0.75) if st.get("face_lock_skip_if_sim_ge") is not None else 0.75),
-            "audio_jcut_sec": float(st.get("audio_jcut_sec", 0.25) or 0.0),
-            "audio_lcut_sec": float(st.get("audio_lcut_sec", 0.30) or 0.0),
-            "bgm_emotion_curve": bool(st.get("bgm_emotion_curve", True)),
+            "audio_jcut_sec": float(st.get("audio_jcut_sec", 0.0) or 0.0),
+            "audio_lcut_sec": float(st.get("audio_lcut_sec", 0.0) or 0.0),
+            "bgm_emotion_curve": bool(st.get("bgm_emotion_curve", False)),
             "bgm_vocal_pocket": bool(st.get("bgm_vocal_pocket", True)),
-            "scene_color_match": bool(st.get("scene_color_match", True)),
+            "scene_color_match": bool(st.get("scene_color_match", False)),
             "true_lcut_enabled": bool(st.get("true_lcut_enabled", True)),
             "mandarin_strict_clone": bool(st.get("mandarin_strict_clone", True)),
             "shot_loudness_match": bool(st.get("shot_loudness_match", True)),
-            "cinema_audio_polish": bool(st.get("cinema_audio_polish", True)),
+            "cinema_audio_polish": bool(st.get("cinema_audio_polish", False)),
             "neural_foley": bool(st.get("neural_foley", True)),
             "comfy_url": str(st.get("comfy_host") or "").strip(),
             "film_mastering": raw_mastering,
-            "room_tone": str(st.get("room_tone") or "auto").strip(),
-            "room_tone_volume": float(st.get("room_tone_volume", 0.06) or 0.06),
-            "subtitle_karaoke": (False if is_clean_film else bool(st.get("subtitle_karaoke", True))),
+            "room_tone": str(st.get("room_tone") or "none").strip(),
+            "room_tone_volume": float(st.get("room_tone_volume", 0.04) or 0.04),
+            "subtitle_karaoke": (True if is_viral_skit else (False if is_clean_film else bool(st.get("subtitle_karaoke", False)))),
             "adapt_video_to_speech": bool(st.get("adapt_video_to_speech", True)),
             "preset_key": proj_preset,
             "suppress_native_speech": replacing_native_speech,

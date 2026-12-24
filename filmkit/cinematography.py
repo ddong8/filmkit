@@ -1523,8 +1523,9 @@ def build_multishot_scene_prompt(
     names = dict(shot.get("cast_names") or {})
     voices = dict(shot.get("voices") or {})
     audio_spk = [str(k) for k in (shot.get("_audio_speakers") or [])]
-    pic_of = {k: i + 1 for i, k in enumerate(refs)}
-    scene_pic = int(shot.get("_scene_ref_index") or 0)
+    first_frame_only = bool(shot.get("_first_frame_only"))
+    pic_of = {} if first_frame_only else {k: i + 1 for i, k in enumerate(refs)}
+    scene_pic = 0 if first_frame_only else int(shot.get("_scene_ref_index") or 0)
     beats = list(shot.get("beats") or [])
     spk_order: list[str] = []
     inserts_only = bool(beats) and all(b.get("no_face") for b in beats)
@@ -1542,14 +1543,17 @@ def build_multishot_scene_prompt(
         return f"{nm} ({inner})" if inner else nm
 
     head: list[str] = []
-    for k in refs:
-        head.append(f"<Picture {pic_of[k]}> is {names.get(k) or k}" + (f" ({cast_desc[k]})" if cast_desc.get(k) else "") + ".")
-    face_of = {str(k): int(v) for k, v in dict(shot.get("_face_ref_index") or {}).items() if k in pic_of}
-    for k, j in face_of.items():
-        head.append(f"<Picture {j}> is a close-up of {names.get(k) or k}'s face — the same person as <Picture {pic_of[k]}>; match these exact facial features.")
-    angle_of = {str(k): int(v) for k, v in dict(shot.get("_angle_ref_index") or {}).items() if k in pic_of}
-    for k, j in angle_of.items():
-        head.append(f"<Picture {j}> is a 3/4 side-profile view of {names.get(k) or k} — the same person as <Picture {pic_of[k]}>; preserve their exact nose bridge, jawline and hairstyle from angled and over-the-shoulder shots.")
+    if first_frame_only:
+        head.append("For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.")
+    else:
+        for k in refs:
+            head.append(f"<Picture {pic_of[k]}> is {names.get(k) or k}" + (f" ({cast_desc[k]})" if cast_desc.get(k) else "") + ".")
+        face_of = {str(k): int(v) for k, v in dict(shot.get("_face_ref_index") or {}).items() if k in pic_of}
+        for k, j in face_of.items():
+            head.append(f"<Picture {j}> is a close-up of {names.get(k) or k}'s face — the same person as <Picture {pic_of[k]}>; match these exact facial features.")
+        angle_of = {str(k): int(v) for k, v in dict(shot.get("_angle_ref_index") or {}).items() if k in pic_of}
+        for k, j in angle_of.items():
+            head.append(f"<Picture {j}> is a 3/4 side-profile view of {names.get(k) or k} — the same person as <Picture {pic_of[k]}>; preserve their exact nose bridge, jawline and hairstyle from angled and over-the-shoulder shots.")
     for vi, vdesc in enumerate(list(shot.get("_motion_ref_descs") or []), start=1):
         head.append(f"<Video {vi}> is a motion reference: {vdesc}. Follow its body movement, timing and camera motion, but keep the characters, costumes and location described here.")
     if shot.get("_has_tail_guide"):
@@ -1572,7 +1576,7 @@ def build_multishot_scene_prompt(
         )
     if light_geo:
         head.append(light_geo.rstrip(".") + ".")
-    if refs and not inserts_only:
+    if refs and not inserts_only and not first_frame_only:
         if len(beats) > 1:
             head.append(
                 "Every character's face must match their reference picture exactly in every shot; "
@@ -1581,15 +1585,15 @@ def build_multishot_scene_prompt(
         else:
             head.append("Match each character's exact face and wardrobe from their reference picture.")
     windows = scene_beat_windows(shot)
-    # 旧制片脚本已锁帧且可能有缓存，不能原地扩拍。只有窗口容纳得下时才指定慢语速。
+    # 仅多拍整场戏（>=2拍共享一镜）需要简洁的节奏对齐提示；单拍镜直接交由 H3 原生语流自然发声，避免机械教读字速
     spoken = [(b, end - start) for b, (start, end) in zip(beats, windows) if b.get("line")]
-    relaxed = all(_beat_weight(b, 2.5, 0.0, 0.0) <= span for b, span in spoken)
     rhythm = ""
-    if spoken:
+    if spoken and len(beats) > 1:
+        relaxed = all(_beat_weight(b, 2.5, 0.0, 0.0) <= span for b, span in spoken)
         rhythm = (
             "Use conversational Mandarin (~2.0-2.5 Chinese characters per second), breathing at punctuation. "
             if relaxed else
-            "Match each line to its allotted time. Begin speaking promptly and preserve every syllable. "
+            "Match each line naturally to its beat timing with clear conversational Mandarin. "
         ) + "Use natural emphasis, never rushed or monotone. "
     for j, k in enumerate(audio_spk):
         if k in sid:
@@ -1612,7 +1616,6 @@ def build_multishot_scene_prompt(
         + (f"Location: {location}" + (f", {lighting}" if lighting else "") + ". " if location else "")
         + (f"{skin_clause}. " if skin_clause else "")
         + rhythm
-        + "No on-screen text, subtitles, logos or watermark. "
     )
     # 清洗容易被视频模型字面涂成亮色块的局部脸部发红描述（如 nose flushing pink -> 桃红鼻尖）
     _face_stain_re = re.compile(
@@ -1847,13 +1850,12 @@ def build_cinema_h3_prompt(
         )
 
     if no_face:
-        surface_guard = "Continuous single-take macro detail shot; no on-screen text, subtitles or watermarks. "
+        surface_guard = "Continuous single-take macro detail shot. "
     else:
         skin_clause = video_skin_look_clause(eff_look, preset=preset, style_base=style_base, commercial_native=True)
         surface_guard = (
             "Natural prestige-cinema live-action acting with authentic eye movement and blinking. "
             + (f"{skin_clause}. " if skin_clause else "")
-            + "No on-screen text, subtitles, logos or watermark. "
         )
 
     body = (

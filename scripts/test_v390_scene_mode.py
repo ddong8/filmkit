@@ -357,7 +357,7 @@ def test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity()
     gf2 = audio_post.build_foley_graph("mmaudio", "clip.mp4", "sword steel ring and horse hooves")
     assert gf1["3"]["class_type"] == "HunyuanVideoFoleySampler" and gf2["5"]["class_type"] == "MMAudioSampler"
     spec_def = prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
-    assert spec_def.output_fps == 24 and spec_def.cinema_audio_polish is True and spec_def.multi_angle_refs is True
+    assert spec_def.output_fps == 24 and spec_def.cinema_audio_polish is False and spec_def.multi_angle_refs is True
     assert DEFAULT_SETTINGS["output_fps"] == 24 and DEFAULT_SETTINGS["h3_scene_mode"] is True and DEFAULT_SETTINGS["h3_upscale_engine"] == "h3_latent"
     print("[PASS] 6) v4.2 Kodak2383+Halation真实渲染 + 原生24fps + ADR人声精修&拟音侧链 + 3/4侧脸 + Studio整场设置全通")
 
@@ -618,9 +618,10 @@ def test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora() 
     from filmkit import video as vid
     from filmkit.serve.studio_store import DEFAULT_SETTINGS
 
-    # 10a) 演播台 DEFAULT_SETTINGS 全量对齐 CLI（Sol-VAE / SaveLatent / 自动角色 LoRA / ADR 对白精修 / 神经拟音）
-    for k in ("h3_sol_vae_enabled", "h3_save_video_latent", "h3_auto_character_loras", "cinema_audio_polish", "neural_foley"):
+    # 10a) 演播台 DEFAULT_SETTINGS 全量对齐 CLI（Sol-VAE / SaveLatent / 自动角色 LoRA / 神经拟音默认开启；ADR 对白精修默认关闭保留原声）
+    for k in ("h3_sol_vae_enabled", "h3_save_video_latent", "h3_auto_character_loras", "neural_foley"):
         assert DEFAULT_SETTINGS[k] is True, f"DEFAULT_SETTINGS[{k}] 应默认为 True"
+    assert DEFAULT_SETTINGS["cinema_audio_polish"] is False
 
     # 10b) 多角色 LoRA 零手写自动挂载（仅挂载本地与远端均存在的 LoRA，自动识别项目缩写前缀 xqz 并防重复叠加）
     class _FakeClient:
@@ -638,7 +639,7 @@ def test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora() 
             slug="xuanquan_zhi_ep08", title="test", project_slug="xuanquan_zhi",
             shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "", lora_dir=ld,
         )
-        assert spec.scene_color_match is True and abs(spec.scene_color_match_strength - 0.38) < 1e-6
+        assert spec.scene_color_match is False and abs(spec.scene_color_match_strength - 0.38) < 1e-6
         cfg_out, pr_out = prod._apply_auto_character_loras(spec, _FakeClient(), ["shen", "feng", "zhao"], {}, "Han courtyard")
         names = [x["name"] for x in (cfg_out.get("loras") or [])]
         assert names == ["xqz_shen_h3_r16.safetensors", "xqz_feng_h3_r16.safetensors"], names

@@ -123,8 +123,8 @@ def test_core_pick_best_turbo_detection_two_shot_and_vlm_budget() -> None:
     )
     assert "15l_0" in g_up and "15l_1" in g_up
 
-    # 7) film_lut 单遍 gbrp 调色链（无中途 eq 触发多余 yuv420p 往返）与 lorebook 同地点统一 color_group
-    lp_chains = film_lut.build_luminous_porcelain_chains("[0:v]", "[vout]")
+    # 7) film_lut 单遍 gbrp 调色链（开启 Pro-Mist 时无中途 eq 触发多余 yuv420p 往返）与 lorebook 同地点统一 color_group
+    lp_chains = film_lut.build_luminous_porcelain_chains("[0:v]", "[vout]", glow_opacity=0.11)
     assert lp_chains[0].startswith("[0:v]format=gbrp,curves=") and "eq=" not in lp_chains[0]
     assert "format=yuv420p,eq=saturation=" in lp_chains[-1]
     script_txt, _ = lorebook.export_h3_production_script(

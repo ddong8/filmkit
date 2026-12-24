@@ -86,6 +86,8 @@ def test_glass_shatter_no_eyeglasses_false_positive_and_no_stab_in_establishing(
 
 
 def test_vertical_subtitle_margin_and_studio_motion_hints_debloated(tmp_path: Path) -> None:
+    from filmkit.serve.studio_store import DEFAULT_SETTINGS
+
     ass_p = tmp_path / "sub.ass"
     vid.write_ass(ass_p, [(0.5, 3.0, "高教授，普通八音盒需要双层橡胶圈吗？")], width=768, height=1344, preset="cinema_sub")
     txt = ass_p.read_text(encoding="utf-8")
@@ -93,6 +95,62 @@ def test_vertical_subtitle_margin_and_studio_motion_hints_debloated(tmp_path: Pa
     assert ",1,4,2,2," in txt and ",188,1" in txt, txt
     assert "zero forward push-in" not in engines._H3_MOTION_HINTS["locked_static"].lower()
     assert "no push-in" not in engines.MULTI_CAST_FRAMING_CLAUSE.lower()
+    assert "speaker frontal" not in engines._SCALE_PROMPT_MAP["two_shot"].lower()
+    assert DEFAULT_SETTINGS["vlm_qc_min_score"] == 6.3
+    assert DEFAULT_SETTINGS["audio_jcut_sec"] == 0.0 and DEFAULT_SETTINGS["audio_lcut_sec"] == 0.0
+    assert DEFAULT_SETTINGS["room_tone"] == "none" and DEFAULT_SETTINGS["subtitle_karaoke"] is False
+
+
+def test_first_frame_only_mode_drops_competing_portrait_refs_and_keeps_audio_lock() -> None:
+    from filmkit import graphs
+    from filmkit.pipeline import film_lut
+    from filmkit.serve.studio_store import DEFAULT_SETTINGS
+
+    shot = {
+        "idx": 1,
+        "refs": ["lin", "chen"],
+        "cast_names": {"lin": "林知夏", "chen": "陈屿"},
+        "voices": {"lin": "crisp female voice", "chen": "calm male voice"},
+        "location": "Sunlit CRH cabin",
+        "lighting": "golden morning sunlight",
+        "_first_frame_only": True,
+        "_audio_speakers": ["lin"],
+        "beats": [{
+            "at": 0.0, "scale": "wide", "eyeline": "each_other",
+            "camera": "28mm wide establishing shot",
+            "action": "{lin} looks at her watch then turns to {chen}",
+            "speaker": "lin", "focus": "lin", "listener": "chen",
+            "line": "九点十二分！三分钟后会出事！", "tone": "urgent",
+        }],
+    }
+    p = cine.build_multishot_scene_prompt(shot)
+    assert "at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced." in p
+    assert "<Picture 2>" not in p
+    assert "<Audio 1> is strictly matched for (S1) 林知夏" in p
+    assert "林知夏 (S1)" in p and "陈屿" in p
+    # 彻底剔除容易触发“粉红大象”画面画字幕的否定词与单拍机械字速教学句
+    assert "subtitles" not in p.lower()
+    assert "2.0-2.5 chinese characters" not in p.lower()
+    # 默认关闭非必要后期二次加工
+    spec = prod.FilmSpec(slug="t", title="t", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
+    assert spec.room_tone == "none"
+    assert spec.scene_color_match is False
+    assert spec.cinema_audio_polish is False
+    assert DEFAULT_SETTINGS["scene_color_match"] is False
+    assert DEFAULT_SETTINGS["cinema_audio_polish"] is False
+    assert DEFAULT_SETTINGS["bgm_emotion_curve"] is False
+    # fl2va 原生首帧图同时支持 Spectrum 无损加速与原始 Latent 落盘
+    g_fl = graphs.h3_graph(
+        {"width": 768, "height": 1344, "fps": 24, "steps": 18, "h3_spectrum": True},
+        {"diffusion": "minimax_h3_fl2va_pruned_bf16.safetensors", "encoder": "enc", "video_vae": "vvae", "audio_vae": "avae"},
+        p, 42, 141, "test_fl", first_frame="ff.jpg", save_video_latent=True,
+    )
+    assert g_fl["5"]["class_type"] == "MiniMaxH3ImageToVideo"
+    assert g_fl["15s"]["class_type"] == "SpectrumApplyMiniMaxH3"
+    assert g_fl["19"]["class_type"] == "SaveLatent"
+    # luminous_porcelain 默认不叠加糊画面柔焦光晕
+    lp_chains = film_lut.build_luminous_porcelain_chains("[0:v]", "[out]")
+    assert all("gblur" not in c for c in lp_chains), lp_chains
 
 
 if __name__ == "__main__":
@@ -102,4 +160,5 @@ if __name__ == "__main__":
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         test_vertical_subtitle_margin_and_studio_motion_hints_debloated(Path(td))
-    print("[ALL PASS] v5.11.0 全部负优化瘦身回正回归通过")
+    test_first_frame_only_mode_drops_competing_portrait_refs_and_keeps_audio_lock()
+    print("[ALL PASS] v5.11.1 全部负优化瘦身回正回归通过")
