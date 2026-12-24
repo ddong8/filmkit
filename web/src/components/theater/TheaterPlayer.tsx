@@ -91,6 +91,12 @@ export function TheaterPlayer({
   const hasPrev = epIndex > 0;
   const hasNext = epIndex < drama.episodes.length - 1;
   const nextEpisode = hasNext ? drama.episodes[epIndex + 1] : null;
+  const canAutoNext = Boolean(hasNext && nextEpisode && !nextEpisode.is_compilation);
+  const regularEpisodeCount = useMemo(
+    () => drama.episodes.filter((e) => !e.is_compilation).length || drama.episode_count || drama.episodes.length,
+    [drama.episode_count, drama.episodes]
+  );
+  const hasCompilation = useMemo(() => drama.episodes.some((e) => e.is_compilation), [drama.episodes]);
   const isLandscape = (episode?.aspect || drama.aspect) === "landscape";
 
   const videoSrc = episode
@@ -200,12 +206,27 @@ export function TheaterPlayer({
   }, []);
 
   const toggleFullscreen = useCallback(() => {
-    const target = stageRef.current ?? videoRef.current;
+    const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+    const target = stageRef.current ?? v;
     if (!target) return;
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     } else if (target.requestFullscreen) {
-      target.requestFullscreen().catch(() => {});
+      target.requestFullscreen().catch(() => {
+        if (v && typeof v.webkitEnterFullscreen === "function") {
+          try {
+            v.webkitEnterFullscreen();
+          } catch {
+            // ignore
+          }
+        }
+      });
+    } else if (v && typeof v.webkitEnterFullscreen === "function") {
+      try {
+        v.webkitEnterFullscreen();
+      } catch {
+        // ignore
+      }
     }
   }, []);
 
@@ -288,17 +309,17 @@ export function TheaterPlayer({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {/* 流畅 / 极清画质分段切换 */}
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            {/* 流畅 / 极清画质分段切换（手机端同步开放紧凑切换，零溢出） */}
             <div
               role="group"
               aria-label="播放画质"
-              className="hidden items-center rounded-md border border-[#262632] bg-[#121218] p-0.5 text-[12px] sm:inline-flex"
+              className="inline-flex items-center rounded-md border border-[#262632] bg-[#121218] p-0.5 text-[11px] sm:text-[12px]"
             >
               <button
                 type="button"
                 onClick={() => setQuality("auto")}
-                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
+                className={`rounded px-2 py-1 font-medium transition-colors duration-150 sm:px-2.5 ${
                   quality === "auto"
                     ? "bg-[#262634] text-[#F6F4EF]"
                     : "text-[#8C8C9C] hover:text-[#F6F4EF]"
@@ -309,13 +330,14 @@ export function TheaterPlayer({
               <button
                 type="button"
                 onClick={() => setQuality("hd")}
-                className={`rounded px-2.5 py-1 font-medium transition-colors duration-150 ${
+                className={`rounded px-2 py-1 font-medium transition-colors duration-150 sm:px-2.5 ${
                   quality === "hd"
                     ? "bg-[#262634] text-[#F6F4EF]"
                     : "text-[#8C8C9C] hover:text-[#F6F4EF]"
                 }`}
               >
-                极清母带
+                <span className="sm:hidden">极清</span>
+                <span className="hidden sm:inline">极清母带</span>
               </button>
             </div>
 
@@ -397,7 +419,7 @@ export function TheaterPlayer({
                 onEnded={() => {
                   setPlaying(false);
                   persistProgress(duration, duration, true);
-                  if (autoNext && hasNext) {
+                  if (autoNext && canAutoNext) {
                     setNextCountdown(3);
                   }
                 }}
@@ -534,14 +556,14 @@ export function TheaterPlayer({
               </div>
 
               <div className="flex items-center gap-2 sm:gap-3">
-                <label className="hidden items-center gap-1.5 text-[13px] text-[#9A9AA8] sm:inline-flex">
+                <label className="inline-flex items-center gap-1.5 text-[12px] text-[#9A9AA8] sm:text-[13px]">
                   <input
                     type="checkbox"
                     checked={autoNext}
                     onChange={(e) => setAutoNext(e.target.checked)}
                     className="h-3.5 w-3.5 accent-[#E12D39]"
                   />
-                  <span>自动连播</span>
+                  <span>连播</span>
                 </label>
 
                 <select
@@ -590,7 +612,9 @@ export function TheaterPlayer({
               <div className="mt-6 border-t border-[#1F1F29] pt-5">
                 <div className="mb-3 flex items-center justify-between text-[13px] text-[#9A9AA8]">
                   <span className="font-medium text-[#E4E2DC]">选集</span>
-                  <span className="tabular-nums">1 - {drama.episodes.length} 集</span>
+                  <span className="tabular-nums">
+                    1 - {regularEpisodeCount} 集{hasCompilation ? " · 含合集" : ""}
+                  </span>
                 </div>
                 <div className="grid grid-cols-5 gap-2 sm:grid-cols-6">
                   {drama.episodes.map((ep, idx) => {

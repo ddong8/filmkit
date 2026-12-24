@@ -1704,6 +1704,19 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             tenant_id=u_tid,
             owner_id=u_uid,
         )
+        # 若覆盖更新已有剧集成片，自动清理早于新成片 mtime 的旧 CDN 跳转清单与旧 HLS 切片，确保公网第一秒即播最新版
+        try:
+            src_mtime = abs_path.stat().st_mtime
+            cdn_man = abs_path.parent / "_cdn_manifest.json"
+            if cdn_man.is_file() and cdn_man.stat().st_mtime < src_mtime:
+                cdn_man.unlink(missing_ok=True)
+            hls_dir = abs_path.parent / "_hls"
+            m3u8 = hls_dir / "master.m3u8"
+            if m3u8.is_file() and m3u8.stat().st_mtime < src_mtime:
+                import shutil as _shutil
+                _shutil.rmtree(hls_dir, ignore_errors=True)
+        except OSError:
+            pass
         ensure_stream_copy(abs_path)
         return res
 

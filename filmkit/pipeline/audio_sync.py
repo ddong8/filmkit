@@ -205,6 +205,13 @@ def asr_audit_clip(
         hdrs["X-Proxy-Secret"] = sec
 
     p = Path(media_path)
+    clip_dur = 0.0
+    try:
+        from filmkit import video as _vid
+        clip_dur = float(_vid.probe_duration(p, ffmpeg, _vid.find_ffprobe(ffmpeg)) or 0.0)
+    except Exception:
+        clip_dur = 0.0
+    dur_hint = f"约{clip_dur:.1f}秒" if clip_dur > 0.5 else "数秒至十五秒"
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
         tmp_mp3 = Path(tf.name)
     try:
@@ -218,7 +225,7 @@ def asr_audit_clip(
 
     ref_hint = f"原定剧本台词：{expected_line}\n" if expected_line else ""
     prompt = (
-        "请逐字严格听写这段约5秒的中文视频音轨，只记录真实听到的语音，严禁脑补未说出的字！\n"
+        f"请逐字严格听写这段{dur_hint}的中文视频音轨，只记录真实听到的语音，严禁脑补未说出的字！\n"
         f"{ref_hint}"
         "请严格返回JSON对象，包含字段：\n"
         "- spoken_text: 实际听到的完整逐字中文（无说话则为空字符串）\n"
@@ -354,15 +361,36 @@ def align_clauses_to_audio(
                 bounds.append(max(bounds[-1] + 0.35, min(speech_end - 0.35, est)))
         bounds.append(speech_end)
 
-    # 4. 加微量视觉可读缓冲（前 0.06s 淡入、尾 0.14s 驻留，相邻分句无缝衔接无重叠）
+    # 4. 加微量视觉可读缓冲（前 0.06s 淡入、尾 0.14s 驻留）；
+    # <1.25s 的句内自然换气停顿保持前后分句无缝衔接防闪烁；>=1.25s 的真实无声反应镜空窗严格在人声结束处收起字幕、下一句开口前再浮现！
+    silent_gaps: list[tuple[float, float]] = []
+    for gi in range(len(intervals) - 1):
+        g_st, g_en = float(intervals[gi][1]), float(intervals[gi + 1][0])
+        if g_en - g_st >= 1.25:
+            silent_gaps.append((g_st, g_en))
+    if not silent_gaps and len(segs) >= 2:
+        for gi in range(len(segs) - 1):
+            g_st, g_en = float(segs[gi][1]), float(segs[gi + 1][0])
+            if g_en - g_st >= 1.25:
+                silent_gaps.append((g_st, g_en))
+
     aligned: list[tuple[float, float, str]] = []
+    next_forced_start: float | None = None
     for k, (_, _, txt) in enumerate(segs):
-        s_t = bounds[k] - (0.06 if k == 0 else 0.0)
-        e_t = bounds[k + 1] + (0.14 if k == n - 1 else 0.0)
-        s_t = max(0.04, min(dur - 0.2, s_t))
-        e_t = max(s_t + 0.25, min(dur - 0.04, e_t))
+        raw_st = next_forced_start if next_forced_start is not None else (bounds[k] - (0.06 if k == 0 else 0.0))
+        next_forced_start = None
+        raw_en = bounds[k + 1] + (0.14 if k == n - 1 else 0.0)
+        if k < n - 1:
+            b_cut = bounds[k + 1]
+            hit_gap = next((gp for gp in silent_gaps if gp[0] - 0.15 <= b_cut <= gp[1] + 0.15), None)
+            if hit_gap is not None and hit_gap[0] > raw_st + 0.22:
+                raw_en = min(raw_en, hit_gap[0] + 0.14)
+                next_forced_start = max(raw_en + 0.15, hit_gap[1] - 0.06)
+        s_t = max(0.04, min(dur - 0.2, raw_st))
+        e_t = max(s_t + 0.25, min(dur - 0.04, raw_en))
         if aligned and s_t < aligned[-1][1] - offset:
             s_t = aligned[-1][1] - offset
+            e_t = max(s_t + 0.22, min(dur - 0.04, e_t))
         aligned.append((round(offset + s_t, 3), round(offset + e_t, 3), txt))
     return aligned
 

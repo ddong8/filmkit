@@ -1785,14 +1785,31 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
 
 # ---------------------------------------------------------------- 封装
 def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | None:
+    fp = vid.find_ffprobe(ff)
+    meta_p = spec.bgm_file.with_suffix(spec.bgm_file.suffix + ".meta.json")
+    want_sig = hashlib.sha1(f"{spec.bgm_prompt}|{int(total // 25)}".encode("utf-8")).hexdigest()[:12]
     if spec.bgm_file.is_file() and spec.bgm_file.stat().st_size > 16_000:
-        return spec.bgm_file
+        bgm_dur = float(vid.probe_duration(spec.bgm_file, ff, fp) or 0.0)
+        saved_sig = ""
+        if meta_p.is_file():
+            try:
+                saved_sig = str(json.loads(meta_p.read_text(encoding="utf-8")).get("sig") or "")
+            except Exception:
+                saved_sig = ""
+        # 若存量配乐时长足以覆盖全片（>=85%），或系同配置刚生成的 Lyria 原声，则安全复用；否则重新生成匹配新片长的配乐防中段硬跳
+        if bgm_dur >= max(30.0, total * 0.85) or (saved_sig == want_sig and bgm_dur >= 25.0):
+            return spec.bgm_file
+        log(f"[BGM] 检测到旧配乐时长 ({bgm_dur:.1f}s) 与当前成片 ({total:.1f}s) 不匹配，自动重新生成完整配乐...")
     if spec.bgm_prompt and api_key:
         try:
             from filmkit.pipeline import audio_post
 
             act_bgm = audio_post.build_act_structured_score_prompt(spec.shots, spec.bgm_prompt)
             res = sfx_mod.generate_lyria_bgm(act_bgm["prompt"], spec.bgm_file, api_key=api_key, model="", timeout=150)
+            try:
+                meta_p.write_text(json.dumps({"sig": want_sig, "source": "lyria", "total": round(total, 1)}), encoding="utf-8")
+            except OSError:
+                pass
             log(f"[BGM] Google Lyria 分幕动态配乐 ({res.get('model')}, {act_bgm['bpm']}BPM {act_bgm['keyscale']}) {res.get('bytes', 0) // 1024}KB")
             return spec.bgm_file
         except Exception as exc:
@@ -1805,6 +1822,10 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
         else "drama"
     )
     sfx_mod.build_cinematic_bgm(ff, spec.bgm_file, mood=fallback_mood, total_sec=total + 6.0)
+    try:
+        meta_p.write_text(json.dumps({"sig": want_sig, "source": "cinematic_synth", "total": round(total, 1)}), encoding="utf-8")
+    except OSError:
+        pass
     return spec.bgm_file if spec.bgm_file.is_file() else None
 
 

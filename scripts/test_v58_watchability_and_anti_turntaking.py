@@ -277,10 +277,43 @@ def test_sfx_metaphor_false_positives_and_single_beat_trim_flag() -> None:
     assert s_multi["no_trim"] is True, s_multi
 
 
+def test_silent_gap_subtitle_alignment_no_hang() -> None:
+    from filmkit import video as vid
+    from filmkit.pipeline import audio_sync
+
+    ff = vid.find_ffmpeg(None)
+    with tempfile.TemporaryDirectory(prefix="filmkit_v58_sub_") as td:
+        wav_p = Path(td) / "two_bursts_with_4s_silence.wav"
+        # 构造两段人声频段能量（0.5~3.0s 与 7.5~10.0s），中间留出 4.5s 完全无声反应拍空窗
+        vid.run([
+            ff, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "aevalsrc='if(between(t,0.5,3.0)+between(t,7.5,10.0), 0.35*sin(2*PI*420*t)+0.2*sin(2*PI*840*t), 0)':d=11.0:s=16000",
+            "-c:a", "pcm_s16le", str(wav_p),
+        ])
+        aligned = audio_sync.align_clauses_to_audio(
+            ff,
+            wav_p,
+            11.0,
+            expected_line="新印上月换了。你敢污蔑军功？",
+            asr_result={
+                "spoken_text": "新印上月换了。你敢污蔑军功？",
+                "segments": [
+                    {"start": 0.5, "end": 3.0, "text": "新印上月换了。"},
+                    {"start": 7.5, "end": 10.0, "text": "你敢污蔑军功？"},
+                ],
+            },
+        )
+        assert len(aligned) == 2, aligned
+        # 第一句必须在 ~3.2s 前收起，严禁悬停到 5.25s 污染中间的无声反应镜；第二句必须在 ~7.3s 后才出现
+        assert aligned[0][1] <= 3.35, f"第一句字幕悬停在无声反应镜上: {aligned}"
+        assert aligned[1][0] >= 7.25, f"第二句字幕提前抢出在无声反应镜上: {aligned}"
+
+
 if __name__ == "__main__":
     test_cross_project_lora_strict_isolation()
     test_audit_narrative_watchability_catches_all_four_defects()
     test_clean_micro_acting_and_two_shot_prompt()
     test_focused_shots_export_granularity()
     test_sfx_metaphor_false_positives_and_single_beat_trim_flag()
-    print("[PASS] v5.8.0/v5.8.1 watchability, anti-turntaking & mastering fixes passed!")
+    test_silent_gap_subtitle_alignment_no_hang()
+    print("[PASS] v5.8.0/v5.8.2 watchability, anti-turntaking, subtitle & mastering fixes passed!")
