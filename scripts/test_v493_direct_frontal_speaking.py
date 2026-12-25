@@ -128,13 +128,13 @@ def test_expressive_vocal_acting_replaces_flat_recitation() -> None:
         "icy, razor-sharp",
         "deep, calm, measured voice speaking crisp standard Mainland Mandarin with unhurried understated authority",
     )
-    assert "exhale" in prep.lower()
+    assert prep == ""
     assert "sharp emphasis" in style.lower()
     for flat_w in ("unhurried", "understated", "measured", "crisp standard"):
         assert flat_w not in vs.lower(), vs
 
     prep_ang, style_ang, _ = cine._compile_expressive_vocal_direction("furious, barked", "booming voice")
-    assert "intake of breath" in prep_ang.lower() and "explosive pitch spikes" in style_ang.lower()
+    assert prep_ang == "" and "surging volume" in style_ang.lower() and "vocal grit" in style_ang.lower()
 
     dp_dlg = writers_room._build_dialogue_prompt(
         architect_plan={"title": "测试", "scenes": []},

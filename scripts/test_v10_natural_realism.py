@@ -418,7 +418,7 @@ def test_chinese_viral_skit_and_localization():
         assert "east asian" in low, f"{key} missing East Asian harmony cue"
         assert "luminous" in low, f"{key} missing luminous complexion cue"
         assert "monolid or inner-double eyelids" not in low, f"{key} should not hardcode monolid"
-        assert engines.PROJECT_PRESETS[key].get("default_mastering") == "luminous_porcelain"
+        assert engines.PROJECT_PRESETS[key].get("default_mastering") == "none"
 
     # 2) AI 拆镜在 chinese_viral_skit 模式下注入 1-2 分钟爆梗三段式节奏与中国本土化规则
     captured_bd: dict[str, str] = {}

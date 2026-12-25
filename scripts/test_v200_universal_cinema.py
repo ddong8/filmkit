@@ -306,7 +306,7 @@ def test_server_end_to_end() -> None:
             }, ensure_ascii=False), encoding="utf-8")
 
             cfg, _ = srv.studio.compile_episode_config(root, eid)
-            assert cfg["film_mastering"] == "clean_digital", f"expected clean_digital, got {cfg['film_mastering']}"
+            assert cfg["film_mastering"] == "none", f"expected none, got {cfg['film_mastering']}"
             assert abs(cfg["bpm"] - 120.0) < 0.01
             assert cfg["shots"][0].get("product_overlay"), "compile_episode_config 应写入 product_overlay"
             assert cfg["shots"][0].get("product_overlay_pos") == "top_right"

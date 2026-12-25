@@ -45,9 +45,9 @@ DEFAULTS = {
     "stage_major": True,
     # 多候选开启质检时自动择优，同分或无质检沿用原顺序。每镜写 pick: k 可手动选片，复用已有候选。
     "candidates": 1,
-    "color_correction": "lab", "keep_native_audio": True,
+    "color_correction": "wavelet", "keep_native_audio": True,
     "audio_mode": "mix", "bgm_volume": 0.35, "native_volume": 0.6, "fade_out": 2.5,
-    "film_finish": "natural", "natural_audio_glue": True, "trim_dead_air": False,
+    "film_finish": "none", "natural_audio_glue": False, "trim_dead_air": False,
     # 镜间转场:none(硬切) | fade(淡出到黑再淡入)。用淡化而不是交叉溶解,是因为
     # 溶解会让相邻镜重叠、总时长缩短 (N-1)*dur,而字幕和原生音轨的时间轴是按累计
     # 时长预先算好的,一缩短就全体错位。淡化不改时长,也正是漫剧分场常用的转场。

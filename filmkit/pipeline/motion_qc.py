@@ -136,19 +136,22 @@ def evaluate_clip_dynamics(
     if non_cut.size < 3:
         non_cut = arr
 
-    # 1) 动态度（0..1）：理想影视表演非切镜光流在 0.35~3.2 px/frame（192px 宽尺度下）
+    # 1) 动态度（0..1）：稳健三脚架实拍（0.15~0.55px/frame）即属电影级自然表演，不向高全局狂抖倾斜
     p75_flow = float(np.percentile(non_cut, 75))
     mean_flow = float(np.mean(non_cut))
     raw_dyn = 0.55 * mean_flow + 0.45 * p75_flow
+    fb_arr = np.asarray(face_band_mags, dtype=np.float32)
+    fb_nc = fb_arr[~cut_mask] if (~cut_mask).sum() >= 3 else fb_arr
+    face_raw_dyn = 0.55 * float(np.mean(fb_nc)) + 0.45 * float(np.percentile(fb_nc, 75)) if fb_nc.size else raw_dyn
     if raw_dyn <= 0.08:
-        dynamic_degree = max(0.0, raw_dyn / 0.08 * 0.25)
-    elif raw_dyn <= 1.2:
-        dynamic_degree = 0.25 + (raw_dyn - 0.08) / (1.2 - 0.08) * 0.65
-    elif raw_dyn <= 4.0:
-        dynamic_degree = 0.90 + min(0.10, (raw_dyn - 1.2) / 2.8 * 0.10)
+        dynamic_degree = max(0.0, raw_dyn / 0.08 * 0.32)
+    elif raw_dyn <= 0.55:
+        dynamic_degree = 0.32 + (raw_dyn - 0.08) / (0.55 - 0.08) * 0.53
+    elif raw_dyn <= 3.0:
+        dynamic_degree = 0.85 + min(0.15, (raw_dyn - 0.55) / 2.45 * 0.15)
     else:
-        # 极端狂抖（>4px/frame）适度扣分，防止崩坏画面拿高动态分
-        dynamic_degree = max(0.55, 1.0 - (raw_dyn - 4.0) * 0.08)
+        # 极端狂抖/误狂推（>3px/frame）适度扣分，防止崩坏画面拿高动态分
+        dynamic_degree = max(0.55, 1.0 - (raw_dyn - 3.0) * 0.09)
 
     # 2) 运动平滑度（0..1）：二阶差分相对抖动越低越丝滑
     if non_cut.size >= 4:
@@ -227,14 +230,16 @@ def evaluate_clip_dynamics(
         av_lag_ms = int(gnm_face.get("lip_lag_ms", av_lag_ms))
         av_sync_method = "gnm_glr_729"
 
-    stiff_flag = (dynamic_degree < 0.22) or (
+    # 仅真正定格幻灯片（全局与人物上中区同时近乎零光流）才标纯光流僵片；稳健三脚架全景/过肩镜绝不误伤
+    static_frozen = (dynamic_degree < 0.08) and (face_raw_dyn < 0.06)
+    stiff_flag = static_frozen or (
         gnm_active
         and bool(gnm_face.get("flat_expression_flag"))
         and (bool(gnm_face.get("dead_stare_flag")) or bool(gnm_face.get("lip_frozen_flag")))
     )
     issues: list[str] = []
-    if dynamic_degree < 0.22:
-        issues.append(f"stiff_static_motion(dyn={dynamic_degree:.2f})")
+    if static_frozen:
+        issues.append(f"stiff_static_motion(dyn={dynamic_degree:.2f},face={face_raw_dyn:.3f})")
     if motion_smoothness < 0.52:
         issues.append(f"temporal_jitter(smooth={motion_smoothness:.2f})")
     if flicker_score < 0.65:
@@ -272,6 +277,7 @@ def evaluate_clip_dynamics(
         "av_sync_method": av_sync_method,
         "detected_cuts": int(np.sum(cut_mask)),
         "mean_flow_px": round(mean_flow, 3),
+        "face_flow_px": round(face_raw_dyn, 3),
         "stiff_flag": bool(stiff_flag),
         "gnm_face": gnm_face,
         "dynamics_score": dynamics_score,

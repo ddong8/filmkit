@@ -1055,42 +1055,42 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
 
     if any(k in tl for k in ("angry", "roar", "furious", "bark", "savage", "rage", "fury", "snarl", "暴躁", "怒", "吼", "厉喝", "咆哮")):
         return (
-            "Taking a sharp audible intake of breath, ",
-            "with surging volume, gravelly vocal grit, dramatic weight on key words and explosive pitch spikes",
+            "",
+            "with surging volume, raw vocal grit, grounded dramatic weight and sharp emphasis on key words",
             clean_vs,
         )
     if any(k in tl for k in ("panic", "terrif", "frantic", "urgent", "breathless", "anxious", "trembl", "crack", "shriek", "squeak", "stutter", "慌", "急", "惊恐", "发颤", "破音", "喘")):
         return (
-            "Catching a tight breath with a brief pause, ",
-            "with trembling pitch shifts, uneven live-action cadence, slight vocal crack and natural pauses between phrases",
+            "",
+            "with tense unsteady inflection, uneven live-action cadence, subtle vocal tremor and natural pauses between phrases",
             clean_vs,
         )
     if any(k in tl for k in ("whisper", "hush", "eerie", "ominous", "venom", "低语", "气声", "耳语", "阴森", "压低")):
         return (
-            "Dropping into a tight hushed register, ",
-            "with close-mic whisper dynamics, tense micro-pauses and sudden chilling vocal weight",
+            "",
+            "with close-mic hushed intensity, tense micro-pauses and quiet chilling vocal weight",
             clean_vs,
         )
     if any(k in tl for k in ("mock", "sarcas", "scoff", "smug", "oily", "bait", "ironic", "sly", "冷笑", "嘲讽", "讥讽", "笑里藏刀", "戏谑")):
         return (
-            "Letting out a faint dry scoff, ",
-            "with sly fluctuating pitch, stretched irony on key words and crisp conversational pauses",
+            "",
+            "with dry sly inflection, subtle ironic stress on key words and crisp conversational pauses",
             clean_vs,
         )
     if any(k in tl for k in ("cold", "icy", "arctic", "razor", "cutting", "pierc", "chilling", "deadpan", "冷", "森冷", "锋利", "逼问", "质问")):
         return (
-            "Taking a short tight exhale and pausing half a beat, ",
-            "with low steel-edged tension, deliberate pauses and sharp emphasis on decisive words",
+            "",
+            "with low steel-edged tension, calm deliberate pauses and sharp emphasis on decisive words",
             clean_vs,
         )
     if any(k in tl for k in ("command", "decisive", "stern", "authorit", "warning", "defiant", "威严", "果断", "厉声", "震慑")):
         return (
-            "Drawing a grounded breath, ",
-            "with resonant weight, crisp dramatic pauses and firm vocal stress on the final words",
+            "",
+            "with resonant grounded weight, clean dramatic pauses and firm vocal stress on the final words",
             clean_vs,
         )
     return (
-        "Taking a natural subtle breath, ",
+        "",
         "with live-action conversational prosody, organic micro-pauses and authentic emotional cadence",
         clean_vs,
     )
@@ -1562,7 +1562,16 @@ def build_multishot_scene_prompt(
         )
     location = str(shot.get("location_desc") or shot.get("location") or "").strip()
     lighting = str(shot.get("lighting") or "").strip()
-    light_geo = str(shot.get("light_geography") or "").strip() or infer_lighting_geography(location, lighting, style_base)
+    light_geo = str(shot.get("light_geography") or "").strip()
+    if not light_geo:
+        if first_frame_only:
+            # 首帧直驱镜头绝不硬插“主光在画面左侧”与首帧真实布光打架，直接锁死首帧原有光向与色温
+            light_geo = (
+                "Consistent lighting: preserve the exact lighting direction, practical light sources, "
+                "and color temperature established in <Picture 1>"
+            )
+        else:
+            light_geo = infer_lighting_geography(location, lighting, style_base)
     if scene_pic:
         head.append(
             f"<Picture {scene_pic}> is the exact location of this scene" + (f" ({location})" if location else "") + "; "
@@ -1814,6 +1823,11 @@ def build_cinema_h3_prompt(
     light_geo_part = ""
     if explicit_geo:
         light_geo_part = explicit_geo.rstrip(".") + ". "
+    elif shot.get("first_frame") or shot.get("_first_frame_only"):
+        light_geo_part = (
+            "Consistent lighting: preserve the exact lighting direction, practical light sources, "
+            "and color temperature established in the first frame. "
+        )
     elif loc_str or light_str:
         light_geo_part = infer_lighting_geography(loc_str, light_str, style_base).rstrip(".") + ". "
     weapon_guard = ""

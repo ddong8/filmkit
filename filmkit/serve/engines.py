@@ -344,7 +344,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
             "vivid lively micro-expressions and crisp comedic timing, true high-clarity live-action photography"
         ),
         "subtitle_preset": "skit_variety",
-        "default_mastering": "luminous_porcelain",
+        "default_mastering": "none",
     },
     "live_action_drama": {
         "label": "真人写实微故事（国产 S+ 实拍级）",
@@ -356,7 +356,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
             "atmospheric Chinese interiors and locations with foreground depth, nuanced live-action micro-expressions, true high-clarity cinema photography"
         ),
         "subtitle_preset": "cinema_sub",
-        "default_mastering": "luminous_porcelain",
+        "default_mastering": "none",
     },
     "urban_romance": {
         "label": "都市生活情感（清透白皙商业质感）",
@@ -369,7 +369,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
             "chic atmospheric urban apartments, cafes, and offices with soft bokeh depth, tender expressive micro-expressions, crisp high-clarity live-action footage"
         ),
         "subtitle_preset": "manga_gold",
-        "default_mastering": "luminous_porcelain",
+        "default_mastering": "none",
     },
     "costume_drama": {
         "label": "古装国风实拍（东方写实美学）",
@@ -381,7 +381,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
             "story-driven daylight, mist, or warm candlelight with organic shadow falloff, restrained expressive micro-expressions, true live-action cinematography"
         ),
         "subtitle_preset": "manga_gold",
-        "default_mastering": "clean_digital",
+        "default_mastering": "none",
     },
     "guofeng_xuanhuan_epic": {
         "label": "国风玄幻漫剧（华丽 2.5D/3D 燃向）",
@@ -419,7 +419,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
         ),
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "cloud_or_h3",
-        "default_mastering": "cinema_35mm",
+        "default_mastering": "none",
         "default_aspect": "landscape",
         "default_transition": "cut",
         "default_bgm_volume": 0.36,
@@ -435,7 +435,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
         ),
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "cloud_or_h3",
-        "default_mastering": "clean_digital",
+        "default_mastering": "none",
         "default_aspect": "vertical",
         "default_transition": "cut",
         "default_bgm_volume": 0.34,
@@ -446,11 +446,11 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
         "style": (
             "award-winning Chinese theatrical documentary cinematography (A Bite of China / BBC Earth observational aesthetic) shot on Sony FX9 with 35mm and 85mm cinema primes, "
             "authentic available daylight and practical location lighting, honest unposed everyday mainland Chinese faces with natural skin micro-texture and pores, "
-            "unhurried observational camera movement with foreground depth, rich authentic textures of craft, nature, and daily life, subtle 16mm/35mm organic grain"
+            "unhurried observational camera movement with foreground depth, rich authentic textures of craft, nature, and daily life"
         ),
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "h3",
-        "default_mastering": "natural_doc",
+        "default_mastering": "none",
         "default_aspect": "landscape",
         "default_transition": "dissolve",
         "default_bgm_volume": 0.24,
@@ -465,7 +465,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
         ),
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "cloud_or_h3",
-        "default_mastering": "cinema_35mm",
+        "default_mastering": "none",
         "default_aspect": "landscape",
         "default_transition": "cut",
         "default_duck_bgm": False,
@@ -478,11 +478,11 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
         "style": (
             "theatrical feature film cinematography shot on ARRI Alexa 65 with Panavision anamorphic lenses, "
             "sweeping wide establishing geography paired with intimate character close-ups, authentic realistic skin texture and restrained prestige acting, "
-            "motivated chiaroscuro lighting with rich shadow detail and atmospheric depth, 3-act escalating dramatic visual storytelling, 35mm theatrical film texture"
+            "motivated chiaroscuro lighting with rich shadow detail and atmospheric depth, 3-act escalating dramatic visual storytelling"
         ),
         "subtitle_preset": "cinema_sub",
         "preferred_engine": "auto",
-        "default_mastering": "cinema_35mm",
+        "default_mastering": "none",
         "default_aspect": "landscape",
         "default_transition": "dip_black",
         "default_bgm_volume": 0.42,
@@ -1361,7 +1361,7 @@ def _animate_via_comfy_h3(
     shot_scale: str = "",
 ) -> tuple[Path, str]:
     from filmkit.comfy import ComfyClient
-    from filmkit import graphs
+    from filmkit import graphs, video as vid
     from filmkit.pipeline import audio_sync as audio_sync_mod, face_lock as face_lock_mod, vlm_qc as vlm_qc_mod
 
     host = (comfy_host or settings.get("comfy_host") or "").strip()
@@ -1443,11 +1443,24 @@ def _animate_via_comfy_h3(
         allow_long=True,
     )
     graphs.require_h3_context_windows(client, snapped_len)
-    up_res = client.upload(image_path)
+    dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    aligned_img = vid.normalize_first_frame_image(
+        ff, image_path,
+        Path(image_path).with_name(f"{Path(image_path).stem}_aligned_{dims[0]}x{dims[1]}.jpg"),
+        dims[0], dims[1], ffprobe=fp,
+    )
+    up_res = client.upload(aligned_img)
     uploaded = up_res["name"] if isinstance(up_res, dict) else str(up_res)
     uploaded_last: str | None = None
     if last_frame_path and Path(last_frame_path).is_file():
-        ul_res = client.upload(Path(last_frame_path))
+        aligned_last = vid.normalize_first_frame_image(
+            ff, Path(last_frame_path),
+            Path(last_frame_path).with_name(f"{Path(last_frame_path).stem}_aligned_{dims[0]}x{dims[1]}.jpg"),
+            dims[0], dims[1], ffprobe=fp,
+        )
+        ul_res = client.upload(aligned_last)
         uploaded_last = ul_res["name"] if isinstance(ul_res, dict) else str(ul_res)
     uploaded_audios: list[str] = []
     uploaded_ref_imgs: list[str] = []
@@ -1501,7 +1514,6 @@ def _animate_via_comfy_h3(
                 cv_res = client.upload(Path(control_video_path))
                 uploaded_control_video = cv_res["name"] if isinstance(cv_res, dict) else str(cv_res)
 
-    dims = resolve_h3_dims(aspect, str(settings.get("h3_resolution") or "768p"))
     has_char_refs = bool(use_ref2va and not first_frame_only_studio and char_ref_items and uploaded_ref_imgs)
     h3_prompt = build_h3_multimodal_prompt(
         prompt,

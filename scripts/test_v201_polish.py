@@ -267,7 +267,7 @@ def test_server_auto_probe_mixed_batch_bpm_and_fast_repack() -> None:
 
             code, fr1 = _req(base, "POST", f"/api/studio/episodes/{ad_eid}/fast-repack")
             assert code == 200 and fr1["ok"], f"fast-repack failed: {code} {fr1}"
-            assert fr1["film_mastering"] == "clean_digital", f"expected clean_digital, got {fr1}"
+            assert fr1["film_mastering"] == "none", f"expected none, got {fr1}"
             assert fr1["sfx_applied"] == 1
             assert fr1["transition"] == "xfade:dissolve"
             assert fr1["encoded_segments"] == 2 and fr1["reused_segments"] == 0

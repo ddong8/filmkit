@@ -114,7 +114,9 @@ def review_candidate(
     score = (0.6 * v_score + 4 * a_ratio) if visual and spoken else (10 * a_ratio if spoken else v_score)
     if dyn and not dyn.get("skipped"):
         if dyn.get("dynamics_score") is not None:
-            score += (float(dyn["dynamics_score"]) - 0.72) * 2.0
+            # 动态分正向加权封顶在 0.75，避免狂推镜/乱切镜靠高全局光流压过稳健三脚架镜头
+            capped_dyn = min(0.75, float(dyn["dynamics_score"]))
+            score += (capped_dyn - 0.72) * 2.0
         score -= 1.2 * (int(bool(dyn.get("stiff_flag"))) + int(face_failed))
     issues = [str(msg) for report in (qc, asr, dyn) for msg in report.get("issues") or []]
     if missing and qc.get("events_ok") is not False:
@@ -849,11 +851,29 @@ def build_qc_strip(
         for p in panels:
             cmd += ["-i", str(p)]
         n = len(panels)
-        # 按源视频横竖屏自适应质检格尺寸，避免横屏 16:9 强塞竖框缩成 320x180 丢失细节
+        # 按源视频真实宽高比动态计算单格尺寸（如 768x1344=4:7 -> 320x560），避免硬塞 320x568 造出上下 4px 假黑边误导 VLM
         cw, ch = vid.probe_resolution(clip_path, ff, fp)
-        is_landscape = cw > 0 and ch > 0 and cw > ch
-        pw, ph = (480, 270) if is_landscape else (320, 568)
-        scale_parts = [f"[{i}:v]scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:black[v{i}]" for i in range(n)]
+        if cw > 0 and ch > 0:
+            pw = 480 if cw > ch else 320
+            ph = max(2, int(round(pw * ch / cw)) // 2 * 2)
+        else:
+            pw, ph = (320, 568)
+        has_ref = bool(first_frame_path and Path(first_frame_path).is_file())
+        ref_close_ratio = False
+        if has_ref and cw > 0 and ch > 0:
+            rw, rh = vid.probe_resolution(panels[0], ff, fp)
+            if rw > 0 and rh > 0:
+                ref_close_ratio = abs((rw / rh) - (cw / ch)) / max(cw / ch, 1e-6) <= 0.15
+        scale_parts = []
+        for i in range(n):
+            if i == 0 and has_ref and ref_close_ratio:
+                scale_parts.append(
+                    f"[{i}:v]scale={pw}:{ph}:force_original_aspect_ratio=increase,crop={pw}:{ph}[v{i}]"
+                )
+            else:
+                scale_parts.append(
+                    f"[{i}:v]scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:black[v{i}]"
+                )
         fc = ";".join(scale_parts) + ";" + "".join(f"[v{i}]" for i in range(n)) + f"hstack=inputs={n}[out]"
         cmd += ["-filter_complex", fc, "-map", "[out]", "-q:v", "4", str(out_jpg)]
         subprocess.run(cmd, check=True, timeout=30)

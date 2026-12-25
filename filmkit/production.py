@@ -56,12 +56,15 @@ DEFAULT_H3_CFG = {
     "ref_image_size": "max",
 }
 
-# MiniMax-H3 官方原生训练整段时长网格：17k + 5 帧，k ∈ [7, 21] 对应 124~362 帧（5.17s ~ 15.08s @ 24fps）
+# MiniMax-H3 官方原生训练整段时长网格：17k + 5 帧，有声戏 k ∈ [7, 21] 对应 124~362 帧（5.17s ~ 15.08s @ 24fps）
+# 无台词微距/道具/反应短插入镜允许下探至 k=5（90 帧 = 3.75s），避免多生 1.5 秒尾段幻生穿帮
 # 启用 MiniMaxH3ContextWindows 滑窗时可放宽至 k=42（719 帧 ≈ 30s）
 H3_SCENE_MIN_K = 7
+H3_SILENT_INSERT_MIN_K = 5
 H3_SCENE_MAX_K = 21
 H3_SCENE_LONG_MAX_K = 42
 H3_SCENE_MIN_FRAMES = 17 * H3_SCENE_MIN_K + 5
+H3_SILENT_INSERT_MIN_FRAMES = 17 * H3_SILENT_INSERT_MIN_K + 5
 H3_SCENE_MAX_FRAMES = 17 * H3_SCENE_MAX_K + 5
 H3_SCENE_LONG_MAX_FRAMES = 17 * H3_SCENE_LONG_MAX_K + 5
 
@@ -175,6 +178,7 @@ class FilmSpec:
     turbo_direct: bool = False
     selective_face_refine: bool = False
     face_refine_min_sim: float = 0.72
+    upscale_matte_blend: bool = False
     chain_scene_tail_frames: int = 0
     extra_loras: list[Any] = field(default_factory=list)
     upscale_engine: str = "seedvr2"
@@ -287,6 +291,7 @@ class FilmSpec:
             turbo_direct=bool(g("TURBO_DIRECT", False)),
             selective_face_refine=bool(g("SELECTIVE_FACE_REFINE", os.environ.get("FILMKIT_SELECTIVE_FACE_REFINE", "0") in ("1", "true", "on"))),
             face_refine_min_sim=float(g("FACE_REFINE_MIN_SIM", 0.72)),
+            upscale_matte_blend=bool(g("UPSCALE_MATTE_BLEND", os.environ.get("FILMKIT_UPSCALE_MATTE_BLEND", "0") in ("1", "true", "on"))),
             chain_scene_tail_frames=int(g("CHAIN_SCENE_TAIL_FRAMES", int(os.environ.get("FILMKIT_CHAIN_TAIL_FRAMES") or 0))),
             extra_loras=list(g("EXTRA_LORAS") or []),
             upscale_engine=str(g("UPSCALE_ENGINE") or os.environ.get("FILMKIT_UPSCALE_ENGINE") or "seedvr2").strip().lower(),
@@ -362,13 +367,19 @@ def normalize_scene_shot(s: dict[str, Any]) -> dict[str, Any]:
     out.setdefault("no_trim", len(beats) >= 2 or not bool(str(out.get("line") or "").strip()))
     out.setdefault("shot_scale", str(beats[0].get("scale") or "medium") if len(beats) == 1 else "medium")
     max_k = H3_SCENE_LONG_MAX_K if bool(out.get("context_windows") or out.get("allow_long_scene")) else H3_SCENE_MAX_K
+    is_silent_insert = (
+        len(beats) == 1
+        and not bool(str(out.get("line") or "").strip())
+        and (bool(out.get("reaction_cut")) or bool(out.get("no_face")) or bool(beats[0].get("no_face")))
+    )
+    min_k = H3_SILENT_INSERT_MIN_K if is_silent_insert else H3_SCENE_MIN_K
     if out.get("length"):
         raw_len = int(out["length"])
-        k = max(H3_SCENE_MIN_K, min(max_k, int(round((raw_len - 5) / 17.0))))
+        k = max(min_k, min(max_k, int(round((raw_len - 5) / 17.0))))
         out["length"] = 17 * k + 5
     else:
-        sec = float(out.get("duration") or 10.0)
-        k = max(H3_SCENE_MIN_K, min(max_k, int(round((sec * 24 - 5) / 17.0))))
+        sec = float(out.get("duration") or (3.75 if is_silent_insert else 10.0))
+        k = max(min_k, min(max_k, int(round((sec * 24 - 5) / 17.0))))
         out["length"] = 17 * k + 5
     out["duration"] = round(int(out["length"]) / 24.0, 2)
     return out
@@ -802,10 +813,14 @@ def build_scene_reroll_prompt(original_prompt: str, fix_hint: str = "", *, singl
 
 def _dynamics_rank_bonus(dyn: dict[str, Any] | None) -> float:
     """将客观动态自然度与 Google GNM 729 点演艺/真口型同步折算为 0~10 选片分加减分（与 balanced_candidate_score 同量纲），
-    杜绝僵硬木偶/腹语/弱口型草稿靠微小 ArcFace 抖动压过真口型生动表演。"""
+    杜绝僵硬木偶/腹语/弱口型草稿靠微小 ArcFace 抖动压过真口型生动表演，同时封顶全局光流正向加分防乱推镜反超稳健构图。"""
     if not dyn or dyn.get("skipped"):
         return 0.0
-    bonus = (float(dyn.get("dynamics_score") or 0.75) - 0.72) * 1.8
+    # 动态分上限封顶 0.75：稳健构图与狂推镜在正向加分上平权，只对真正卡顿/抖动/僵死扣分
+    capped_dyn = min(0.75, float(dyn.get("dynamics_score") or 0.75))
+    bonus = (capped_dyn - 0.72) * 1.8
+    if dyn.get("motion_smoothness") is not None and float(dyn["motion_smoothness"]) < 0.55:
+        bonus -= 0.6
     if dyn.get("stiff_flag"):
         bonus -= 1.2
     gnm = dyn.get("gnm_face") or {}
@@ -1608,6 +1623,12 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         prompt = spec.h3_prompt(s_prompt, has_voice_anchor=bool(spk_list))
         if prop_notes:
             prompt = " ".join(prop_notes) + "\n" + prompt
+        if ff_local is not None and ff_local.is_file():
+            ff_local = vid.normalize_first_frame_image(
+                ff, ff_local,
+                spec.film_dir / "assets" / f"ff_aligned_s{idx:02d}_{int(cfg['width'])}x{int(cfg['height'])}.jpg",
+                int(cfg["width"]), int(cfg["height"]), ffprobe=fp,
+            )
         ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}") if ff_local else None
         # 原生首帧路由（对齐原版《离婚冷静期》）：
         # 1) 单拍首帧镜无外挂声纹/动作视频/尾帧引导/ControlNet 且云端装有 fl2va 时，走原生 MiniMaxH3ImageToVideo (fl2va)，零跳切零变脸；
@@ -1965,6 +1986,11 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         ff_remote = None
         ff_local = _resolve_shot_first_frame(spec, s)
         if ff_local and ff_local.is_file():
+            ff_local = vid.normalize_first_frame_image(
+                ff, ff_local,
+                spec.film_dir / "assets" / f"ff_aligned_s{idx:02d}_{int(cfg['width'])}x{int(cfg['height'])}.jpg",
+                int(cfg["width"]), int(cfg["height"]), ffprobe=fp,
+            )
             ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}")
         no_face_insert = cine.is_no_face_shot(s)
         # 只要首帧图（ff_local）已锁入道具构图，H3 视频阶段默认不再重复喂棚拍道具单图（无论有脸文戏镜还是无脸微距镜，
@@ -2212,12 +2238,12 @@ def _assemble(
         hold = 0.0
         tinfo = {}
         protected = direction.protected_timing(s)
-        # 生成窗口受最少帧数约束，实际剪辑按导演标记缩短无词反应，不截断对白和物件交接。
+        # 生成窗口受最少帧数约束，实际剪辑按导演标记缩短无词反应与无脸道具微距插镜，保留前段最稳画面、不截断对白和受保护物件交接。
         if approved:
             hold = approved["hold"]
-        elif (s.get("reaction_cut") and not line_text and len(beats_list) == 1 and not protected
-              and not beats_list[0].get("no_face")):
-            requested = float(s.get("reaction_duration", os.environ.get("FILMKIT_REACTION_HOLD_SEC", "2.2")))
+        elif s.get("reaction_cut") and not line_text and len(beats_list) == 1 and not protected:
+            default_hold = "2.6" if beats_list[0].get("no_face") else "2.2"
+            requested = float(s.get("reaction_duration", os.environ.get("FILMKIT_REACTION_HOLD_SEC", default_hold)))
             if 1.2 <= requested < dur - 0.1:
                 hold = requested
         if hold:
@@ -2933,8 +2959,9 @@ def upscale(
     face_adaptive: bool = True,
     selective_face_refine: bool | None = None,
     upscale_engine: str | None = None,
+    upscale_matte_blend: bool | None = None,
 ) -> Path:
-    """确认剧情后一键 1080P：支持 SeedVR2 7B 超分或 MiniMax-H3 原生潜在空间 3D 超分 + 低噪精修（h3_latent）→ 防油融合 → 定向低分镜人脸精修 → 母带。"""
+    """确认剧情后一键 1080P：支持 SeedVR2 7B 超分或 MiniMax-H3 原生潜在空间 3D 超分（默认原生直出零人造噪点，按需开启防油融合）→ 定向低分镜人脸精修 → 母带。"""
     import concurrent.futures
     import queue as _queue
 
@@ -2950,11 +2977,19 @@ def upscale(
     up_matte = spec.film_dir / "clips_1080p_matte"
     up_raw.mkdir(parents=True, exist_ok=True)
     up_matte.mkdir(parents=True, exist_ok=True)
+    skip_h3_latent_matte = (
+        req_engine == "h3_latent"
+        and os.environ.get("FILMKIT_H3_LATENT_MATTE", "0").strip().lower() not in ("1", "true", "on")
+    )
+    do_matte = (
+        (spec.upscale_matte_blend if upscale_matte_blend is None else bool(upscale_matte_blend))
+        and not skip_h3_latent_matte
+    )
     up_cfg = {
         "title": f"{spec.slug}_1080p", "fps": 24, "upscale": True, "upscale_model": "7b_fp16", "upscale_res": 1080,
         "upscale_engine": req_engine,
         "upscale_segment_frames": 160, "color_correction": "wavelet", "keep_native_audio": True,
-        "upscale_matte_blend": False, "upscale_crf": 14, "timeout_upscale": 1200, "encode_threads": 4,
+        "upscale_matte_blend": do_matte, "upscale_crf": 14, "timeout_upscale": 1200, "encode_threads": 4,
     }
 
     pending_sr: list[tuple[int, Path, Path, Path]] = []
@@ -2978,14 +3013,10 @@ def upscale(
         else:
             pending_sr.append((idx, src, sr, mt))
 
-    skip_h3_latent_matte = (
-        req_engine == "h3_latent"
-        and os.environ.get("FILMKIT_H3_LATENT_MATTE", "0").strip().lower() not in ("1", "true", "on")
-    )
-
     def _run_matte(src: Path, sr: Path, mt: Path, *, threads: int = 6) -> None:
-        if skip_h3_latent_matte:
-            if not cache.check(mt, digest((cache.keys[sr], cache.valid[sr], "h3_latent_direct"))):
+        if not do_matte:
+            tag = "h3_latent_direct" if skip_h3_latent_matte else "direct_upscale"
+            if not cache.check(mt, digest((cache.keys[sr], cache.valid[sr], tag))):
                 copy_verified(sr, mt)
                 cache.commit(mt)
             return

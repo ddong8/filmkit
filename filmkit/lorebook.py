@@ -471,7 +471,7 @@ def export_h3_production_script(
         else "Prestige Chinese cinema realism, flattering motivated cinematic lighting, healthy natural skin texture, natural lens depth"
     )
     style_base = str(dir_spec.get("style") or default_style).strip()
-    default_film_finish = _cine.recommended_mastering_for_look(portrait_look, genre=eff_genre, style_base=style_base)
+    default_film_finish = "none"
     is_historical = any(k in (eff_genre + " " + style_base).lower() for k in ("古装", "汉", "唐", "宋", "明", "清", "历史", "悬疑", "权谋", "武侠", "historical", "dynasty"))
     default_bgm_prompt = (
         "Prestige Chinese historical investigative suspense film score, acoustic orchestral strings, pipa, muted frame drums, "

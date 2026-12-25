@@ -59,13 +59,13 @@ def test_audit_and_rebalance_scene_pacing() -> None:
 def test_unhurried_vocal_direction_and_silent_beat_prompt() -> None:
     prep_ang, style_ang, _ = cine._compile_expressive_vocal_direction("furious, barked", "booming voice")
     assert "accelerating pace" not in style_ang.lower()
-    assert "intake of breath" in prep_ang.lower()
-    assert "explosive pitch spikes" in style_ang.lower()
+    assert prep_ang == ""
+    assert "surging volume" in style_ang.lower() and "explosive pitch spikes" not in style_ang.lower()
 
     prep_pan, style_pan, _ = cine._compile_expressive_vocal_direction("panicked, urgent", "tremulous voice")
     assert "hurried" not in prep_pan.lower()
     assert "breathless" not in style_pan.lower()
-    assert "pause" in prep_pan.lower() and "pause" in style_pan.lower()
+    assert prep_pan == "" and "pause" in style_pan.lower()
 
     prompt = cine.build_multishot_scene_prompt({
         "refs": ["shen"],

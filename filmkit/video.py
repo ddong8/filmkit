@@ -1244,7 +1244,9 @@ def build_film_mastering_filter(mode="cinema_35mm"):
         )
     if m in ("clean_digital", "digital", "clean"):
         return "curves=master='0/0 0.62/0.62 0.84/0.825 1/0.965'"
-    return "eq=contrast=1.03:saturation=1.04,vignette=PI/6.5,noise=alls=3:allf=t+u"
+    if m in ("cinematic", "suspense", "dark_suspense"):
+        return "eq=contrast=1.03:saturation=1.04,vignette=PI/6.5,noise=alls=3:allf=t+u"
+    return None
 
 
 def resolve_film_finish_filter(film_finish):
@@ -2939,11 +2941,109 @@ def build_transition_filter(durations, kind="fade", dur=0.4, shot_transitions=No
     return ",".join(parts) if parts else None
 
 
+def _measure_loudnorm_linear_params(
+    ffmpeg,
+    workdir,
+    input_args: list[str],
+    audio_chains: list[str],
+    mix_tail: str,
+    *,
+    target_lufs: float = -15.0,
+    total: float | None = None,
+) -> dict[str, str] | None:
+    """用纯音频空跑 Pass 1 测出整片真实响度指标，供 Pass 2 以 linear=true 纯线性恒定增益校准（消除单遍动态 AGC 底噪抽吸）。"""
+    import json as _json
+    import math as _math
+
+    m_chains = [*audio_chains, f"{mix_tail},loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8:print_format=json[a_m]"]
+    cmd = [ffmpeg, "-y", "-hide_banner", "-nostats", *input_args, "-filter_complex", ";".join(m_chains), "-map", "[a_m]", "-vn"]
+    if total and float(total) > 0:
+        cmd += ["-t", f"{float(total):.3f}"]
+    cmd += ["-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, timeout=120)
+    except Exception:
+        return None
+    stderr = proc.stderr or ""
+    matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", stderr)
+    if not matches:
+        return None
+    try:
+        data = _json.loads(matches[-1])
+        vals = {
+            "measured_I": float(data["input_i"]),
+            "measured_TP": float(data["input_tp"]),
+            "measured_LRA": float(data["input_lra"]),
+            "measured_thresh": float(data["input_thresh"]),
+            "offset": float(data["target_offset"]),
+        }
+    except Exception:
+        return None
+    if any(not _math.isfinite(v) for v in vals.values()):
+        return None
+    if vals["measured_I"] <= -70.0 or vals["measured_I"] >= 10.0:
+        return None
+    return {k: f"{v:.2f}" for k, v in vals.items()}
+
+
+def normalize_first_frame_image(
+    ffmpeg,
+    src_path,
+    dst_path,
+    width: int,
+    height: int,
+    *,
+    ffprobe=None,
+) -> Path:
+    """将首帧图无变形等比居中裁切至目标画布精确像素（如 756x1344 -> 768x1344），消除视频模型补边造成的顶部/边缘细黑条。"""
+    src = Path(src_path).resolve()
+    if not src.is_file():
+        return src
+    tw, th = int(width), int(height)
+    if tw <= 0 or th <= 0:
+        return src
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(src) as im:
+            sw, sh = im.size
+            if sw == tw and sh == th:
+                return src
+            dst = Path(dst_path).resolve()
+            if dst.is_file() and dst.stat().st_mtime >= src.stat().st_mtime and dst.stat().st_size > 2048:
+                try:
+                    with Image.open(dst) as dim:
+                        if dim.size == (tw, th):
+                            return dst
+                except Exception:
+                    pass
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fitted = ImageOps.fit(im.convert("RGB"), (tw, th), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+            tmp = dst.with_suffix(".tmp.jpg")
+            fitted.save(tmp, format="JPEG", quality=95, subsampling=0)
+            os.replace(tmp, dst)
+            return dst
+    except Exception:
+        pass
+    try:
+        sw, sh = probe_resolution(src, ffmpeg, ffprobe)
+        if sw == tw and sh == th:
+            return src
+        dst = Path(dst_path).resolve()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        vf = f"scale={tw}:{th}:force_original_aspect_ratio=increase:flags=lanczos,crop={tw}:{th}"
+        run([ffmpeg, "-y", "-v", "error", "-i", str(src), "-vf", vf, "-frames:v", "1", "-q:v", "2", str(dst)])
+        if dst.is_file() and dst.stat().st_size > 2048:
+            return dst
+    except Exception:
+        pass
+    return src
+
+
 def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, native_audio=None,
              bgm=None, dialogue_audio=None, sfx_audio=None, bgm_volume=0.35, native_volume=0.6,
              fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
              transition_filter=None, duck_bgm=True, loudnorm=True, target_lufs=-15.0,
-             film_finish=True, video_fade_out=0.0, output_fps=None, strip_metadata=True,
+             film_finish=False, video_fade_out=0.0, output_fps=None, strip_metadata=True,
              bgm_emotion_filter=None, bgm_vocal_pocket=True, suppress_native_speech=False,
              room_tone_audio=None, room_tone_volume=0.06, film_mastering=None, approved_audio=None):
     """最后一道:全片 35mm 电影胶片母带收口 + 烧字幕 + 可选自然淡出/30fps手机感帧率 + 48kHz真立体声混音（支持 BGM 无缝自动循环、人声频段 2.2kHz 让位雕刻、同场景连续底噪 Room Tone 黏合、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + h264/faststart。"""
@@ -3029,6 +3129,8 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             video_label = "[v]"
 
     audio_label = None
+    audio_chain_start = len(chains)
+    input_args_for_probe = list(args[2:])
     fade_start = max(0.0, (total or 0) - fade_out) if total else None
     has_bgm = any(k == "bgm" for k, _ in audio_inputs)
     has_dl = any(k == "dialogue" for k, _ in audio_inputs)
@@ -3107,6 +3209,13 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             chains.append("[bg_raw][na_sc]sidechaincompress=threshold=0.035:ratio=2.5:attack=35:release=450[bg_duck]")
         labels.insert(0, "[bg_duck]")
 
+    eff_total = total
+    if not eff_total and (bgm or room_tone_audio or dialogue_audio):
+        try:
+            eff_total = probe_duration(Path(workdir) / video_name, ffmpeg)
+        except Exception:
+            eff_total = None
+
     if labels:
         mix_tail = f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,{stereo_fmt}"
         use_loudnorm = bool(loudnorm)
@@ -3118,10 +3227,22 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             if mv_db is not None and mv_db <= -80.0:
                 use_loudnorm = False
         if use_loudnorm:
-            # 先按总时长截断再做 loudnorm，防止 apad 无限流拖死单遍响度分析
-            if total:
-                mix_tail += f",atrim=duration={float(total):.3f},asetpts=PTS-STARTPTS"
-            mix_tail += f",loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8,{stereo_fmt}"
+            # 先按总时长截断再做 2-pass linear=true 线性响度校准，杜绝单遍动态 AGC 引发的静默段底噪呼吸抽吸
+            if eff_total and float(eff_total) > 0:
+                mix_tail += f",atrim=duration={float(eff_total):.3f},asetpts=PTS-STARTPTS"
+            ln_stats = _measure_loudnorm_linear_params(
+                ffmpeg, workdir, input_args_for_probe, chains[audio_chain_start:], mix_tail,
+                target_lufs=float(target_lufs), total=(float(eff_total) if eff_total else None),
+            )
+            if ln_stats:
+                mix_tail += (
+                    f",loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8"
+                    f":measured_I={ln_stats['measured_I']}:measured_TP={ln_stats['measured_TP']}"
+                    f":measured_LRA={ln_stats['measured_LRA']}:measured_thresh={ln_stats['measured_thresh']}"
+                    f":offset={ln_stats['offset']}:linear=true,{stereo_fmt}"
+                )
+            else:
+                mix_tail += f",loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8,{stereo_fmt}"
         chains.append(f"{mix_tail}[a]")
         audio_label = "[a]"
 
@@ -3135,13 +3256,6 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
         args += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
     else:
         args += ["-an"]
-    # apad 会把人声/BGM 补成无限长,若 total 未传则主动探测输入视频时长截断,防止无限输出写满磁盘。
-    eff_total = total
-    if not eff_total and (bgm or room_tone_audio or dialogue_audio):
-        try:
-            eff_total = probe_duration(Path(workdir) / video_name, ffmpeg)
-        except Exception:
-            eff_total = None
     if not approved_audio and eff_total and float(eff_total) > 0:
         args += ["-t", f"{float(eff_total):.3f}"]
     # -threads 默认 1:x264 多线程在高分辨率下会段错误(0xc0000005)。同一台机器上

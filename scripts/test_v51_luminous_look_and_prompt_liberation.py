@@ -90,7 +90,7 @@ def test_lorebook_export_dynamic_genre_mastering_and_bgm() -> None:
     code_mod, _ = lb.export_h3_production_script(
         mock_wr, project_slug="urban_demo", project_name="都市情缘", episode_num=1, genre="现代都市情感剧"
     )
-    assert "FILM_FINISH = 'luminous_porcelain'" in code_mod
+    assert "FILM_FINISH = 'none'" in code_mod
     assert "PORTRAIT_LOOK = 'luminous_fair'" in code_mod
     assert "warm acoustic piano" in code_mod and "pipa" not in code_mod
 
