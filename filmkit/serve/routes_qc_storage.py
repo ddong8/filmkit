@@ -265,7 +265,13 @@ def register_qc_storage_routes(
 
         ep_bpm = max(0.0, float(ep.get("bpm") or 0.0))
         proj_preset = str(proj.get("preset") or "chinese_viral_skit").strip()
-        use_color_match = bool(st.get("scene_color_match", True))
+        use_color_match = bool(st.get("scene_color_match", False))
+        export_profile = str(ep.get("export_profile") or "standard").strip().lower()
+        if export_profile not in ("viral_skit", "clean_film", "standard"):
+            export_profile = "standard"
+        is_clean_film = export_profile == "clean_film"
+        is_viral_skit = export_profile == "viral_skit"
+        target_fps = 30 if is_viral_skit else int(st.get("output_fps") or 24)
 
         t0 = time.time()
         reused_segs = 0
@@ -296,7 +302,7 @@ def register_qc_storage_routes(
             allow_snap = ep_bpm > 0 and not direction.protected_timing(s)
             bpm_sig = f"bpm-v3:{ep_bpm:.3f}:dialogue={int(has_dialogue)}" if allow_snap else "bpm0.0"
             sig = hashlib.sha256(
-                f"{ap}:{file_digest(ap)}:{w_out}x{h_out}:{ts_cut:.3f}:{te_cut:.3f}:{bpm_sig}{ov_sig}{kf_sig}".encode("utf-8")
+                f"{ap}:{file_digest(ap)}:{w_out}x{h_out}:{target_fps}fps:{ts_cut:.3f}:{te_cut:.3f}:{bpm_sig}{ov_sig}{kf_sig}".encode("utf-8")
             ).hexdigest()[:16]
             seg = cache_dir / f"seg_{idx:02d}_{sig}.mp4"
             bpm_tmp = cache_dir / f"bpm_{idx:02d}_{sig}.mp4"
@@ -335,7 +341,7 @@ def register_qc_storage_routes(
                             bpm_snapped += 1
                 if has_ov and ov_abs is not None:
                     norm_tmp = cache_dir / f"norm_{idx:02d}_{sig}.mp4"
-                    vid.normalize_clip(ff, src_for_norm, norm_tmp, w_out, h_out, 30, crf=16, preset="fast", threads=4)
+                    vid.normalize_clip(ff, src_for_norm, norm_tmp, w_out, h_out, target_fps, crf=16, preset="fast", threads=4)
                     _, did_ov = vid.apply_product_overlay(
                         ff, norm_tmp, ov_abs, seg, position=ov_pos, ffprobe=fp, crf=16, preset="fast", threads=4,
                     )
@@ -345,7 +351,7 @@ def register_qc_storage_routes(
                         shutil.copy2(norm_tmp, seg)
                     norm_tmp.unlink(missing_ok=True)
                 else:
-                    vid.normalize_clip(ff, src_for_norm, seg, w_out, h_out, 30, crf=16, preset="fast", threads=4)
+                    vid.normalize_clip(ff, src_for_norm, seg, w_out, h_out, target_fps, crf=16, preset="fast", threads=4)
                 if has_kf:
                     kf_tmp = cache_dir / f"kf_{idx:02d}_{sig}.mp4"
                     try:
@@ -433,25 +439,19 @@ def register_qc_storage_routes(
         if st.get("true_lcut_enabled", True) and len(segments) >= 2:
             lcut_applied = len(direction.cut_to_reactions(
                 ff, fp, cache_dir, direction.timeline_shots(shots, len(segments)), segments, durations,
-                direction.relative_subtitles(subs, durations), 30, 16, cache=True, preset="fast", threads=4,
+                direction.relative_subtitles(subs, durations), target_fps, 16, cache=True, preset="fast", threads=4,
             ))
-
-        export_profile = str(ep.get("export_profile") or "standard").strip().lower()
-        if export_profile not in ("viral_skit", "clean_film", "standard"):
-            export_profile = "standard"
-        is_clean_film = export_profile == "clean_film"
-        is_viral_skit = export_profile == "viral_skit"
 
         end_card_text = "" if (is_clean_film or is_viral_skit) else (ep.get("end_card") or "").strip()
         end_card_dur = 2.4
         end_card_start: float | None = None
         if end_card_text:
-            ec_sig = hashlib.sha256(f"{w_out}x{h_out}:{end_card_text}".encode("utf-8")).hexdigest()[:12]
+            ec_sig = hashlib.sha256(f"{w_out}x{h_out}:{target_fps}fps:{end_card_text}".encode("utf-8")).hexdigest()[:12]
             ec_name = f"_endcard_{ec_sig}.mp4"
             if not (cache_dir / ec_name).is_file():
                 vid.make_end_card(
                     ff, cache_dir, ec_name,
-                    width=w_out, height=h_out, fps=30, duration=end_card_dur,
+                    width=w_out, height=h_out, fps=target_fps, duration=end_card_dur,
                     text=end_card_text, crf=16, preset="fast", threads=4,
                 )
             end_card_start = sum(durations)
@@ -517,7 +517,7 @@ def register_qc_storage_routes(
         shot_audio_bridges = [str(s.get("audio_bridge") or "") for s in shots] + ([""] if end_card_start is not None else [])
         lip_flags = [bool(s.get("lip_sync", True)) for s in shots] + ([True] if end_card_start is not None else [])
         native_audio = vid.concat_audio(
-            ff, cache_dir, segments, raw_vid_durations, f"_aud_{cat_sig}.m4a", fp,
+            ff, cache_dir, segments, raw_vid_durations, f"_aud_{cat_sig}.wav", fp,
             room_tone=False, jcut_sec=float(st.get("audio_jcut_sec", 0.0) or 0.0),
             lcut_sec=float(st.get("audio_lcut_sec", 0.0) or 0.0),
             shot_audio_bridges=shot_audio_bridges,
@@ -597,8 +597,7 @@ def register_qc_storage_routes(
         from filmkit.serve import engines as _eng
         eff_mastering = str(st.get("film_mastering") or "none").strip()
         if eff_mastering == "auto":
-            fallback_m = "cinema_35mm" if proj_preset == "suspense_anime" else "natural_doc"
-            eff_mastering = str((_eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or fallback_m)
+            eff_mastering = str((_eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or "none")
 
         out_name = f"{slug}_final.mp4"
         shot_emotions = [str(s.get("emotion") or "") for s in shots]
@@ -625,7 +624,7 @@ def register_qc_storage_routes(
             fade_out=fast_afade, video_fade_out=fast_vfade, total=total,
             crf=16, preset="fast", threads=4, loudnorm=True, target_lufs=-15.0,
             film_finish=False, film_mastering=eff_mastering,
-            output_fps=(30 if is_viral_skit else int(st.get("output_fps") or 24)), strip_metadata=True,
+            output_fps=target_fps, strip_metadata=True,
         )
         ok, errs, warns = verify_film(out_mp4, ff, fp)
         if not ok:
@@ -645,7 +644,7 @@ def register_qc_storage_routes(
             shutil.rmtree(film_dir / "_hls", ignore_errors=True)
             shutil.rmtree(film_dir / ".stream", ignore_errors=True)
             ass_path.unlink(missing_ok=True)
-            for pat in ("_cat_*.mp4", "_aud_*.m4a", "_sfx_*.m4a", f"{slug}_fast_*.ass"):
+            for pat in ("_cat_*.mp4", "_aud_*.wav", "_aud_*.m4a", "_sfx_*.m4a", f"{slug}_fast_*.ass"):
                 stale = sorted(cache_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)
                 for old_f in stale[3:]:
                     old_f.unlink(missing_ok=True)

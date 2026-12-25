@@ -161,6 +161,7 @@ def test_engines_cast_ref_priority_and_optional_face_lock() -> None:
             "vlm_qc_enabled": False,
             "face_lock_enabled": True,
             "face_lock_model": "hyperswap_1b_256",
+            "keep_ref_images_with_first_frame": True,
         }
         with mock.patch("filmkit.comfy.ComfyClient", _FakeComfy), \
              mock.patch.object(face_lock, "lock_video_faces", side_effect=_fake_lock):

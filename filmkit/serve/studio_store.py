@@ -394,7 +394,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "face_lock_color_match": True,           # 锁脸后自动对齐原片片场光影色温（仅拦截 B>218 真油斑，绝不压暗白皙肤色与眼神光）
     "face_lock_temporal_blend": 0.0,         # 锁脸后时序降噪强度（默认 0.0 杜绝糊眼糊嘴；仅抖动严重时微调 0.05~0.15）
     "face_lock_angle_adaptive": True,        # 大角度/远近景自适应掩码（box+occlusion+region）与景别权重收敛
-    "face_lock_skip_if_sim_ge": 0.75,        # 原生 512 维 ArcFace 已达该阈值时自动跳过 256px 换脸防五官畸变（0=始终强制换脸）
+    "face_lock_skip_if_sim_ge": 0.62,        # 原生 512 维 ArcFace 已达该阈值时自动跳过 256px 换脸防 3/4 侧脸被磨皮塑料化（0=始终强制换脸）
     "face_lock_facefusion_dir": "",          # FaceFusion 安装目录（留空自动查找 ~/.filmkit/facefusion）
     "audio_jcut_sec": 0.0,                   # 电影级 J-Cut 声画前导时长（秒，0=关闭，避免普通切镜人声抢话叠音）
     "audio_lcut_sec": 0.0,                   # 电影级 L-Cut 声音延尾时长（秒，0=关闭；反应镜仍由 true_lcut_enabled 精准衔接）
@@ -446,7 +446,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "h3_face_closeup_refs": True,                  # 自动从定妆照裁出 1024x1024 大脸特写增强锁脸
     "h3_multi_angle_refs": True,                   # 存在 3/4 侧脸参考照时自动挂载防转头/OTS 变脸
     "h3_turbo_draft_takes": 0,                     # Turbo 8 步快抽草稿次数（0=默认 18 步全精度+Spectrum 直出无口型漂移，按需可设 2~4）
-    "h3_upscale_engine": "h3_latent",              # 确认剧情后 1080P 超分后端：h3_latent（H3原生3D潜空间超分）| seedvr2
+    "h3_upscale_engine": "seedvr2",                # 确认剧情后 1080P 超分后端：seedvr2（演播台实际默认）| h3_latent（H3原生3D潜空间超分）
     "h3_sol_vae_enabled": True,                    # 自动优先启用高速蒸馏 Sol-H3-VAE 解码
     "h3_sol_attn_enabled": False,                  # 可选启用 NVIDIA SolAttentionPatch Triton 稀疏注意力加速
     "h3_save_video_latent": True,                  # 生成时随片落盘 24 通道原始视频 Latent 供零损直超 1080P
@@ -676,6 +676,36 @@ class StudioStore:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_projects_tenant_created ON projects(tenant_id, created_at DESC)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_pub_status_agent ON publish_jobs(status, agent_job_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_ep_created ON usage_logs(episode_id, created_at DESC)")
+        # 一次性幂等清理老库残留的旧版负优化默认值，写入标记避免覆写用户后续手动开启的设置
+        mig_row = self._conn.execute(
+            "SELECT value_json FROM settings WHERE key='v5115_clean_defaults_migrated'"
+        ).fetchone()
+        if not mig_row:
+            legacy_clean_map: dict[str, tuple[Any, Any]] = {
+                "upscale_matte_blend": (True, False),
+                "scene_color_match": (True, False),
+                "room_tone": ("auto", "none"),
+                "film_mastering": ("auto", "none"),
+            }
+            for s_key, (old_val, new_val) in legacy_clean_map.items():
+                cur_row = self._conn.execute(
+                    "SELECT value_json FROM settings WHERE key=?", (s_key,)
+                ).fetchone()
+                if not cur_row:
+                    continue
+                try:
+                    cur_val = json.loads(cur_row["value_json"])
+                except Exception:
+                    continue
+                if cur_val == old_val:
+                    self._conn.execute(
+                        "UPDATE settings SET value_json=? WHERE key=?",
+                        (json.dumps(new_val, ensure_ascii=False), s_key),
+                    )
+            self._conn.execute(
+                "INSERT INTO settings(key, value_json) VALUES('v5115_clean_defaults_migrated', 'true') "
+                "ON CONFLICT(key) DO UPDATE SET value_json='true'"
+            )
 
     def close(self):
         with self._lock:
@@ -710,6 +740,8 @@ class StudioStore:
         with self._lock:
             rows = self._conn.execute("SELECT key, value_json FROM settings").fetchall()
         for r in rows:
+            if r["key"] == "v5115_clean_defaults_migrated":
+                continue
             try:
                 out[r["key"]] = json.loads(r["value_json"])
             except Exception:
@@ -849,7 +881,7 @@ class StudioStore:
             self._conn.commit()
         return norm
 
-    def format_continuity_prompt(self, pid: str, *, ledger=None) -> str:
+    def format_continuity_prompt(self, pid: str, *, ledger=None, include_ledger: bool = True) -> str:
         c = self.get_project_continuity(pid)
         lines: list[str] = []
         if c["time_of_day"] or c["weather"]:
@@ -864,14 +896,15 @@ class StudioStore:
         if c["injuries"]:
             items = "; ".join(f"{k}: {v}" for k, v in c["injuries"].items())
             lines.append(f"- Physical State / Injuries / Makeup: {items}")
-        if c["plot_threads"]:
-            lines.append(f"- Active Plot Threads: {' | '.join(c['plot_threads'])}")
-        if c["notes"]:
-            lines.append(f"- Continuity Notes: {c['notes']}")
-        from filmkit import writers_room as _wr
-        ld_txt = _wr.format_story_ledger_prompt(c.get("story_ledger") if ledger is None else ledger)
-        if ld_txt:
-            lines.append(ld_txt)
+        if include_ledger:
+            if c["plot_threads"]:
+                lines.append(f"- Active Plot Threads: {' | '.join(c['plot_threads'])}")
+            if c["notes"]:
+                lines.append(f"- Continuity Notes: {c['notes']}")
+            from filmkit import writers_room as _wr
+            ld_txt = _wr.format_story_ledger_prompt(c.get("story_ledger") if ledger is None else ledger)
+            if ld_txt:
+                lines.append(ld_txt)
         return "\n".join(lines)
 
     def get_story_ledger(self, pid: str) -> dict[str, Any]:
@@ -3074,10 +3107,10 @@ class StudioStore:
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
         if sub_preset not in ("skit_variety", "cinema_sub", "manga_gold", "cyber_neon", "classic_srt"):
             sub_preset = "skit_variety" if proj_preset == "chinese_viral_skit" else "cinema_sub"
-        # 暗黑悬疑漫剧用带暗角电影收口；真人写实短剧默认 none 原生直出（保留可选 "natural" 胶片收口，不强灌粉红底噪）
-        film_finish: Any = "cinematic" if proj_preset == "suspense_anime" else "none"
+        # 全部题材默认原生直出（none），不再强设暗角电影收口或自动强裁尾段气口（与 CLI 对齐）
+        film_finish: Any = "none"
         natural_audio_glue = False
-        trim_dead_air = bool(ep.get("trim_dead_air", use_native_dialogue and proj_preset != "suspense_anime"))
+        trim_dead_air = bool(ep.get("trim_dead_air", False))
 
         # R-STORY-BEFORE-UPSCALE：首帧或纯文本即便已确认剧情，也必须先看过生成的动态片。
         story_confirmed = bool(ep.get("story_confirmed", False))
@@ -3098,8 +3131,7 @@ class StudioStore:
         is_mv_no_speech = proj_preset == "music_video_rhythm" and spoken_shots_total == 0
         raw_mastering = str(st.get("film_mastering") or "none").strip()
         if raw_mastering == "auto":
-            fallback_m = "cinema_35mm" if proj_preset == "suspense_anime" else "natural_doc"
-            raw_mastering = str((eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or fallback_m)
+            raw_mastering = str((eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or "none")
         eff_bgm_vol = float(ep.get("bgm_volume") if ep.get("bgm_volume") is not None else 0.32)
         if is_mv_no_speech:
             eff_bgm_vol = max(eff_bgm_vol, 0.78)
@@ -3141,7 +3173,7 @@ class StudioStore:
             "face_lock_color_match": bool(st.get("face_lock_color_match", True)),
             "face_lock_temporal_blend": float(st.get("face_lock_temporal_blend", 0.0) or 0.0),
             "face_lock_angle_adaptive": bool(st.get("face_lock_angle_adaptive", True)),
-            "face_lock_skip_if_sim_ge": float(st.get("face_lock_skip_if_sim_ge", 0.75) if st.get("face_lock_skip_if_sim_ge") is not None else 0.75),
+            "face_lock_skip_if_sim_ge": float(st.get("face_lock_skip_if_sim_ge", 0.62) if st.get("face_lock_skip_if_sim_ge") is not None else 0.62),
             "audio_jcut_sec": float(st.get("audio_jcut_sec", 0.0) or 0.0),
             "audio_lcut_sec": float(st.get("audio_lcut_sec", 0.0) or 0.0),
             "bgm_emotion_curve": bool(st.get("bgm_emotion_curve", False)),

@@ -191,10 +191,19 @@ def _compile_episodes_mp4(
     *,
     aspect: str = "vertical",
     transition_sec: float = 0.25,
+    output_fps: int | None = None,
+    default_fps: int = 24,
 ) -> float:
     """将多集 MP4 统一分辨率、帧率与 48kHz 立体声音轨，附平滑转场呼吸并无损拼接为完整合集大电影。"""
     w, h = (1920, 1080) if aspect == "landscape" else ((1080, 1080) if aspect == "square" else (1080, 1920))
     fade_s = max(0.0, min(0.6, float(transition_sec)))
+    eff_fps = int(output_fps) if (output_fps is not None and int(output_fps) > 0) else 0
+    if eff_fps <= 0 and inputs:
+        probed_fps = vid.probe_fps(inputs[0], ff, fp)
+        if probed_fps and 12.0 <= probed_fps <= 120.0:
+            eff_fps = int(round(probed_fps))
+    if eff_fps <= 0:
+        eff_fps = max(12, int(default_fps or 24))
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_mp4.with_name(f".{out_mp4.stem}_tmp{out_mp4.suffix}")
 
@@ -207,7 +216,7 @@ def _compile_episodes_mp4(
             vf_parts = [
                 f"scale={w}:{h}:force_original_aspect_ratio=decrease",
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black",
-                "fps=30",
+                f"fps={eff_fps}",
                 "format=yuv420p",
             ]
             af_parts = ["aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=stereo"]
@@ -222,7 +231,8 @@ def _compile_episodes_mp4(
             cmd = [ff, "-y", "-v", "error", "-i", str(src)]
             has_aud = vid.has_audio(src, ff, fp)
             if not has_aud:
-                cmd += ["-f", "lavfi", "-t", f"{max(0.5, dur):.2f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+                aligned_dur = max(1, int(round(max(0.5, dur) * eff_fps))) / float(eff_fps)
+                cmd += ["-f", "lavfi", "-t", f"{aligned_dur:.4f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
             cmd += [
                 "-vf", ",".join(vf_parts),
                 "-af" if has_aud else "-filter_complex",
@@ -232,8 +242,8 @@ def _compile_episodes_mp4(
                 cmd += ["-map", "0:v:0", "-map", "[aout]"]
             cmd += [
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                "-r", str(eff_fps), "-video_track_timescale", str(eff_fps * 1000),
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                "-shortest",
                 str(norm),
             ]
             vid.run(cmd)
@@ -412,9 +422,11 @@ def register_series_workflow_routes(
         out_mp4 = sdir / f"{proj['slug']}_compilation_{stamp}_{cid}.mp4"
         out_poster = sdir / f"{proj['slug']}_poster_{stamp}_{cid}.jpg"
 
+        st = studio.get_settings()
         total_dur = _compile_episodes_mp4(
             ff, fp, [p for _, p in resolved], out_mp4,
             aspect=aspect, transition_sec=req.transition_sec,
+            default_fps=int(st.get("output_fps") or 24),
         )
         comp_title = (req.title or "").strip() or f"{proj['name']}（全{len(resolved)}集完整合集）"
         mins = int(total_dur // 60)

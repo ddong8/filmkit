@@ -97,6 +97,7 @@ def upscale_clip_via_seedvr2_impl(
         "upscale_res": upscale_res,
         "keep_native_audio": True,
         "color_correction": color_corr,
+        "upscale_crf": int(settings.get("upscale_crf") or 14),
     }
     prefix_base = f"filmkit_sr_{uuid.uuid4().hex[:8]}"
 

@@ -85,8 +85,10 @@ def review_candidate(
     gnm = dyn.get("gnm_face") or {}
     if dyn.get("skipped") or gnm.get("skipped"):
         gnm = {}
-    face_failed = any(gnm.get(k) for k in ("lip_frozen_flag", "dead_stare_flag", "face_distortion_flag"))
-    from .direction import framing_fault
+    from .direction import framing_fault, lip_frozen_exempt
+    lip_exempt = lip_frozen_exempt(shot)
+    gnm_checks = ("dead_stare_flag", "face_distortion_flag") if lip_exempt else ("lip_frozen_flag", "dead_stare_flag", "face_distortion_flag")
+    face_failed = any(gnm.get(k) for k in gnm_checks)
     framing = framing_fault(shot or {}, dyn)
     face_failed = face_failed or bool(framing)
     pending = review_pending(qc) or review_pending(asr)
@@ -281,6 +283,60 @@ def _compute_arcface_via_local_facefusion(
     return None
 
 
+def _median_float(vals: list[float]) -> float:
+    s = sorted(float(v) for v in vals)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    m = n // 2
+    return s[m] if n % 2 == 1 else 0.5 * (s[m - 1] + s[m])
+
+
+def _compute_arcface_frames_via_local_facefusion(
+    ref_p: Path,
+    frame_paths: list[Path],
+    facefusion_dir: str = "",
+    *,
+    min_sim: float,
+) -> dict[str, Any] | None:
+    """单次加载本机 FaceFusion .venv ArcFace 对多帧（如 20%/50%/80%）批量计算 512 维余弦中位数。"""
+    if not frame_paths:
+        return None
+    if len(frame_paths) == 1:
+        return _compute_arcface_via_local_facefusion(ref_p, frame_paths[0], facefusion_dir, min_sim=min_sim)
+    try:
+        from filmkit.pipeline.face_lock import resolve_facefusion_env
+
+        env_pair = resolve_facefusion_env(facefusion_dir)
+        if env_pair is None:
+            return None
+        ff_dir, py_bin = env_pair
+        r = subprocess.run(
+            [str(py_bin), "-c", _ARCFACE_BATCH_PROBE, str(ff_dir), str(Path(ref_p).resolve()), *[str(Path(p).resolve()) for p in frame_paths]],
+            cwd=str(ff_dir), capture_output=True, text=True, timeout=45,
+        )
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
+        if r.returncode == 0 and lines:
+            data = json.loads(lines[-1])
+            oks = data.get("ok") or []
+            rows = data.get("sims") or []
+            if oks and oks[0] and rows:
+                sims = [float(x) for x in rows[0] if x is not None]
+                if sims:
+                    med = _median_float(sims)
+                    return {
+                        "passed": med >= float(min_sim),
+                        "skipped": False,
+                        "similarity": round(med, 4),
+                        "per_frame": [round(x, 4) for x in sims],
+                        "min_sim": float(min_sim),
+                        "method": "arcface_facefusion",
+                    }
+    except Exception:
+        return None
+    return None
+
+
 def compute_face_identity_similarity(
     ref_image: Path,
     clip_path: Path,
@@ -289,8 +345,9 @@ def compute_face_identity_similarity(
     ffprobe: str | None = None,
     min_sim: float = DEFAULT_FACE_ID_MIN_SIM,
     settings: dict[str, Any] | None = None,
+    sample_fracs: tuple[float, ...] = (0.20, 0.50, 0.80),
 ) -> dict[str, Any]:
-    """计算参考人脸原照与视频中段帧的客观身份余弦相似度（三级生物特征门禁）：
+    """计算参考人脸原照与视频多帧（默认 20%/50%/80% 三帧中位数）的客观身份余弦相似度（三级生物特征门禁）：
     1) 优先调用运行中的 Colab GPU 控制通道 POST /face-similarity（FaceFusion CUDA ONNX ArcFace 512 维向量硬门禁）；
     2) 其次直连本机 FaceFusion .venv 现成 ONNX ArcFace 或本地 insightface（512 维余弦硬门禁）；
     3) 均未安装时安全降级纯 FFmpeg 零依赖结构余弦参考评分（fail-open 不误杀）。
@@ -304,31 +361,54 @@ def compute_face_identity_similarity(
     ff = ffmpeg or vid.find_ffmpeg(None)
     fp = ffprobe or vid.find_ffprobe(ff)
     dur = float(vid.probe_duration(clip_p, ff, fp) or 0.0)
-    mid_t = round(dur * 0.45, 3) if dur > 0.6 else 0.1
+    fracs = tuple(float(f) for f in (sample_fracs or (0.20, 0.50, 0.80)))
+    sample_ts = [round(max(0.05, dur * fr), 3) for fr in fracs] if dur > 0.6 else [0.1]
 
     with tempfile.TemporaryDirectory(prefix="filmkit_faceid_") as td:
-        mid_jpg = Path(td) / "mid.jpg"
-        try:
-            subprocess.run(
-                [ff, "-y", "-v", "error", "-ss", f"{mid_t:.3f}", "-i", str(clip_p), "-vframes", "1", "-q:v", "2", str(mid_jpg)],
-                check=True, timeout=25,
-            )
-        except Exception as exc:
-            return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "error", "reason": str(exc)[:120]}
+        frame_jpgs: list[Path] = []
+        for fi, ts in enumerate(sample_ts):
+            jpg = Path(td) / f"f{fi:02d}.jpg"
+            try:
+                subprocess.run(
+                    [ff, "-y", "-v", "error", "-ss", f"{ts:.3f}", "-i", str(clip_p), "-vframes", "1", "-q:v", "2", str(jpg)],
+                    check=True, timeout=25,
+                )
+                if jpg.is_file():
+                    frame_jpgs.append(jpg)
+            except Exception:
+                continue
+        if not frame_jpgs:
+            return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "error", "reason": "frame_extract_failed"}
 
-        # 1a) 优先走远端 Colab CUDA GPU /face-similarity（零本机算力开销）
+        # 1a) 优先走远端 Colab CUDA GPU /face-similarity（零本机算力开销，多帧取中位数）
         ctrl_url = str(st.get("face_lock_control_url") or st.get("_compute_control_url") or "").strip()
         ctrl_tok = str(st.get("face_lock_control_token") or st.get("_compute_control_token") or "").strip()
         if ctrl_url and ctrl_tok:
-            rem_res = _compute_arcface_via_remote_gpu(ref_p, mid_jpg, ctrl_url, ctrl_tok, min_sim=float(min_sim))
-            if rem_res is not None:
-                return rem_res
+            rem_sims: list[float] = []
+            rem_method = "arcface_remote_gpu"
+            for jpg in frame_jpgs:
+                rem_res = _compute_arcface_via_remote_gpu(ref_p, jpg, ctrl_url, ctrl_tok, min_sim=float(min_sim))
+                if rem_res is not None:
+                    rem_sims.append(float(rem_res["similarity"]))
+                    rem_method = str(rem_res.get("method") or rem_method)
+            if rem_sims:
+                med = _median_float(rem_sims)
+                return {
+                    "passed": med >= float(min_sim),
+                    "skipped": False,
+                    "similarity": round(med, 4),
+                    "per_frame": [round(x, 4) for x in rem_sims],
+                    "sample_fracs": list(fracs[: len(frame_jpgs)]),
+                    "min_sim": float(min_sim),
+                    "method": rem_method,
+                }
 
-        # 1b) 复用本机 FaceFusion .venv 现成 ONNX ArcFace 权重
-        ff_res = _compute_arcface_via_local_facefusion(
-            ref_p, mid_jpg, str(st.get("face_lock_facefusion_dir") or ""), min_sim=float(min_sim),
+        # 1b) 复用本机 FaceFusion .venv 现成 ONNX ArcFace 权重（单次加载多帧取中位数）
+        ff_res = _compute_arcface_frames_via_local_facefusion(
+            ref_p, frame_jpgs, str(st.get("face_lock_facefusion_dir") or ""), min_sim=float(min_sim),
         )
         if ff_res is not None:
+            ff_res["sample_fracs"] = list(fracs[: len(frame_jpgs)])
             return ff_res
 
         # 1c) 其次尝试本机直接安装的 insightface
@@ -340,18 +420,23 @@ def compute_face_identity_similarity(
             app = FaceAnalysis(name="buffalo_l", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
             app.prepare(ctx_id=0, det_size=(640, 640))
             img_ref = cv2.imread(str(ref_p))
-            img_mid = cv2.imread(str(mid_jpg))
-            if img_ref is not None and img_mid is not None:
-                f_ref = app.get(img_ref)
-                f_mid = app.get(img_mid)
-                if f_ref and f_mid:
-                    e1 = max(f_ref, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])).normed_embedding
-                    # 多人同框取与参考照最像的脸，不取最大的脸（最大的可能是另一个角色）
-                    sim = max(float(np.dot(e1, f.normed_embedding)) for f in f_mid)
+            f_ref = app.get(img_ref) if img_ref is not None else []
+            if f_ref:
+                e1 = max(f_ref, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])).normed_embedding
+                ins_sims: list[float] = []
+                for jpg in frame_jpgs:
+                    img_f = cv2.imread(str(jpg))
+                    f_mid = app.get(img_f) if img_f is not None else []
+                    if f_mid:
+                        ins_sims.append(max(float(np.dot(e1, f.normed_embedding)) for f in f_mid))
+                if ins_sims:
+                    med = _median_float(ins_sims)
                     return {
-                        "passed": sim >= float(min_sim),
+                        "passed": med >= float(min_sim),
                         "skipped": False,
-                        "similarity": round(sim, 4),
+                        "similarity": round(med, 4),
+                        "per_frame": [round(x, 4) for x in ins_sims],
+                        "sample_fracs": list(fracs[: len(frame_jpgs)]),
                         "min_sim": float(min_sim),
                         "method": "arcface",
                     }
@@ -360,20 +445,27 @@ def compute_face_identity_similarity(
 
         # 纯 FFmpeg 零依赖结构余弦兜底（提供量化遥测，不因缺库或光线变化误杀）
         v1 = _extract_gray_patch_64(ff, ref_p)
-        v2 = _extract_gray_patch_64(ff, mid_jpg)
-        if v1 and v2:
-            raw_c = _cosine_sim(v1, v2)
-            sim = max(0.0, min(1.0, (raw_c + 1.0) * 0.5))
-            return {
-                "passed": True,
-                "skipped": False,
-                "similarity": round(sim, 4),
-                "min_sim": float(min_sim),
-                "method": "perceptual_fallback",
-                "advisory": True,
-                "degraded": True,
-                "degraded_reason": "当前环境未安装 insightface/FaceFusion 且未连接远端 GPU 控制端，已降级为灰度感知参考值（非 512 维 ArcFace 硬门禁）",
-            }
+        if v1:
+            fb_sims: list[float] = []
+            for jpg in frame_jpgs:
+                v2 = _extract_gray_patch_64(ff, jpg)
+                if v2:
+                    raw_c = _cosine_sim(v1, v2)
+                    fb_sims.append(max(0.0, min(1.0, (raw_c + 1.0) * 0.5)))
+            if fb_sims:
+                med = _median_float(fb_sims)
+                return {
+                    "passed": True,
+                    "skipped": False,
+                    "similarity": round(med, 4),
+                    "per_frame": [round(x, 4) for x in fb_sims],
+                    "sample_fracs": list(fracs[: len(frame_jpgs)]),
+                    "min_sim": float(min_sim),
+                    "method": "perceptual_fallback",
+                    "advisory": True,
+                    "degraded": True,
+                    "degraded_reason": "当前环境未安装 insightface/FaceFusion 且未连接远端 GPU 控制端，已降级为灰度感知参考值（非 512 维 ArcFace 硬门禁）",
+                }
     return {"passed": True, "skipped": True, "similarity": 1.0, "min_sim": float(min_sim), "method": "fallback_skip"}
 
 
@@ -611,31 +703,54 @@ def score_clip_identity_multi(
     for i, ref in enumerate(refs):
         row = rows[i] if i < len(rows) else []
         sims = [float(x) for x in row if x is not None]
-        if not (i < len(oks) and oks[i]) or not sims:
-            per_ref.append({"ref": str(ref), "skipped": True, "mean": 0.0, "min": 0.0, "max": 0.0, "presence": 0.0, "per_frame": row})
+        ref_ok = bool(i < len(oks) and oks[i])
+        if not ref_ok:
+            per_ref.append({
+                "ref": str(ref), "skipped": True, "no_face_detected": False,
+                "mean": 0.0, "min": 0.0, "max": 0.0, "presence": 0.0,
+                "detected_frames": 0, "per_frame": row,
+            })
+            continue
+        if not sims:
+            # 检测器正常运行且参考照有效，但所有抽帧均未检出任何人脸 -> 必须标记为 skipped=False, no_face_detected=True
+            per_ref.append({
+                "ref": str(ref), "skipped": False, "no_face_detected": True,
+                "mean": 0.0, "min": 0.0, "max": 0.0, "presence": 0.0,
+                "detected_frames": 0, "per_frame": row,
+            })
             continue
         present = sum(1 for x in row if x is not None and float(x) >= PRESENCE_MIN_SIM)
         per_ref.append({
             "ref": str(ref),
             "skipped": False,
+            "no_face_detected": False,
             "mean": round(sum(sims) / len(sims), 4),
             "min": round(min(sims), 4),
             "max": round(max(sims), 4),
             "presence": round(present / max(1, len(frame_paths)), 3),
+            "detected_frames": len(sims),
             "per_frame": row,
         })
     valid = [p for p in per_ref if not p["skipped"]]
     if not valid:
-        return {"skipped": True, "per_ref": per_ref, "worst_mean": 0.0, "worst_presence": 0.0,
-                "faces_per_frame": data.get("faces") or [], "method": "no_face"}
+        return {
+            "skipped": True, "no_face_detected": False, "per_ref": per_ref,
+            "worst_mean": 0.0, "worst_presence": 0.0, "detected_frames": 0,
+            "faces_per_frame": data.get("faces") or [], "frames": len(frame_paths),
+            "method": "ref_no_face",
+        }
+    all_no_face = all(bool(p.get("no_face_detected")) for p in valid)
+    max_detected = max((int(p.get("detected_frames") or 0) for p in valid), default=0)
     return {
         "skipped": False,
+        "no_face_detected": all_no_face,
         "per_ref": per_ref,
         "worst_mean": round(min(p["mean"] for p in valid), 4),
         "worst_presence": round(min(p["presence"] for p in valid), 3),
         "faces_per_frame": data.get("faces") or [],
         "frames": len(frame_paths),
-        "method": "arcface_facefusion_multi_ref",
+        "detected_frames": max_detected,
+        "method": "arcface_facefusion_no_face" if all_no_face else "arcface_facefusion_multi_ref",
     }
 
 
@@ -651,25 +766,35 @@ def score_clip_identity(
     """单角色多帧 512 维 ArcFace 身份评分（均匀抽帧，每帧取与参考照最像的那张脸）：返回 mean/min/per_frame。
 
     单帧中段评分会被眨眼/张嘴/转头偶然拉高或拉低，多帧均值才能公平比较同镜多个候选（best-of-N 选脸）。
-    未安装 FaceFusion 时返回 skipped=True（fail-open）。
+    未安装 FaceFusion 时返回 skipped=True（fail-open）；检测器正常运行但 0 帧检出人脸时返回 skipped=False, no_face_detected=True。
     """
     res = score_clip_identity_multi([Path(ref_image)], Path(clip_path), frames=frames, ffmpeg=ffmpeg, ffprobe=ffprobe, settings=settings)
     if res.get("skipped") or not res.get("per_ref"):
         pr = (res.get("per_ref") or [{}])[0]
-        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": pr.get("per_frame") or [], "method": res.get("method")}
+        return {
+            "skipped": True, "no_face_detected": False, "mean": 0.0, "min": 0.0, "presence": 0.0,
+            "detected_frames": 0, "per_frame": pr.get("per_frame") or [], "method": res.get("method"),
+        }
     pr = res["per_ref"][0]
     if pr.get("skipped"):
-        return {"skipped": True, "mean": 0.0, "min": 0.0, "per_frame": pr.get("per_frame") or [], "method": "no_face"}
+        return {
+            "skipped": True, "no_face_detected": False, "mean": 0.0, "min": 0.0, "presence": 0.0,
+            "detected_frames": 0, "per_frame": pr.get("per_frame") or [], "method": "ref_no_face",
+        }
+    no_face = bool(pr.get("no_face_detected"))
+    det_cnt = int(pr.get("detected_frames") or sum(1 for x in pr["per_frame"] if x is not None))
     return {
         "skipped": False,
+        "no_face_detected": no_face,
         "mean": pr["mean"],
         "min": pr["min"],
         "max": pr["max"],
         "presence": pr["presence"],
         "per_frame": pr["per_frame"],
-        "faces_found": sum(1 for x in pr["per_frame"] if x is not None),
+        "detected_frames": det_cnt,
+        "faces_found": det_cnt,
         "frames": res.get("frames"),
-        "method": "arcface_facefusion_multi",
+        "method": "arcface_facefusion_no_face" if no_face else "arcface_facefusion_multi",
     }
 
 
@@ -680,17 +805,24 @@ def balanced_candidate_score(
     *,
     framing_score: float | None = None,
     style_score: float | None = None,
+    artifact_score: float | None = None,
+    shot_scale: str = "",
 ) -> float:
-    """平衡「像本人」与「表演自然度 + 画面/景别连贯度」的综合选片分（0~10）：
+    """平衡「像本人」与「表演自然度 + 画面/景别/瑕疵连贯度」的综合选片分（0~10）：
     - ArcFace 在 0.80 处封顶饱和（12.5x 映射），避免僵硬呆滞的 0.84 静态脸压过 0.76 但生动自然的真人表演；
-    - 权重：身份 45% + 画面综合 30% + 表演自然度 25%；
-    - 当 framing/style 低于 5.5（存在镜内硬切跳景别或昼夜/室内外背景突变）时施加硬惩罚，杜绝靠突然切大头拉高 ArcFace 的残次镜压过平滑稳镜。
+    - 远景/中远景（wide/medium_wide）降低 ArcFace 权重并以安全基准托底，杜绝乱推大头照凭 ArcFace 反超守住远景的好片；
+    - 当 framing/style/artifact 任一低于 5.5（存在镜内跳切、背景突变或多手/崩坏瑕疵）时施加硬惩罚。
     """
     id_norm = max(0.0, min(10.0, float(identity_mean or 0.0) * 12.5))
     vlm_norm = max(0.0, min(10.0, float(vlm_overall or 0.0)))
     perf_norm = max(0.0, min(10.0, float(performance_score if performance_score is not None else vlm_norm)))
-    base = 0.45 * id_norm + 0.30 * vlm_norm + 0.25 * perf_norm
-    cont_vals = [float(x) for x in (framing_score, style_score) if x is not None]
+    sc = str(shot_scale or "").strip().lower()
+    if sc in ("wide", "medium_wide"):
+        id_wide = max(6.5, min(8.0, id_norm))
+        base = 0.12 * id_wide + 0.53 * vlm_norm + 0.35 * perf_norm
+    else:
+        base = 0.45 * id_norm + 0.30 * vlm_norm + 0.25 * perf_norm
+    cont_vals = [float(x) for x in (framing_score, style_score, artifact_score) if x is not None]
     penalty = 0.0
     if cont_vals:
         worst = min(cont_vals)
@@ -1112,7 +1244,8 @@ def _score_dict_to_result(
     raw_issues = data.get("issues")
     issues = [str(x).strip() for x in raw_issues if str(x).strip()] if isinstance(raw_issues, list) else []
     fix_hint = str(data.get("fix_hint") or "").strip()
-    if data.get("garbled_prop_text") is True:
+    garbled_prop = data.get("garbled_prop_text") is True
+    if garbled_prop:
         passed = False
         issues.append("道具文字乱码或跨帧变化")
         fix_hint = (fix_hint + " Preserve supplied artwork or show the plain reverse of the prop. "
@@ -1138,6 +1271,7 @@ def _score_dict_to_result(
         "skipped": False,
         "overall_score": overall,
         "min_subscore": sub_min,
+        "garbled_prop_text": bool(garbled_prop),
         "scores": {
             "identity": id_s,
             "style": st_s,
@@ -1296,14 +1430,14 @@ def motion_reroll_hint(dyn: dict[str, Any], *, has_speech: bool, shot: dict | No
     """只修正检测到的问题。无对白镜头不向模型暗示说话动作。"""
     face = dyn.get("gnm_face") or {}
     hints = []
-    from .direction import framing_fault
+    from .direction import framing_fault, lip_frozen_exempt
     if framing_fault(shot or {}, dyn):
         hints.append(FRAMING_CORRECTION)
     if face.get("face_distortion_flag"):
         hints.append("Keep facial proportions and landmarks stable through the action.")
     if face.get("dead_stare_flag"):
         hints.append("Preserve the intended eyeline with relaxed eyelids, subtle refocusing and natural blinking.")
-    if has_speech and face.get("lip_frozen_flag"):
+    if has_speech and face.get("lip_frozen_flag") and not lip_frozen_exempt(shot):
         hints.append("Only the current speaker articulates the written line with a relaxed jaw and natural timing.")
     if dyn.get("stiff_flag"):
         hints.append("Let the scripted action unfold with a clear onset and a natural settling pause.")

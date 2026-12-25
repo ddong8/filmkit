@@ -99,15 +99,15 @@ def test_per_shot_loudness_alignment_and_suppress_native_speech_finalize():
 
         out_aud = vid.concat_audio(
             ffmpeg, tmp, ["quiet.mp4", "loud.mp4", "silent.mp4"], [1.6, 1.6, 1.2],
-            "_norm.m4a", ffprobe, normalize_shots=True,
+            "_norm.m4a", ffprobe, normalize_shots=True, lip_sync_flags=[True, True, False],
         )
         assert out_aud == "_norm.m4a"
-        # 比较解码后两段临时 wav 响度差应明显缩小（从 ~16dB 缩小到 <= 4.5dB），且静音镜保持极低
+        # 温和限幅 [-6.0, +5.5] dB 保留表演动态，响度差显著收敛且静音/无词镜保持原样
         q_after = vid.probe_mean_volume_db(ffmpeg, tmp / "_a00.wav")
         l_after = vid.probe_mean_volume_db(ffmpeg, tmp / "_a01.wav")
         s_after = vid.probe_mean_volume_db(ffmpeg, tmp / "_a02.wav")
         assert q_after is not None and l_after is not None and s_after is not None
-        assert abs(l_after - q_after) < 4.5, f"逐镜响度未收敛: q={q_after}, l={l_after}"
+        assert abs(l_after - q_after) < abs(l_before - q_before) - 4.0, f"逐镜响度未收敛: q={q_after}, l={l_after}"
         assert s_after < -55.0, f"静音空镜被误拉升: {s_after}"
 
         # 校验 finalize(suppress_native_speech=True) 正常执行无滤镜语法错

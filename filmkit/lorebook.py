@@ -845,7 +845,7 @@ CHAIN_SCENE_KEYFRAMES = True
 FILM_FINISH = {default_film_finish!r}
 PORTRAIT_LOOK = {eff_look!r}
 OUTPUT_FPS = 24
-TRIM_DEAD_AIR = True
+TRIM_DEAD_AIR = False
 MULTI_ANGLE_REFS = True
 
 CAST_NAMES = {json.dumps(cast_names, ensure_ascii=False, indent=4)}
@@ -924,11 +924,11 @@ PERSON_OF: dict[str, str] = {{}}
 BGM_FILE = FILM_DIR / f"score_{{FILM_SLUG}}.mp3"
 BGM_PROMPT = {default_bgm_prompt!r}
 BGM_VOLUME = 0.25
-ROOM_TONE = "warm_indoor"
+ROOM_TONE = "none"
 COLOR_ANCHOR_SHOT = None
 FACE_CLOSEUP_REFS = True
 MIN_TAKES = 3
-DRAFT_TAKES = 4
+DRAFT_TAKES = 0
 REFINE_TAKES = 1
 MAX_TRIES = 4
 

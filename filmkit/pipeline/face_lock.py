@@ -34,7 +34,8 @@ DEFAULT_FACE_LOCK_MASK_BLUR = 0.32
 DEFAULT_FACE_LOCK_COLOR_MATCH = True
 DEFAULT_FACE_LOCK_TEMPORAL_BLEND = 0.0
 DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE = True
-DEFAULT_FACE_LOCK_SKIP_SIM = 0.75
+DEFAULT_FACE_LOCK_SKIP_SIM = 0.62
+DEFAULT_FACE_LOCK_REF_DISTANCE = 0.60
 
 _FACE_LOCK_REGION_LIST = (
     "skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye",
@@ -180,7 +181,7 @@ def build_facefusion_cmd(
     selector_gender: str = "auto",
     reference_position: int | None = None,
     reference_frame: int = 0,
-    reference_distance: float = 0.75,
+    reference_distance: float = DEFAULT_FACE_LOCK_REF_DISTANCE,
     occluder_model: str = DEFAULT_FACE_LOCK_OCCLUDER,
     mask_blur: float = DEFAULT_FACE_LOCK_MASK_BLUR,
     angle_adaptive: bool = DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE,
@@ -350,7 +351,7 @@ def lock_video_faces_remote(
             "gender": str(tgt.get("gender") or "auto"),
             "position": int(tgt.get("position", idx)),
             "frame": int(tgt.get("frame", 0)),
-            "distance": float(tgt.get("distance", 0.75)),
+            "distance": float(tgt.get("distance", DEFAULT_FACE_LOCK_REF_DISTANCE)),
         })
 
     payload = {
@@ -503,7 +504,7 @@ def lock_video_faces(
                 selector_gender=str(tgt.get("gender") or "auto"),
                 reference_position=tgt.get("position", idx),
                 reference_frame=int(tgt.get("frame", 0)),
-                reference_distance=float(tgt.get("distance", 0.75)),
+                reference_distance=float(tgt.get("distance", DEFAULT_FACE_LOCK_REF_DISTANCE)),
                 occluder_model=occluder_model,
                 mask_blur=mask_blur,
                 angle_adaptive=angle_adaptive,
@@ -553,6 +554,191 @@ def lock_video_faces(
     }
 
 
+_FACE_MATCH_PROBE = r'''
+import json, os, sys, numpy as np
+sys.path.insert(0, sys.argv[1]); os.chdir(sys.argv[1])
+from facefusion import state_manager
+from facefusion.vision import read_static_image
+for k, v in (('execution_providers', ['cpu']), ('execution_device_ids', ['0']), ('execution_thread_count', 4),
+    ('download_providers', ['github', 'huggingface']), ('download_scope', 'lite'),
+    ('face_detector_model', 'yolo_face'), ('face_detector_size', '640x640'), ('face_detector_score', 0.35),
+    ('face_detector_angles', [0]), ('face_detector_margin', [0, 0, 0, 0]),
+    ('face_landmarker_model', '2dfan4'), ('face_landmarker_score', 0.35)):
+    state_manager.init_item(k, v)
+from facefusion.face_creator import get_many_faces
+def _v(f):
+    v = getattr(f, 'embedding_norm', None)
+    if v is None: v = getattr(f, 'normed_embedding', None)
+    return np.asarray(v, dtype=np.float32)
+def _ref_emb(p):
+    fs = list(get_many_faces([read_static_image(p)]) or [])
+    if not fs: return None
+    f = max(fs, key=lambda x: float((x.bounding_box[2] - x.bounding_box[0]) * (x.bounding_box[3] - x.bounding_box[1])))
+    return _v(f)
+refs = [_ref_emb(p) for p in sys.argv[2].split('|')]
+frames_out = []
+for item in sys.argv[3:]:
+    fno_s, fp_s = item.split('::', 1)
+    fs = list(get_many_faces([read_static_image(fp_s)]) or [])
+    fs.sort(key=lambda x: float(x.bounding_box[0]))
+    embs = [_v(f) for f in fs]
+    sims = []
+    for r in refs:
+        row = [round(float(np.dot(r, e)), 4) for e in embs] if (r is not None and embs) else []
+        sims.append(row)
+    frames_out.append({'frame_no': int(fno_s), 'n_faces': len(embs), 'sims': sims})
+print(json.dumps({'ref_ok': [r is not None for r in refs], 'frames': frames_out}))
+'''
+
+
+def assign_ref_positions_from_probe(
+    probe_data: dict[str, Any],
+    n_refs: int,
+) -> dict[int, tuple[int, int, float]]:
+    """根据多帧 left-right 排序人脸与各角色定妆照的 512 维 ArcFace 相似度矩阵，求解最优一一对应位置映射。
+
+    返回: {ref_idx: (left_right_position, frame_no, similarity)}，杜绝多人同框按列表下标盲换导致男女/角色互换脸。
+    """
+    frames = list(probe_data.get("frames") or [])
+    ref_ok = list(probe_data.get("ref_ok") or [True] * n_refs)
+    best_frame_key: tuple[int, float] = (-1, -1e9)
+    best_assign: dict[int, tuple[int, int, float]] = {}
+
+    for fr in frames:
+        n_faces = int(fr.get("n_faces") or 0)
+        sims = list(fr.get("sims") or [])
+        fno = int(fr.get("frame_no") or 0)
+        if n_faces <= 0 or not sims:
+            continue
+        valid_refs = [ri for ri in range(min(n_refs, len(sims))) if (ri < len(ref_ok) and ref_ok[ri]) and len(sims[ri]) == n_faces]
+        if not valid_refs:
+            continue
+        # 小规模（<=6 人）求精确最大权重一对一匹配；更大规模贪心按最高相似度配对
+        cur_best_pairs: list[tuple[int, int, float]] = []
+        if len(valid_refs) <= 6 and n_faces <= 6:
+            best_total = (-1, -1e9)
+
+            def _dfs(idx_v: int, used_pos: set[int], chosen: list[tuple[int, int, float]], score_sum: float) -> None:
+                nonlocal best_total, cur_best_pairs
+                if idx_v == len(valid_refs):
+                    key = (len(chosen), score_sum)
+                    if key > best_total:
+                        best_total = key
+                        cur_best_pairs = list(chosen)
+                    return
+                ri = valid_refs[idx_v]
+                matched_any = False
+                for pos in range(n_faces):
+                    if pos in used_pos:
+                        continue
+                    matched_any = True
+                    sv = float(sims[ri][pos])
+                    used_pos.add(pos)
+                    chosen.append((ri, pos, sv))
+                    _dfs(idx_v + 1, used_pos, chosen, score_sum + sv)
+                    chosen.pop()
+                    used_pos.remove(pos)
+                if not matched_any:
+                    _dfs(idx_v + 1, used_pos, chosen, score_sum)
+
+            _dfs(0, set(), [], 0.0)
+        else:
+            cands = sorted(
+                ((float(sims[ri][pos]), ri, pos) for ri in valid_refs for pos in range(n_faces)),
+                reverse=True,
+            )
+            used_r: set[int] = set()
+            used_p: set[int] = set()
+            for sv, ri, pos in cands:
+                if ri not in used_r and pos not in used_p:
+                    used_r.add(ri)
+                    used_p.add(pos)
+                    cur_best_pairs.append((ri, pos, sv))
+
+        frame_key = (len(cur_best_pairs), sum(p[2] for p in cur_best_pairs))
+        if frame_key > best_frame_key:
+            best_frame_key = frame_key
+            best_assign = {ri: (pos, fno, round(sv, 4)) for ri, pos, sv in cur_best_pairs}
+    return best_assign
+
+
+def match_reference_face_positions(
+    clip_path: Path,
+    ref_paths: list[Path],
+    *,
+    settings: dict[str, Any] | None = None,
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
+    sample_fracs: tuple[float, ...] = (0.20, 0.50, 0.80),
+) -> dict[int, tuple[int, int, float]] | None:
+    """用 ArcFace 在 20%/50%/80% 抽帧中匹配每个参考角色在画面里的真实 left-right 位置与参考帧号。
+
+    环境不可用或视频无法抽帧时返回 None（由调用方降级回退）。
+    """
+    st = settings or {}
+    refs = [Path(p).resolve() for p in (ref_paths or []) if p and Path(p).is_file()]
+    clip_p = Path(clip_path).resolve()
+    if len(refs) < 2 or not clip_p.is_file():
+        return None
+    env_pair = resolve_facefusion_env(str(st.get("face_lock_facefusion_dir") or ""))
+    if env_pair is None:
+        return None
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = ffprobe or vid.find_ffprobe(ff)
+    if not ff:
+        return None
+    dur = float(vid.probe_duration(clip_p, ff, fp) or 0.0)
+    if dur <= 0.1:
+        return None
+    fps = 24.0
+    try:
+        r_fps = subprocess.run(
+            [fp, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(clip_p)],
+            capture_output=True, text=True, timeout=10,
+        )
+        raw_r = (r_fps.stdout or "").strip()
+        if "/" in raw_r:
+            a, b = raw_r.split("/", 1)
+            if float(b) > 0:
+                fps = max(1.0, min(120.0, float(a) / float(b)))
+        elif raw_r:
+            fps = max(1.0, min(120.0, float(raw_r)))
+    except Exception:
+        fps = 24.0
+
+    ff_dir, py_bin = env_pair
+    with tempfile.TemporaryDirectory(prefix="filmkit_fl_match_") as td:
+        frame_args: list[str] = []
+        for fi, fr in enumerate(sample_fracs):
+            ts = max(0.05, dur * float(fr))
+            fno = max(0, int(round(ts * fps)))
+            jpg = Path(td) / f"m{fi:02d}.jpg"
+            try:
+                subprocess.run(
+                    [ff, "-y", "-v", "error", "-ss", f"{ts:.3f}", "-i", str(clip_p), "-vframes", "1", "-q:v", "2", str(jpg)],
+                    check=True, timeout=20,
+                )
+                if jpg.is_file():
+                    frame_args.append(f"{fno}::{jpg}")
+            except Exception:
+                continue
+        if not frame_args:
+            return None
+        try:
+            r = subprocess.run(
+                [str(py_bin), "-c", _FACE_MATCH_PROBE, str(ff_dir), "|".join(str(x) for x in refs), *frame_args],
+                cwd=str(ff_dir), capture_output=True, text=True, timeout=60,
+            )
+            lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("{")]
+            if r.returncode == 0 and lines:
+                data = json.loads(lines[-1])
+                return assign_ref_positions_from_probe(data, len(refs))
+        except Exception:
+            return None
+    return None
+
+
 def apply_shot_face_lock(
     clip_path: Path,
     char_ref_items: list[tuple[Path, str]],
@@ -572,25 +758,43 @@ def apply_shot_face_lock(
     if not valid:
         return False, {"applied": False, "reason": "no_valid_ref_files"}
     skip_th = float(st.get("face_lock_skip_if_sim_ge", DEFAULT_FACE_LOCK_SKIP_SIM) or 0.0)
+    matched_positions: dict[int, tuple[int, int, float]] | None = None
+    if len(valid) > 1:
+        matched_positions = match_reference_face_positions(
+            Path(clip_path), [p for p, _ in valid], settings=st, sample_fracs=(0.20, 0.50, 0.80),
+        )
     fl_targets: list[dict[str, Any]] = []
     skipped_roles: list[dict[str, Any]] = []
     per_role_sims: list[dict[str, Any]] = []
     for i, (p, lbl) in enumerate(valid):
         should_skip = False
+        matched_pos = i
+        matched_frame = 0
+        if matched_positions is not None:
+            if i in matched_positions:
+                matched_pos, matched_frame, _ = matched_positions[i]
+            else:
+                log(f"[face-lock] 角色[{lbl}] 在多人画面中未匹配到独立人脸，跳过换脸防男女/角色互换脸")
+                continue
         if skip_th > 0.0:
             try:
                 from filmkit.pipeline import vlm_qc
-                sim_res = vlm_qc.compute_face_identity_similarity(p, Path(clip_path), settings=st)
+                sim_res = vlm_qc.compute_face_identity_similarity(
+                    p, Path(clip_path), settings=st, sample_fracs=(0.20, 0.50, 0.80),
+                )
                 method = str(sim_res.get("method") or "")
                 sim_val = float(sim_res.get("similarity") or 0.0)
                 if not sim_res.get("skipped") and method.startswith("arcface"):
-                    rec = {"label": lbl, "position": i, "similarity": round(sim_val, 4), "threshold": round(skip_th, 4), "method": method}
+                    rec = {
+                        "label": lbl, "position": matched_pos, "frame": matched_frame,
+                        "similarity": round(sim_val, 4), "threshold": round(skip_th, 4), "method": method,
+                    }
                     per_role_sims.append(rec)
                     if sim_val >= skip_th:
                         should_skip = True
                         skipped_roles.append(rec)
                         log(
-                            f"[face-lock] 角色[{lbl}] 原生 512 维 ArcFace 相似度已达 {sim_val:.3f} (>= {skip_th:.2f})，"
+                            f"[face-lock] 角色[{lbl}] 原生 512 维 ArcFace 三帧中位数已达 {sim_val:.3f} (>= {skip_th:.2f})，"
                             "定向跳过该角色换脸以保护自然五官与微表情"
                         )
             except Exception as exc:
@@ -599,10 +803,18 @@ def apply_shot_face_lock(
             fl_targets.append({
                 "source": p, "label": lbl,
                 "mode": "one" if len(valid) == 1 else "reference",
-                "position": i,
+                "position": matched_pos,
+                "frame": matched_frame,
+                "distance": DEFAULT_FACE_LOCK_REF_DISTANCE,
             })
 
     if not fl_targets:
+        if not skipped_roles and matched_positions is not None:
+            return False, {
+                "applied": False,
+                "reason": "no_matched_faces",
+                "per_role": per_role_sims,
+            }
         min_sim = min((r["similarity"] for r in skipped_roles), default=1.0)
         return False, {
             "applied": False,

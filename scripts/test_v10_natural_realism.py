@@ -82,7 +82,7 @@ def test_natural_live_action_presets_and_h3_prompt():
         preset="live_action_drama",
         has_bgm=True,
     )
-    assert "non_diegetic_music: N/A" in p_bgm
+    assert "non_diegetic_music: None. Pure natural on-location sound only, zero background music." in p_bgm
     print("[PASS] natural live-action presets, breakdown rules & pure live-set H3 prompt verified")
 
 
@@ -180,21 +180,21 @@ def test_studio_store_natural_realism_defaults_and_voice_anchor_scripts():
         root = Path(td)
         store = StudioStore(root / "studio.db")
         try:
-            # 真人短剧默认原生直出（none + 关闭强制粉噪 + 保留去发呆剪辑）
+            # 真人短剧与悬疑漫剧均默认原生直出（none + 关闭强制粉噪 + trim_dead_air=False 对齐 CLI）
             p_live = store.create_project("实拍去AI测试", preset="live_action_drama")
             e_live = store.create_episode(p_live["id"], "第1集", engine="h3")
             store.replace_episode_shots(e_live["id"], [{"duration": 4.0, "dialogue": "林晚：开拍。", "prompt": "shot 1"}])
             cfg_live, _ = store.compile_episode_config(root, e_live["id"])
             assert cfg_live["film_finish"] == "none"
             assert cfg_live["natural_audio_glue"] is False
-            assert cfg_live["trim_dead_air"] is True
+            assert cfg_live["trim_dead_air"] is False
 
-            # 暗黑悬疑漫剧 -> cinematic + 关闭自然底噪与去发呆剪辑
+            # 暗黑悬疑漫剧同样默认原生直出 none（不再强制叠加暗角 cinematic）
             p_anime = store.create_project("暗黑国漫测试", preset="suspense_anime")
             e_anime = store.create_episode(p_anime["id"], "第1集", engine="h3")
             store.replace_episode_shots(e_anime["id"], [{"duration": 4.0, "dialogue": "顾渊：别开门。", "prompt": "shot 1"}])
             cfg_anime, _ = store.compile_episode_config(root, e_anime["id"])
-            assert cfg_anime["film_finish"] == "cinematic"
+            assert cfg_anime["film_finish"] == "none"
             assert cfg_anime["natural_audio_glue"] is False
             assert cfg_anime["trim_dead_air"] is False
         finally:

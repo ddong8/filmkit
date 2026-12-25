@@ -333,10 +333,10 @@ def test_studio_api_and_compile_integration(tmp: Path, ff: str, mp4_bytes: bytes
                 time.sleep(0.2)
             assert bst.get("succeeded") == 1 and bst.get("failed") == 0, bst
 
-            # 5) 编译成片配置：自动识别 gemini_omni 为原生音画（tts=none、trim_dead_air=True），且严守 R-STORY-BEFORE-UPSCALE
+            # 5) 编译成片配置：自动识别 gemini_omni 为原生音画（tts=none、默认 trim_dead_air=False 对齐 CLI），且严守 R-STORY-BEFORE-UPSCALE
             cfg, _ = f_srv.studio.compile_episode_config(app_root, ep["id"])
             assert cfg["tts"] == "none", f"expected native audio tts=none, got {cfg['tts']}"
-            assert cfg["trim_dead_air"] is True
+            assert cfg["trim_dead_air"] is False
             assert cfg["upscale"] is False
             print("[PASS] test_studio_api_and_compile_integration")
         finally:

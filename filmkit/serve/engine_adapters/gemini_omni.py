@@ -5,6 +5,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import shutil
 import time
 import urllib.error
@@ -14,6 +15,47 @@ from pathlib import Path
 from typing import Any, Callable
 
 from filmkit.speech import resolve_speaker
+
+MOTION_NATURAL_MAP: dict[str, str] = {
+    "locked_static": "locked-off static camera",
+    "static": "steady static tripod camera",
+    "rack_focus": "stationary camera executing a crisp shallow-depth rack focus",
+    "truck_left": "smooth lateral tracking left",
+    "truck_right": "smooth lateral tracking right",
+    "dolly_out": "smooth backward dolly pull widening the frame",
+    "pull_out": "smooth backward dolly pull widening the frame",
+    "zoom_out": "smooth backward pull widening the frame",
+    "pan_left": "smooth horizontal pan left on a fluid head",
+    "pan_right": "smooth horizontal pan right on a fluid head",
+    "pan": "smooth horizontal pan on a fluid head",
+    "pedestal_up": "smooth upward pedestal rise",
+    "pedestal_down": "smooth downward pedestal movement",
+    "tilt_up": "smooth upward camera tilt",
+    "tilt_down": "smooth downward camera tilt",
+    "arc_orbit": "gentle constant-distance arc around the subject",
+    "orbit": "gentle constant-distance arc around the subject",
+    "tracking": "smooth lateral Steadicam tracking shot",
+    "handheld": "grounded eye-level handheld camera with subtle organic breathing",
+    "whip_pan": "crisp motivated horizontal whip-pan",
+    "dolly_in": "gentle slow dolly push-in",
+    "push_in": "gentle slow push-in",
+    "zoom_in": "gentle slow push-in",
+    "zoom_in_handheld": "gentle handheld push-in with subtle organic breathing",
+    "shock_zoom": "decisive dramatic push-in",
+}
+
+
+def naturalize_camera_motion(motion: str) -> str:
+    """将代码下划线运镜枚举映射为自然摄影语言，避免直接将枚举字面量喂给视频模型。"""
+    raw = str(motion or "").strip()
+    if not raw:
+        return ""
+    key = raw.lower()
+    if key in MOTION_NATURAL_MAP:
+        return MOTION_NATURAL_MAP[key]
+    if re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", key):
+        return key.replace("_", " ")
+    return raw
 
 
 def build_pixel_face_crop(src_img: Path, out_path: Path) -> Path | None:
@@ -117,7 +159,7 @@ def build_gemini_omni_prompt(
             look_clause = f" ({look.strip()[:160]})" if (look or "").strip() else ""
             parts.append(
                 f"Feature the EXACT person '{label}' from {slot_phrase}{look_clause} — preserve 100% of their real facial bone structure, "
-                "eyes, nose, mouth, hairline, wrinkles, skin texture, age, and exact clothing details across every frame with zero identity drift."
+                "eyes, nose, mouth, hairline, natural skin texture, age, and exact clothing details across every frame with zero identity drift."
             )
         if scene_ref_slot:
             parts.append(
@@ -130,7 +172,8 @@ def build_gemini_omni_prompt(
     if (acting or "").strip() and not insert_only:
         parts.append(f"Performance & facial expression: {acting.strip()}.")
     if (motion or "").strip():
-        parts.append(f"Camera movement: {motion.strip()}, subtle organic handheld breathing.")
+        nat_motion = naturalize_camera_motion(motion)
+        parts.append(f"Camera movement: {nat_motion}.")
 
     spk_name, spoken_line = split_speaker_fn(dialogue)
     from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
@@ -145,8 +188,7 @@ def build_gemini_omni_prompt(
         space_clause = f" ({voice_space.strip()} acoustics)" if (voice_space or "").strip() else ""
         spk_who = f"{spk_name}" if spk_name else "The speaking character"
         parts.append(
-            f"{spk_who} starts speaking promptly around 0.4 seconds and finishes cleanly before the clip ends, "
-            f"speaking in clear, natural standard Mainland Mandarin Chinese with accurate four tones, steady crisp enunciation, "
+            f"{spk_who} speaks in clear, natural standard Mainland Mandarin Chinese with accurate four tones, steady crisp enunciation, "
             f"zero foreign accent, and zero slurred dialect{v_desc}{space_clause}, with crisp synchronized lip movement: \"{spoken_line}\" "
             "Speak EVERY single Chinese character completely and clearly with no dropped or truncated words."
         )

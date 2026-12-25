@@ -393,6 +393,7 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
             "dramatic cool silver moonlight rim-lighting paired with warm lantern glow, hyper-detailed fabric weave and metallic specular highlights, epic vertical anime film framing"
         ),
         "subtitle_preset": "manga_gold",
+        "default_mastering": "none",
     },
     "guofeng_3d_dark": {
         "label": "暗黑国风 3D（清冷权谋美型）",
@@ -403,11 +404,13 @@ PROJECT_PRESETS: dict[str, dict[str, Any]] = {
             "cool atmospheric window daylight with soft volumetric dust motes and refined moody shadows, silky hair physics and ultra-crisp fabric embroidery"
         ),
         "subtitle_preset": "cinema_sub",
+        "default_mastering": "none",
     },
     "suspense_anime": {
         "label": "悬疑暗黑国漫（爆款漫剧）",
         "style": "dark Chinese supernatural anime comic style, moody volumetric lighting, crisp ink linework, cinematic suspense framing, rich shadows, masterpiece",
         "subtitle_preset": "manga_gold",
+        "default_mastering": "none",
     },
     "action_scifi_blockbuster": {
         "label": "动作武打 / 科幻视效大片（快切电影级）",
@@ -1033,6 +1036,7 @@ _H3_SOUNDSCAPE_HINTS = {
     "behind_door_ghost": "Eerie damp indoor corridor ambiance with distant night rain and hollow spatial echo.",
     "cemetery_outdoor": "Open-air outdoor environmental acoustics with light wind breeze and crisp natural footsteps.",
     "dry": "Clean quiet indoor room tone with natural on-set vocal clarity.",
+    "none": "Natural authentic on-location acoustic presence with zero artificial reverb or processing.",
 }
 
 # 真人实拍默认禁止逐镜生成独立 AI 配乐（避免剪辑切镜时每 5-6 秒音乐突变露馅）；统一配乐留到整片母带阶段叠加
@@ -1093,7 +1097,7 @@ def estimate_h3_frame_length(
         )[0]
         return take["length"]
     cjk_chars = len(re.sub(r"\s+", "", line))
-    est_sec = max(2.5, float(duration or 4.0))
+    est_sec = max(2.3, float(duration or 4.0))
     if cjk_chars > 0:
         # 实测 36+ 字中文长句若低于 192 帧易截断尾字；按 5.4 字/秒 + 1.7s 气口与表演留白保底
         speech_sec = 1.7 + cjk_chars * 0.185
@@ -1215,8 +1219,12 @@ def build_h3_multimodal_prompt(
     sound_base = _H3_SOUNDSCAPE_HINTS.get((voice_space or "indoor_room").strip(), _H3_SOUNDSCAPE_HINTS["indoor_room"])
     if (sfx or "").strip():
         sound_base = f"{sound_base} Distinct realistic foley cues: {sfx.strip()}."
-    music_line = "N/A" if has_bgm else _H3_PRESET_MUSIC.get(
-        (preset or "chinese_viral_skit").strip(), _H3_PRESET_MUSIC["chinese_viral_skit"]
+    music_line = (
+        "None. Pure natural on-location sound only, zero background music."
+        if has_bgm
+        else _H3_PRESET_MUSIC.get(
+            (preset or "chinese_viral_skit").strip(), _H3_PRESET_MUSIC["chinese_viral_skit"]
+        )
     )
 
     body = (
@@ -1269,6 +1277,7 @@ def upscale_clip_via_flashvsr(
         "flashvsr_tiling": bool(settings.get("flashvsr_tiling", False)),
         "flashvsr_sageattention": str(settings.get("flashvsr_sageattention", "disable")),
         "flashvsr_precision": str(settings.get("flashvsr_precision", "bf16")),
+        "upscale_crf": int(settings.get("upscale_crf") or 14),
     }
     prefix = f"filmkit_fvsr_{uuid.uuid4().hex[:8]}"
     graph = graphs.flashvsr_graph(cfg, uploaded, prefix)
@@ -1402,12 +1411,12 @@ def _animate_via_comfy_h3(
         image_path and Path(image_path).is_file()
         and not beats
         and not valid_ref_videos
-        and not (scene_ref_path and Path(scene_ref_path).is_file())
         and not (guide_video_path and Path(guide_video_path).is_file())
         and not (control_video_path and Path(control_video_path).is_file())
         and not bool(settings.get("keep_ref_images_with_first_frame", False))
     )
-    # 单拍专属首帧镜：无外挂声纹且云端装有 fl2va 时直走原生 fl2va 首帧生视频（与原版《离婚冷静期》一致，杜绝正面照抢首帧）
+    # 单拍专属首帧镜：首帧图已融合场景与构图，即使绑定了 scene_ref_path 或云端仅装 ref2va 也默认保持 first_frame_only_studio=True，
+    # 杜绝正面大头照 + 无人空景板互相打架；无外挂声纹且云端装有 fl2va 时直走原生 fl2va，否则 ref2va 仅以首帧作 <Picture 1>
     fl2va_ready = False
     if has_bespoke_ff and not has_voice_ref:
         try:
@@ -1415,8 +1424,13 @@ def _animate_via_comfy_h3(
             fl2va_ready = bool(_fl_check and "fl2va" in str(_fl_check.get("diffusion") or "").lower())
         except Exception:
             fl2va_ready = False
-    first_frame_only_studio = bool(has_bespoke_ff and (fl2va_ready or has_voice_ref))
-    if (has_voice_ref or valid_ref_videos or (extra_ref_paths and not first_frame_only_studio)):
+    first_frame_only_studio = bool(has_bespoke_ff)
+    if (
+        has_voice_ref
+        or valid_ref_videos
+        or (first_frame_only_studio and not fl2va_ready)
+        or (extra_ref_paths and not first_frame_only_studio)
+    ):
         wanted_ref2va = str(settings.get("h3_ref2va_model") or ref2va_alias).strip() or ref2va_alias
         ref2va_unet = graphs.resolve_ref2va_model(client, wanted=wanted_ref2va)
         if ref2va_unet and client.has_node("MiniMaxH3ReferenceToVideo") and client.has_node("MiniMaxH3AddGuide"):
@@ -1529,6 +1543,19 @@ def _animate_via_comfy_h3(
         has_bgm=has_bgm,
         has_voice_ref=bool(uploaded_audios),
     )
+    if first_frame_only_studio and "preserve the exact lighting direction" not in h3_prompt.lower():
+        _ff_light_lock = (
+            "Consistent lighting: preserve the exact lighting direction, practical light sources, "
+            "and color temperature established in <Picture 1>."
+        )
+        if "integrated_multimodal_description:" in h3_prompt:
+            h3_prompt = h3_prompt.replace(
+                "integrated_multimodal_description:",
+                f"{_ff_light_lock}\n\nintegrated_multimodal_description:",
+                1,
+            )
+        else:
+            h3_prompt = f"{_ff_light_lock}\n\n{h3_prompt}"
     if use_ref2va and not first_frame_only_studio and uploaded_ref_imgs:
         ref_clauses: list[str] = []
         for idx_c, (_, lbl) in enumerate(char_ref_items[: len(uploaded_ref_imgs)], 1):
@@ -1586,10 +1613,16 @@ def _animate_via_comfy_h3(
         "h3_teacache": bool(use_tc and client.has_node("TeaCache")),
         "h3_teacache_thresh": tc_thresh,
     }
+    added_trigs: list[str] = []
     if extra_loras:
         cfg["loras"] = list(extra_loras)
+        for _el in extra_loras:
+            if isinstance(_el, dict):
+                _tg = str(_el.get("trigger") or _el.get("lora_trigger") or "").strip()
+                if _tg and _tg not in added_trigs:
+                    added_trigs.append(_tg)
     # 若本地 films/_loras 与远端 ComfyUI 均存在对应同项目角色 LoRA，自动装配并注入触发词（严禁空前缀跨剧盲配）
-    if use_ref2va and bool(settings.get("h3_auto_character_loras", True)) and char_ref_items:
+    if bool(settings.get("h3_auto_character_loras", True)) and char_ref_items:
         from filmkit.pipeline import h3_lora_trainer as _hlt
         default_ld = Path(os.environ.get("FILMKIT_ROOT") or Path(__file__).resolve().parents[2]) / "films" / "_loras"
         lora_dir = Path(str(settings.get("lora_dir") or default_ld))
@@ -1616,21 +1649,20 @@ def _animate_via_comfy_h3(
                 remote_loras = set()
             cur_loras = list(cfg.get("loras") or [])
             seen_ln = {str(x.get("name") if isinstance(x, dict) else (x[0] if isinstance(x, (list, tuple)) else x)) for x in cur_loras}
-            added_trigs: list[str] = []
             for (ln, st_v), tg in zip(auto_loras, auto_trigs):
                 if remote_loras and ln not in remote_loras:
                     continue
                 if ln not in seen_ln:
                     cur_loras.append({"name": ln, "strength": st_v})
                     seen_ln.add(ln)
-                if tg and tg not in h3_prompt:
+                if tg and tg not in added_trigs:
                     added_trigs.append(tg)
             if cur_loras:
                 cfg["loras"] = cur_loras
-            if added_trigs:
-                h3_prompt = ", ".join(added_trigs) + ", " + h3_prompt
+    want_latent_upscale = str(settings.get("h3_upscale_engine") or "seedvr2").strip().lower() == "h3_latent"
     can_save_latent = bool(
         settings.get("h3_save_video_latent", True)
+        and want_latent_upscale
         and client.has_node("LTXVSeparateAVLatent")
         and client.has_node("SaveLatent")
     )
@@ -1646,13 +1678,19 @@ def _animate_via_comfy_h3(
             "_audio_speakers": [char_ref_items[0][1]] if (uploaded_audios and char_ref_items) else [],
             "_face_ref_index": {lbl: f_idx for f_idx, _, lbl in face_closeup_indices},
             "_angle_ref_index": {lbl: a_idx for a_idx, _, lbl in angle34_indices},
+            "_scene_ref_index": (scene_ref_idx if (scene_ref_idx and scene_ref_idx <= len(uploaded_ref_imgs)) else 0),
             "_has_tail_guide": bool(uploaded_guide_video),
         }
         h3_prompt = cine.build_multishot_scene_prompt(
             scene_shot,
+            style_base=str(settings.get("style_base") or settings.get("project_style") or ""),
             portrait_look=str(settings.get("portrait_look") or "auto"),
             preset=preset,
         )
+    if added_trigs:
+        missing_trigs = [tg for tg in added_trigs if tg and tg not in h3_prompt]
+        if missing_trigs:
+            h3_prompt = ", ".join(missing_trigs) + ", " + h3_prompt
     base_seed = int(time.time() * 1000) % (2**31 - 1)
     prefix = f"filmkit_i2v_{uuid.uuid4().hex[:8]}"
 
@@ -2379,8 +2417,20 @@ def animate_shot_i2v(
         raise RuntimeError("请先为该分镜生成或上传一张静态参考图，再执行图转动态视频。")
     h3_extra_loras: list[Any] = []
     for cl in list(character_loras or []):
-        if isinstance(cl, dict) and cl.get("path"):
-            h3_extra_loras.append({"name": Path(str(cl["path"])).name, "strength": float(cl.get("strength", 0.75) or 0.75)})
+        if isinstance(cl, dict):
+            raw_lp = str(cl.get("lora_path") or cl.get("path") or "").strip()
+            if raw_lp:
+                raw_st = cl.get("lora_strength")
+                if raw_st in (None, ""):
+                    raw_st = cl.get("strength")
+                entry_lora: dict[str, Any] = {
+                    "name": Path(raw_lp).name,
+                    "strength": float(raw_st if raw_st not in (None, "") else 0.75),
+                }
+                trig = str(cl.get("lora_trigger") or cl.get("trigger") or "").strip()
+                if trig:
+                    entry_lora["trigger"] = trig
+                h3_extra_loras.append(entry_lora)
     return _animate_via_comfy_h3(
         image_path, prompt, aspect, duration, settings, out_path,
         dialogue=dialogue,

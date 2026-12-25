@@ -38,8 +38,8 @@ DEFAULTS = {
     "upscale": False, "upscale_model": "7b_fp16", "upscale_res": 1080,
     "auto_voice_anchor": True,
     # 超分按帧数切段跑,绕开「整段结果搬到 CPU」的连续内存墙(见 shots.upscale_shot)。
-    # 121 是实测跑通的帧数;设 0 关闭切段。短镜本来就只有一段,不受影响。
-    "upscale_segment_frames": 121,
+    # 160 帧覆盖默认 124/158 帧常规单镜，避免短镜空转切段重编码；设 0 关闭切段。
+    "upscale_segment_frames": 160,
     # 按阶段跑:先把所有镜生成完,再统一口型/超分,而不是每镜三个阶段来回切。
     # 单卡上换阶段要卸一个模型再从盘读另一个,实测生成耗时逐镜递增 74->112->137s。
     "stage_major": True,
@@ -748,17 +748,27 @@ def main():
                             if shot.get("first_frame"):
                                 ff_path = resolve_shot_asset(shot["first_frame"], args.config)
                                 if ff_path.is_file():
-                                    shot_first_local = ff_path
-                                    if ff_path not in uploaded:
-                                        uploaded[ff_path] = client.upload(ff_path)["name"]
-                                    shot_first_frame = uploaded[ff_path]
+                                    ff_aligned = vid.normalize_first_frame_image(
+                                        ffmpeg, ff_path,
+                                        workdir / "video" / f"{cfg['title']}_shot{index:02d}_ff_aligned.jpg",
+                                        int(cfg["width"]), int(cfg["height"]), ffprobe=ffprobe,
+                                    )
+                                    shot_first_local = ff_aligned
+                                    if ff_aligned not in uploaded:
+                                        uploaded[ff_aligned] = client.upload(ff_aligned)["name"]
+                                    shot_first_frame = uploaded[ff_aligned]
                             shot_last_frame = None
                             if shot.get("last_frame"):
                                 lf_path = resolve_shot_asset(shot["last_frame"], args.config)
                                 if lf_path.is_file():
-                                    if lf_path not in uploaded:
-                                        uploaded[lf_path] = client.upload(lf_path)["name"]
-                                    shot_last_frame = uploaded[lf_path]
+                                    lf_aligned = vid.normalize_first_frame_image(
+                                        ffmpeg, lf_path,
+                                        workdir / "video" / f"{cfg['title']}_shot{index:02d}_lf_aligned.jpg",
+                                        int(cfg["width"]), int(cfg["height"]), ffprobe=ffprobe,
+                                    )
+                                    if lf_aligned not in uploaded:
+                                        uploaded[lf_aligned] = client.upload(lf_aligned)["name"]
+                                    shot_last_frame = uploaded[lf_aligned]
                             shot_voice_refs = None
                             shot_voice_local = None
                             shot_run = shot

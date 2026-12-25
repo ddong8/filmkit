@@ -201,12 +201,24 @@ _HUMAN_SKIN_CLAUSE_RE = re.compile(
 # 人物肤质与光影审美档位（彻底解绑此前全局硬编码的 dry matte + real pores 暗哑写实锁）
 PORTRAIT_LOOK_MODES = ("auto", "luminous_fair", "natural_balanced", "gritty_cinema")
 _STYLIZED_PRESETS = frozenset({"guofeng_xuanhuan_epic", "guofeng_3d_dark", "suspense_anime"})
+_STYLIZED_GENRE_KWS = (
+    "动漫", "国漫", "动画", "漫剧", "番剧", "二次元", "玄幻3d", "3d国风", "3d动画",
+    "anime", "donghua", "cartoon", "2.5d", "3d cgi", "cel-shaded",
+)
 _GRITTY_STYLE_KWS = (
     "gritty", "weathered", "sun-weathered", "sun-tanned", "bronze skin", "frontier realism",
     "desert storm", "dry matte", "battlefield", "warfare", "粗粝", "边塞", "战损", "泥泞",
 )
 _BALANCED_PRESETS = frozenset({"costume_drama", "cinematic_documentary", "action_scifi_blockbuster", "feature_film_trailer"})
 _HISTORICAL_GENRE_KWS = ("古装", "汉", "唐", "宋", "明", "清", "历史", "边塞", "武侠", "权谋", "战国", "三国", "historical", "costume", "dynasty")
+
+
+def _is_stylized_preset_or_genre(preset: str = "", genre: str = "") -> bool:
+    p = str(preset or "").strip().lower()
+    if p in _STYLIZED_PRESETS:
+        return True
+    g = str(genre or "").strip().lower()
+    return bool(g and any(k in g for k in _STYLIZED_GENRE_KWS))
 
 
 def resolve_portrait_look(
@@ -222,9 +234,9 @@ def resolve_portrait_look(
     - auto 模式下：若 style_base 明确要求边塞/粗粝/战损/哑光，自动尊重原片风格走 gritty_cinema；
       古装/纪录片/科幻大片走 natural_balanced；其余现代都市/情感/治愈/爆梗/商业片默认走 luminous_fair（白皙通透柔光审美）。
     """
-    p = str(preset or "").strip().lower()
-    if p in _STYLIZED_PRESETS:
+    if _is_stylized_preset_or_genre(preset, genre):
         return ""
+    p = str(preset or "").strip().lower()
     m = str(mode or "auto").strip().lower()
     if m in ("luminous_fair", "luminous", "porcelain", "fair", "seedance", "kling"):
         return "luminous_fair"
@@ -332,7 +344,13 @@ def strip_human_skin_clauses(text: str) -> str:
     return s
 
 
-def compile_shot_cinematography(shot: dict[str, Any]) -> str:
+def compile_shot_cinematography(
+    shot: dict[str, Any],
+    *,
+    include_motion: bool = True,
+    preset: str = "",
+    genre: str = "",
+) -> str:
     """将单镜结构化电影语言（景别/机位/运镜/视线/服装/场景）编译为可直接拼进 H3/Wan/Gemini 的专业摄影指令。"""
     scale = infer_shot_scale(shot)
     angle = infer_camera_angle(shot)
@@ -352,11 +370,19 @@ def compile_shot_cinematography(shot: dict[str, Any]) -> str:
         )
     lens_str = f"{shot['lens_mm']}mm cinema prime lens" if shot.get("lens_mm") else lens_default
     angle_desc = CAMERA_ANGLE_DIRECTIVES.get(angle, CAMERA_ANGLE_DIRECTIVES["eye_level"])
-    move_desc = CAMERA_MOVE_DIRECTIVES.get(move, CAMERA_MOVE_DIRECTIVES["static"])
+    move_desc = CAMERA_MOVE_DIRECTIVES.get(move, CAMERA_MOVE_DIRECTIVES["static"]) if include_motion else ""
     eye_desc = EYELINE_DIRECTIVES.get(eyeline, "") if eyeline else ""
 
+    eff_preset = preset or str(shot.get("preset") or "")
+    eff_genre = genre or str(shot.get("genre") or "")
+    camera_intro = (
+        f"cinematic framing using {lens_str}"
+        if _is_stylized_preset_or_genre(eff_preset, eff_genre)
+        else f"ARRI Alexa 35 cinematography shot on {lens_str}"
+    )
+
     parts = [
-        f"ARRI Alexa 35 cinematography shot on {lens_str}",
+        camera_intro,
         scale_desc,
         angle_desc,
         move_desc,
@@ -589,8 +615,17 @@ def compare_episode_blueprints(
     }
 
 
+def _min_dialogue_duration_sec(shot: dict[str, Any]) -> float:
+    """估算单镜台词完整念完所需的最低时长（秒），避免调节奏时截断长台词。"""
+    line = str(shot.get("line") or shot.get("dialogue") or "").strip()
+    chars = count_spoken_cn_chars(line)
+    if chars <= 0:
+        return 2.0
+    return round(max(2.4, chars / 2.6 + 0.65), 2)
+
+
 def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """对 AI 拆镜输出做温和而确定的反站桩电影化纠偏，保证多景别、多机位、非全员正脸与长短镜节奏。"""
+    """对 AI 拆镜输出做温和而确定的反站桩电影化纠偏，保留正常 medium/eye_level、不误改道具大特写、不截断长台词。"""
     if len(shots) < 4:
         return shots
     out = [dict(s) for s in shots]
@@ -599,16 +634,16 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
         return out
 
     n = len(out)
-    # 1) 首镜若仍是平庸 medium，改为 wide 空间建立镜头（默认横向滑轨而非盲目推近）
-    if infer_shot_scale(out[0]) == "medium":
+    # 1) 缺少空间建立镜且首镜仍是重复/平庸 medium 时，升级为 wide 建立镜
+    if not any(infer_shot_scale(s) in ("wide", "medium_wide") for s in out) and infer_shot_scale(out[0]) == "medium":
         out[0]["shot_scale"] = "wide"
         out[0]["camera_angle"] = out[0].get("camera_angle") or "eye_level"
         out[0]["camera_move"] = out[0].get("camera_move") or "truck_right"
 
-    # 2) 全集限制直视镜头比例 <=25%，防止全员死盯镜头播报；中段打散连续相同景别并注入 OTS / 仰拍 / 俯拍 / 180度对话视线节奏
-    cycle_scales = ["ots", "closeup", "medium_wide", "extreme_closeup", "ots", "closeup", "medium"]
-    cycle_angles = ["over_shoulder", "low_angle", "eye_level", "high_angle", "over_shoulder", "low_angle"]
-    cycle_eyes = ["off_right", "off_left", "at_prop", "each_other", "off_right", "near_axis"]
+    # 2) 全集限制直视镜头比例 <=25%，绝不把正常对话镜盲目改成 at_prop 或 extreme_closeup
+    cycle_scales = ["ots", "closeup", "medium_wide", "medium", "ots", "closeup"]
+    cycle_angles = ["over_shoulder", "low_angle", "high_angle", "over_shoulder", "low_angle"]
+    cycle_eyes = ["off_right", "off_left", "each_other", "near_axis"]
     max_to_cam = max(1, int(n * 0.25))
     kept_to_cam = 0
     for idx_e, item_e in enumerate(out):
@@ -618,51 +653,81 @@ def enforce_storyboard_diversity(shots: list[dict[str, Any]]) -> list[dict[str, 
             else:
                 item_e["eyeline"] = cycle_eyes[idx_e % len(cycle_eyes)]
 
+    # 仅在真正连续重复同景别时打散，不再把正常 medium 一刀切覆写
+    need_more_angles = len({infer_camera_angle(s) for s in out}) < 2
     for i in range(1, n - 1):
         prev_sc = infer_shot_scale(out[i - 1])
         cur_sc = infer_shot_scale(out[i])
-        need_rebalance = (
-            cur_sc == prev_sc
-            or cur_sc == "medium"
-            or (i >= 2 and cur_sc == infer_shot_scale(out[i - 2]))
-        )
-        if need_rebalance:
+        prev_ang = infer_camera_angle(out[i - 1])
+        cur_ang = infer_camera_angle(out[i])
+        if cur_sc == prev_sc:
             cand_sc = cycle_scales[(i - 1) % len(cycle_scales)]
             if cand_sc == prev_sc:
                 cand_sc = "closeup" if prev_sc != "closeup" else "ots"
             out[i]["shot_scale"] = cand_sc
-        if not out[i].get("camera_angle") or out[i].get("camera_angle") == "eye_level":
-            out[i]["camera_angle"] = cycle_angles[(i - 1) % len(cycle_angles)]
+            cur_sc = cand_sc
+            if cand_sc == "ots":
+                out[i]["camera_angle"] = "over_shoulder"
+        if not out[i].get("camera_angle"):
+            out[i]["camera_angle"] = "over_shoulder" if cur_sc == "ots" else "eye_level"
+        elif (need_more_angles or (cur_sc == prev_sc and cur_ang == prev_ang)) and cur_ang == "eye_level" and i % 2 == 1:
+            out[i]["camera_angle"] = "over_shoulder" if cur_sc == "ots" else cycle_angles[(i - 1) % len(cycle_angles)]
         cur_eye = str(out[i].get("eyeline") or "").strip().lower()
         if not cur_eye:
-            out[i]["eyeline"] = cycle_eyes[(i - 1) % len(cycle_eyes)]
+            out[i]["eyeline"] = "at_prop" if is_no_face_shot(out[i]) else cycle_eyes[(i - 1) % len(cycle_eyes)]
 
-    # 确保至少包含 1 个 OTS 过肩镜与 1 个快切特写/反应节拍（即使数据库只持久化 shot_scale/camera_angle/duration）
+    # 确保至少包含 1 个 OTS 过肩镜（不覆盖已有非 medium 精心设计镜时优先选第 2 镜）
     if not any(infer_shot_scale(s) == "ots" for s in out) and n >= 3:
-        out[1]["shot_scale"] = "ots"
-        out[1]["camera_angle"] = "over_shoulder"
-        out[1]["eyeline"] = "off_right"
-    if n >= 6 and not any(infer_shot_scale(s) == "extreme_closeup" or infer_duration_sec(s) <= 3.5 for s in out):
-        ins_i = min(n - 2, max(2, n // 2))
-        out[ins_i]["shot_scale"] = "extreme_closeup"
-        out[ins_i]["duration"] = 2.8
-        out[ins_i]["eyeline"] = "at_prop"
+        target_ots = next((k for k in range(1, n - 1) if infer_shot_scale(out[k]) == "medium"), 1)
+        out[target_ots]["shot_scale"] = "ots"
+        out[target_ots]["camera_angle"] = "over_shoulder"
+        if str(out[target_ots].get("eyeline") or "").strip().lower() in ("", "to_camera"):
+            out[target_ots]["eyeline"] = "off_right"
+    # 确保至少 3 种景别（仅在仍不足时补充 closeup / medium_wide，绝不强改 speaking 镜为 extreme_closeup）
+    if len({infer_shot_scale(s) for s in out}) < 3 and n >= 4:
+        for idx_c in range(1, n):
+            cur_scales = {infer_shot_scale(s) for s in out}
+            if len(cur_scales) >= 3:
+                break
+            if infer_shot_scale(out[idx_c]) == "medium":
+                for want_sc in ("closeup", "medium_wide", "ots"):
+                    if want_sc not in cur_scales:
+                        out[idx_c]["shot_scale"] = want_sc
+                        break
 
-    # 3) 若所有镜头时长过于平均（极差 < 1.2s），按景别微调出真实长短镜节奏
+    # 若 n >= 6 且缺快切节拍：仅对无台词镜设 extreme_closeup；全有台词时仅温和收紧字数最短镜（严守台词最低时长）
+    if n >= 6 and not any(infer_shot_scale(s) == "extreme_closeup" or infer_duration_sec(s) <= 3.5 for s in out):
+        silent_idx = next(
+            (k for k in range(1, n - 1) if not str(out[k].get("line") or out[k].get("dialogue") or "").strip()),
+            None,
+        )
+        if silent_idx is not None:
+            out[silent_idx]["shot_scale"] = "extreme_closeup"
+            out[silent_idx]["duration"] = 2.8
+            out[silent_idx]["eyeline"] = "at_prop"
+        else:
+            shortest_i = min(range(1, n - 1), key=lambda k: _min_dialogue_duration_sec(out[k]))
+            min_need = _min_dialogue_duration_sec(out[shortest_i])
+            if min_need <= 3.5:
+                out[shortest_i]["duration"] = round(max(2.8, min_need), 2)
+
+    # 3) 若所有镜头时长过于平均（极差 < 1.2s），按景别微调出真实长短镜节奏，同时严守每镜台词最低需要时长
     durs = [infer_duration_sec(s) for s in out]
     if max(durs) - min(durs) < 1.2:
         for i, s in enumerate(out):
             sc = infer_shot_scale(s)
+            min_need = _min_dialogue_duration_sec(s)
             if sc == "extreme_closeup":
-                s["duration"] = 2.8
+                cand_d = 2.8
             elif sc == "wide":
-                s["duration"] = 3.8
+                cand_d = 3.8
             elif sc == "closeup":
-                s["duration"] = 3.4 if i % 2 == 0 else 4.2
+                cand_d = 3.4 if i % 2 == 0 else 4.2
             elif sc == "ots":
-                s["duration"] = 4.6
+                cand_d = 4.6
             else:
-                s["duration"] = 5.4
+                cand_d = 5.4
+            s["duration"] = round(max(cand_d, min_need), 2)
     return out
 
 
@@ -699,17 +764,31 @@ _CAM_PAN_RE = re.compile(r"\b(?:whip[- ]?pan|pan(?:s|ning)?\s+(?:\w+\s+)?(?:left
 _CAM_PEDESTAL_RE = re.compile(r"\b(?:pedestal(?:s|ing)?\s+(?:\w+\s+)?(?:up|down|upward|downward)|crane\s+(?:\w+\s+)?(?:up|down)|boom\s+(?:\w+\s+)?(?:up|down)|tilt(?:s|ing)?\s+(?:\w+\s+)?(?:up|down|upward|downward)|drop[- ]?track|rising\s+smoothly)\b", re.IGNORECASE)
 _CAM_STATIC_RE = re.compile(r"\b(?:locked[- ]?off|static|tripod|stationary|rock[- ]?steady|holds?\s+steady|motionless\s+framing)\b", re.IGNORECASE)
 
+_PUSH_MOD_WORDS = (
+    r"(?:slow(?:ly)?|subtle|subtly|quick(?:ly)?|brisk(?:ly)?|aggressive(?:ly)?|smooth(?:ly)?|"
+    r"measured|disciplined|decisive(?:ly)?|motivated|gradual(?:ly)?|imperceptibl[ey]|"
+    r"gentl[ey]|cold(?:ly)?|sharp(?:ly)?|deliberate(?:ly)?|tight(?:ly)?|stead(?:y|ily)|forward)"
+)
 _PUSH_CLAUSE_STRIP_RE = re.compile(
-    r",?\s*(?:with\s+)?(?:a\s+)?(?:slow|subtle|quick|brisk|aggressive|smooth|measured|disciplined|decisive|motivated|gradual|imperceptible|gentle|cold|sharp)?\s*"
-    r"(?:slow|subtle|decisive|motivated|disciplined|sharp|cold|aggressive|smooth)?\s*"
-    r"(?:(?:the\s+)?camera\s+)?(?:(?:dolly|push|zoom)[- _]?in\b|push(?:es|ing)\s+(?:(?!backward\b)[a-z]+\s+)?(?:in(?!\s+front\b)|forward|closer|toward)[^,.;]*|"
-    r"creeping\s+(?:(?!backward\b)[a-z]+\s+)?(?:closer|in(?!\s+front\b)|forward)[^,.;]*|"
-    r"gliding\s+(?:(?!backward\b)[a-z]+\s+)?forward[^,.;]*|moving\s+(?:(?!backward\b)[a-z]+\s+)?closer[^,.;]*|"
-    r"tightening\s+(?:(?!backward\b)[a-z]+\s+)?(?:in(?!\s+front\b)|onto|toward)[^,.;]*)",
+    rf",?\s*(?:with\s+)?(?:a\s+)?(?:{_PUSH_MOD_WORDS}\s+){{0,3}}"
+    rf"(?:(?:the\s+)?camera\s+)?"
+    rf"(?:"
+    rf"(?:dolly|push|zoom)[- _]?in\b|"
+    rf"dolly\b(?=\s+(?:toward|onto)\b)|"
+    rf"push(?:es|ing)\s+(?:{_PUSH_MOD_WORDS}\s+){{0,2}}(?:in(?!\s+front\b)|forward|closer)\b|"
+    rf"push(?:es|ing)\b(?=\s+(?:{_PUSH_MOD_WORDS}\s+){{0,2}}(?:toward|onto)\b)|"
+    rf"creep(?:s|ing)\s+(?:{_PUSH_MOD_WORDS}\s+){{0,2}}(?:closer|in(?!\s+front\b)|forward)\b|"
+    rf"glid(?:e|es|ing)\s+(?:{_PUSH_MOD_WORDS}\s+){{0,2}}(?:forward|closer)\b|"
+    rf"mov(?:e|es|ing)\s+(?:{_PUSH_MOD_WORDS}\s+){{0,2}}closer\b|"
+    rf"clos(?:e|es|ing)\s+in(?!\s+front\b)\b|"
+    rf"tighten(?:s|ing)\s+(?:{_PUSH_MOD_WORDS}\s+){{0,2}}(?:in(?!\s+front\b)\b|(?=(?:onto|toward)\b))"
+    rf")"
+    rf"(?:\s+{_PUSH_MOD_WORDS}){{0,2}}"
+    rf"(?:\s+with\s+(?:small|medium|large|subtle|slow)\s+amplitude)?",
     re.IGNORECASE,
 )
 
-# 简洁正向的电影运镜句库（摒弃冗余否定词墙，保持自然影视动势）
+# 简洁正向的电影运镜句库（摒弃冗余否定词墙，特写镜不强加 arc_orbit 防变脸）
 _H3_REPLACEMENT_MOVES_BY_SCALE: dict[str, tuple[tuple[str, str], ...]] = {
     "wide": (
         ("truck_left", "the camera trucks smoothly left parallel to the scene, revealing spatial depth"),
@@ -736,7 +815,6 @@ _H3_REPLACEMENT_MOVES_BY_SCALE: dict[str, tuple[tuple[str, str], ...]] = {
     "closeup": (
         ("locked_static", "steady locked-off tripod close-up letting subtle eye and facial micro-acting lead"),
         ("rack_focus", "stationary close-up camera shifting crisp focus from foreground detail onto the character"),
-        ("arc_orbit", "the camera orbits smoothly in a gentle constant-distance arc shifting background light"),
         ("truck_left", "the camera trucks smoothly left parallel to the speaker at steady speed"),
         ("pedestal_up", "the camera pedestals gently upward to eye level"),
     ),
@@ -752,6 +830,9 @@ _H3_REPLACEMENT_MOVES_BY_SCALE: dict[str, tuple[tuple[str, str], ...]] = {
 
 _FLAT_NON_PUSH_ROTATION: tuple[str, ...] = (
     "locked_static", "rack_focus", "truck_left", "dolly_out", "pan_right", "truck_right", "pedestal_up", "arc_orbit",
+)
+_FLAT_CLOSEUP_NON_PUSH_ROTATION: tuple[str, ...] = (
+    "locked_static", "rack_focus", "truck_left", "dolly_out", "pan_right", "truck_right", "pedestal_up",
 )
 
 
@@ -868,10 +949,10 @@ def audit_camera_choreography(
 
 
 def _rewrite_camera_clause_to_move(camera_text: str, scale: str, move_phrase: str, *, replace_push: bool) -> str:
-    """无损保留焦段/景别/光影与人物机位，仅把冗余 push-in 或未锚定运镜升级为显式 H3 三段式运镜指令（幂等不重复追加）。"""
+    """无损保留焦段/景别/光影、宾语焦点与人物机位，仅把冗余 push-in 运镜短语本身升级为显式运镜指令（幂等不重复追加）。"""
     base = str(camera_text or "").strip()
     if replace_push and base:
-        base = _PUSH_CLAUSE_STRIP_RE.sub("", base)
+        base = _PUSH_CLAUSE_STRIP_RE.sub(", ", base)
         base = re.sub(r"\s*,\s*,+", ", ", base)
         base = re.sub(r"\s{2,}", " ", base).strip(" ,.;")
     if move_phrase.lower() in base.lower():
@@ -918,7 +999,9 @@ def enforce_camera_choreography(
         for i, s in enumerate(out):
             cur_mv = classify_camera_move(str(s.get("camera") or ""), str(s.get("camera_move") or s.get("motion") or ""))
             if (cur_mv == "push_in" and i not in keep_push) or cur_mv == "unanchored":
-                chosen = _FLAT_NON_PUSH_ROTATION[rot_i % len(_FLAT_NON_PUSH_ROTATION)]
+                sc_flat = str(s.get("shot_scale") or infer_shot_scale(s)).strip().lower()
+                rot_pool = _FLAT_CLOSEUP_NON_PUSH_ROTATION if sc_flat in ("closeup", "extreme_closeup") else _FLAT_NON_PUSH_ROTATION
+                chosen = rot_pool[rot_i % len(rot_pool)]
                 rot_i += 1
                 s["camera_move"] = chosen
                 s["motion"] = chosen
@@ -1049,10 +1132,17 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
         clean_vs,
         flags=re.IGNORECASE,
     )
+    clean_vs = re.sub(r"\b(\w+)(\s+\1)+\b", r"\1", clean_vs, flags=re.IGNORECASE)
     clean_vs = re.sub(r"\s{2,}", " ", clean_vs).strip(" ,")
     if not clean_vs:
         clean_vs = "expressive mainland Chinese film actor voice speaking natural conversational Mandarin, zero regional accent"
 
+    if any(k in tl for k in ("whisper", "hush", "quiet", "murmur", "sotto", "eerie", "ominous", "venom", "低语", "气声", "耳语", "阴森", "压低", "低声")):
+        return (
+            "",
+            "with close-mic hushed intensity, tense micro-pauses and quiet chilling vocal weight",
+            clean_vs,
+        )
     if any(k in tl for k in ("angry", "roar", "furious", "bark", "savage", "rage", "fury", "snarl", "暴躁", "怒", "吼", "厉喝", "咆哮")):
         return (
             "",
@@ -1063,12 +1153,6 @@ def _compile_expressive_vocal_direction(tone: str, voice_spec: str) -> tuple[str
         return (
             "",
             "with tense unsteady inflection, uneven live-action cadence, subtle vocal tremor and natural pauses between phrases",
-            clean_vs,
-        )
-    if any(k in tl for k in ("whisper", "hush", "eerie", "ominous", "venom", "低语", "气声", "耳语", "阴森", "压低")):
-        return (
-            "",
-            "with close-mic hushed intensity, tense micro-pauses and quiet chilling vocal weight",
             clean_vs,
         )
     if any(k in tl for k in ("mock", "sarcas", "scoff", "smug", "oily", "bait", "ironic", "sly", "冷笑", "嘲讽", "讥讽", "笑里藏刀", "戏谑")):
@@ -1280,6 +1364,14 @@ def _beat_weight(
     line = str(beat.get("line") or beat.get("dialogue") or "").strip()
     chars = count_spoken_cn_chars(line)
     if not chars:
+        req_react = beat.get("reaction_duration")
+        if req_react is not None:
+            try:
+                rv = float(req_react)
+                if rv > 0:
+                    return max(1.5, min(6.0, rv))
+            except (TypeError, ValueError):
+                pass
         return min_silent_sec
     # 首尾起落与句内停顿占用真实时间（2.4 字/秒已包含常规停顿，仅追加紧凑句内气口缓冲避免单镜被过度拉长诱发后段漂移）。
     pauses = len(re.findall(r"[，、；。！？,;!?…—]+(?=.+)", line))
@@ -1289,13 +1381,14 @@ def _beat_weight(
 def plan_scene_takes(
     beats: list[dict[str, Any]], *, focused: bool = False, requested_frames: int = 0, allow_long: bool = True,
 ) -> list[dict[str, Any]]:
-    """按原有拍的边界分段。单镜聚焦模式采用 5~7 秒黄金短剧节奏（~3.2 字/秒），避免拉长到 10 秒诱发模型后段漂移。"""
+    """按原有拍的边界分段。多拍整场保底 124 帧，单拍短句/无词反应镜/道具微距允许按真实内容下探到 56/73/90/107 帧。"""
     cps = 3.2 if focused else 2.4
-    min_sp = 2.8 if focused else 3.2
+    min_sp = 2.6 if focused else 2.0
+    min_sil = 2.8 if focused else 2.0
     groups: list[list[dict[str, Any]]] = []
     spent = 0.0
     for idx, beat in enumerate(beats, 1):
-        seconds = _beat_weight(beat, cps, min_sp, 2.0)
+        seconds = _beat_weight(beat, cps, min_sp, min_sil)
         if seconds * 24 > (719 if allow_long else 362):
             raise ValueError(f"第 {idx} 拍需要约 {seconds:.1f} 秒，超过可用的视频时长，请在完整句之间拆拍")
         if not groups or focused or (spent + seconds) * 24 > 362:
@@ -1305,12 +1398,17 @@ def plan_scene_takes(
         spent += seconds
     takes = []
     for group in groups:
+        single = len(group) == 1
+        floor_f = 56 if single else 124
         # 原场长只约束未拆分的整场。自动分段后不能把整场时长复制到每个小段。
-        length = max(124, min(362, requested_frames)) if len(groups) == 1 and not focused else 124
-        long_take = len(group) == 1 and _beat_weight(group[0], cps, min_sp, 2.0) * 24 > 362
+        if len(groups) == 1 and not focused and requested_frames > 0:
+            length = max(floor_f, min(362, requested_frames))
+        else:
+            length = floor_f
+        long_take = single and _beat_weight(group[0], cps, min_sp, min_sil) * 24 > 362
         planned, _ = rebalance_scene_pacing(
             [{"length": length, "beats": group}],
-            target_cps=cps, min_spoken_sec=min_sp, min_silent_sec=2.0,
+            target_cps=cps, min_spoken_sec=min_sp, min_silent_sec=min_sil,
             max_clip_frames=719 if long_take else 362,
         )
         if long_take:
@@ -1473,11 +1571,14 @@ def rebalance_scene_pacing(
         weights = [_beat_weight(b, target_cps, min_spoken_sec, min_silent_sec) for b in beats]
 
         ideal_sec = sum(weights)
-        old_len = int(sc.get("length") or 328)
-        # 若有台词或理想节奏超过当前帧长，主动拉满到 17k+5 网格（最高 362f = 15.08s）换取真实呼吸留白
+        single_beat = len(beats) == 1
+        min_k = 3 if single_beat else 7
+        default_old_len = 56 if single_beat else 328
+        old_len = int(sc.get("length") or default_old_len)
+        # 多拍整场保底 124 帧（k=7），单拍短句/无词反应镜/道具微距允许按真实内容下探到 56/73/90/107 帧（k=3~6）
         want_frames = max(old_len, math.ceil(ideal_sec * 24.0))
-        max_k = max(7, (int(max_clip_frames) - 5) // 17)
-        k_grid = max(7, min(max_k, int((want_frames - 5 + 16) // 17)))
+        max_k = max(min_k, (int(max_clip_frames) - 5) // 17)
+        k_grid = max(min_k, min(max_k, int((want_frames - 5 + 16) // 17)))
         new_len = 17 * k_grid + 5
         if new_len > old_len:
             expanded_scenes += 1
@@ -1798,9 +1899,10 @@ def build_cinema_h3_prompt(
     - action_physics=True 或镜头标注 weapon_action=True 时自动追加武器几何刚体锁与实战物理约束（杜绝软枪管/错乱扳机）。
     """
     eff_look = str(shot.get("portrait_look") or portrait_look or "auto")
+    eff_genre = str(shot.get("genre") or "")
     if is_scene_shot(shot):
         return build_multishot_scene_prompt(shot, style_base=style_base, portrait_look=eff_look, preset=preset)
-    cinema = compile_shot_cinematography(shot)
+    cinema = compile_shot_cinematography(shot, preset=preset, genre=eff_genre)
     no_face = is_no_face_shot(shot)
     refs = (ref_desc or str(shot.get("ref_desc") or "")).strip()
     line = str(shot.get("line") or shot.get("dialogue") or "").strip()
@@ -1861,7 +1963,6 @@ def build_cinema_h3_prompt(
         vspec = (voice_spec or "natural mainland Chinese voice speaking conversational Mainland Mandarin with accurate four tones, zero regional accent").strip()
         vocal_prep, vocal_style, clean_vspec = _compile_expressive_vocal_direction(tone, vspec)
         speech_block = (
-            f"Starting smoothly around 0.35 seconds and finishing every single Chinese character cleanly before the clip ends, "
             f"{vocal_prep}(S1) says {vocal_style} in a {clean_vspec}, {tone}: <d>[Chinese] {line} </d>"
         )
     else:
@@ -1873,7 +1974,7 @@ def build_cinema_h3_prompt(
     if no_face:
         surface_guard = "Continuous single-take macro detail shot. "
     else:
-        skin_clause = video_skin_look_clause(eff_look, preset=preset, style_base=style_base, commercial_native=True)
+        skin_clause = video_skin_look_clause(eff_look, preset=preset, genre=eff_genre, style_base=style_base, commercial_native=True)
         surface_guard = (
             "Natural prestige-cinema live-action acting with authentic eye movement and blinking. "
             + (f"{skin_clause}. " if skin_clause else "")
@@ -2010,6 +2111,8 @@ def generate_scene_first_frame(
     aspect: str = "vertical",
     scene_plate_paths: list[str | Path] | None = None,
     prev_frame_path: str | Path | None = None,
+    preset: str = "",
+    genre: str = "",
     settings: dict[str, Any] | None = None,
 ) -> Path:
     """为全景 / 过肩（OTS）/ 多人站位 / 无脸微距镜头生成锁定画幅、机位、场景母图与服装的电影首帧图（供 H3 first_frame 锚定）。"""
@@ -2042,33 +2145,36 @@ def generate_scene_first_frame(
     out_p = Path(out_path).resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
     no_face = is_no_face_shot(shot)
-    cinema_dir = compile_shot_cinematography(shot)
+    eff_preset = str(preset or shot.get("preset") or (settings or {}).get("preset") or "").strip()
+    eff_genre = str(genre or shot.get("genre") or (settings or {}).get("genre") or "").strip()
+    # t=0 静态首帧图仅编译纯构图/景别/机位/视线，严禁混入 whip-pan / tracking / dolly 等动态运镜动词
+    cinema_dir = compile_shot_cinematography(shot, include_motion=False, preset=eff_preset, genre=eff_genre)
     action = str(shot.get("action") or shot.get("prompt") or "").strip()
     has_explicit_ff = bool(str(shot.get("first_frame_prompt") or "").strip())
     moment_clause = (
-        "This is the OPENING FRAME (t=0.0s) right before peak action: strictly depict the exact initial posture/setup described above, with ZERO premature muzzle flash, explosion, or climax motion blur."
+        "This is the OPENING FRAME (t=0.0s) right before peak action: strictly depict the exact initial posture/setup described above, with ZERO premature climax action or motion blur."
         if has_explicit_ff
         else f"Opening moment (t=0.0s): {action}."
     )
     scene_lock_clause = (
-        "SCENE BIBLE ARCHITECTURAL LOCK: Match the exact background walls, masonry brick texture, watchtower/landmark silhouettes, "
-        "light source placement, rain/atmosphere and color temperature from the provided uninhabited Scene Bible plate(s) — zero teleporting architecture or palette drift. "
+        "SCENE BIBLE ENVIRONMENT LOCK: Match the exact spatial layout, architectural structures, surface materials, "
+        "light source placement, atmospheric conditions and color temperature from the provided uninhabited Scene Bible plate(s) — zero teleporting architecture or palette drift. "
         if scene_plates else ""
     )
     prev_lock_clause = (
-        "ADJACENT-SHOT CONTINUITY: Maintain consistent lighting direction, wet surface sheen, smoke/rain density and set dressing from the preceding shot in the same scene while framing the new camera angle cleanly. "
+        "ADJACENT-SHOT CONTINUITY: Maintain consistent lighting direction, surface lighting response, ambient atmosphere and set dressing from the preceding shot in the same scene while framing the new camera angle cleanly. "
         if prev_p else ""
     )
     if no_face:
         subject_clause = (
-            "Pure tactile macro prop/detail still frame with ZERO human faces: preserve 100% of every referenced weapon/prop's exact rigid geometry, "
-            "metallic finish, optics and fasteners on the exact wet surface from the scene reference, strictly NO on-screen text, subtitles, or watermarks."
+            "Pure tactile macro prop/detail still frame with ZERO human faces: preserve 100% of every referenced object or prop's exact rigid geometry, "
+            "surface material, color and proportions in its natural setting from the scene reference, strictly NO on-screen text, subtitles, or watermarks."
         )
     else:
         eff_look = str(shot.get("portrait_look") or (settings or {}).get("portrait_look") or "auto")
-        skin_txt = video_skin_look_clause(eff_look, style_base=scene_desc)
+        skin_txt = video_skin_look_clause(eff_look, preset=eff_preset, genre=eff_genre, style_base=scene_desc)
         subject_clause = (
-            "Preserve 100% of each referenced character's exact facial identity and every referenced weapon/prop's exact rigid geometry while staging them in natural live-action blocking "
+            "Preserve 100% of each referenced character's exact facial identity and every referenced prop's exact rigid geometry while staging them in natural blocking "
             + (f"({skin_txt}, " if skin_txt else "(")
             + "strictly NO on-screen text, subtitles, or watermarks)."
         )

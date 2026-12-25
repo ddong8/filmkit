@@ -358,7 +358,7 @@ def test_v420_kodak2383_halation_24fps_audio_adr_multi_angle_and_studio_parity()
     assert gf1["3"]["class_type"] == "HunyuanVideoFoleySampler" and gf2["5"]["class_type"] == "MMAudioSampler"
     spec_def = prod.FilmSpec(slug="x", title="x", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
     assert spec_def.output_fps == 24 and spec_def.cinema_audio_polish is False and spec_def.multi_angle_refs is True
-    assert DEFAULT_SETTINGS["output_fps"] == 24 and DEFAULT_SETTINGS["h3_scene_mode"] is True and DEFAULT_SETTINGS["h3_upscale_engine"] == "h3_latent"
+    assert DEFAULT_SETTINGS["output_fps"] == 24 and DEFAULT_SETTINGS["h3_scene_mode"] is True and DEFAULT_SETTINGS["h3_upscale_engine"] == "seedvr2"
     print("[PASS] 6) v4.2 Kodak2383+Halation真实渲染 + 原生24fps + ADR人声精修&拟音侧链 + 3/4侧脸 + Studio整场设置全通")
 
 

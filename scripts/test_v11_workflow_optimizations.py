@@ -258,6 +258,7 @@ def test_engines_animate_h3_scene_ref_last_frame_and_vlm_qc() -> None:
             "compute_h3_teacache_thresh": 0.10,
             "vlm_qc_enabled": True,
             "vlm_qc_max_retries": 1,
+            "keep_ref_images_with_first_frame": True,
         }
         with mock.patch("filmkit.comfy.ComfyClient", _FakeComfy), \
              mock.patch.object(vlm_qc, "evaluate_shot_clip", side_effect=_fake_eval):

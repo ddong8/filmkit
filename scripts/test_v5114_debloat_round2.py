@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 
 
 def test_normalize_first_frame_image_exact_canvas() -> None:
-    from PIL import Image
+    import cv2
     from filmkit import video as vid
 
     ff = vid.find_ffmpeg(None)
@@ -29,12 +29,17 @@ def test_normalize_first_frame_image_exact_canvas() -> None:
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
         src = d / "shot_03_ff.jpg"
-        Image.new("RGB", (756, 1344), (120, 140, 160)).save(src, format="JPEG", quality=92)
+        subprocess.run([
+            ff, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=0x788ca0:s=756x1344:d=0.1",
+            "-frames:v", "1", "-q:v", "2", str(src),
+        ], check=True)
         dst = d / "aligned.jpg"
         out = vid.normalize_first_frame_image(ff, src, dst, 768, 1344, ffprobe=fp)
         assert out == dst.resolve() and dst.is_file()
-        with Image.open(dst) as im:
-            assert im.size == (768, 1344), im.size
+        assert vid.probe_resolution(dst, ff, fp) == (768, 1344)
+        im = cv2.imread(str(dst))
+        assert im is not None and (im.shape[1], im.shape[0]) == (768, 1344), im.shape if im is not None else None
         # 尺寸已一致时零拷贝直接返回原图
         same = vid.normalize_first_frame_image(ff, dst, d / "again.jpg", 768, 1344, ffprobe=fp)
         assert same == dst.resolve() and not (d / "again.jpg").exists()
@@ -153,16 +158,20 @@ def test_first_frame_only_preserves_lighting_and_vocal_prep_removed() -> None:
 
 
 def test_qc_strip_zero_phantom_black_bars_on_4_to_7_clip() -> None:
-    import numpy as np
-    from PIL import Image
+    import cv2
     from filmkit import video as vid
     from filmkit.pipeline import vlm_qc
 
     ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
         ff_img = d / "ff.jpg"
-        Image.new("RGB", (756, 1344), (180, 175, 170)).save(ff_img, format="JPEG", quality=92)
+        subprocess.run([
+            ff, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=0xb4afaa:s=756x1344:d=0.1",
+            "-frames:v", "1", "-q:v", "2", str(ff_img),
+        ], check=True)
         clip = d / "clip.mp4"
         subprocess.run([
             ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0xb4afa8:s=768x1344:d=1.2:r=24",
@@ -170,12 +179,13 @@ def test_qc_strip_zero_phantom_black_bars_on_4_to_7_clip() -> None:
         ], check=True)
         strip = d / "strip.jpg"
         vlm_qc.build_qc_strip(clip, strip, first_frame_path=ff_img, ffmpeg=ff)
-        with Image.open(strip) as im:
-            arr = np.asarray(im)
-            # 4:7 源视频按真实比例落到 320x560，顶行与底行必须是浅灰实像素而非 4px 假黑边
-            assert im.height == 560, im.size
-            assert float(arr[:4, :, :].mean()) > 120.0, f"顶部出现假黑边: {arr[:4, :, :].mean()}"
-            assert float(arr[-4:, :, :].mean()) > 120.0, f"底部出现假黑边: {arr[-4:, :, :].mean()}"
+        arr = cv2.imread(str(strip))
+        assert arr is not None, "未能读取 QC strip 图片"
+        # 4:7 源视频按真实比例落到 320x560，顶行与底行必须是浅灰实像素而非 4px 假黑边
+        assert vid.probe_resolution(strip, ff, fp)[1] == 560
+        assert arr.shape[0] == 560, arr.shape
+        assert float(arr[:4, :, :].mean()) > 120.0, f"顶部出现假黑边: {arr[:4, :, :].mean()}"
+        assert float(arr[-4:, :, :].mean()) > 120.0, f"底部出现假黑边: {arr[-4:, :, :].mean()}"
 
 
 def test_motion_qc_calm_tripod_not_stiff_and_dynamics_bonus_capped() -> None:

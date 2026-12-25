@@ -194,7 +194,7 @@ def test_scene_bible_and_adjacent_keyframe_chaining() -> None:
         assert "ZERO people" in gen_calls[0]["prompt"]
         # 镜 1 首帧必须注入 scene_wall.jpg
         assert "scene_wall.jpg" in gen_calls[1]["refs"]
-        assert "SCENE BIBLE ARCHITECTURAL LOCK" in gen_calls[1]["prompt"]
+        assert "SCENE BIBLE ENVIRONMENT LOCK" in gen_calls[1]["prompt"]
         # 镜 2（同场景续接）必须同时注入 scene_wall.jpg 与 shot_01_ff.jpg
         assert "scene_wall.jpg" in gen_calls[2]["refs"]
         assert "shot_01_ff.jpg" in gen_calls[2]["refs"]

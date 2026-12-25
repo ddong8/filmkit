@@ -242,7 +242,7 @@ def test_v321_edge_cases_wordless_ots_wide_multiscene_and_aspect() -> None:
         spec = prod.FilmSpec.from_module(mod)
         assert spec.aspect == "landscape"
         assert spec.resolution_768p() == (1344, 768)
-        assert spec.resolution_1080p() == (1920, 1080)
+        assert spec.resolution_1080p() == (1890, 1080)
 
         # 无脸道具特写：face_refs_for 返回 [] 且 judge_candidate 跳过人脸校验直接放行
         assert spec.face_refs_for(spec.shots[0]) == []

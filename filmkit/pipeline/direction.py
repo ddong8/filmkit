@@ -53,14 +53,40 @@ def framing_fault(shot: dict, dynamics: dict) -> str:
     return ""
 
 
+def lip_frozen_exempt(shot: dict | None) -> bool:
+    """画外音/内心独白、无脸镜、双人同框/过肩反打或焦点在倾听者时，单脸口型跟踪不可归罪于当前发言人。"""
+    if not isinstance(shot, dict) or not shot:
+        return False
+    beats = shot.get("beats") or [shot]
+    if len(beats) > 1:
+        return True
+    beat = beats[0] if isinstance(beats[0], dict) else {}
+    if (beat.get("no_face") or shot.get("no_face")
+            or beat.get("offscreen") or shot.get("offscreen")
+            or beat.get("voice_over") or shot.get("voice_over")):
+        return True
+    scale = str(beat.get("scale") or shot.get("shot_scale") or "").strip().lower()
+    if scale in {"ots", "profile", "wide", "medium_wide", "two_shot", "extreme_closeup", "insert"}:
+        return True
+    cam = str(beat.get("camera") or shot.get("camera") or shot.get("prompt") or "").lower()
+    if re.search(r"\b(?:two[- ]shot|over[- ]the[- ]shoulder|ots)\b", cam):
+        return True
+    if beat.get("focus") and beat.get("speaker") and beat["focus"] != beat["speaker"]:
+        return True
+    if shot.get("focus") and shot.get("speaker") and shot["focus"] != shot["speaker"]:
+        return True
+    return False
+
+
 def acting_faults(shot: dict, dynamics: dict) -> list[str]:
-    """单人近景才可把跟踪到的口型归于发言人，双人和反打不套用。"""
+    """单人近景才可把跟踪到的口型归于发言人，双人、反打及画外音/内心独白不套用口型冻结拦截。"""
     beats = shot.get("beats") or [shot]
     if len(beats) != 1 or dynamics.get("skipped"):
         return []
     beat = beats[0]
-    if beat.get("no_face") or beat.get("scale", shot.get("shot_scale")) in {
-        "ots", "profile", "wide", "two_shot", "extreme_closeup", "insert",
+    scale = str(beat.get("scale") or shot.get("shot_scale") or "").strip().lower()
+    if beat.get("no_face") or shot.get("no_face") or scale in {
+        "ots", "profile", "wide", "medium_wide", "two_shot", "extreme_closeup", "insert",
     }:
         return []
     if beat.get("focus") and beat.get("speaker") and beat["focus"] != beat["speaker"]:
@@ -70,9 +96,10 @@ def acting_faults(shot: dict, dynamics: dict) -> list[str]:
         gnm = {}
     faults = []
     spoken = bool(beat.get("line") or shot.get("line") or shot.get("dialogue"))
+    lip_exempt = lip_frozen_exempt(shot)
     if gnm.get("face_distortion_flag"):
         faults.append("面部几何失真")
-    if spoken and gnm.get("lip_frozen_flag"):
+    if spoken and not lip_exempt and gnm.get("lip_frozen_flag"):
         faults.append("对白口型冻结")
     if spoken and (dynamics.get("stiff_flag") or gnm.get("dead_stare_flag")
                    or (gnm.get("flat_expression_flag") and float(gnm.get("expression_liveliness", 1)) < 0.18)):
@@ -156,6 +183,8 @@ def reaction_shift(current: dict, following: dict, duration: float, next_duratio
         return 0.0
     beat = (following.get("beats") or [following])[0]
     if following.get("reaction_cut") is False or beat.get("reaction_cut") is False:
+        return 0.0
+    if following.get("no_face") or beat.get("no_face"):
         return 0.0
     if any(x.get("line") or x.get("dialogue") or x.get("dialogue_lines") or x.get("lip_sync")
            for x in (following, beat)):

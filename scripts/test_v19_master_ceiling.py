@@ -388,9 +388,9 @@ def test_8_v193_smart_facelock_skip_and_portrait_deoil_defaults():
     assert sig.parameters["highlight_floor"].default == 0.25
     assert sig.parameters["grain"].default == 0.9
 
-    # 2) 验证原生 512 维 ArcFace 达标 (>=0.75) 自动跳过 256px 换脸防畸变；未达标 (<0.75) 或阈值设为 0 时正常执行锁脸
-    assert face_lock.DEFAULT_FACE_LOCK_SKIP_SIM == 0.75
-    assert DEFAULT_SETTINGS["face_lock_skip_if_sim_ge"] == 0.75
+    # 2) 验证原生 512 维 ArcFace 达标 (>=0.62) 自动跳过 256px 换脸防 3/4 侧脸磨皮畸变；未达标 (<0.62) 或阈值设为 0 时正常执行锁脸
+    assert face_lock.DEFAULT_FACE_LOCK_SKIP_SIM == 0.62
+    assert DEFAULT_SETTINGS["face_lock_skip_if_sim_ge"] == 0.62
     assert "face_lock_skip_if_sim_ge" in studio_schemas.SettingsPatchReq.model_fields
 
     with tempfile.TemporaryDirectory(prefix="fk_v193_fl_") as td:

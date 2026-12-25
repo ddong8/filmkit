@@ -45,14 +45,50 @@ _SUBTITLES_FILTER_CACHE: dict[str, bool] = {}
 _HW_ENCODER_CACHE: dict[tuple[str, str], str | None] = {}
 
 
+_EXPLICIT_HW_MODES = frozenset({
+    "on", "1", "true", "yes", "force",
+    "videotoolbox", "h264_videotoolbox",
+    "nvenc", "h264_nvenc",
+})
+BT709_COLOR_ARGS: tuple[str, ...] = (
+    "-colorspace", "bt709",
+    "-color_primaries", "bt709",
+    "-color_trc", "bt709",
+)
+
+
+def _bt709_color_args(existing_args=()) -> list[str]:
+    """返回尚未出现在 existing_args 中的 BT.709 色彩空间与 VUI 元数据参数，避免重复注入。"""
+    present = {str(a) for a in existing_args}
+    out: list[str] = []
+    for k, v in (("-colorspace", "bt709"), ("-color_primaries", "bt709"), ("-color_trc", "bt709")):
+        if k not in present:
+            out.extend((k, v))
+    if "-bsf:v" not in present:
+        out.extend(("-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"))
+    return out
+
+
+def _resolve_master_hw_mode(hw_mode: str | None = None) -> str:
+    """母带与重编码路径默认使用纯净软件 libx264，仅在显式配置硬件编码环境变量时启用硬件加速。"""
+    if hw_mode is not None:
+        return str(hw_mode).strip().lower()
+    env = os.environ.get("FILMKIT_HW_ENCODE", "").strip().lower()
+    return env if env in _EXPLICIT_HW_MODES else "off"
+
+
 def detect_hw_h264_encoder(ffmpeg, *, mode: str | None = None) -> str | None:
     """探测本机可用的硬件 H.264 编码器（macOS VideoToolbox / NVIDIA NVENC），实测 1 帧通过才启用并缓存。
 
-    通过环境变量 FILMKIT_HW_ENCODE 控制：auto/1（默认自动探测）、off/0（强制软编 libx264）、
-    videotoolbox / nvenc（指定硬件编码器）。
+    通过环境变量 FILMKIT_HW_ENCODE 控制：默认 off（纯净高质软件 libx264）；
+    显式设 on/1/force/auto/videotoolbox/nvenc 或传 mode="auto" 时才探测硬件编码器。
     """
-    eff_mode = (mode if mode is not None else os.environ.get("FILMKIT_HW_ENCODE", "auto")).strip().lower()
-    if eff_mode in ("off", "0", "false", "no", "none", "cpu", "libx264"):
+    eff_mode = (mode if mode is not None else os.environ.get("FILMKIT_HW_ENCODE", "off")).strip().lower()
+    if eff_mode not in (
+        "auto", "on", "1", "true", "yes", "force",
+        "videotoolbox", "h264_videotoolbox",
+        "nvenc", "h264_nvenc",
+    ):
         return None
     key = (str(ffmpeg), eff_mode)
     if key in _HW_ENCODER_CACHE:
@@ -105,16 +141,42 @@ def h264_encode_args(
     threads: int = 1,
     hw_encoder: str | None = None,
     use_hw: bool = True,
+    bt709: bool = True,
 ) -> list[str]:
-    """构造 H.264 视频编码参数，自动适配硬件编码器并在未命中时回退 libx264。"""
+    """构造 H.264 视频编码参数，默认纯净高质 libx264，并支持高质量 VideoToolbox / NVENC 与 BT.709 色彩标记。"""
     enc = hw_encoder if hw_encoder is not None else (detect_hw_h264_encoder(ffmpeg) if use_hw else None)
     if enc == "h264_videotoolbox":
-        # VideoToolbox 质量档位 1-100（越高越清晰），crf 14->72, 18->64, 22->56
-        q_val = max(45, min(85, 100 - int(crf) * 2))
-        return ["-c:v", "h264_videotoolbox", "-q:v", str(q_val), "-allow_sw", "1", "-pix_fmt", "yuv420p"]
-    if enc == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", str(int(crf)), "-preset", "p4", "-pix_fmt", "yuv420p"]
-    return ["-c:v", "libx264", "-crf", str(int(crf)), "-preset", str(preset), "-threads", str(threads), "-pix_fmt", "yuv420p"]
+        # VideoToolbox 高质量映射（High profile + CABAC，crf 14->86, 18->82, 22->78）
+        q_val = max(68, min(92, 100 - int(crf)))
+        args = [
+            "-c:v", "h264_videotoolbox",
+            "-profile:v", "high",
+            "-coder", "cabac",
+            "-q:v", str(q_val),
+            "-allow_sw", "1",
+            "-pix_fmt", "yuv420p",
+        ]
+    elif enc == "h264_nvenc":
+        # 必须显式传 -b:v 0，否则 FFmpeg h264_nvenc 会锁死 2Mbps 默认码率导致严重糊画
+        args = [
+            "-c:v", "h264_nvenc",
+            "-rc", "vbr",
+            "-cq", str(int(crf)),
+            "-b:v", "0",
+            "-preset", "p4",
+            "-pix_fmt", "yuv420p",
+        ]
+    else:
+        args = [
+            "-c:v", "libx264",
+            "-crf", str(int(crf)),
+            "-preset", str(preset),
+            "-threads", str(threads),
+            "-pix_fmt", "yuv420p",
+        ]
+    if bt709:
+        args.extend(BT709_COLOR_ARGS)
+    return args
 
 
 def run_h264_encode(
@@ -127,16 +189,28 @@ def run_h264_encode(
     threads: int = 1,
     cwd=None,
     timeout=None,
+    hw_mode: str | None = None,
 ):
-    """优先使用硬件 H.264 编码执行 FFmpeg；若遇特殊分辨率/滤镜不兼容则透明回退 libx264 绝不失败。"""
-    hw = detect_hw_h264_encoder(ffmpeg)
+    """执行 H.264 编码（默认纯净高质 libx264 + BT.709 元数据；显式开启硬件编码时失败透明回退 libx264）。"""
+    color_args = _bt709_color_args(list(prefix_args) + list(suffix_args))
+    hw = detect_hw_h264_encoder(ffmpeg, mode=hw_mode) if hw_mode is not None else detect_hw_h264_encoder(ffmpeg)
     if hw:
-        hw_cmd = list(prefix_args) + h264_encode_args(ffmpeg, crf=crf, preset=preset, threads=threads, hw_encoder=hw) + list(suffix_args)
+        hw_cmd = (
+            list(prefix_args)
+            + h264_encode_args(ffmpeg, crf=crf, preset=preset, threads=threads, hw_encoder=hw, bt709=False)
+            + color_args
+            + list(suffix_args)
+        )
         try:
             return run(hw_cmd, cwd=cwd, timeout=timeout)
         except FFmpegError:
             pass
-    sw_cmd = list(prefix_args) + h264_encode_args(ffmpeg, crf=crf, preset=preset, threads=threads, hw_encoder="", use_hw=False) + list(suffix_args)
+    sw_cmd = (
+        list(prefix_args)
+        + h264_encode_args(ffmpeg, crf=crf, preset=preset, threads=threads, hw_encoder="", use_hw=False, bt709=False)
+        + color_args
+        + list(suffix_args)
+    )
     return run(sw_cmd, cwd=cwd, timeout=timeout)
 
 
@@ -880,7 +954,9 @@ def extract_voice_anchor(ffmpeg, src_video, dst_wav, *, start=0.2, duration=4.5,
 
 
 VOICE_SPACE_FILTERS = {
-    # 室内自然房间人声（默认）
+    # 默认纯干声（不叠加人工 aecho 浴室回声）
+    "none": "",
+    # 室内自然房间人声
     "indoor_room": "aecho=0.92:0.55:20:0.07",
     # 温馨家庭客厅人声（微暖低频质感 + 紧致早反射）
     "warm_living_room": "equalizer=f=220:t=q:w=1.1:g=1.4,aecho=0.94:0.50:18:0.06",
@@ -903,39 +979,41 @@ VOICE_SPACE_FILTERS = {
 }
 
 
-def make_dialogue_track(ffmpeg, workdir, items, out_name, total=None):
-    """把每句已合成的台词音频按时间轴摆到整轨上,做电影广播级人声精修（去闷/提清晰度/去齿音/柔压限）与空间声学处理,混成 48kHz 立体声对白轨。
+def make_dialogue_track(ffmpeg, workdir, items, out_name, total=None, *, default_space="none"):
+    """把每句已合成的台词音频按时间轴摆到整轨上,做温和电影级人声精修（保留自然呼吸动态，默认不叠加浴室回声）,混成 48kHz 立体声对白轨。
 
     items: [(start_seconds, wav_relpath), ...] 或 [(start_seconds, wav_relpath, voice_space, tempo), ...]
     注意:**不要 apad** —— adelay 后各句是有限长,amix=longest 自然有限。
+    输出后缀为 .wav 时写无损 pcm_s16le，否则编码 48kHz AAC。
     """
     if not items:
         return None
     workdir = Path(workdir)
     inputs = []
     chains = []
-    # 广播级电影对白母带链：高通去底噪 -> 260Hz 去浑浊闷感 -> 3.1kHz 普通话咬字清晰度 -> 6.8kHz 柔去齿音 -> 平滑压缩 + 防削波限幅
+    # 温和电影人声链：仅做轻柔低切与咬字微调 + 低压缩比防削波，保留真实气口与声学质感
     vocal_base = (
-        "highpass=f=75,"
-        "equalizer=f=260:t=q:w=1.2:g=-1.6,"
-        "equalizer=f=3100:t=q:w=1.4:g=1.8,"
-        "equalizer=f=6800:t=q:w=2.0:g=-2.2,"
-        "acompressor=threshold=-18dB:ratio=2.6:attack=12:release=140:makeup=1.8dB,"
-        "alimiter=limit=0.94:attack=3:release=40"
+        "highpass=f=70,"
+        "equalizer=f=250:t=q:w=1.2:g=-1.0,"
+        "equalizer=f=3000:t=q:w=1.4:g=0.9,"
+        "acompressor=threshold=-16dB:ratio=1.8:attack=15:release=160:makeup=0.8dB,"
+        "alimiter=limit=0.95:attack=4:release=50"
     )
+    fallback_space = (default_space or "none").strip()
     for i, item in enumerate(items):
         if len(item) >= 4:
             start, wav, space, tempo = item[0], item[1], item[2], float(item[3] or 1.0)
         elif len(item) == 3:
             start, wav, space, tempo = item[0], item[1], item[2], 1.0
         else:
-            start, wav, space, tempo = item[0], item[1], "indoor_room", 1.0
+            start, wav, space, tempo = item[0], item[1], fallback_space, 1.0
         inputs += ["-i", wav]
         ms = max(0, int(round(float(start) * 1000)))
         parts = ["aformat=sample_rates=48000:channel_layouts=stereo", vocal_base]
         if tempo > 1.01:
             parts.append(f"atempo={min(1.25, tempo):.4f}")
-        sp_flt = VOICE_SPACE_FILTERS.get((space or "indoor_room").strip(), "")
+        sp_key = (space if space is not None else fallback_space).strip() or fallback_space
+        sp_flt = VOICE_SPACE_FILTERS.get(sp_key, "")
         if sp_flt:
             parts.append(sp_flt)
         if len(item) >= 5:
@@ -950,9 +1028,15 @@ def make_dialogue_track(ffmpeg, workdir, items, out_name, total=None):
         f"{labels}amix=inputs={len(items)}:duration=longest:normalize=0,"
         "aformat=sample_rates=48000:channel_layouts=stereo[mix]"
     )
+    out_is_wav = str(out_name).lower().endswith(".wav")
+    codec_args = (
+        ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+        if out_is_wav
+        else ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
+    )
     args = [ffmpeg, "-y", "-v", "error"] + inputs + [
         "-filter_complex", ";".join(chains),
-        "-map", "[mix]", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+        "-map", "[mix]", *codec_args,
     ]
     if total:
         args += ["-t", f"{float(total):.3f}"]
@@ -1909,7 +1993,7 @@ def harmonize_portrait_to_anchor(
     *,
     strength: float = 0.55,
 ):
-    """将新建配角定妆照的亮度与色温温和拉齐到主角基准照（消除黄白割裂与曝光差），返回 (out_path, applied_bool)。"""
+    """将新建配角定妆照的亮度与色温温和拉齐到主角基准照（锚定黑/白位防抬灰起雾与偏色），返回 (out_path, applied_bool)。"""
     anchor_p = Path(anchor_img)
     target_p = Path(target_img)
     dst_p = Path(out_img) if out_img else target_p
@@ -1918,19 +2002,28 @@ def harmonize_portrait_to_anchor(
     if not ref_s or not tgt_s:
         return target_p, False
     st_w = max(0.1, min(0.85, float(strength)))
-    dy = max(-24.0, min(24.0, (ref_s[0] - tgt_s[0]) * st_w))
-    du = max(-14.0, min(14.0, (ref_s[1] - tgt_s[1]) * st_w))
-    dv = max(-14.0, min(14.0, (ref_s[2] - tgt_s[2]) * st_w))
-    if abs(dy) < 2.5 and abs(du) < 1.8 and abs(dv) < 1.8:
+    dy = max(-10.0, min(10.0, (ref_s[0] - tgt_s[0]) * st_w))
+    du = max(-4.0, min(4.0, (ref_s[1] - tgt_s[1]) * st_w))
+    dv = max(-4.0, min(4.0, (ref_s[2] - tgt_s[2]) * st_w))
+    if abs(dy) < 2.0 and abs(du) < 1.2 and abs(dv) < 1.2:
         return target_p, False
     dst_p.parent.mkdir(parents=True, exist_ok=True)
-    vf = (
-        f"format=yuvj444p,"
-        f"lutyuv=y='clip(val+{dy:.2f},10,245)':u='clip(val+{du:.2f},10,245)':v='clip(val+{dv:.2f},10,245)'"
+    # 以像素真实亮度 Y 生成二次中间调权重遮罩（纯黑 Y=0 与纯白 Y=255 权重恒为 0，杜绝黑场抬灰发雾与高光染偏）
+    fc = (
+        "[0:v]format=yuvj444p,split=3[orig][for_adj][for_mask];"
+        f"[for_adj]lutyuv=y='clip(val+{dy:.2f},0,255)':u='clip(val+{du:.2f},0,255)':v='clip(val+{dv:.2f},0,255)'[adj];"
+        "[for_mask]lutyuv=y='clip(255*4*clip(val/255,0,1)*(1-clip(val/255,0,1)),0,255)':u=128:v=128,"
+        "extractplanes=y,split=3[my][mcu][mcv];"
+        "[my][mcu][mcv]mergeplanes=0x001020:yuvj444p[mask];"
+        "[orig][adj][mask]maskedmerge=planes=7[vout]"
     )
     tmp = dst_p.with_name(f".{dst_p.stem}_harm_tmp{dst_p.suffix}")
+    cmd = [ffmpeg, "-y", "-v", "error", "-i", str(target_p), "-filter_complex", fc, "-map", "[vout]", "-frames:v", "1"]
+    if dst_p.suffix.lower() in (".jpg", ".jpeg"):
+        cmd += ["-q:v", "2"]
+    cmd.append(str(tmp))
     try:
-        run([ffmpeg, "-y", "-v", "error", "-i", str(target_p), "-vf", vf, "-frames:v", "1", str(tmp)])
+        run(cmd)
         tmp.replace(dst_p)
     finally:
         if tmp.exists():
@@ -2223,28 +2316,28 @@ def match_scene_color_anchor(
         return target_clip, False
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # 锚定黑位 Y=16 与白位 Y=235 的二次中间调传递函数（纯黑与纯白偏移恒为 0，杜绝黑场抬灰起雾与高光染偏）
-    vf = (
-        f"format=yuv420p,"
-        f"lutyuv="
-        f"y='clip(val+{dy:.2f}*4*clip((val-16)/219,0,1)*(1-clip((val-16)/219,0,1)),16,235)':"
-        f"u='clip(val+{du:.2f}*4*clip((val-16)/224,0,1)*(1-clip((val-16)/224,0,1)),16,240)':"
-        f"v='clip(val+{dv:.2f}*4*clip((val-16)/224,0,1)*(1-clip((val-16)/224,0,1)),16,240)'"
+    # 用像素真实亮度 Y 生成二次中间调权重遮罩，通过 maskedmerge 同步门控 Y/U/V 偏移：
+    # 纯黑 (Y=16, U=128, V=128) 与纯白 (Y=235, U=128, V=128) 权重严格为 0，杜绝黑场抬灰与纯黑白染偏。
+    fc = (
+        "[0:v]format=yuv420p,split=3[orig][for_adj][for_mask];"
+        f"[for_adj]lutyuv=y='clip(val+{dy:.2f},16,235)':u='clip(val+{du:.2f},16,240)':v='clip(val+{dv:.2f},16,240)'[adj];"
+        "[for_mask]lutyuv=y='clip(255*4*clip((val-16)/219,0,1)*(1-clip((val-16)/219,0,1)),0,255)':u=128:v=128,"
+        "extractplanes=y,split=2[my][my2];"
+        "[my2]scale=iw/2:ih/2:flags=area,split=2[mcu][mcv];"
+        "[my][mcu][mcv]mergeplanes=0x001020:yuv420p[mask];"
+        "[orig][adj][mask]maskedmerge=planes=7[vout]"
     )
     tmp_out = out_path.with_name(f".{out_path.stem}_cm_tmp{out_path.suffix}")
-    cmd = [
-        ffmpeg, "-y", "-v", "error", "-i", str(target_clip),
-        "-vf", vf,
-        "-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)),
-        "-pix_fmt", "yuv420p", "-threads", str(max(1, int(threads))),
+    prefix = [ffmpeg, "-y", "-v", "error", "-i", str(target_clip), "-filter_complex", fc, "-map", "[vout]"]
+    suffix = (["-map", "0:a:0?", "-c:a", "copy"] if has_audio(target_clip, ffmpeg, ffprobe) else ["-an"]) + [
+        "-movflags", "+faststart", str(tmp_out),
     ]
-    if has_audio(target_clip, ffmpeg, ffprobe):
-        cmd += ["-c:a", "copy"]
-    else:
-        cmd += ["-an"]
-    cmd += ["-movflags", "+faststart", str(tmp_out)]
     try:
-        run(cmd)
+        run_h264_encode(
+            ffmpeg, prefix, suffix,
+            crf=int(crf), preset=str(preset), threads=max(1, int(threads)),
+            hw_mode=_resolve_master_hw_mode(),
+        )
         tmp_out.replace(out_path)
     finally:
         if tmp_out.exists():
@@ -2262,17 +2355,22 @@ def trim_clip_video_end(
     preset: str = "medium",
     threads: int = 2,
 ):
-    """裁短视频段尾端以执行真 L-Cut（保留原音频由 concat_audio 从未裁原片延尾覆盖下一反应镜）。"""
+    """按精确帧数裁短视频段尾端以执行真 L-Cut（消除 24fps 毫秒舍入如 5.083 少切 1 帧问题）。"""
     src_clip = Path(src_clip)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    src_fps = float(probe_fps(src_clip, ffmpeg) or 24.0)
+    if src_fps <= 1.0 or src_fps > 240.0:
+        src_fps = 24.0
+    n_frames = max(1, int(round(max(0.5, float(new_duration)) * src_fps)))
     run([
         ffmpeg, "-y", "-v", "error",
         "-i", str(src_clip),
-        "-t", f"{max(0.5, float(new_duration)):.3f}",
+        "-frames:v", str(n_frames),
         "-an",
         "-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)),
         "-pix_fmt", "yuv420p", "-threads", str(max(1, int(threads))),
+        *_bt709_color_args(),
         "-movflags", "+faststart", str(out_path),
     ])
     return out_path
@@ -2442,14 +2540,25 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
         args = [ffmpeg, "-y"]
         if ok:
             af_parts = [f"apad=whole_dur={duration:.3f}", f"atrim=0:{duration:.3f}", "highpass=f=55"]
-            if normalize_shots:
-                # 优先按 EBU R128 综合响度对齐到 -18 LUFS（对白干声标准余量，混入配乐/拟音后恰好落回 -14~-16 LUFS），不支持时回落 RMS
+            explicit_speech_flag = (
+                lip_sync_flags[index]
+                if (lip_sync_flags and index < len(lip_sync_flags) and lip_sync_flags[index] is not None)
+                else None
+            )
+            shot_has_speech = True if explicit_speech_flag is None else bool(explicit_speech_flag)
+            # 显式标记无词镜 (False) 绝不提增益；未提供标记时按 -28 LUFS 保护无词环境底噪；
+            # 显式标记有声对白镜 (True) 允许轻声细语低至 -38 LUFS 温和提亮（上限 +5.5dB）。
+            lufs_floor = -38.0 if explicit_speech_flag is True else -28.0
+            if normalize_shots and shot_has_speech:
                 lufs = probe_integrated_lufs(ffmpeg, workdir / segment)
-                if lufs is not None and -46.0 < lufs < -4.0:
-                    gain_db = max(-8.0, min(9.0, float(shot_target_lufs) - lufs))
+                gain_db = 0.0
+                if lufs is not None:
+                    if lufs_floor <= lufs < -4.0:
+                        gain_db = max(-6.0, min(5.5, float(shot_target_lufs) - lufs))
                 else:
                     mv = probe_mean_volume_db(ffmpeg, workdir / segment)
-                    gain_db = max(-8.0, min(9.0, float(shot_target_rms_db) - mv)) if (mv is not None and -48.0 < mv < -5.0) else 0.0
+                    if mv is not None and -30.0 <= mv < -5.0:
+                        gain_db = max(-6.0, min(5.5, float(shot_target_rms_db) - mv))
                 if abs(gain_db) >= 0.8:
                     af_parts.append(f"volume={gain_db:+.2f}dB")
                     af_parts.append("alimiter=limit=0.95:attack=3:release=40")
@@ -2459,10 +2568,10 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
                 gain = compile_audio_gain_af(shot_gains[index])
                 if gain:
                     af_parts.append(gain)
-            if duration > 0.25:
-                fade_out_st = max(0.0, duration - 0.040)
-                af_parts.append("afade=t=in:st=0:d=0.030")
-                af_parts.append(f"afade=t=out:st={fade_out_st:.3f}:d=0.040")
+            if duration > 0.15:
+                fade_out_st = max(0.0, duration - 0.010)
+                af_parts.append("afade=t=in:st=0:d=0.008")
+                af_parts.append(f"afade=t=out:st={fade_out_st:.3f}:d=0.010")
             args += ["-i", segment, "-vn", "-af", ",".join(af_parts)]
         else:
             args += ["-f", "lavfi", "-t", f"{duration:.3f}",
@@ -2552,62 +2661,16 @@ def concat_audio(ffmpeg, workdir, segments, durations, out_name, ffprobe=None, *
                 if l_ov < 0.06:
                     l_ov = 0.0
 
-            # 非口型镜头允许真实 J-Cut 声音提前入画；正面口型镜头严锁 start_i 零漂移 + 柔化声场前导
+            # 仅对非对白环境镜允许真实 J-Cut 声音提前入画；严禁对台词复制低通复播制造“口吃鬼影回声”。
+            # 正面口型镜头严锁 start_i 零漂移，真语音 L-Cut 延尾已由未裁音频 overhang 自然覆盖下一反应镜。
             true_shift_j = bool(j_ov >= 0.06 and not lip_i)
-            add_j_prelap = bool(j_ov >= 0.06 and lip_i)
-            add_l_tail = bool(l_ov >= 0.06)
-
-            branches = 1 + (1 if add_j_prelap else 0) + (1 if add_l_tail else 0)
-            src_main = f"[{i}:a]"
-            src_j = None
-            src_l = None
-            if branches > 1:
-                outs = [f"[sp{i}_m]"]
-                if add_j_prelap:
-                    src_j = f"[sp{i}_j]"
-                    outs.append(src_j)
-                if add_l_tail:
-                    src_l = f"[sp{i}_l]"
-                    outs.append(src_l)
-                chains.append(f"[{i}:a]asplit={branches}{''.join(outs)}")
-                src_main = f"[sp{i}_m]"
-
             main_start = max(0.0, st_i - j_ov) if true_shift_j else st_i
             main_ms = int(round(main_start * 1000))
             chains.append(
-                f"{src_main}aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
                 f"adelay={main_ms}|{main_ms}[am{i}]"
             )
             mix_labels.append(f"[am{i}]")
-
-            if add_j_prelap and src_j:
-                pre_ms = max(0, int(round((st_i - j_ov) * 1000)))
-                fade_in_d = max(0.03, j_ov * 0.72)
-                fade_out_st = max(0.02, j_ov * 0.75)
-                fade_out_d = max(0.02, j_ov - fade_out_st)
-                chains.append(
-                    f"{src_j}atrim=0:{j_ov:.3f},asetpts=PTS-STARTPTS,"
-                    f"lowpass=f=3800,volume=0.42,"
-                    f"afade=t=in:st=0:d={fade_in_d:.3f}:curve=qsin,"
-                    f"afade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.3f},"
-                    f"aformat=sample_rates=48000:channel_layouts=stereo,"
-                    f"adelay={pre_ms}|{pre_ms}[aj{i}]"
-                )
-                mix_labels.append(f"[aj{i}]")
-
-            if add_l_tail and src_l:
-                tail_st = max(0.0, d_i - l_ov)
-                tail_ms = max(0, int(round(end_i * 1000)))
-                fade_out_d = max(0.04, l_ov - 0.02)
-                chains.append(
-                    f"{src_l}atrim=start={tail_st:.3f}:end={d_i:.3f},asetpts=PTS-STARTPTS,"
-                    f"lowpass=f=4200,volume=0.40,"
-                    f"afade=t=in:st=0:d=0.020,"
-                    f"afade=t=out:st=0.020:d={fade_out_d:.3f}:curve=exp,"
-                    f"aformat=sample_rates=48000:channel_layouts=stereo,"
-                    f"adelay={tail_ms}|{tail_ms}[al{i}]"
-                )
-                mix_labels.append(f"[al{i}]")
 
         if room_tone:
             rt_idx = len(pieces)
@@ -2878,7 +2941,13 @@ def make_sfx_track(ffmpeg, workdir, items, out_name, total=None):
     args = [ffmpeg, "-y", "-v", "error"] + inputs + ["-filter_complex", ";".join(chains), "-map", "[out]"]
     if total:
         args += ["-t", f"{float(total):.3f}"]
-    args += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", out_name]
+    out_is_wav = str(out_name).lower().endswith(".wav")
+    codec_args = (
+        ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+        if out_is_wav
+        else ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
+    )
+    args += [*codec_args, out_name]
     run(args, cwd=workdir)
     return out_name
 
@@ -3039,6 +3108,48 @@ def normalize_first_frame_image(
     return src
 
 
+def _build_crossfade_looped_bgm(
+    ffmpeg,
+    bgm_path: Path,
+    out_wav: Path,
+    target_dur: float,
+    *,
+    crossfade_sec: float = 1.5,
+) -> Path | None:
+    """将短于成片的 BGM 用 acrossfade 平滑交叉淡化拼接为无损 WAV 循环轨，彻底替代 -stream_loop -1 的生硬跳拍。"""
+    import math as _math
+
+    src_dur = float(probe_duration(bgm_path, ffmpeg) or 0.0)
+    tgt = float(target_dur or 0.0)
+    if src_dur <= 0.2 or tgt <= 0.0 or src_dur >= tgt - 0.05:
+        return None
+    xf = min(float(crossfade_sec), max(0.15, src_dur * 0.35))
+    step = max(0.10, src_dur - xf)
+    n_copies = max(2, int(_math.ceil((tgt - src_dur) / step)) + 1)
+    if n_copies > 32:
+        return None
+    labels = [f"[bl{k}]" for k in range(n_copies)]
+    chains = [f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit={n_copies}{''.join(labels)}"]
+    prev = labels[0]
+    for k in range(1, n_copies):
+        nxt = f"[bm{k}]" if k < n_copies - 1 else "[bloop_raw]"
+        chains.append(f"{prev}{labels[k]}acrossfade=d={xf:.3f}:c1=tri:c2=tri{nxt}")
+        prev = nxt
+    chains.append(f"{prev}atrim=0:{tgt:.3f},asetpts=PTS-STARTPTS[out]")
+    try:
+        run([
+            ffmpeg, "-y", "-v", "error",
+            "-i", str(bgm_path),
+            "-filter_complex", ";".join(chains),
+            "-map", "[out]",
+            "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+            str(out_wav),
+        ])
+    except FFmpegError:
+        return None
+    return out_wav if (out_wav.is_file() and out_wav.stat().st_size > 1024) else None
+
+
 def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, native_audio=None,
              bgm=None, dialogue_audio=None, sfx_audio=None, bgm_volume=0.35, native_volume=0.6,
              fade_out=2.5, total=None, crf=18, preset="medium", threads=1,
@@ -3046,234 +3157,280 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
              film_finish=False, video_fade_out=0.0, output_fps=None, strip_metadata=True,
              bgm_emotion_filter=None, bgm_vocal_pocket=True, suppress_native_speech=False,
              room_tone_audio=None, room_tone_volume=0.06, film_mastering=None, approved_audio=None):
-    """最后一道:全片 35mm 电影胶片母带收口 + 烧字幕 + 可选自然淡出/30fps手机感帧率 + 48kHz真立体声混音（支持 BGM 无缝自动循环、人声频段 2.2kHz 让位雕刻、同场景连续底噪 Room Tone 黏合、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + h264/faststart。"""
-    args = [ffmpeg, "-y", "-i", video_name]
-    if approved_audio:
-        if any((bgm, native_audio, dialogue_audio, sfx_audio, room_tone_audio)):
-            raise ValueError("复用审片音轨时不能重新混音")
-        args += ["-i", str(approved_audio)]
-    audio_inputs = []
-    if bgm:
-        # 短于成片的配乐自动无缝循环，防止中后段突然断乐（由 -t total 与尾段 afade 精准收口）
-        if total and float(total) > 0:
-            args += ["-stream_loop", "-1"]
-        args += ["-i", str(bgm)]
-        audio_inputs.append(("bgm", len(audio_inputs) + 1))
-    if native_audio:
-        args += ["-i", native_audio]
-        audio_inputs.append(("native", len(audio_inputs) + 1))
-    if dialogue_audio:
-        args += ["-i", dialogue_audio]
-        audio_inputs.append(("dialogue", len(audio_inputs) + 1))
-    if sfx_audio:
-        args += ["-i", str(sfx_audio)]
-        audio_inputs.append(("sfx", len(audio_inputs) + 1))
-    if room_tone_audio:
-        if total and float(total) > 0:
-            args += ["-stream_loop", "-1"]
-        args += ["-i", str(room_tone_audio)]
-        audio_inputs.append(("room_tone", len(audio_inputs) + 1))
+    """最后一道:全片电影母带收口 + 烧字幕 + 可选自然淡出/帧率规整 + 48kHz真立体声混音（支持 BGM acrossfade 平滑交叉循环、人声频段 2.2kHz 让位雕刻、同场景连续底噪 Room Tone 黏合、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + BT.709 h264/faststart。"""
+    import uuid as _uuid
 
-    chains, video_label = [], "0:v"
-    # 电影统一母带收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出与可选帧率规整放在字幕之后
-    fm_key = str(film_mastering if film_mastering is not None else (film_finish if isinstance(film_finish, str) else "")).strip().lower()
-    vfade_filter = None
-    vfade_dur = float(video_fade_out or 0.0)
-    if vfade_dur > 0.05 and total and float(total) > vfade_dur + 0.1:
-        vfade_filter = f"fade=t=out:st={float(total) - vfade_dur:.3f}:d={vfade_dur:.3f}"
-    fps_filter = f"fps={int(output_fps)}" if (output_fps and int(output_fps) > 0) else None
-    if fm_key in ("kodak_2383", "kodak_2383_halation", "natural_2383", "film_2383", "natural_2383_cinema", "kodak_2383_cinema"):
-        from filmkit.pipeline import film_lut
-
-        cur_lbl = "[0:v]"
-        if transition_filter:
-            chains.append(f"{cur_lbl}{transition_filter}[v_tr]")
-            cur_lbl = "[v_tr]"
-        hal_op = 0.09 if fm_key.startswith("natural_2383") else 0.13
-        chains.extend(
-            film_lut.build_kodak_2383_halation_chains(
-                cur_lbl, "[v_2383]", halation_opacity=hal_op, grain=1.8,
-                organic_luma_grain=True, shutter_180=fm_key.endswith("_cinema"),
-                vignette=fm_key in ("kodak_2383", "kodak_2383_cinema"),
-            )
-        )
-        post_chain = ",".join(x for x in (subtitle_filter, vfade_filter, fps_filter) if x)
-        if post_chain:
-            chains.append(f"[v_2383]{post_chain}[v]")
-            video_label = "[v]"
-        else:
-            video_label = "[v_2383]"
-    elif fm_key in ("luminous_porcelain", "porcelain_glow", "seedance_look"):
-        from filmkit.pipeline import film_lut
-
-        cur_lbl = "[0:v]"
-        if transition_filter:
-            chains.append(f"{cur_lbl}{transition_filter}[v_tr]")
-            cur_lbl = "[v_tr]"
-        chains.extend(film_lut.build_luminous_porcelain_chains(cur_lbl, "[v_lporc]", glow_opacity=0.0, glow_sigma=6.5))
-        post_chain = ",".join(x for x in (subtitle_filter, vfade_filter, fps_filter) if x)
-        if post_chain:
-            chains.append(f"[v_lporc]{post_chain}[v]")
-            video_label = "[v]"
-        else:
-            video_label = "[v_lporc]"
-    else:
-        finish_filter = (
-            build_film_mastering_filter(film_mastering)
-            if film_mastering is not None
-            else resolve_film_finish_filter(film_finish)
-        )
-        vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter, vfade_filter, fps_filter) if x)
-        if vchain:
-            chains.append(f"[0:v]{vchain}[v]")
-            video_label = "[v]"
-
-    audio_label = None
-    audio_chain_start = len(chains)
-    input_args_for_probe = list(args[2:])
-    fade_start = max(0.0, (total or 0) - fade_out) if total else None
-    has_bgm = any(k == "bgm" for k, _ in audio_inputs)
-    has_dl = any(k == "dialogue" for k, _ in audio_inputs)
-    has_native = any(k == "native" for k, _ in audio_inputs)
-    # 同时支持外置配音轨（dialogue）与原生音画轨（native，如 MiniMax-H3 / Gemini Omni / Seedance）触发 BGM 智能闪避
-    duck_source = "dialogue" if has_dl else ("native" if has_native else None)
-    do_duck = bool(duck_bgm and has_bgm and duck_source)
-    stereo_fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
-
-    labels = []
-    for kind, index in audio_inputs:
-        if kind == "bgm":
-            chain = f"[{index}:a]{stereo_fmt}"
-            if bgm_vocal_pocket and (has_dl or has_native):
-                # 电影混音关键技巧：在 2.2kHz 人声清晰度核心区轻挖 -2.5dB 频段空间，保留配乐低频温度同时让中文对白更通透
-                chain += ",highpass=f=38,equalizer=f=2200:t=q:w=1.1:g=-2.5"
-            chain += f",volume={bgm_volume}"
-            if bgm_emotion_filter:
-                chain += f",{bgm_emotion_filter}"
-            if fade_start is not None:
-                chain += f",afade=t=out:st={fade_start:.3f}:d={fade_out}"
-            chain += ",apad[bg_raw]" if do_duck else ",apad[bg]"
-            chains.append(chain)
-            if not do_duck:
-                labels.append("[bg]")
-        elif kind == "native":
-            chain = f"[{index}:a]{stereo_fmt}"
-            if suppress_native_speech and has_dl:
-                # 克隆配音覆盖原生说话片时深度抑制原片 300–3400Hz 人声频段，仅保留柔和低频环境氛围防双重叠音
-                chain += ",lowpass=f=280,equalizer=f=1200:t=q:w=0.6:g=-24"
-            chain += f",volume={native_volume}"
-            if fade_start is not None and vfade_dur > 0:
-                na_fade = min(float(fade_out), max(0.35, vfade_dur))
-                na_st = max(0.0, float(total) - na_fade)
-                chain += f",afade=t=out:st={na_st:.3f}:d={na_fade:.2f}"
-            if do_duck and duck_source == "native":
-                if total:
-                    chain += ",apad"
-                chain += ",asplit=2[na][na_sc_raw]"
-                chains.append(chain)
-                # 仅以人声频段（240–3400Hz）作为侧链触发信号，防止低频风声/环境底噪误压 BGM
-                chains.append("[na_sc_raw]highpass=f=240,lowpass=f=3400[na_sc]")
-            else:
-                chains.append(f"{chain}[na]")
-            labels.append("[na]")
-        elif kind == "sfx":
-            sfx_chain = f"[{index}:a]{stereo_fmt},volume=0.95"
-            if fade_start is not None:
-                sfx_fade = min(fade_out, 0.9)
-                sfx_st = max(0.0, float(total) - sfx_fade)
-                sfx_chain += f",afade=t=out:st={sfx_st:.3f}:d={sfx_fade:.2f}"
-            chains.append(f"{sfx_chain}[sfx]")
-            labels.append("[sfx]")
-        elif kind == "room_tone":
-            rt_vol = max(0.0, min(0.35, float(room_tone_volume if room_tone_volume is not None else 0.06)))
-            rt_chain = f"[{index}:a]{stereo_fmt},volume={rt_vol:.3f}"
-            if fade_start is not None:
-                rt_chain += f",afade=t=out:st={fade_start:.3f}:d={min(fade_out, 1.8):.2f}"
-            chains.append(f"{rt_chain}[rt]")
-            labels.append("[rt]")
-        else:  # dialogue:人声最大,强制立体声与轻微人声存在感增强
-            chain = f"[{index}:a]{stereo_fmt},volume=1.12"
-            if total:
-                chain += ",apad"
-            if do_duck and duck_source == "dialogue":
-                chain += ",asplit=2[dl][dl_sc]"
-            else:
-                chain += "[dl]"
-            chains.append(chain)
-            labels.append("[dl]")
-
-    if do_duck:
-        if duck_source == "dialogue":
-            chains.append("[bg_raw][dl_sc]sidechaincompress=threshold=0.032:ratio=3.0:attack=30:release=420[bg_duck]")
-        else:
-            chains.append("[bg_raw][na_sc]sidechaincompress=threshold=0.035:ratio=2.5:attack=35:release=450[bg_duck]")
-        labels.insert(0, "[bg_duck]")
-
+    workdir_p = Path(workdir)
     eff_total = total
-    if not eff_total and (bgm or room_tone_audio or dialogue_audio):
+    if not eff_total and (bgm or room_tone_audio or dialogue_audio or native_audio):
         try:
-            eff_total = probe_duration(Path(workdir) / video_name, ffmpeg)
+            eff_total = probe_duration(workdir_p / video_name, ffmpeg)
         except Exception:
             eff_total = None
 
-    if labels:
-        mix_tail = f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,{stereo_fmt}"
-        use_loudnorm = bool(loudnorm)
-        # 纯零静音轨（如无 BGM/无配音的纯默片或 anullsrc 合成占位音）进 FFmpeg loudnorm 会触发除以零 NaN 导致 AAC 编码失败
-        if use_loudnorm and len(audio_inputs) == 1 and audio_inputs[0][0] == "native" and native_audio:
-            na_p = Path(native_audio)
-            na_abs = na_p if na_p.is_absolute() else (Path(workdir) / na_p)
-            mv_db = probe_mean_volume_db(ffmpeg, na_abs) if na_abs.is_file() else None
-            if mv_db is not None and mv_db <= -80.0:
-                use_loudnorm = False
-        if use_loudnorm:
-            # 先按总时长截断再做 2-pass linear=true 线性响度校准，杜绝单遍动态 AGC 引发的静默段底噪呼吸抽吸
-            if eff_total and float(eff_total) > 0:
-                mix_tail += f",atrim=duration={float(eff_total):.3f},asetpts=PTS-STARTPTS"
-            ln_stats = _measure_loudnorm_linear_params(
-                ffmpeg, workdir, input_args_for_probe, chains[audio_chain_start:], mix_tail,
-                target_lufs=float(target_lufs), total=(float(eff_total) if eff_total else None),
-            )
-            if ln_stats:
-                mix_tail += (
-                    f",loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8"
-                    f":measured_I={ln_stats['measured_I']}:measured_TP={ln_stats['measured_TP']}"
-                    f":measured_LRA={ln_stats['measured_LRA']}:measured_thresh={ln_stats['measured_thresh']}"
-                    f":offset={ln_stats['offset']}:linear=true,{stereo_fmt}"
-                )
-            else:
-                mix_tail += f",loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8,{stereo_fmt}"
-        chains.append(f"{mix_tail}[a]")
-        audio_label = "[a]"
+    bgm_loop_tmp: Path | None = None
+    try:
+        args = [ffmpeg, "-y", "-i", video_name]
+        if approved_audio:
+            if any((bgm, native_audio, dialogue_audio, sfx_audio, room_tone_audio)):
+                raise ValueError("复用审片音轨时不能重新混音")
+            args += ["-i", str(approved_audio)]
+        audio_inputs = []
+        if bgm:
+            bgm_src = str(bgm)
+            bgm_p = Path(bgm_src)
+            bgm_abs = bgm_p if bgm_p.is_absolute() else (workdir_p / bgm_p)
+            loop_dur = float(total) if (total and float(total) > 0) else (float(eff_total) if (eff_total and float(eff_total) > 0) else 0.0)
+            used_xfade_loop = False
+            if loop_dur > 0 and bgm_abs.is_file():
+                bgm_dur = float(probe_duration(bgm_abs, ffmpeg) or 0.0)
+                if 0.2 < bgm_dur < loop_dur - 0.05:
+                    cand_tmp = workdir_p / f"._bgm_loop_{_uuid.uuid4().hex[:10]}.wav"
+                    built = _build_crossfade_looped_bgm(ffmpeg, bgm_abs, cand_tmp, loop_dur, crossfade_sec=1.5)
+                    if built is not None:
+                        bgm_loop_tmp = built
+                        bgm_src = built.name
+                        used_xfade_loop = True
+                    else:
+                        args += ["-stream_loop", "-1", "-t", f"{loop_dur:.3f}"]
+                elif bgm_dur <= 0.0:
+                    args += ["-stream_loop", "-1", "-t", f"{loop_dur:.3f}"]
+            elif total and float(total) > 0 and not used_xfade_loop:
+                args += ["-stream_loop", "-1", "-t", f"{float(total):.3f}"]
+            args += ["-i", bgm_src]
+            audio_inputs.append(("bgm", len(audio_inputs) + 1))
+        if native_audio:
+            args += ["-i", native_audio]
+            audio_inputs.append(("native", len(audio_inputs) + 1))
+        if dialogue_audio:
+            args += ["-i", dialogue_audio]
+            audio_inputs.append(("dialogue", len(audio_inputs) + 1))
+        if sfx_audio:
+            args += ["-i", str(sfx_audio)]
+            audio_inputs.append(("sfx", len(audio_inputs) + 1))
+        if room_tone_audio:
+            rt_p = Path(str(room_tone_audio))
+            rt_abs = rt_p if rt_p.is_absolute() else (workdir_p / rt_p)
+            rt_loop_dur = float(total) if (total and float(total) > 0) else (float(eff_total) if (eff_total and float(eff_total) > 0) else 0.0)
+            if rt_loop_dur > 0:
+                rt_dur = float(probe_duration(rt_abs, ffmpeg) or 0.0) if rt_abs.is_file() else 0.0
+                if rt_dur <= 0.0 or rt_dur < rt_loop_dur - 0.05:
+                    args += ["-stream_loop", "-1", "-t", f"{rt_loop_dur:.3f}"]
+            args += ["-i", str(room_tone_audio)]
+            audio_inputs.append(("room_tone", len(audio_inputs) + 1))
 
-    if chains:
-        args += ["-filter_complex", ";".join(chains)]
-    args += ["-map", video_label]
-    if approved_audio:
-        args += ["-map", "1:a:0", "-c:a", "copy"]
-    elif audio_label:
-        args += ["-map", audio_label]
-        args += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
-    else:
-        args += ["-an"]
-    if not approved_audio and eff_total and float(eff_total) > 0:
-        args += ["-t", f"{float(eff_total):.3f}"]
-    # -threads 默认 1:x264 多线程在高分辨率下会段错误(0xc0000005)。同一台机器上
-    # PyAV 自带的 libx264 和 WinGet 装的 ffmpeg 两个独立构建都复现:1890x1080 多线程
-    # 必崩、单线程 5/5 通过,1344x768 多线程则正常 —— 是线程竞态,与具体构建无关。
-    # 代价是慢(2520x1440 约 10 分钟/40 秒片)。机器没这毛病就在配置里调大 encode_threads。
-    if strip_metadata:
-        args += ["-map_metadata", "-1"]
-    run_h264_encode(
-        ffmpeg,
-        args,
-        ["-movflags", "+faststart", out_name],
-        crf=crf,
-        preset=preset,
-        threads=threads,
-        cwd=workdir,
-    )
-    return Path(workdir) / out_name
+        chains, video_label, simple_vf = [], "0:v", ""
+        # 电影统一母带收口放在转场之后、烧字幕之前，保持字幕边缘绝对锐利；自然尾帧淡出与可选帧率规整放在字幕之后
+        fm_key = str(film_mastering if film_mastering is not None else (film_finish if isinstance(film_finish, str) else "")).strip().lower()
+        vfade_filter = None
+        vfade_dur = float(video_fade_out or 0.0)
+        if vfade_dur > 0.05 and total and float(total) > vfade_dur + 0.1:
+            vfade_filter = f"fade=t=out:st={float(total) - vfade_dur:.3f}:d={vfade_dur:.3f}"
+        fps_filter = f"fps={int(output_fps)}" if (output_fps and int(output_fps) > 0) else None
+        if fm_key in ("kodak_2383", "kodak_2383_halation", "natural_2383", "film_2383", "natural_2383_cinema", "kodak_2383_cinema"):
+            from filmkit.pipeline import film_lut
+
+            cur_lbl = "[0:v]"
+            if transition_filter:
+                chains.append(f"{cur_lbl}{transition_filter}[v_tr]")
+                cur_lbl = "[v_tr]"
+            hal_op = 0.09 if fm_key.startswith("natural_2383") else 0.13
+            chains.extend(
+                film_lut.build_kodak_2383_halation_chains(
+                    cur_lbl, "[v_2383]", halation_opacity=hal_op, grain=1.8,
+                    organic_luma_grain=True, shutter_180=fm_key.endswith("_cinema"),
+                    vignette=fm_key in ("kodak_2383", "kodak_2383_cinema"),
+                )
+            )
+            post_chain = ",".join(x for x in (subtitle_filter, vfade_filter, fps_filter) if x)
+            if post_chain:
+                chains.append(f"[v_2383]{post_chain}[v]")
+                video_label = "[v]"
+            else:
+                video_label = "[v_2383]"
+        elif fm_key in ("luminous_porcelain", "porcelain_glow", "seedance_look"):
+            from filmkit.pipeline import film_lut
+
+            cur_lbl = "[0:v]"
+            if transition_filter:
+                chains.append(f"{cur_lbl}{transition_filter}[v_tr]")
+                cur_lbl = "[v_tr]"
+            chains.extend(film_lut.build_luminous_porcelain_chains(cur_lbl, "[v_lporc]", glow_opacity=0.0, glow_sigma=6.5))
+            post_chain = ",".join(x for x in (subtitle_filter, vfade_filter, fps_filter) if x)
+            if post_chain:
+                chains.append(f"[v_lporc]{post_chain}[v]")
+                video_label = "[v]"
+            else:
+                video_label = "[v_lporc]"
+        else:
+            finish_filter = (
+                build_film_mastering_filter(film_mastering)
+                if film_mastering is not None
+                else resolve_film_finish_filter(film_finish)
+            )
+            vchain = ",".join(x for x in (transition_filter, finish_filter, subtitle_filter, vfade_filter, fps_filter) if x)
+            if vchain:
+                # 简单单路视频滤镜改走独立 -vf，彻底隔离视频中段 SPS 变化对音频 filter_complex（sidechain/loudnorm）的重初始化冲击
+                simple_vf = vchain
+
+        audio_label = None
+        audio_chain_start = len(chains)
+        input_args_for_probe = list(args[2:])
+        fade_start = max(0.0, (total or 0) - fade_out) if total else None
+        has_bgm = any(k == "bgm" for k, _ in audio_inputs)
+        has_dl = any(k == "dialogue" for k, _ in audio_inputs)
+        has_native = any(k == "native" for k, _ in audio_inputs)
+        # 同时支持外置配音轨（dialogue）与原生音画轨（native，如 MiniMax-H3 / Gemini Omni / Seedance）触发 BGM 智能闪避
+        duck_source = "dialogue" if has_dl else ("native" if has_native else None)
+        do_duck = bool(duck_bgm and has_bgm and duck_source)
+        stereo_fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
+
+        labels = []
+        bound_dur = float(eff_total) if (eff_total and float(eff_total) > 0) else 0.0
+        pad_bound = f",apad=whole_dur={bound_dur:.3f},atrim=0:{bound_dur:.3f},asetpts=PTS-STARTPTS" if bound_dur > 0 else ",apad"
+        trim_bound = f",atrim=0:{bound_dur:.3f},asetpts=PTS-STARTPTS" if bound_dur > 0 else ""
+        for kind, index in audio_inputs:
+            if kind == "bgm":
+                chain = f"[{index}:a]{stereo_fmt}"
+                if bgm_vocal_pocket and (has_dl or has_native):
+                    # 电影混音关键技巧：在 2.2kHz 人声清晰度核心区轻挖 -2.5dB 频段空间，保留配乐低频温度同时让中文对白更通透
+                    chain += ",highpass=f=38,equalizer=f=2200:t=q:w=1.1:g=-2.5"
+                chain += f",volume={bgm_volume}"
+                if bgm_emotion_filter:
+                    chain += f",{bgm_emotion_filter}"
+                if fade_start is not None:
+                    chain += f",afade=t=out:st={fade_start:.3f}:d={fade_out}"
+                chain += f"{pad_bound}[bg_raw]" if do_duck else f"{pad_bound}[bg]"
+                chains.append(chain)
+                if not do_duck:
+                    labels.append("[bg]")
+            elif kind == "native":
+                chain = f"[{index}:a]{stereo_fmt}"
+                if suppress_native_speech and has_dl:
+                    # 克隆配音覆盖原生说话片时深度抑制原片 300–3400Hz 人声频段，仅保留柔和低频环境氛围防双重叠音
+                    chain += ",lowpass=f=280,equalizer=f=1200:t=q:w=0.6:g=-24"
+                chain += f",volume={native_volume}"
+                na_total = float(total) if (total and float(total) > 0.1) else (float(eff_total) if (eff_total and float(eff_total) > 0.1) else 0.0)
+                if fade_start is not None and vfade_dur > 0:
+                    na_fade = min(float(fade_out), max(0.35, vfade_dur))
+                    na_st = max(0.0, float(total) - na_fade)
+                    chain += f",afade=t=out:st={na_st:.3f}:d={na_fade:.2f}"
+                elif na_total > 0.1:
+                    # 即使不淡出画面，也对原生音轨末尾施加 40ms 极短防爆音收尾淡出，杜绝硬切咔嚓声
+                    na_st = max(0.0, na_total - 0.04)
+                    chain += f",afade=t=out:st={na_st:.3f}:d=0.04"
+                if do_duck and duck_source == "native":
+                    if bound_dur > 0:
+                        chain += pad_bound
+                    chain += ",asplit=2[na][na_sc_raw]"
+                    chains.append(chain)
+                    # 仅以人声频段（240–3400Hz）作为侧链触发信号，防止低频风声/环境底噪误压 BGM
+                    chains.append("[na_sc_raw]highpass=f=240,lowpass=f=3400[na_sc]")
+                else:
+                    if bound_dur > 0:
+                        chain += trim_bound
+                    chains.append(f"{chain}[na]")
+                labels.append("[na]")
+            elif kind == "sfx":
+                sfx_chain = f"[{index}:a]{stereo_fmt},volume=0.95"
+                if fade_start is not None:
+                    sfx_fade = min(fade_out, 0.9)
+                    sfx_st = max(0.0, float(total) - sfx_fade)
+                    sfx_chain += f",afade=t=out:st={sfx_st:.3f}:d={sfx_fade:.2f}"
+                sfx_chain += trim_bound
+                chains.append(f"{sfx_chain}[sfx]")
+                labels.append("[sfx]")
+            elif kind == "room_tone":
+                rt_vol = max(0.0, min(0.35, float(room_tone_volume if room_tone_volume is not None else 0.06)))
+                rt_chain = f"[{index}:a]{stereo_fmt},volume={rt_vol:.3f}"
+                if fade_start is not None:
+                    rt_chain += f",afade=t=out:st={fade_start:.3f}:d={min(fade_out, 1.8):.2f}"
+                rt_chain += trim_bound
+                chains.append(f"{rt_chain}[rt]")
+                labels.append("[rt]")
+            else:  # dialogue:人声最大,强制立体声与轻微人声存在感增强
+                chain = f"[{index}:a]{stereo_fmt},volume=1.12"
+                if bound_dur > 0:
+                    chain += pad_bound
+                if do_duck and duck_source == "dialogue":
+                    chain += ",asplit=2[dl][dl_sc]"
+                else:
+                    chain += "[dl]"
+                chains.append(chain)
+                labels.append("[dl]")
+
+        if do_duck:
+            if duck_source == "dialogue":
+                chains.append("[bg_raw][dl_sc]sidechaincompress=threshold=0.032:ratio=3.0:attack=30:release=420[bg_duck]")
+            else:
+                # 原生音轨侧链阈值提高至 0.08（约 -22dBFS），避免无词镜微弱环境拟音误抽吸 BGM
+                chains.append("[bg_raw][na_sc]sidechaincompress=threshold=0.08:ratio=2.5:attack=35:release=450[bg_duck]")
+            labels.insert(0, "[bg_duck]")
+
+        if labels:
+            mix_tail = f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,{stereo_fmt}"
+            use_loudnorm = bool(loudnorm)
+            # 纯零静音轨（如无 BGM/无配音的纯默片或 anullsrc 合成占位音）进 FFmpeg loudnorm 会触发除以零 NaN 导致 AAC 编码失败
+            if use_loudnorm and len(audio_inputs) == 1 and audio_inputs[0][0] == "native" and native_audio:
+                na_p = Path(native_audio)
+                na_abs = na_p if na_p.is_absolute() else (workdir_p / na_p)
+                mv_db = probe_mean_volume_db(ffmpeg, na_abs) if na_abs.is_file() else None
+                if mv_db is not None and mv_db <= -80.0:
+                    use_loudnorm = False
+            if use_loudnorm:
+                # 先按总时长截断再做 2-pass linear=true 线性响度校准，杜绝单遍动态 AGC 引发的静默段底噪呼吸抽吸
+                if eff_total and float(eff_total) > 0:
+                    mix_tail += f",atrim=duration={float(eff_total):.3f},asetpts=PTS-STARTPTS"
+                ln_stats = _measure_loudnorm_linear_params(
+                    ffmpeg, workdir, input_args_for_probe, chains[audio_chain_start:], mix_tail,
+                    target_lufs=float(target_lufs), total=(float(eff_total) if eff_total else None),
+                )
+                if ln_stats:
+                    mix_tail += (
+                        f",loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8"
+                        f":measured_I={ln_stats['measured_I']}:measured_TP={ln_stats['measured_TP']}"
+                        f":measured_LRA={ln_stats['measured_LRA']}:measured_thresh={ln_stats['measured_thresh']}"
+                        f":offset={ln_stats['offset']}:linear=true,{stereo_fmt}"
+                    )
+                else:
+                    mix_tail += f",loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=8,{stereo_fmt}"
+            chains.append(f"{mix_tail}[a]")
+            audio_label = "[a]"
+
+        if chains:
+            args += ["-filter_complex", ";".join(chains)]
+        if simple_vf:
+            args += ["-vf", simple_vf]
+        args += ["-map", video_label]
+        if approved_audio:
+            args += ["-map", "1:a:0", "-c:a", "copy"]
+        elif audio_label:
+            args += ["-map", audio_label]
+            args += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
+        else:
+            args += ["-an"]
+        if not approved_audio and eff_total and float(eff_total) > 0:
+            args += ["-t", f"{float(eff_total):.3f}"]
+        # -threads 默认 1:x264 多线程在高分辨率下会段错误(0xc0000005)。同一台机器上
+        # PyAV 自带的 libx264 和 WinGet 装的 ffmpeg 两个独立构建都复现:1890x1080 多线程
+        # 必崩、单线程 5/5 通过,1344x768 多线程则正常 —— 是线程竞态,与具体构建无关。
+        # 代价是慢(2520x1440 约 10 分钟/40 秒片)。机器没这毛病就在配置里调大 encode_threads。
+        if strip_metadata:
+            args += ["-map_metadata", "-1"]
+        run_h264_encode(
+            ffmpeg,
+            args,
+            ["-movflags", "+faststart", out_name],
+            crf=crf,
+            preset=preset,
+            threads=threads,
+            cwd=workdir,
+            hw_mode=_resolve_master_hw_mode(),
+        )
+        return workdir_p / out_name
+    finally:
+        if bgm_loop_tmp is not None:
+            bgm_loop_tmp.unlink(missing_ok=True)
 
 
 def _probe_video_fps(src, ffmpeg, ffprobe=None):
@@ -3304,7 +3461,7 @@ def _probe_video_fps(src, ffmpeg, ffprobe=None):
 
 
 def split_by_frames(ffmpeg, src, workdir, prefix, seg_frames, fps, crf=12, threads=1):
-    """把视频按真实帧率与帧数切成若干段（保音轨，防非 24fps 丢帧与尾段过短崩坏），返回相对 workdir 的段文件名列表。"""
+    """把视频按真实帧率与精确帧号切成若干段（零关键帧漂移、默认纯净 libx264 crf=12 绝不吃硬件压伪影），返回相对 workdir 的段文件名列表。"""
     src = Path(src).resolve()
     actual_fps = _probe_video_fps(src, ffmpeg) or float(fps or 24)
     dur = float(probe_duration(src, ffmpeg) or 0.0)
@@ -3321,36 +3478,56 @@ def split_by_frames(ffmpeg, src, workdir, prefix, seg_frames, fps, crf=12, threa
         ranges.append((start, end))
         start = end
 
+    src_has_audio = has_audio(src, ffmpeg)
+    hw_mode = _resolve_master_hw_mode()
     names = []
     for i, (seg_start, seg_end) in enumerate(ranges):
         n = seg_end - seg_start
         if n <= 0:
             break
+        is_last = i == len(ranges) - 1
         name = f"{prefix}_seg{i:02d}.mp4"
+        if is_last:
+            vf_trim = f"trim=start_frame={seg_start},setpts=PTS-STARTPTS"
+        else:
+            vf_trim = f"trim=start_frame={seg_start}:end_frame={seg_end},setpts=PTS-STARTPTS"
+        prefix_cmd = [
+            ffmpeg, "-y", "-v", "error",
+            "-i", str(src),
+            "-vf", vf_trim,
+        ]
+        if src_has_audio:
+            start_s = seg_start / actual_fps
+            if is_last:
+                af_trim = f"atrim=start={start_s:.6f},asetpts=PTS-STARTPTS"
+            else:
+                end_s = seg_end / actual_fps
+                af_trim = f"atrim=start={start_s:.6f}:end={end_s:.6f},asetpts=PTS-STARTPTS"
+            suffix_cmd = [
+                "-af", af_trim,
+                "-c:a", "aac", "-b:a", "256k",
+                "-movflags", "+faststart", name,
+            ]
+        else:
+            suffix_cmd = ["-an", "-movflags", "+faststart", name]
         run_h264_encode(
             ffmpeg,
-            [
-                ffmpeg, "-y", "-v", "error",
-                "-ss", f"{seg_start / actual_fps:.6f}", "-i", str(src),
-                "-frames:v", str(n),
-            ],
-            [
-                "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart", name,
-            ],
+            prefix_cmd,
+            suffix_cmd,
             crf=crf,
             preset="veryfast",
             threads=threads,
             cwd=workdir,
+            hw_mode=hw_mode,
         )
         names.append(name)
     return names, total
 
 
 def mux_audio_from(ffmpeg, workdir, video_name, audio_src, out_name, threads=1):
-    """把 audio_src 的音轨接到 video_name 上(画面 -c copy 不重编码)。
+    """把 audio_src 的音轨无损直拷接到 video_name 上(画面 -c:v copy、音频优先 -c:a copy，异常时回退 aac 256k)。
 
-    audio_src 没有音轨时退化成直接改名 —— 不报错,因为有些镜本来就是静音的。
+    audio_src 没有音轨时退化成直接流拷贝 —— 不报错,因为有些镜本来就是静音的。
     """
     audio_src = Path(audio_src)
     if not audio_src.is_absolute():
@@ -3359,9 +3536,14 @@ def mux_audio_from(ffmpeg, workdir, video_name, audio_src, out_name, threads=1):
         run([ffmpeg, "-y", "-v", "error", "-i", video_name,
              "-c", "copy", "-movflags", "+faststart", out_name], cwd=workdir)
         return Path(workdir) / out_name
-    run([ffmpeg, "-y", "-v", "error", "-i", video_name, "-i", str(audio_src),
-         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-         "-shortest", "-movflags", "+faststart", out_name], cwd=workdir)
+    try:
+        run([ffmpeg, "-y", "-v", "error", "-i", video_name, "-i", str(audio_src),
+             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy",
+             "-shortest", "-movflags", "+faststart", out_name], cwd=workdir)
+    except FFmpegError:
+        run([ffmpeg, "-y", "-v", "error", "-i", video_name, "-i", str(audio_src),
+             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
+             "-shortest", "-movflags", "+faststart", out_name], cwd=workdir)
     return Path(workdir) / out_name
 
 def cleanup(workdir, names):
@@ -3443,29 +3625,127 @@ def _append_fx_filter(vf, fx):
     return vf
 
 
+def _probe_video_stream_info(src, ffmpeg, ffprobe=None) -> tuple[int, int, float | None, str, str]:
+    """用 ffprobe 读取首条视频流的 (width, height, fps, codec_name, pix_fmt)，失败返回零值占位。"""
+    import json as _json
+
+    fp = ffprobe or find_ffprobe(ffmpeg)
+    if not fp:
+        w, h = probe_resolution(src, ffmpeg, ffprobe)
+        return w, h, _probe_video_fps(src, ffmpeg, ffprobe), "", ""
+    try:
+        proc = subprocess.run(
+            [
+                str(fp), "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,codec_name,pix_fmt",
+                "-of", "json", str(src),
+            ],
+            capture_output=True, text=True, errors="replace", timeout=15,
+        )
+        streams = (_json.loads(proc.stdout or "{}") or {}).get("streams") or []
+        if not streams:
+            return 0, 0, None, "", ""
+        st = streams[0]
+        w = int(st.get("width") or 0)
+        h = int(st.get("height") or 0)
+        fps_val: float | None = None
+        for key in ("avg_frame_rate", "r_frame_rate"):
+            raw = str(st.get(key) or "").strip()
+            if "/" in raw:
+                num, den = raw.split("/", 1)
+                if float(den) > 0:
+                    cand = float(num) / float(den)
+                    if 5.0 <= cand <= 120.0:
+                        fps_val = cand
+                        break
+            elif raw:
+                cand = float(raw)
+                if 5.0 <= cand <= 120.0:
+                    fps_val = cand
+                    break
+        codec = str(st.get("codec_name") or "").strip().lower()
+        pix_fmt = str(st.get("pix_fmt") or "").strip().lower()
+        return w, h, fps_val, codec, pix_fmt
+    except Exception:
+        return 0, 0, None, "", ""
+
+
 def normalize_clip(ffmpeg, src, dst, width, height, fps, *, start=None, duration=None,
                    fx=None, crf=18, preset="medium", threads=1):
-    """把外部视频(如 LTX-2.3 H3 / SeedVR2 / Veo)统一成与片子匹配的 h264/yuv420p/fps/分辨率,支持叠加微特效并保留原音轨。"""
+    """把外部视频统一成与片子匹配的 h264/yuv420p/fps/分辨率/BT.709，同规格免重编码零损耗直拷，音频优先 -c:a copy。"""
     src = Path(src).resolve()
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    args = [ffmpeg, "-y", "-v", "error"]
+    tw, th, tfps = int(width), int(height), float(fps)
+    has_fx = bool(fx and str(fx).strip())
+    need_trim = bool(start is not None and float(start) > 0.001)
+    if not need_trim and duration is not None:
+        src_dur = float(probe_duration(src, ffmpeg) or 0.0)
+        if src_dur <= 0.0 or src_dur > float(duration) + 0.02:
+            need_trim = True
+
+    if not has_fx and not need_trim:
+        sw, sh, sfps, scodec, spix = _probe_video_stream_info(src, ffmpeg)
+        if (
+            sw == tw
+            and sh == th
+            and sfps is not None
+            and abs(sfps - tfps) < 0.05
+            and scodec == "h264"
+            and spix == "yuv420p"
+        ):
+            if src == dst.resolve():
+                return dst
+            if src.suffix.lower() == ".mp4" and dst.suffix.lower() == ".mp4":
+                shutil.copy2(src, dst)
+                return dst
+            try:
+                run([ffmpeg, "-y", "-v", "error", "-i", str(src), "-c", "copy", "-movflags", "+faststart", str(dst)])
+                return dst
+            except FFmpegError:
+                pass
+
+    in_place = src == dst.resolve()
+    out_target = dst.with_name(f".{dst.stem}_norm_tmp{dst.suffix}") if in_place else dst
+    prefix = [ffmpeg, "-y", "-v", "error"]
     if start is not None:
-        args += ["-ss", f"{float(start):.3f}"]
-    args += ["-i", str(src)]
+        prefix += ["-ss", f"{float(start):.3f}"]
+    prefix += ["-i", str(src)]
     if duration is not None:
-        args += ["-t", f"{float(duration):.3f}"]
-    vf = (f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase,"
-          f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)}")
+        prefix += ["-t", f"{float(duration):.3f}"]
+    vf = (
+        f"scale={tw}:{th}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={tw}:{th},setsar=1,fps={int(fps)}"
+    )
     vf = _append_fx_filter(vf, fx)
-    args += ["-vf", vf, "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
-             "-threads", str(threads), "-pix_fmt", "yuv420p"]
-    if has_audio(src, ffmpeg):
-        args += ["-c:a", "aac", "-b:a", "192k"]
-    else:
-        args += ["-an"]
-    args += ["-movflags", "+faststart", str(dst)]
-    run(args)
+    prefix += ["-vf", vf]
+    hw_mode = _resolve_master_hw_mode()
+    src_has_audio = has_audio(src, ffmpeg)
+    try:
+        if src_has_audio:
+            try:
+                run_h264_encode(
+                    ffmpeg, prefix,
+                    ["-c:a", "copy", "-movflags", "+faststart", str(out_target)],
+                    crf=crf, preset=preset, threads=threads, hw_mode=hw_mode,
+                )
+            except FFmpegError:
+                run_h264_encode(
+                    ffmpeg, prefix,
+                    ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(out_target)],
+                    crf=crf, preset=preset, threads=threads, hw_mode=hw_mode,
+                )
+        else:
+            run_h264_encode(
+                ffmpeg, prefix,
+                ["-an", "-movflags", "+faststart", str(out_target)],
+                crf=crf, preset=preset, threads=threads, hw_mode=hw_mode,
+            )
+        if in_place:
+            out_target.replace(dst)
+    finally:
+        if in_place and out_target.exists():
+            out_target.unlink(missing_ok=True)
     return dst
 
 
@@ -3563,7 +3843,8 @@ Dialogue: 2,{ass_timestamp(0.08)},{ass_timestamp(dur)},Main,,0,0,0,,{{\\pos({w /
         "-f", "lavfi", "-i", f"color=c=0x1e2230:s={w}x{h}:r={fps_i}:d={dur:.3f}",
         "-vf", vf, "-an",
         "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
-        "-threads", str(threads), "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-threads", str(threads), "-pix_fmt", "yuv420p", *BT709_COLOR_ARGS,
+        "-movflags", "+faststart",
         dst_name,
     ], cwd=workdir)
     try:

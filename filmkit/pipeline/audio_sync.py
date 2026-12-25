@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import array
 import base64
+import difflib
 import json
 import math
 import os
@@ -28,10 +29,115 @@ from typing import Any
 
 
 _PUNCT_RE = re.compile(r"[\s，,。\.！？!?\-—…·、；;：:\"'“”‘’（）()《》【】\[\]]+")
+_CLAUSE_DELIM_RE = re.compile(r"(?:……|\.{3}|——|—|[，,。！？!?；;])[”’」』）\)]*")
 
 
 def _strip_punct(text: str) -> str:
     return _PUNCT_RE.sub("", (text or "").strip())
+
+
+def _split_clauses(text: str) -> list[str]:
+    """按中文自然分句标点（含省略号、破折号、分号）拆句，避免长句整块折成 3 行大字幕遮挡人脸。"""
+    s = (text or "").strip()
+    if not s:
+        return []
+    parts: list[str] = []
+    start = 0
+    for m in _CLAUSE_DELIM_RE.finditer(s):
+        end = m.end()
+        chunk = s[start:end].strip()
+        if chunk and _strip_punct(chunk):
+            parts.append(chunk)
+            start = end
+    tail = s[start:].strip()
+    if tail:
+        if parts and not _strip_punct(tail):
+            parts[-1] = parts[-1] + tail
+        else:
+            parts.append(tail)
+    return parts or [s]
+
+
+def _map_asr_segments_to_expected(
+    raw_segs: list[tuple[float, float, str]],
+    expected_line: str,
+) -> list[tuple[float, float, str]]:
+    """保留 Gemini ASR 分句起止时间戳，并将各分句文字精准映射回剧本标准汉字（消除同音字错别字与多读角色名）。"""
+    exp = (expected_line or "").strip()
+    if not raw_segs or not exp:
+        return raw_segs
+    if len(raw_segs) == 1:
+        return [(raw_segs[0][0], raw_segs[0][1], exp)]
+
+    s_clean = "".join(_strip_punct(txt) for _, _, txt in raw_segs)
+    e_clean = _strip_punct(exp)
+    if not s_clean or not e_clean:
+        return [(raw_segs[0][0], raw_segs[-1][1], exp)]
+
+    # 建立 s_clean 下标 -> e_clean 下标的连续单调映射
+    s_to_e = [0] * (len(s_clean) + 1)
+    sm = difflib.SequenceMatcher(None, s_clean, e_clean)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for d in range(i2 - i1):
+                s_to_e[i1 + d] = j1 + d
+            s_to_e[i2] = j2
+        elif tag == "replace":
+            slen = max(1, i2 - i1)
+            elen = j2 - j1
+            for d in range(i2 - i1):
+                s_to_e[i1 + d] = j1 + int(round(d * elen / slen))
+            s_to_e[i2] = j2
+        elif tag == "delete":
+            for d in range(i2 - i1):
+                s_to_e[i1 + d] = j1
+            s_to_e[i2] = j1
+        elif tag == "insert":
+            s_to_e[i1] = j2
+
+    # 建立 e_clean 字符终点下标 (0..len(e_clean)) -> expected_line 原始字符串切分点（附带紧邻后置标点）
+    e_raw_end = [0] * (len(e_clean) + 1)
+    ci = 0
+    pos = 0
+    n_exp = len(exp)
+    while pos < n_exp and ci < len(e_clean):
+        if _PUNCT_RE.match(exp[pos]):
+            pos += 1
+            continue
+        ci += 1
+        pos += 1
+        # 将紧跟在本字后的标点归属到当前分句末尾（避免句首悬空标点）
+        end_pos = pos
+        while end_pos < n_exp and _PUNCT_RE.match(exp[end_pos]):
+            if exp[end_pos] in "“‘（(《【[":
+                break
+            end_pos += 1
+        e_raw_end[ci] = end_pos
+    e_raw_end[len(e_clean)] = n_exp
+
+    mapped: list[tuple[float, float, str]] = []
+    s_cursor = 0
+    prev_raw = 0
+    for idx_s, (s_t, e_t, txt) in enumerate(raw_segs):
+        s_cursor += len(_strip_punct(txt))
+        if idx_s == len(raw_segs) - 1:
+            raw_end = n_exp
+        else:
+            e_idx = max(0, min(len(e_clean), s_to_e[min(s_cursor, len(s_clean))]))
+            raw_end = max(prev_raw, e_raw_end[e_idx])
+        piece = exp[prev_raw:raw_end].strip()
+        if piece:
+            mapped.append((s_t, e_t, piece))
+            prev_raw = raw_end
+    if prev_raw < n_exp:
+        rem = exp[prev_raw:].strip()
+        if rem:
+            if mapped:
+                st_l, en_l, txt_l = mapped[-1]
+                mapped[-1] = (st_l, en_l, txt_l + rem)
+            else:
+                mapped.append((raw_segs[0][0], raw_segs[-1][1], rem))
+    return mapped or [(raw_segs[0][0], raw_segs[-1][1], exp)]
 
 
 def char_coverage_ratio(spoken: str, expected: str) -> float:
@@ -284,11 +390,22 @@ def align_clauses_to_audio(
 
     # 1. 提取分句文本与先验时间
     segs: list[tuple[float, float, str]] = []
-    # 字幕以剧本为准。只有逐字匹配时才采纳听写分句，避免识别出的错别字和额外人名被烧进视频。
+    # 字幕以剧本为准：只要 ASR 文本与原剧本相似度 >= 0.85（允许少量同音字如 的/得、他/她、哪/那、落槌/落锤），
+    # 即保留 Gemini ASR 的精准分句起止时间戳，并将各分句汉字映射回剧本标准文本；相似度 < 0.85 才弃用降级。
+    asr_needs_remap = False
     if asr_result and expected_line:
         words = "".join(str(x.get("text") or "") for x in (asr_result.get("segments") or []) if isinstance(x, dict))
-        if _strip_punct(words or asr_result.get("spoken_text") or "") != _strip_punct(expected_line):
-            asr_result = None
+        s_clean = _strip_punct(words or asr_result.get("spoken_text") or "")
+        e_clean = _strip_punct(expected_line)
+        if s_clean != e_clean:
+            sim_ratio = max(
+                difflib.SequenceMatcher(None, s_clean, e_clean).ratio() if (s_clean and e_clean) else 0.0,
+                char_coverage_ratio(s_clean, e_clean) if (s_clean and e_clean) else 0.0,
+            )
+            if sim_ratio < 0.85:
+                asr_result = None
+            else:
+                asr_needs_remap = True
     if asr_result and isinstance(asr_result.get("segments"), list):
         for item in asr_result["segments"]:
             if not isinstance(item, dict):
@@ -299,13 +416,15 @@ def align_clauses_to_audio(
             s_t = max(0.0, min(dur, float(item.get("start") or 0.0)))
             e_t = max(s_t + 0.2, min(dur, float(item.get("end") or dur)))
             segs.append((s_t, e_t, txt))
+        if segs and expected_line and asr_needs_remap:
+            segs = _map_asr_segments_to_expected(segs, expected_line)
 
     if not segs:
-        fallback_txt = str((asr_result or {}).get("spoken_text") or expected_line or "").strip()
+        fallback_txt = str(expected_line or (asr_result or {}).get("spoken_text") or "").strip()
         if not fallback_txt:
             return []
-        # 按中文自然句号/逗号/问号/叹号拆分
-        parts = [x.strip() for x in re.split(r"(?<=[，,。！？!?])", fallback_txt) if x.strip()]
+        # 按中文自然标点（含省略号、破折号、分号）拆分
+        parts = _split_clauses(fallback_txt)
         st0, en0, _ = detect_speech_window(ffmpeg, media_path, dur)
         weights = [max(1, len(_strip_punct(x))) for x in parts]
         total_w = sum(weights) or 1

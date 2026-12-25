@@ -246,9 +246,21 @@ def extract_frame_face_metrics(
     if pts_roi.shape[0] < 729:
         return {"face_visible": False}
 
-    # 用核心面部点（双目+虹膜+内唇+鼻）的中位 sigma 判断是否有可信人脸（剔除背影/空景/糊脸）
+    # 用核心面部点（双目+虹膜+内唇）的中位 sigma 判断是否有可信人脸（剔除背影/空景/糊脸）；
+    # 在 3/4 侧脸、低头或眼镜反光场景下，远侧眼常被鼻梁/镜框遮挡导致单眼 sigma 偏高，此时以近侧清晰眼+内唇为准防止误杀自然侧脸
+    l_eye_all = list(_LEFT_EYE_IDX + _LEFT_IRIS_IDX)
+    r_eye_all = list(_RIGHT_EYE_IDX + _RIGHT_IRIS_IDX)
+    l_eye_sig = float(np.median(sig_roi[l_eye_all]))
+    r_eye_sig = float(np.median(sig_roi[r_eye_all]))
+    min_eye_sig = min(l_eye_sig, r_eye_sig)
+    max_eye_sig = max(l_eye_sig, r_eye_sig)
     core_idx = _LEFT_EYE_IDX + _RIGHT_EYE_IDX + _LEFT_IRIS_IDX + _RIGHT_IRIS_IDX + _INNER_LIP_IDX
-    core_sig = float(np.median(sig_roi[list(core_idx)]))
+    raw_core_sig = float(np.median(sig_roi[list(core_idx)]))
+    if max_eye_sig >= min_eye_sig * 1.8 and min_eye_sig <= 3.2:
+        near_eye_all = l_eye_all if l_eye_sig <= r_eye_sig else r_eye_all
+        core_sig = float(np.median(sig_roi[near_eye_all + list(_INNER_LIP_IDX)]))
+    else:
+        core_sig = raw_core_sig
     all_sig = float(np.median(sig_roi))
 
     l_iris = pts_roi[list(_LEFT_IRIS_IDX)]
@@ -321,6 +333,8 @@ def extract_frame_face_metrics(
     return {
         "face_visible": True,
         "face_width_ratio": round((fx1 - fx0) / max(iw, 1), 4),
+        "face_cx_ratio": round(cx_img / max(iw, 1), 4),
+        "face_cy_ratio": round(cy_img / max(ih, 1), 4),
         "core_sigma_px": round(core_sig, 3),
         "median_sigma_px": round(all_sig, 3),
         "iod_roi": round(iod, 2),
@@ -363,13 +377,23 @@ def aggregate_gnm_face_sequence(
             "face_frames": len(visible_idx),
         }
 
-    # 按硬切与断脸边界切成连续同脸片段，确保差分与相关性绝不跨切镜污染
+    # 按硬切、重定位跨人跳变与断脸边界切成连续同脸片段，确保差分与相关性绝不跨切镜或跨角色污染
     segments: list[list[int]] = []
     cur: list[int] = []
     for i in range(n_total):
         if i in cuts and cur:
             segments.append(cur)
             cur = []
+        elif cur and frame_metrics[i].get("face_visible"):
+            prev_m = frame_metrics[cur[-1]]
+            cur_m = frame_metrics[i]
+            if (cur_m.get("relocalized") or cur_m.get("relocalized_jump")) and (
+                "face_cx_ratio" in prev_m
+                and "face_cx_ratio" in cur_m
+                and abs(float(cur_m["face_cx_ratio"]) - float(prev_m["face_cx_ratio"])) > 0.22
+            ):
+                segments.append(cur)
+                cur = []
         if frame_metrics[i].get("face_visible"):
             cur.append(i)
         elif cur:
@@ -378,12 +402,24 @@ def aggregate_gnm_face_sequence(
     if cur:
         segments.append(cur)
 
-    # 1) 面部几何完整度（0..1）：核心点中位不确定度 0.7~2.2px 为清晰正常脸，>4.5px 为明显模糊/畸变
+    # 1) 面部几何完整度（0..1）：核心点中位不确定度 0.7~2.2px 为清晰正常脸，>4.5px 为明显模糊/畸变；
+    # 3/4 侧脸 / 低头看物 / 眼镜场景远侧眼易遮挡导致 sigma 轻度偏高，适当放宽门槛避免误杀自然表演
     core_sigs = np.array([float(frame_metrics[i]["core_sigma_px"]) for i in visible_idx], dtype=np.float32)
+    vis_yaws = [abs(float(frame_metrics[i].get("yaw_proxy") or 0.0)) for i in visible_idx]
+    vis_ears = [float(frame_metrics[i].get("ear") or 0.28) for i in visible_idx]
+    vis_pitches = [float(frame_metrics[i].get("pitch_proxy") or 0.0) for i in visible_idx]
+    angled_or_bowed = (
+        (float(np.mean(vis_yaws)) >= 0.11)
+        or (float(np.median(vis_ears)) < 0.18)
+        or (float(np.median(vis_pitches)) >= 0.52)
+    )
     med_sig = float(np.median(core_sigs))
     p90_sig = float(np.percentile(core_sigs, 90))
-    face_integrity = max(0.0, min(1.0, 1.0 - max(0.0, med_sig - 1.35) / 5.5 - max(0.0, p90_sig - 3.6) / 14.0))
-    face_distortion_flag = (med_sig > 4.2) or (face_integrity < 0.55)
+    sig_base = 2.0 if angled_or_bowed else 1.35
+    face_integrity = max(0.0, min(1.0, 1.0 - max(0.0, med_sig - sig_base) / 5.5 - max(0.0, p90_sig - (4.6 if angled_or_bowed else 3.6)) / 14.0))
+    sig_distort_thr = 5.4 if angled_or_bowed else 4.2
+    int_distort_thr = 0.40 if angled_or_bowed else 0.55
+    face_distortion_flag = (med_sig > sig_distort_thr) or (face_integrity < int_distort_thr)
 
     # 2) 微表情鲜活度（0..1）+ 眨眼次数：仅在连续片段内算变化量，避免切镜换人虚高
     lip_stds: list[float] = []
@@ -454,7 +490,11 @@ def aggregate_gnm_face_sequence(
 
     gaze_stare_ratio = float(stare_frames) / denom
     mean_yaw_abs = float(np.mean(yaw_abs_list)) if yaw_abs_list else 0.0
-    dead_stare_flag = (gaze_stare_ratio >= 0.72) and (expression_liveliness < 0.45) and (total_seg_frames >= 8)
+    clip_dur_s = float(n_total) / max(1.0, float(eff_fps or 8.0))
+    # 短镜（<=4.5s）在 8fps 下易漏采 80ms 眨眼，不因 blink_events==0 把有微表情的正常直视镜头误判为死盯
+    short_clip = clip_dur_s <= 4.5
+    stare_live_thr = 0.32 if (short_clip and blink_events == 0) else 0.45
+    dead_stare_flag = (gaze_stare_ratio >= 0.72) and (expression_liveliness < stare_live_thr) and (total_seg_frames >= 8)
     flat_expression_flag = (expression_liveliness < 0.30) and (total_seg_frames >= 8)
 
     # 3) 真口型同步（支持 OTS 正反打：在连续有声露脸段中取说话段相关度，同时抓全片闭嘴腹语）
@@ -542,8 +582,8 @@ def aggregate_gnm_face_sequence(
     if face_distortion_flag:
         issues.append(f"gnm_face_distortion(sigma={med_sig:.2f}px)")
 
-    # 仅惩罚呆板僵直死盯（低表情鲜活度 <0.45 或全程零眨眼）；高鲜活度且有自然眨眼的直视镜头/近轴正脸零扣分
-    stare_weight = 1.0 if (expression_liveliness < 0.45 or blink_events == 0) else 0.0
+    # 仅惩罚呆板僵直死盯（低表情鲜活度，或长镜 >4.5s 全程零眨眼）；短镜不因 8fps 漏采眨眼误扣分
+    stare_weight = 1.0 if (expression_liveliness < stare_live_thr or (not short_clip and blink_events == 0)) else 0.0
     stare_penalty = max(0.0, gaze_stare_ratio - 0.35) * 1.35 * stare_weight
     gnm_face_score = round(
         0.34 * lip_sync_score
@@ -681,6 +721,8 @@ def evaluate_clip_face_gnm(
         ih, iw = rgb.shape[:2]
         if i in cuts:
             tracked_box = None
+        prev_box = tracked_box
+        relocalized = False
         with _RUNNER_LOCK:
             if tracked_box is None:
                 _, s1, _, b1 = _infer_glr_roi(runner, rgb, roi_size, box=None)
@@ -695,7 +737,15 @@ def evaluate_clip_face_gnm(
                     _, s1, _, b1 = _infer_glr_roi(runner, rgb, roi_size, box=None)
                     if float(np.median(s1)) <= 14.0:
                         pts_r, sig_r, pts_i, next_box = _infer_glr_roi(runner, rgb, roi_size, box=b1)
+                        relocalized = True
         fm = extract_frame_face_metrics(pts_r, sig_r, pts_i, (ih, iw))
+        if relocalized and prev_box is not None and fm.get("face_visible"):
+            prev_cx = 0.5 * (prev_box[0] + prev_box[2])
+            new_cx = 0.5 * (next_box[0] + next_box[2])
+            # 双人镜全图重定位跳到另一张脸（中心横跳 >22% 帧宽）时补切点，避免跨人比脸宽误报 face_scale_change
+            if abs(new_cx - prev_cx) > 0.22 * float(max(1, iw)):
+                cuts.add(i)
+                fm["relocalized_jump"] = True
         frame_metrics.append(fm)
         tracked_box = next_box if fm.get("face_visible") else None
 

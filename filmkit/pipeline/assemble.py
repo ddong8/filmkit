@@ -78,6 +78,24 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     is_viral_skit = export_profile == "viral_skit"
     strip_speaker = bool(cfg.get("strip_speaker_prefix", is_clean_film or is_viral_skit))
 
+    # 探测实际片源分辨率（例如已超分至 1080x1890 / 1080x1920），供片尾卡与 ASS PlayRes 严格对齐，杜绝 -c:v copy 异分辨率硬拼花屏
+    out_w = int(cfg.get("width", 1080))
+    out_h = int(cfg.get("height", 1920))
+    out_fps = int(cfg.get("fps", 24))
+    for seg_rel in segments:
+        seg_p = Path(workdir) / seg_rel
+        if seg_p.is_file():
+            try:
+                dw, dh = vid.probe_resolution(seg_p, ffmpeg, ffprobe)
+                if dw > 0 and dh > 0:
+                    out_w, out_h = int(dw), int(dh)
+                dfps = vid._probe_video_fps(seg_p, ffmpeg, ffprobe)
+                if dfps and dfps >= 5.0:
+                    out_fps = max(1, int(round(dfps)))
+                break
+            except Exception:
+                break
+
     # 商业漫剧片尾悬念追更卡（纯净电影版与爆梗段子版均禁用黑底追更尾卡，防止被误判为分集短剧）
     end_card_text = "" if (is_clean_film or is_viral_skit) else (cfg.get("end_card") or "").strip()
     end_card_dur = float(cfg.get("end_card_duration") or 2.4)
@@ -86,9 +104,9 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         end_card_start = sum(durations)
         vid.make_end_card(
             ffmpeg, workdir, "_endcard.mp4",
-            width=int(cfg.get("width", 1080)),
-            height=int(cfg.get("height", 1920)),
-            fps=int(cfg.get("fps", 24)),
+            width=out_w,
+            height=out_h,
+            fps=out_fps,
             duration=end_card_dur,
             text=end_card_text,
             crf=cfg.get("crf", 18),
@@ -184,8 +202,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
             vid.write_ass(
                 workdir / ass_name,
                 subtitles,
-                width=int(cfg.get("width", 1080)),
-                height=int(cfg.get("height", 1920)),
+                width=out_w,
+                height=out_h,
                 preset=sub_preset,
                 title_banner=title_banner,
                 split_sentences=bool(cfg.get("subtitle_split", True)),
@@ -250,7 +268,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         if p_slam:
             sfx_items.append((max(0.0, total - end_card_dur), p_slam, 0.92))
     if sfx_items:
-        sfx_track = vid.make_sfx_track(ffmpeg, workdir, sfx_items, "_sfx.m4a", total=total)
+        sfx_track = vid.make_sfx_track(ffmpeg, workdir, sfx_items, "_sfx.wav", total=total)
         log(f"  点状 SFX 音效: 已精准排轨 {len(sfx_items)} 处")
 
     if not use_xfade:
@@ -358,7 +376,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                         nf_cat = audio_post.align_foley_clips(
                             ffmpeg, nf_parts, starts, raw_vid_durations, total, workdir / "_neural_foley_full.wav",
                         )
-                        nf_mixed = workdir / "_cat_audio_nf.m4a"
+                        nf_mixed = workdir / "_cat_audio_nf.wav"
                         audio_post.mix_foley_under_dialogue(ffmpeg, workdir / native, nf_cat, nf_mixed, foley_volume=0.30)
                         cleanup_extra.append(nf_cat.name)
                         if nf_mixed.is_file() and nf_mixed.stat().st_size > 4096:
@@ -371,11 +389,11 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         bgm = None
     bgm_start = float(cfg.get("bgm_start") or 0.0)
     if bgm and bgm_start > 0.1:
-        trimmed_bgm = workdir / "_bgm_trim.mp3"
+        trimmed_bgm = workdir / "_bgm_trim.wav"
         vid.run([ffmpeg, "-y", "-v", "error", "-ss", f"{bgm_start:.2f}", "-i", str(bgm),
-                 "-t", f"{total + 4.0:.2f}", "-c:a", "libmp3lame", "-b:a", "192k", str(trimmed_bgm)])
+                 "-t", f"{total + 4.0:.2f}", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(trimmed_bgm)])
         bgm = str(trimmed_bgm)
-        cleanup_extra.append("_bgm_trim.mp3")
+        cleanup_extra.append("_bgm_trim.wav")
 
     bgm_emotion_filter = None
     if bgm and bool(cfg.get("bgm_emotion_curve", False)):
@@ -397,7 +415,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                 sh = raw_shots[i] if (i < len(raw_shots) and isinstance(raw_shots[i], dict)) else {}
                 sh_rt = sfx_mod.infer_room_tone_for_episode([sh], explicit_tone=str(sh.get("room_tone") or "auto")) if sh.get("voice_space") else base_rt
                 rt_segments.append((float(d), sh_rt or base_rt))
-            rt_name = "_room_tone.m4a"
+            rt_name = "_room_tone.wav"
             try:
                 sfx_mod.build_continuous_room_tone(
                     ffmpeg, workdir / rt_name, tone=base_rt, total_sec=total,
@@ -447,7 +465,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        suppress_native_speech=bool(cfg.get("suppress_native_speech", False)),
                        room_tone_audio=room_tone_track,
                        room_tone_volume=float(cfg.get("room_tone_volume", 0.06) or 0.06))
-    vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.m4a", "_dialogue.m4a", "_sfx.m4a"]
+    vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.wav", "_cat_audio.m4a",
+                          "_dialogue.wav", "_dialogue.m4a", "_sfx.wav", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])
     return out
 

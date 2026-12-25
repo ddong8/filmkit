@@ -169,7 +169,7 @@ def test_iron_song_pilot_blueprint_and_h3_graph() -> None:
             )
         assert res.is_file() and res.stat().st_size > 200
         y_after = vid.probe_portrait_yuv_stats(ff, res)
-        assert y_after is not None and y_after[0] > 120.0, f"应拉亮趋近主角基准照: {y_after}"
+        assert y_after is not None and y_after[0] > 115.0, f"应温和拉亮趋近主角基准照且保黑位不抬灰: {y_after}"
     print("[PASS] 4) 换装定妆照 harmonize_anchor 真实 FFmpeg 光色对齐回归全通")
 
 

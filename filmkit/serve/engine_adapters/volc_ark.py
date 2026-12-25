@@ -15,6 +15,65 @@ from typing import Any, Callable
 from filmkit.speech import resolve_speaker
 from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
 
+MOTION_NATURAL_MAP: dict[str, str] = {
+    "locked_static": "locked-off static camera",
+    "static": "steady static tripod camera",
+    "rack_focus": "stationary camera executing a crisp shallow-depth rack focus",
+    "truck_left": "smooth lateral tracking left",
+    "truck_right": "smooth lateral tracking right",
+    "dolly_out": "smooth backward dolly pull widening the frame",
+    "pull_out": "smooth backward dolly pull widening the frame",
+    "zoom_out": "smooth backward pull widening the frame",
+    "pan_left": "smooth horizontal pan left on a fluid head",
+    "pan_right": "smooth horizontal pan right on a fluid head",
+    "pan": "smooth horizontal pan on a fluid head",
+    "pedestal_up": "smooth upward pedestal rise",
+    "pedestal_down": "smooth downward pedestal movement",
+    "tilt_up": "smooth upward camera tilt",
+    "tilt_down": "smooth downward camera tilt",
+    "arc_orbit": "gentle constant-distance arc around the subject",
+    "orbit": "gentle constant-distance arc around the subject",
+    "tracking": "smooth lateral Steadicam tracking shot",
+    "handheld": "grounded eye-level handheld camera with subtle organic breathing",
+    "whip_pan": "crisp motivated horizontal whip-pan",
+    "dolly_in": "gentle slow dolly push-in",
+    "push_in": "gentle slow push-in",
+    "zoom_in": "gentle slow push-in",
+    "zoom_in_handheld": "gentle handheld push-in with subtle organic breathing",
+    "shock_zoom": "decisive dramatic push-in",
+}
+
+SCALE_NATURAL_MAP: dict[str, str] = {
+    "wide": "wide establishing shot",
+    "medium_wide": "medium-wide shot",
+    "two_shot": "two-shot",
+    "medium": "medium shot",
+    "ots": "over-the-shoulder shot",
+    "closeup": "close-up shot",
+    "extreme_closeup": "extreme macro close-up",
+}
+
+ANGLE_NATURAL_MAP: dict[str, str] = {
+    "eye_level": "eye-level angle",
+    "low_angle": "low-angle perspective",
+    "high_angle": "high-angle perspective",
+    "over_shoulder": "over-the-shoulder perspective",
+    "dutch": "subtle Dutch tilt angle",
+}
+
+
+def naturalize_camera_enum(raw_val: str, table: dict[str, str]) -> str:
+    """将代码下划线摄影枚举转译为自然电影语言，防止原始标识符直出到视频模型。"""
+    raw = str(raw_val or "").strip()
+    if not raw:
+        return ""
+    key = raw.lower()
+    if key in table:
+        return table[key]
+    if re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", key):
+        return key.replace("_", " ")
+    return raw
+
 
 def _encode_data_url(img_path: Path) -> str:
     mime = mimetypes.guess_type(str(img_path))[0] or "image/png"
@@ -77,7 +136,7 @@ def build_volc_ark_prompt(
         if look:
             parts.append(f"Character appearance anchor ({name or 'lead'}): {look[:200]}.")
     if (motion or "").strip():
-        parts.append(f"Camera movement: {motion.strip()}.")
+        parts.append(f"Camera movement: {naturalize_camera_enum(motion, MOTION_NATURAL_MAP)}.")
     if (acting or "").strip() and not insert_only:
         parts.append(f"Performance & expression: {acting.strip()}.")
     spk_name, spoken_line = split_speaker_fn(dialogue)
@@ -179,8 +238,8 @@ def build_volc_ark_multishot_prompt(
         seg_dur = max(1.5, float(seg.get("duration") or 4.0))
         t0, t1 = clock, clock + seg_dur
         clock = t1
-        scale = str(seg.get("shot_scale") or "").strip()
-        angle = str(seg.get("camera_angle") or "").strip()
+        scale = naturalize_camera_enum(str(seg.get("shot_scale") or ""), SCALE_NATURAL_MAP)
+        angle = naturalize_camera_enum(str(seg.get("camera_angle") or ""), ANGLE_NATURAL_MAP)
         cam_tag = ", ".join(x for x in (scale, angle) if x)
         header = f"[Shot {idx} | {t0:.1f}s-{t1:.1f}s" + (f" | {cam_tag}]" if cam_tag else "]")
         seg_bits: list[str] = [header]
@@ -189,7 +248,7 @@ def build_volc_ark_multishot_prompt(
             seg_bits.append(p_txt)
         motion = str(seg.get("motion") or "").strip()
         if motion:
-            seg_bits.append(f"Camera: {motion}.")
+            seg_bits.append(f"Camera: {naturalize_camera_enum(motion, MOTION_NATURAL_MAP)}.")
         acting = str(seg.get("acting") or "").strip()
         if acting and "Insert detail only" not in p_txt:
             seg_bits.append(f"Acting: {acting}.")

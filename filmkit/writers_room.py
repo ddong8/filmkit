@@ -45,11 +45,30 @@ AI_CLICHE_PATTERNS: tuple[str, ...] = (
     "换句话说", "毫无疑问", "值得一提的是", "规矩不能坏", "你以为你是谁",
 )
 
-# 慢热/无效开场信号（前 3 秒钩子硬拦截）
+# 慢热/无效开场信号（前 3 秒钩子硬拦截；日常问候在非权谋温情/情感/喜剧题材不封顶 74 分）
 SLOW_OPENING_PATTERNS: tuple[str, ...] = (
     "天气晴朗", "阳光明媚", "清晨的阳光", "这一天", "很久以前", "某年某月",
     "早上好", "你好啊", "好久不见", "走在路上欣赏", "缓缓醒来",
 )
+_EVERYDAY_GREETING_OPENINGS: frozenset[str] = frozenset({"早上好", "你好啊", "好久不见"})
+_HIGH_STAKES_GENRE_KWS: tuple[str, ...] = (
+    "悬疑", "权谋", "复仇", "破案", "刑侦", "谍战", "探案", "惊悚", "暗黑", "商战", "宫斗", "宅斗",
+    "suspense", "thriller", "mystery", "conspiracy", "revenge", "noir", "crime", "political",
+)
+_NON_SCHEMING_GENRE_KWS: tuple[str, ...] = (
+    "都市情感", "情感", "温情", "亲情", "治愈", "喜剧", "搞笑", "日常", "爱情", "甜宠", "家庭", "乡村", "校园", "青春", "纪录", "科普", "广告",
+    "urban_romance", "romance", "warm", "heal", "comedy", "slice", "family", "documentary", "commercial", "skit",
+)
+
+
+def _is_non_scheming_genre(genre: str) -> bool:
+    """判断是否为都市情感/温情/治愈/喜剧等非权谋悬疑题材（放宽强反转三板斧与一刀切惩罚）。"""
+    g = str(genre or "").strip().lower()
+    if not g:
+        return False
+    if any(k in g for k in _HIGH_STAKES_GENRE_KWS):
+        return False
+    return any(k in g for k in _NON_SCHEMING_GENRE_KWS)
 
 # 情感直白外泄词（检测角色是否直接把潜台词当台词念出来）
 EXPLICIT_FEELING_EXPLAINERS: tuple[str, ...] = (
@@ -1902,6 +1921,7 @@ def audit_writers_room_draft(
                         scores["subtext"] -= 10
                         break
 
+    non_scheming = _is_non_scheming_genre(genre)
     first_sc = scenes[0]
     first_beats = list(first_sc.get("beats") or [])
     hook_blob = (
@@ -1909,33 +1929,48 @@ def audit_writers_room_draft(
         + str(first_sc.get("conflict") or "") + " "
         + (str(first_beats[0].get("line") or "") + " " + str(first_beats[0].get("physical_tell") or first_beats[0].get("action") or "") if first_beats else "")
     )
-    if any(p in hook_blob for p in SLOW_OPENING_PATTERNS):
-        findings.append({
-            "severity": "error", "category": "hook", "scene_idx": 1,
-            "issue": "第 1 场开篇属于慢热铺垫/寒暄，违反短剧黄金 3 秒强冲突铁律",
-            "rewrite_directive": "删去开场铺垫，第 1 拍直接切入证物异样、当众质问或生死危机瞬间",
-        })
-        scores["hook"] -= 25
+    matched_slow = [p for p in SLOW_OPENING_PATTERNS if p in hook_blob]
+    if non_scheming:
+        matched_slow = [p for p in matched_slow if p not in _EVERYDAY_GREETING_OPENINGS]
+    if matched_slow:
+        if non_scheming:
+            findings.append({
+                "severity": "warn", "category": "hook", "scene_idx": 1,
+                "issue": "第 1 场开篇略显旁白式慢热铺垫，建议用具体生活细节切入",
+                "rewrite_directive": "用鲜活的人物动作或微冲突替代泛化天气/年代旁白开场",
+            })
+            scores["hook"] -= 10
+        else:
+            findings.append({
+                "severity": "error", "category": "hook", "scene_idx": 1,
+                "issue": "第 1 场开篇属于慢热铺垫/寒暄，违反短剧黄金 3 秒强冲突铁律",
+                "rewrite_directive": "删去开场铺垫，第 1 拍直接切入证物异样、当众质问或生死危机瞬间",
+            })
+            scores["hook"] -= 25
     elif len(str(draft.get("hook_3s") or "").strip()) < 6:
-        scores["hook"] -= 8
+        scores["hook"] -= 4 if non_scheming else 8
 
     cliff = str(draft.get("cliffhanger") or "").strip()
     if len(cliff) < 6:
-        findings.append({
-            "severity": "warn", "category": "hook", "scene_idx": len(scenes),
-            "issue": "缺少明确的结尾追更悬念（Cliffhanger）设计",
-            "rewrite_directive": "末场收尾必须卡在反转揭露、新危机突至或核心人物可疑举动的最高张力点",
-        })
-        scores["hook"] -= 12
+        if non_scheming:
+            scores["hook"] -= 4
+        else:
+            findings.append({
+                "severity": "warn", "category": "hook", "scene_idx": len(scenes),
+                "issue": "缺少明确的结尾追更悬念（Cliffhanger）设计",
+                "rewrite_directive": "末场收尾必须卡在反转揭露、新危机突至或核心人物可疑举动的最高张力点",
+            })
+            scores["hook"] -= 12
 
     spoken_total = sum(len(v) for v in speaker_lens.values())
-    if spoken_total >= 1 and subtext_missing > spoken_total * 0.4:
+    subtext_ratio_limit = 0.75 if non_scheming else 0.4
+    if spoken_total >= 1 and subtext_missing > spoken_total * subtext_ratio_limit:
         findings.append({
             "severity": "warn", "category": "subtext", "scene_idx": 0,
             "issue": f"共有 {subtext_missing}/{spoken_total} 句对白缺少隐藏目标或潜台词设计",
             "rewrite_directive": "为每句关键对白补齐 objective（想逼对方干什么）与 subtext（嘴上没说的真实意图）",
         })
-        scores["subtext"] -= 12
+        scores["subtext"] -= 6 if non_scheming else 12
     if spoken_total >= 1 and tell_missing > spoken_total * 0.4:
         findings.append({
             "severity": "warn", "category": "causality", "scene_idx": 0,
@@ -1962,7 +1997,15 @@ def audit_writers_room_draft(
             scores["continuity_payoff"] -= 15
 
     twists = [str(sc.get("twist") or "").strip() for sc in scenes if str(sc.get("twist") or "").strip()]
-    if len(scenes) >= 3 and len(twists) < 2:
+    if non_scheming:
+        if len(scenes) >= 4 and len(twists) < 1:
+            findings.append({
+                "severity": "warn", "category": "pacing_density", "scene_idx": 0,
+                "issue": f"全集 {len(scenes)} 场缺少情绪或处境转折点，中段容易发平",
+                "rewrite_directive": "安排至少 1 处自然的情感推进、反差笑点或关系转折",
+            })
+            scores["pacing_density"] -= 6
+    elif len(scenes) >= 3 and len(twists) < 2:
         findings.append({
             "severity": "warn", "category": "pacing_density", "scene_idx": 0,
             "issue": f"全集 {len(scenes)} 场仅有 {len(twists)} 处有效局势反转/升级，中段容易发平",
@@ -2083,14 +2126,28 @@ def _build_pitch_brainstorm_prompt(
     ld_block = format_story_ledger_prompt(story_ledger, current_ep=episode_num)
     af_block = _format_anti_formula_block(prev_fingerprint, season_plan)
     lb_block = lb.format_lorebook_prompt(lorebook_hits)
+    non_scheming = _is_non_scheming_genre(genre)
+    if non_scheming:
+        pitch_directions = (
+            "差异化要求（贴合当前题材，禁止 3 个提案换汤不换药，也不要强塞违和的权谋背刺）：\n"
+            "- 提案 A（真实情感拉扯/细节破防流）：用克制的生活细节、口是心非与情绪错位推进关系转折；\n"
+            "- 提案 B（日常误会升级/节奏反差流）：围绕具体现实处境或轻喜剧错位逐层升温，靠自然反差制造笑点或暖点；\n"
+            "- 提案 C（视角转换/关系破冰流）：以意想不到的生活物件或换位时刻轻轻翻转人物心防，留下真实余韵。\n\n"
+        )
+        angle_example = "细节破防/误会反差/关系破冰"
+    else:
+        pitch_directions = (
+            "差异化要求（禁止 3 个提案换汤不换药）：\n"
+            "- 提案 A（硬核智斗/物证反转流）：靠严密细节破绽、借力打力、当面设局反杀；\n"
+            "- 提案 B（双线抢时间/生死险境流）：空间平行交叉剪辑、倒计时压迫、局势瞬间逆转；\n"
+            "- 提案 C（人心博弈/信任崩裂流）：利用角色私心与信息差让对手内讧或盟友身份骤然反转。\n\n"
+        )
+        angle_example = "智斗反杀/双线险逃/人心背刺"
     return (
         "你是华语顶流影视剧编剧室的创意主脑（Brainstorm & Showrunner Agent）。\n"
-        f"请围绕第 {episode_num} 集《{title or '未命名'}》，一口气拿出 {pitch_count} 个反转路线、叙事节奏、高潮形态截然不同的创意提案，"
-        "并模拟毒舌制片人从「反套路新颖度 / 黄金3秒抓眼度 / 因果严密性 / 结尾追更钩子」横向盲选出第 1 名！\n\n"
-        "差异化要求（禁止 3 个提案换汤不换药）：\n"
-        "- 提案 A（硬核智斗/物证反转流）：靠严密细节破绽、借力打力、当面设局反杀；\n"
-        "- 提案 B（双线抢时间/生死险境流）：空间平行交叉剪辑、倒计时压迫、局势瞬间逆转；\n"
-        "- 提案 C（人心博弈/信任崩裂流）：利用角色私心与信息差让对手内讧或盟友身份骤然反转。\n\n"
+        f"请围绕第 {episode_num} 集《{title or '未命名'}》，一口气拿出 {pitch_count} 个切入视角、叙事节奏、高潮形态截然不同的创意提案，"
+        "并模拟毒舌制片人从「反套路新颖度 / 开场抓眼度 / 因果自然度 / 结尾余韵或钩子」横向盲选出第 1 名！\n\n"
+        f"{pitch_directions}"
         f"题材风格：{genre or '古装历史悬疑精品短剧'}\n"
         f"本集核心指令/梗概：\n{topic.strip()}\n\n"
         f"角色档案与私心暗线：\n{vc_block}\n\n"
@@ -2100,7 +2157,7 @@ def _build_pitch_brainstorm_prompt(
         '  "pitches": [\n'
         "    {\n"
         '      "id": "A",\n'
-        '      "angle": "智斗反杀/双线险逃/人心背刺",\n'
+        f'      "angle": "{angle_example}",\n'
         '      "episode_title": "8-12字抓眼分集标题",\n'
         '      "logline": "一句话核心冲突",\n'
         '      "hook_3s": "0-3秒炸裂开场画面与冲突",\n'
@@ -2604,9 +2661,9 @@ def _build_director_prompt(
             '          "scale": "wide|medium_wide|two_shot|medium|ots|closeup|extreme_closeup",\n'
             '          "camera_angle": "eye_level|low_angle|high_angle|over_shoulder|dutch",\n'
             '          "eyeline": "near_axis|off_left|off_right|each_other|at_prop|to_camera",\n'
-            '          "camera": "Detailed English cinema framing + explicit H3 3-part camera move (e.g. locked-off tripod with zero forward push-in / rack focus / trucks left at steady speed / pulls backward revealing the room / pedestals up; max 1 push-in per scene)",\n'
+            '          "camera": "Detailed English cinema framing + clear camera movement (e.g. steady locked-off tripod / crisp rack focus / smooth lateral truck left / steady backward pull revealing the room / smooth upward pedestal; max 1 push-in per scene)",\n'
             '          "action": "Detailed English physical acting and prop interaction",\n'
-            '          "micro_acting": "3-beat observable physiological micro-acting in English",\n'
+            '          "micro_acting": "Concise natural facial and hand expression in English (<=15 words, no clinical prefixes)",\n'
             '          "subtext": "保留自文学剧本的潜台词说明",\n'
             '          "line": "锁定版中文台词（纯动作拍留空）",\n'
             '          "tone": "calm, razor-sharp"\n'
@@ -2642,8 +2699,7 @@ def _build_director_prompt(
         '      "duration": 4.2,\n'
         '      "motion": "locked_static|rack_focus|truck_left|truck_right|dolly_out|pan_left|pan_right|pedestal_up|arc_orbit|zoom_in",\n'
         '      "shot_scale": "wide|medium_wide|two_shot|medium|ots|closeup|extreme_closeup",\n'
-        '      "scene_idx": 1, "speaker": "说话者", "listener": "入画听者姓名，无则空串",\n'
-        '      "prop_state": "物件外观、朝向与持有人", "reaction_cut": false, "no_face": false,\n'
+        '      "scene_idx": 1, "speaker": "说话者", "reaction_cut": false, "no_face": false,\n'
         '      "camera_angle": "eye_level|low_angle|high_angle|dutch",\n'
         '      "eyeline": "near_axis|off_left|off_right|each_other|at_prop|to_camera",\n'
         '      "lip_sync": true,\n'
@@ -2828,17 +2884,17 @@ def _align_direction_beats(original: list[dict[str, Any]], beats: list[dict[str,
 
 
 def listener_reaction(beat: dict[str, Any]) -> str:
-    """同框后景只给一句可拍的无声反应，过肩构图不要求拍到听者面部。"""
+    """同框后景给出一句克制自然的无声反应，过肩构图不要求拍到听者面部。"""
     line = _line(beat)
     if beat.get("scale") == "ots":
-        return "The near shoulder tenses at the key word, then settles without turning."
+        return "The foreground shoulder shifts slightly in quiet attentiveness without turning toward the camera."
     if beat.get("prop_state") or beat.get("prop_refs"):
-        return "The listener's gaze follows the object, then flicks back to the speaker as the words sink in."
+        return "The listener's eyes glance naturally toward the object and back to the speaker."
     if line.endswith(("?", "？")):
-        return "The listener draws breath to answer, hesitates and lets the breath out silently."
+        return "The listener holds eye contact quietly, taking in the question before responding."
     if re.search(r"[万元亿块钱]|\d", line):
-        return "At the figure the listener's expression changes for a beat before composure returns."
-    return "The listener starts to lean in, then checks the movement at the last words."
+        return "The listener pauses briefly as the detail registers, expression staying measured."
+    return "The listener listens attentively with subtle natural eye contact and relaxed posture."
 
 
 def _listener_beat(partner: str, step: dict[str, Any], start: float) -> dict[str, Any]:
@@ -2902,15 +2958,21 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
         if remote:
             listener = ""
         partner = "" if remote or spk not in duel else duel[1 - duel.index(spk)]
-        scale = str(item.get("scale") or item.get("shot_scale") or ("medium" if line else "closeup"))
+        raw_scale = str(item.get("scale") or item.get("shot_scale") or "").strip().lower()
+        scale = raw_scale or ("medium" if line else "closeup")
         camera = str(item.get("camera") or "").strip()
+        is_generic_cam = (
+            not camera
+            or bool(re.fullmatch(r"(?:natural\s+[\w\-]+\s+framing[^.]*\.?|static|medium|closeup|wide)", camera, re.I))
+        )
+        has_director_staging = bool(raw_scale and not is_generic_cam)
         directed_reaction = bool(item.get("reaction"))
         if (line and not camera and not item.get("scale") and not item.get("shot_scale") and not item.get("continue_action")
                 and not item.get("prop_state") and not item.get("prop_refs") and prepared and prepared[-1]["scale"] == scale):
             scale = "closeup"
-        if spk and not remote and (listener or (partner and (scale in ("two_shot", "ots") or not pair_seen))):
+        if spk and not remote and (listener or (partner and (scale in ("two_shot", "ots") or (not pair_seen and not has_director_staging)))):
             listener = listener or partner
-            if scale not in ("two_shot", "ots"):
+            if scale not in ("two_shot", "ots") and not has_director_staging:
                 scale = "two_shot"
                 camera = "Natural 35mm waist-up two-shot framing both characters in shared conversation."
             pair_seen = True
@@ -3116,7 +3178,7 @@ def _run_humanizer_pass(
     log: Callable[[str], None],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """执行 huoren-write 去 AI 味活人感精修关，内置确定性安全回滚守卫。"""
-    pre_det = audit_writers_room_draft(draft, characters=characters, story_ledger=story_ledger)
+    pre_det = audit_writers_room_draft(draft, characters=characters, story_ledger=story_ledger, genre=genre)
     pre_af = pre_det.get("ai_flavor_audit") or audit_chinese_ai_flavor(draft)
     meta: dict[str, Any] = {
         "applied": False,
@@ -3127,6 +3189,10 @@ def _run_humanizer_pass(
         "after_flavor_hits": int(pre_af.get("flavor_hits", 0)) + int(pre_af.get("parallel_hits", 0)),
         "rollback_reason": "",
     }
+    if not pre_af.get("findings"):
+        meta["rollback_reason"] = "clean_no_ai_flavor_hits"
+        log("[WRITERS ROOM] Stage 2.4 首轮 0 条 AI 味命中，跳过冗余活人感精修")
+        return draft, meta
     hum_prompt = _build_humanizer_prompt(
         draft=draft,
         characters=characters,
@@ -3149,7 +3215,7 @@ def _run_humanizer_pass(
         return draft, meta
 
     cand = _preserve_draft_metadata(draft, hum_raw)
-    post_det = audit_writers_room_draft(cand, characters=characters, story_ledger=story_ledger)
+    post_det = audit_writers_room_draft(cand, characters=characters, story_ledger=story_ledger, genre=genre)
     post_af = post_det.get("ai_flavor_audit") or audit_chinese_ai_flavor(cand)
     pre_errs = sum(1 for f in pre_det["findings"] if f.get("severity") == "error")
     post_errs = sum(1 for f in post_det["findings"] if f.get("severity") == "error")

@@ -236,9 +236,9 @@ def test_focused_shots_export_granularity() -> None:
     # 第 2 镜女主单人反杀特写只传 shen 1 人，长句需要更长的发声时间。
     assert raw_shots[1]["refs"] == ["shen"], raw_shots[1]
     assert raw_shots[1]["length"] > raw_shots[0]["length"]
-    # 第 3 镜无声破防反应镜只传 lu 1 人，长度 124f (5.17s = 17*7+5)
+    # 第 3 镜无声破防反应镜只传 lu 1 人，保留自然短镜时长 73~90f (3.04~3.75s，不再强制拉长至 124f 发呆)
     assert raw_shots[2]["refs"] == ["lu"], raw_shots[2]
-    assert raw_shots[2]["length"] == 124
+    assert 73 <= raw_shots[2]["length"] <= 90 and (raw_shots[2]["length"] - 5) % 17 == 0, raw_shots[2]
     assert "xqz_shen" not in code
 
 

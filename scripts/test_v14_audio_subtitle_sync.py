@@ -113,7 +113,7 @@ def test_omni_prompt_mandarin_guard() -> None:
     assert "accurate four tones" in p
     assert "zero foreign accent" in p
     assert "no dropped or truncated words" in p
-    assert "0.4 seconds" in p
+    assert "0.4 seconds" not in p
     assert "rural inflection" not in p
     print("[PASS] test_omni_prompt_mandarin_guard")
 

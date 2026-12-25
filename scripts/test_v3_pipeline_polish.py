@@ -108,7 +108,7 @@ def test_h3_multimodal_prompt_and_length():
     assert "overall_soundscape:" in p
     assert "non_diegetic_music:" in p and "non_diegetic_music: N/A" not in p
 
-    # 有外部 BGM 时 non_diegetic_music 自动置 N/A 避免音乐打架
+    # 有外部 BGM 时 non_diegetic_music 显式声明零背景乐（替代易诱发自生配乐的 N/A）
     p_bgm = engines.build_h3_multimodal_prompt(
         "Close-up of Lin Wan signing",
         dialogue="林晚：别迟到了。",
@@ -116,7 +116,7 @@ def test_h3_multimodal_prompt_and_length():
         has_bgm=True,
     )
     assert "<Picture 1>" not in p_bgm
-    assert "non_diegetic_music: N/A" in p_bgm
+    assert "non_diegetic_music: None. Pure natural on-location sound only, zero background music." in p_bgm
 
     # 手写官方三段式透传校验
     custom = "integrated_multimodal_description: [Shot 1] Custom prompt\noverall_soundscape: Quiet\nnon_diegetic_music: N/A"
@@ -175,7 +175,7 @@ def test_studio_store_compile_modes():
             assert cfg_h3["native_volume"] == 1.0
             assert cfg_h3["film_finish"] == "none"
             assert cfg_h3["natural_audio_glue"] is False
-            assert cfg_h3["trim_dead_air"] is True
+            assert cfg_h3["trim_dead_air"] is False
             sh0 = cfg_h3["shots"][0]
             assert sh0.get("first_frame") == f"../{img_rel}"
             assert "image" not in sh0, "H3 shot with static keyframe must export first_frame, not image"

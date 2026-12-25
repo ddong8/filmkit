@@ -105,8 +105,8 @@ _LIVE_ACTION_PRESETS = frozenset({
 
 
 def _append_continuity_hint(prompt: str, studio: StudioStore, proj_id: str) -> str:
-    """将项目级跨集连续性状态（服装/道具/伤情/时段）精炼注入单镜提示词末尾，防跨集穿帮。"""
-    summary = studio.format_continuity_prompt(proj_id)
+    """将项目级跨集纯视觉物理连续性状态（时段/天气/服装/道具/伤情）精炼注入单镜提示词末尾，剥离中文伏笔账本元指令。"""
+    summary = studio.format_continuity_prompt(proj_id, include_ledger=False)
     if not summary:
         return prompt
     compact = "; ".join(line.lstrip("- ").strip() for line in summary.splitlines() if line.strip())
@@ -1459,6 +1459,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             has_dialogue=bool(dial),
         )
         st_exec["video_i2v_engine"] = i2v_engine
+        st_exec["project_slug"] = proj.get("slug") or ""
+        st_exec["style_base"] = proj.get("style") or ""
 
         active = shot.get("active_candidate")
         img_cand = active if (active and active.get("kind") == "image") else next(
@@ -2172,6 +2174,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 comfy_ready_cache=comfy_ready_cache,
             )
             st_exec["video_i2v_engine"] = shot_eng
+            st_exec["project_slug"] = proj.get("slug") or ""
+            st_exec["style_base"] = proj.get("style") or ""
             src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
             if not src_img or not src_img.is_file():
                 if not (
@@ -2185,6 +2189,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 studio,
                 proj["id"],
             )
+            cast_set = set(fresh.get("cast") or [])
+            shot_char_loras = [
+                c for c in chars.values()
+                if c.get("lora_status") == "ready" and c.get("lora_path") and (not cast_set or c["name"] in cast_set)
+            ]
             out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
             out_abs = (srv.root / out_rel).resolve()
             # 阶段一严格只出原分辨率原生音画（不逐镜切换 SeedVR2）；若已确认剧情则阶段二集中多路并发超分
@@ -2209,6 +2218,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 last_frame_path=last_frame_abs,
                 comfy_host=host_override,
                 shot_scale=fresh.get("shot_scale") or "",
+                character_loras=shot_char_loras,
             )
             _maybe_capture_voice_anchor(fresh, out_abs, source, proj, chars, st_cfg)
             studio.add_shot_candidate(fresh["id"], path=out_rel, kind="clip", source=source)
@@ -2657,6 +2667,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             comfy_ready_cache=comfy_ready_cache,
                         )
                         st_exec["video_i2v_engine"] = shot_eng
+                        st_exec["project_slug"] = proj.get("slug") or ""
+                        st_exec["style_base"] = proj.get("style") or ""
                         src_img: Path | None = (srv.root / img_cand["path"].lstrip("/")).resolve() if (img_cand and img_cand.get("path")) else None
                         if not src_img or not src_img.is_file():
                             if not (
@@ -2670,6 +2682,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             studio,
                             proj["id"],
                         )
+                        cast_set = set(fresh.get("cast") or [])
+                        shot_char_loras = [
+                            c for c in chars.values()
+                            if c.get("lora_status") == "ready" and c.get("lora_path") and (not cast_set or c["name"] in cast_set)
+                        ]
                         out_rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{fresh['sort_order']:02d}_bi2v_{uuid.uuid4().hex[:6]}.mp4"
                         out_abs = (srv.root / out_rel).resolve()
                         t_ps = time.time()
@@ -2693,6 +2710,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                             last_frame_path=last_frame_abs,
                             comfy_host=host_url or None,
                             shot_scale=fresh.get("shot_scale") or "",
+                            character_loras=shot_char_loras,
                         )
                         with chars_lock:
                             chars_latest = {c["name"]: c for c in studio.list_characters(proj["id"])}

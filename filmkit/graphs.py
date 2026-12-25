@@ -139,6 +139,8 @@ H3_TURBO_PRESET = {
 
 # LBH-123-AI Minimax-H3 3D Latent Upscaler 二段低噪精修时间表（v4.3 实测修正：0.9035 会轻微重排嘴型，0.55 低噪精修严格锁死确认版口型与表情同时补足 1080P 皮肤/布料微肌理）
 H3_LATENT_REFINE_SIGMAS = "0.55, 0.32, 0.14, 0.0000"
+# 未挂载 Turbo 蒸馏 LoRA 时的安全多步低噪精修时间表（杜绝非蒸馏底座强跑 3 步 Euler 欠去噪糊脸）
+H3_LATENT_REFINE_SIGMAS_FULL = "0.55, 0.47, 0.39, 0.31, 0.23, 0.15, 0.08, 0.03, 0.0000"
 
 
 def resolve_h3_spectrum(client) -> bool:
@@ -487,14 +489,31 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
     if last_frame:
         graph["51"] = {"class_type": "LoadImage", "inputs": {"image": last_frame}}
         graph["5"]["inputs"]["last_frame"] = ["51", 0]
-    if cfg.get("h3_safe_sage_attention"):
+    if loras or cfg.get("loras"):
+        model_out = _chain_loras(graph, model_out, loras or cfg.get("loras"), id_prefix="h3_lora")
+    if cfg.get("h3_sol_attn"):
+        # NVIDIA Sol-Attn Triton 稀疏注意力加速（与 SafeSageAttention 互斥防冲突，与 h3_reference_graph 完全对齐）
+        sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
+        graph["15sol"] = {
+            "class_type": "SolAttentionPatch",
+            "inputs": {
+                "model": model_out,
+                "enabled": True,
+                "tau": float(sol_cfg.get("tau", 1.0)),
+                "min_tokens": int(sol_cfg.get("min_tokens", 4096)),
+                "strict": bool(sol_cfg.get("strict", False)),
+                "thresh_type": str(sol_cfg.get("thresh_type", "diag")),
+                "int8_qk": bool(sol_cfg.get("int8_qk", False)),
+                "int8_pv": bool(sol_cfg.get("int8_pv", False)),
+            },
+        }
+        model_out = ["15sol", 0]
+    elif cfg.get("h3_safe_sage_attention"):
         graph["15b"] = {
             "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
             "inputs": {"model": model_out},
         }
         model_out = ["15b", 0]
-    if loras or cfg.get("loras"):
-        model_out = _chain_loras(graph, model_out, loras or cfg.get("loras"), id_prefix="h3_lora")
     if cfg.get("h3_teacache"):
         graph["15c"] = {
             "class_type": "TeaCache",
@@ -509,7 +528,14 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
         }
         model_out = ["15c", 0]
     model_out = _h3_context_model(graph, cfg, model_out, length)
-    if cfg.get("h3_spectrum") and int(cfg.get("steps", 24)) >= 13:
+    if cfg.get("shift_video") or cfg.get("shift_audio"):
+        graph["15"] = {"class_type": "MiniMaxH3SigmaShift",
+                       "inputs": {"model": model_out,
+                                  "shift_video": float(cfg.get("shift_video", 12.0)),
+                                  "shift_audio": float(cfg.get("shift_audio", 3.0))}}
+        model_out = ["15", 0]
+    eff_steps = int(cfg.get("steps", 24))
+    if cfg.get("h3_spectrum") and eff_steps >= 13:
         sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}
         graph["15s"] = {
             "class_type": "SpectrumApplyMiniMaxH3",
@@ -521,8 +547,8 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
                 "ridge_lambda": float(sp.get("ridge_lambda", 0.10)),
                 "window_size": float(sp.get("window_size", 2.0)),
                 "flex_window": float(sp.get("flex_window", 0.75)),
-                "warmup_steps": int(sp.get("warmup_steps", 1)),
-                "tail_actual_steps": int(sp.get("tail_actual_steps", 1)),
+                "warmup_steps": int(sp.get("warmup_steps", 2)),
+                "tail_actual_steps": int(sp.get("tail_actual_steps", 2)),
                 "max_history": int(sp.get("max_history", 8)),
                 "debug": bool(sp.get("debug", False)),
                 "history_storage": str(sp.get("history_storage", "system_ram")),
@@ -532,12 +558,6 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
             },
         }
         model_out = ["15s", 0]
-    if cfg.get("shift_video") or cfg.get("shift_audio"):
-        graph["15"] = {"class_type": "MiniMaxH3SigmaShift",
-                       "inputs": {"model": model_out,
-                                  "shift_video": float(cfg.get("shift_video", 1.0)),
-                                  "shift_audio": float(cfg.get("shift_audio", 1.0))}}
-        model_out = ["15", 0]
     graph.update({
         "8": {"class_type": "BasicScheduler",
               "inputs": {"model": model_out, "scheduler": cfg.get("scheduler", "simple"),
@@ -812,8 +832,17 @@ def h3_reference_graph(
         }
         model_out = ["16c", 0]
     model_out = _h3_context_model(graph, cfg, model_out, length)
-    if cfg.get("h3_spectrum") and int(cfg.get("steps", 24)) >= 13:
-        # ComfyUI-Spectrum-MiniMax-H3 无损切比雪夫特征预测（音频保真默认：offline_smoothing_replay=True, audio_blend_weight=0.0；严禁在 8 步 Turbo 草稿上叠加）
+    denoise_val = max(0.05, min(1.0, float(refine_denoise)))
+    use_latent_refine = bool((init_latent_name or init_video_name) and denoise_val < 0.99)
+    eff_steps = max(6, int(round(int(cfg["steps"]) * denoise_val))) if use_latent_refine else int(cfg["steps"])
+    if cfg.get("shift_video") or cfg.get("shift_audio"):
+        graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
+                       "inputs": {"model": model_out,
+                                  "shift_video": float(cfg.get("shift_video", 12.0)),
+                                  "shift_audio": float(cfg.get("shift_audio", 3.0))}}
+        model_out = ["16", 0]
+    if cfg.get("h3_spectrum") and eff_steps >= 13:
+        # ComfyUI-Spectrum-MiniMax-H3 无损切比雪夫特征预测（置于 MiniMaxH3SigmaShift 之后，且仅实际执行步数 >=13 时挂载，杜绝低噪短步精修与 8 步 Turbo 糊画质）
         sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}
         graph["16s"] = {
             "class_type": "SpectrumApplyMiniMaxH3",
@@ -825,8 +854,8 @@ def h3_reference_graph(
                 "ridge_lambda": float(sp.get("ridge_lambda", 0.10)),
                 "window_size": float(sp.get("window_size", 2.0)),
                 "flex_window": float(sp.get("flex_window", 0.75)),
-                "warmup_steps": int(sp.get("warmup_steps", 1)),
-                "tail_actual_steps": int(sp.get("tail_actual_steps", 1)),
+                "warmup_steps": int(sp.get("warmup_steps", 2)),
+                "tail_actual_steps": int(sp.get("tail_actual_steps", 2)),
                 "max_history": int(sp.get("max_history", 8)),
                 "debug": bool(sp.get("debug", False)),
                 "history_storage": str(sp.get("history_storage", "system_ram")),
@@ -836,14 +865,6 @@ def h3_reference_graph(
             },
         }
         model_out = ["16s", 0]
-    if cfg.get("shift_video") or cfg.get("shift_audio"):
-        graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
-                       "inputs": {"model": model_out,
-                                  "shift_video": float(cfg.get("shift_video", 1.0)),
-                                  "shift_audio": float(cfg.get("shift_audio", 1.0))}}
-        model_out = ["16", 0]
-    denoise_val = max(0.05, min(1.0, float(refine_denoise)))
-    use_latent_refine = bool((init_latent_name or init_video_name) and denoise_val < 0.99)
     latent_in = ["5", 1]
     audio_out = ["14", 0]
     if use_latent_refine:
@@ -871,7 +892,6 @@ def h3_reference_graph(
         if not init_video_name:
             graph.pop("73", None)
         latent_in = ["74", 0]
-    eff_steps = max(6, int(round(int(cfg["steps"]) * denoise_val))) if use_latent_refine else int(cfg["steps"])
     graph.update({
         "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
         "8": {"class_type": "KSamplerSelect",
@@ -989,15 +1009,21 @@ def h3_latent_upscale_graph(
     elif cfg.get("h3_safe_sage_attention"):
         graph["16b"] = {"class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch", "inputs": {"model": model_out}}
         model_out = ["16b", 0]
+    has_turbo_lora = any("turbo" in lname.lower() for lname, _ in lora_entries)
+    eff_sigmas = str(refine_sigmas)
+    if not has_turbo_lora and eff_sigmas.strip() == H3_LATENT_REFINE_SIGMAS.strip():
+        # 未检测到 Turbo 蒸馏 LoRA 时自动扩展为安全多步精修，避免非蒸馏底座跑 3 步 Euler 欠去噪
+        eff_sigmas = H3_LATENT_REFINE_SIGMAS_FULL
     graph["16"] = {"class_type": "MiniMaxH3SigmaShift",
                    "inputs": {"model": model_out,
                               "shift_video": float(cfg.get("shift_video", 12.0)),
                               "shift_audio": float(cfg.get("shift_audio", 3.0))}}
     model_out = ["16", 0]
+    default_sampler = "euler" if has_turbo_lora else "res_multistep"
     graph.update({
         "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
-        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": cfg.get("sampler", "euler")}},
-        "9": {"class_type": "ManualSigmas", "inputs": {"sigmas": str(refine_sigmas)}},
+        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": cfg.get("sampler", default_sampler)}},
+        "9": {"class_type": "ManualSigmas", "inputs": {"sigmas": eff_sigmas}},
         "11": {"class_type": "BasicGuider", "inputs": {"model": model_out, "conditioning": ["5", 0]}},
         "12": {"class_type": "SamplerCustomAdvanced",
                "inputs": {"noise": ["7", 0], "guider": ["11", 0], "sampler": ["8", 0],
@@ -1150,13 +1176,14 @@ def seedvr2_graph(cfg, models, video_filename, filename_prefix):
     图形来自 ComfyUI 自带的 SeedVR2 模板(一步扩散:steps=1 / cfg=1 / euler),
     加上 SeedVR2TemporalChunk + TemporalMerge 才能吃下整段视频而不爆显存。
     """
-    chunk_inputs = {"latent": ["7", 0], "temporal_overlap": int(cfg.get("chunk_overlap", 2))}
+    chunk_inputs = {"latent": ["7", 0], "temporal_overlap": int(cfg.get("chunk_overlap", 4))}
     frames_per_chunk = cfg.get("frames_per_chunk")
     if frames_per_chunk:  # 不写就 auto:按空闲显存自己估
         chunk_inputs["chunking_mode"] = "manual"
         chunk_inputs["chunking_mode.frames_per_chunk"] = int(frames_per_chunk)
     else:
         chunk_inputs["chunking_mode"] = "auto"
+    vae_tile = int(cfg.get("vae_tile_size", 768))
     return {
         "1": {"class_type": "LoadVideo", "inputs": {"file": video_filename}},
         "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
@@ -1171,7 +1198,7 @@ def seedvr2_graph(cfg, models, video_filename, filename_prefix):
         "6": {"class_type": "SeedVR2Preprocess", "inputs": {"resized_images": ["5", 0]}},
         "7": {"class_type": "VAEEncodeTiled",
               "inputs": {"pixels": ["6", 0], "vae": ["4", 0],
-                         "tile_size": int(cfg.get("vae_tile_size", 512)),
+                         "tile_size": vae_tile,
                          "overlap": int(cfg.get("vae_overlap", 128)),
                          "temporal_size": int(cfg.get("vae_temporal_size", 32)),
                          "temporal_overlap": int(cfg.get("vae_temporal_overlap", 8))}},
@@ -1186,7 +1213,7 @@ def seedvr2_graph(cfg, models, video_filename, filename_prefix):
                "inputs": {"latents": ["10", 0], "temporal_overlap": ["8", 1]}},
         "12": {"class_type": "VAEDecodeTiled",
                "inputs": {"samples": ["11", 0], "vae": ["4", 0],
-                          "tile_size": int(cfg.get("vae_tile_size", 512)),
+                          "tile_size": vae_tile,
                           "overlap": int(cfg.get("vae_overlap", 128)),
                           "temporal_size": int(cfg.get("vae_temporal_size", 32)),
                           "temporal_overlap": int(cfg.get("vae_temporal_overlap", 8))}},
@@ -1385,7 +1412,7 @@ def infinitetalk_lips_graph(
                "inputs": {"model": m["wav2vec"], "base_precision": "fp16", "load_device": "main_device"}},
         "11": {"class_type": "MultiTalkWav2VecEmbeds",
                "inputs": {"wav2vec_model": ["10", 0], "audio_1": ["9", 0], "normalize_loudness": True,
-                          "num_frames": 400, "fps": 25, "audio_scale": 1.5,
+                          "num_frames": 400, "fps": float(fps), "audio_scale": 1.5,
                           "audio_cfg_scale": 1.0, "multi_audio_type": "para"}},
         # 模型组装:14B 底座 + InfiniteTalk 权重 + lightx2v 4步蒸馏 LoRA + 显存换块
         "12": {"class_type": "WanVideoLoraSelect",

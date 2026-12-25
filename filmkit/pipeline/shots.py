@@ -441,8 +441,9 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
     if ffmpeg is None:
         ffmpeg = vid.find_ffmpeg(None)
     ffprobe = vid.find_ffprobe(ffmpeg)
-    seg_frames = int(cfg.get("upscale_segment_frames", 121) or 0)
-    fps = float(cfg.get("fps", 24))
+    seg_frames = int(cfg.get("upscale_segment_frames", 160) or 0)
+    cfg_fps = float(cfg.get("fps", 24))
+    actual_fps = vid._probe_video_fps(source, ffmpeg, ffprobe) or cfg_fps
     dest = Path(dest)
     workdir = dest.parent
 
@@ -463,7 +464,7 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
     total = 0
     if seg_frames > 0:
         try:
-            total = int(round(vid.probe_duration(source, ffmpeg) * fps))
+            total = int(round(vid.probe_duration(source, ffmpeg, ffprobe) * actual_fps))
         except vid.FFmpegError:
             total = 0        # 探不出来就按整段跑,行为和以前一致
 
@@ -488,7 +489,7 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
     n_seg = (total + seg_frames - 1) // seg_frames
     log(f"shot{index:02d}: 超分中(短边 -> {cfg['upscale_res']},{total} 帧切 {n_seg} 段"
         f"每段 {seg_frames} 帧)…")
-    parts, _ = vid.split_by_frames(ffmpeg, source, workdir, prefix, seg_frames, fps,
+    parts, _ = vid.split_by_frames(ffmpeg, source, workdir, prefix, seg_frames, actual_fps,
                                    threads=int(cfg.get("encode_threads", 1)))
     ups = []
     try:
