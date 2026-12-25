@@ -234,7 +234,8 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
     sfx_track = None
     sfx_items = []
     clock = 0.0
-    sfx_dir = Path(workdir).resolve().parent.parent / "assets" / "_sfx"
+    _sfx_root = Path(workdir).resolve().parent.parent
+    sfx_dir = (Path(workdir).resolve() / "_sfx") if _sfx_root == _sfx_root.parent else (_sfx_root / "assets" / "_sfx")
     for i, d in enumerate(durations):
         if i < len(raw_shots) and isinstance(raw_shots[i], dict):
             sh_i = raw_shots[i]

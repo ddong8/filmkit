@@ -212,26 +212,32 @@ def _compile_episodes_mp4(
         norm_clips: list[Path] = []
         for idx, src in enumerate(inputs):
             dur = float(vid.probe_duration(src, ff, fp) or 0.0)
+            aligned_dur = max(1, int(round(max(0.5, dur) * eff_fps))) / float(eff_fps)
             norm = td_path / f"ep_{idx:02d}.mp4"
             vf_parts = [
-                f"scale={w}:{h}:force_original_aspect_ratio=decrease",
+                f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos",
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black",
                 f"fps={eff_fps}",
                 "format=yuv420p",
             ]
-            af_parts = ["aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=stereo"]
-            if fade_s > 0 and dur > fade_s * 3:
+            af_parts = [
+                "aresample=48000",
+                "aformat=sample_fmts=fltp:channel_layouts=stereo",
+                f"apad=whole_dur={aligned_dur:.4f}",
+                f"atrim=0:{aligned_dur:.4f}",
+                "asetpts=PTS-STARTPTS",
+            ]
+            if fade_s > 0 and aligned_dur > fade_s * 3:
                 if idx > 0:
                     vf_parts.append(f"fade=t=in:st=0:d={fade_s:.2f}")
                     af_parts.append(f"afade=t=in:st=0:d={fade_s:.2f}")
                 if idx + 1 < len(inputs):
-                    st_out = max(0.0, dur - fade_s)
+                    st_out = max(0.0, aligned_dur - fade_s)
                     vf_parts.append(f"fade=t=out:st={st_out:.2f}:d={fade_s:.2f}")
                     af_parts.append(f"afade=t=out:st={st_out:.2f}:d={fade_s:.2f}")
             cmd = [ff, "-y", "-v", "error", "-i", str(src)]
             has_aud = vid.has_audio(src, ff, fp)
             if not has_aud:
-                aligned_dur = max(1, int(round(max(0.5, dur) * eff_fps))) / float(eff_fps)
                 cmd += ["-f", "lavfi", "-t", f"{aligned_dur:.4f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
             cmd += [
                 "-vf", ",".join(vf_parts),
@@ -242,8 +248,10 @@ def _compile_episodes_mp4(
                 cmd += ["-map", "0:v:0", "-map", "[aout]"]
             cmd += [
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
-                "-r", str(eff_fps), "-video_track_timescale", str(eff_fps * 1000),
+                "-r", str(eff_fps), "-fps_mode", "cfr", "-video_track_timescale", str(eff_fps * 1000),
+                *vid._bt709_color_args(),
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-t", f"{aligned_dur:.4f}",
                 str(norm),
             ]
             vid.run(cmd)
@@ -256,6 +264,7 @@ def _compile_episodes_mp4(
             "-f", "concat", "-safe", "0",
             "-i", str(lst),
             "-c", "copy",
+            "-video_track_timescale", str(eff_fps * 1000),
             "-movflags", "+faststart",
             str(tmp_out),
         ])
