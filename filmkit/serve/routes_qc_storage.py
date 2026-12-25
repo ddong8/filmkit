@@ -511,15 +511,15 @@ def register_qc_storage_routes(
         overlays, _ = direction.retime_cues(overlays, audio_durations, durations)
 
         is_mv_no_speech = proj_preset == "music_video_rhythm" and not spoken
-        rt_tone = str(st.get("room_tone") or "auto").strip()
+        rt_tone = str(st.get("room_tone") or "none").strip()
         will_build_rt = (not is_mv_no_speech) and bool(rt_tone) and rt_tone.lower() not in ("none", "off", "false", "0")
 
         shot_audio_bridges = [str(s.get("audio_bridge") or "") for s in shots] + ([""] if end_card_start is not None else [])
         lip_flags = [bool(s.get("lip_sync", True)) for s in shots] + ([True] if end_card_start is not None else [])
         native_audio = vid.concat_audio(
             ff, cache_dir, segments, raw_vid_durations, f"_aud_{cat_sig}.m4a", fp,
-            room_tone=not will_build_rt, jcut_sec=float(st.get("audio_jcut_sec", 0.10) or 0.0),
-            lcut_sec=float(st.get("audio_lcut_sec", 0.14) or 0.0),
+            room_tone=False, jcut_sec=float(st.get("audio_jcut_sec", 0.0) or 0.0),
+            lcut_sec=float(st.get("audio_lcut_sec", 0.0) or 0.0),
             shot_audio_bridges=shot_audio_bridges,
             lip_sync_flags=lip_flags,
             audio_segments=audio_segments,
@@ -595,7 +595,7 @@ def register_qc_storage_routes(
                 rt_str = str(rt_p)
 
         from filmkit.serve import engines as _eng
-        eff_mastering = str(st.get("film_mastering") or "auto").strip()
+        eff_mastering = str(st.get("film_mastering") or "none").strip()
         if eff_mastering == "auto":
             fallback_m = "cinema_35mm" if proj_preset == "suspense_anime" else "natural_doc"
             eff_mastering = str((_eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or fallback_m)

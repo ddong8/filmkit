@@ -113,7 +113,7 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         else:
             shot_transitions.append(None)
     has_custom_tr = any(shot_transitions)
-    default_tr = str(cfg.get("transition") or "fade").strip().lower()
+    default_tr = str(cfg.get("transition") or "cut").strip().lower()
     use_xfade = (
         len(segments) >= 2
         and (
@@ -271,14 +271,15 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
         shot_emotions.append(sh.get("emotion") or "")
 
     mode = cfg.get("audio_mode", "mix")
-    # 先决定是否生成独立连续 Room Tone 轨，避免 concat_audio 与 finalize 双层叠加底噪（默认 none 保留原生现场声）
+    # 先决定是否生成独立连续 Room Tone 轨，避免 concat_audio 与 finalize 双层叠加底噪（默认 none 保留原生现场声，绝不偷偷灌粉噪）
     room_tone_setting = str(cfg.get("room_tone", "none") or "none").strip()
-    will_build_room_tone = mode in ("mix", "native") and room_tone_setting.lower() not in ("none", "off", "false", "0", "")
+    explicit_room_tone_off = room_tone_setting.lower() in ("none", "off", "false", "0")
+    will_build_room_tone = mode in ("mix", "native") and bool(room_tone_setting) and not explicit_room_tone_off
     native = None
     if mode in ("mix", "native"):
         native = vid.concat_audio(
             ffmpeg, workdir, segments, raw_vid_durations, "_cat_audio.wav", ffprobe,
-            room_tone=bool(cfg.get("natural_audio_glue", False)) and not will_build_room_tone,
+            room_tone=bool(cfg.get("natural_audio_glue", False)) and not will_build_room_tone and not explicit_room_tone_off,
             jcut_sec=jcut_sec,
             lcut_sec=lcut_sec,
             shot_audio_bridges=shot_audio_bridges if any(shot_audio_bridges) else None,

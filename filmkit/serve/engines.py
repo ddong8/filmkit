@@ -760,10 +760,10 @@ def run_ai_breakdown(
     )
     if str(engine or "").strip().lower() == "h3" and bool(settings.get("h3_scene_mode", False)):
         drama_addon += (
-            "\n[MiniMax-H3 Whole-Scene Native Multi-Shot Mode (10–15s per Scene)]\n"
-            "- Group consecutive same-location exchanges into 10–15 second native multi-shot scene entries instead of choppy 3-second single talking heads.\n"
-            "- For each scene entry, ALSO include a `beats` array of 2–5 timed cuts (`at` in seconds starting at `0.0`, `scale`, `camera`, `action`, `micro_acting`, `speaker`, `line`, `tone`) with explicit motivated camera moves (tracking, push-in, arc, OTS) and observable 3-beat micro-acting (baseline -> transition -> physical reaction).\n"
-            "- Default to `eyeline: \"to_camera\"` on speaking close-ups and medium shots so characters' eyes and full face directly engage the lens.\n"
+            "\n[MiniMax-H3 Scene Coverage Mode (Focused 5–8s Golden Beats or Compact 2-Beat Exchanges)]\n"
+            "- Prefer focused 5–8 second single-beat or compact 2-beat exchanges with natural breathing room rather than choppy 2-second talking heads or chaotic 5-cut marathons.\n"
+            "- For each scene entry, ALSO include a `beats` array of 1–2 timed beats (`at` in seconds starting at `0.0`, `scale`, `camera`, `action`, `speaker`, `line`, `tone`) with clear motivated camera choreography.\n"
+            "- Keep natural 180-degree inter-character eyelines (`off_left`, `off_right`, `each_other`, `near_axis`, `at_prop`) so actors look at each other naturally across cuts; reserve `to_camera` strictly for rare deliberate POV beats.\n"
         )
     prompt = prompt + drama_addon
     if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
@@ -1106,11 +1106,11 @@ def estimate_h3_frame_length(
     return max(56, min(192, snapped))
 
 
-# 真人表演自然度约束（2026-12-17 用户「女主表情有点呆，不够自然」：锁死头位 + 静止 + 小嘴型会让人物像静态写真动嘴）
+# 真人表演自然度约束（克制自然的实拍演艺：避免僵硬蜡像脸，也避免过度挤眉弄眼和夸张 O 型嘴）
 NATURAL_ACTING_CLAUSE = (
-    "Rich, lively live-action acting: natural blinking, expressive shifting eye gaze, animated eyebrows, "
-    "relaxed responsive cheek and mouth muscles, gentle natural head turns and nods with subtle shoulder breathing; "
-    "never a frozen mannequin face where only the mouth moves."
+    "Restrained, authentic prestige-drama live-action acting: natural blinking, subtle living eye contact, "
+    "relaxed facial muscles and conversational lip movement matching the dialogue emotion; "
+    "avoid both frozen blank stiffness and exaggerated theatrical mugging."
 )
 # 多人同框构图锁定（实测 H3 双人镜常推近成单人特写，把另一个角色挤出画面）
 MULTI_CAST_FRAMING_CLAUSE = (
@@ -1275,7 +1275,7 @@ def upscale_clip_via_flashvsr(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     from filmkit.pipeline.shots import run_graph
     run_graph(client, graph, out_path, timeout=1800, label="studio FlashVSR", ffmpeg=ffmpeg)
-    if bool(settings.get("upscale_matte_blend", True)):
+    if bool(settings.get("upscale_matte_blend", False)):
         try:
             vid.blend_upscale_matte(ffmpeg, clip_path, out_path, out_path, ffprobe=ffprobe)
         except Exception:
@@ -2434,7 +2434,7 @@ def lipsync_shot_video(
         tmp_clip = out_path.with_suffix(".base_clip.mp4")
         vid.image_to_clip(
             ffmpeg, media_path, tmp_clip, dims[0], dims[1], 24, audio_dur + 0.3,
-            motion="zoom_in_handheld", crf=16, preset="fast",
+            motion="locked_static", crf=16, preset="fast",
         )
         gen_video = tmp_clip
 

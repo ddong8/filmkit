@@ -1666,6 +1666,13 @@ def build_multishot_scene_prompt(
                 seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
         elif b_scale == "two_shot":
             seg += "Two-shot keeping both characters naturally framed together in shared space reacting to each other. "
+            if len(beats) == 1 and first_frame_only and not any(k in cam_low for k in ("cut to", "zoom", "push-in", "push in")):
+                seg += "Maintain one continuous unbroken take keeping both characters in frame without mid-shot jump cuts. "
+            if b_eye in EYELINE_DIRECTIVES:
+                seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
+        elif b_scale in ("wide", "medium_wide") and len(beats) == 1 and first_frame_only:
+            if not any(k in cam_low for k in ("cut to", "zoom", "push-in", "push in")):
+                seg += "Maintain one continuous unbroken wide take without mid-shot jump cuts or abrupt close-up cuts. "
             if b_eye in EYELINE_DIRECTIVES:
                 seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
         elif b_eye in EYELINE_DIRECTIVES:

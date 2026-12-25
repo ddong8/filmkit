@@ -161,7 +161,7 @@ class FilmSpec:
     scene_bible: dict[str, dict[str, Any]] = field(default_factory=dict)
     chain_scene_keyframes: bool = True
     auto_first_frame: bool = False
-    film_finish: str = "natural"
+    film_finish: str = "none"
     trim_dead_air: bool = False
     scene_transition: str = ""
     foley_volume: float = 0.85
@@ -234,7 +234,7 @@ class FilmSpec:
         lead_anchor = g("LEAD_ANCHOR")
         if lead_anchor and "lead" not in anchors:
             anchors["lead"] = Path(lead_anchor)
-        raw_finish = g("FILM_FINISH", "natural_2383")
+        raw_finish = g("FILM_FINISH", "none")
         if raw_finish is False or raw_finish is None:
             film_finish_val = "none"
         elif raw_finish is True:
@@ -784,10 +784,12 @@ def scene_qc_context(shot: dict[str, Any]) -> str:
     )[:2400]
 
 
-def build_scene_reroll_prompt(original_prompt: str, fix_hint: str = "") -> str:
-    """整场戏重抽：只补充「同一地点、人脸与定妆一致」和质检修正，绝不追加锁机位约束（保留运镜与表演幅度）。"""
+def build_scene_reroll_prompt(original_prompt: str, fix_hint: str = "", *, single_beat: bool = False) -> str:
+    """整场戏重抽：补充同一地点、人脸与定妆一致及质检修正；单拍镜额外锁连续单机位防跳切推近，多拍硬切整场戏保留计划切镜与运镜幅度。"""
     base = (original_prompt or "").rstrip()
     add = " Keep every shot in the same location and lighting, keep every character's face and costume identical to their reference picture, no crossfades."
+    if single_beat:
+        add += " Hold ONE unbroken continuous camera take matching the opening frame's shot scale and framing without mid-shot jump cuts or abrupt zoom-ins."
     hint = (fix_hint or "").strip()
     if hint:
         add += f" QC correction: {hint}."
@@ -1225,13 +1227,24 @@ def _candidate_rank_key(t: dict[str, Any]) -> tuple[int, int, int, int, float, f
     bal = round(bal + _dynamics_rank_bonus(t.get("dynamics")) + full_prec_bonus, 4)
     ident_d = t.get("identity") or {}
     per_beats = ident_d.get("per_beat")
-    id_skipped = bool(ident_d.get("skipped")) or (isinstance(per_beats, list) and (not per_beats or all(pb.get("skipped") for pb in per_beats)))
-    id_floor_ok = 1 if (id_skipped or min_mean >= 0.50) else 0
+    if isinstance(per_beats, list):
+        active_pbs = [
+            pb for pb in per_beats
+            if not pb.get("skipped") and str(pb.get("scale") or "").strip().lower() not in ("wide", "medium_wide")
+        ]
+        # 只把严重变脸（双人镜 <0.32、其余镜 <0.36）放进硬阶梯；同演员 0.495 vs 0.534 这类细微波动交给综合分 bal 与 VLM 画面质量平滑择优
+        id_severe_ok = 1 if (not active_pbs or all(
+            float(pb.get("mean") or 0.0) >= (0.32 if str(pb.get("scale") or "").strip().lower() == "two_shot" else 0.36)
+            for pb in active_pbs
+        )) else 0
+    else:
+        id_skipped = bool(ident_d.get("skipped"))
+        id_severe_ok = 1 if (id_skipped or min_mean >= 0.36) else 0
     pending = vlm_qc.review_pending(vlm) or vlm_qc.review_pending(t.get("asr"))
     return (
         -1 if pending else int(bool(t["judge"]["passed"])),
         1 if t["asr_ok"] else 0,
-        id_floor_ok,
+        id_severe_ok,
         int(bool(t["vlm_ok"]) and not vlm.get("skipped")),
         bal,
         p_mean,
@@ -1735,7 +1748,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 f_ident = _qc_pool.submit(score_scene_identity, spec, s, cand, ff, fp)
                 f_vlm = _qc_pool.submit(
                     vlm_qc.evaluate_shot_clip,
-                    cand, first_frame_path=None, prompt_context=scene_qc_context(s),
+                    cand, first_frame_path=(ff_local if len(wins) <= 1 else None), prompt_context=scene_qc_context(s),
                     preset=str(getattr(spec, "preset", "") or "live_action_drama"),
                     must_show_events=(must_events or None), settings=qc, ffmpeg=ff, ffprobe=fp,
                     sample_frames=max(5, len(qc_times)), sample_times=qc_times,
@@ -1809,7 +1822,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             for attempt in range(max_fast):
                 seed = int(s["seed"]) + attempt * 7919
                 cand = spec.cand_dir / f"shot_{idx:02d}_fast{attempt}.mp4"
-                eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint) if (attempt > 0 and last_fix_hint) else prompt
+                is_single_beat = len(s.get("beats") or []) <= 1
+                eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint, single_beat=is_single_beat) if (attempt > 0 and (last_fix_hint or is_single_beat)) else prompt
                 rec = _run_and_score_scene_take(fast_cfg, eff_prompt, seed, cand, f"fast{attempt}", attempt, save_latent=True)
                 tries.append(rec)
                 last_fix_hint = direction.correction(rec)
@@ -1837,7 +1851,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             for di in range(n_drafts):
                 d_seed = int(s["seed"]) + di * 7919
                 d_cand = spec.cand_dir / f"shot_{idx:02d}_d{di}.mp4"
-                d_prompt = build_scene_reroll_prompt(prompt, d_hint) if (di > 0 and d_hint) else prompt
+                d_prompt = build_scene_reroll_prompt(prompt, d_hint, single_beat=(len(s.get("beats") or []) <= 1)) if (di > 0 and d_hint) else prompt
                 # 草稿同步落盘原始 Latent 侧车（0 额外推理耗时），既支持二阶段低噪精修，也支持草稿直接胜出后无损直超 1080P
                 d_rec = _run_and_score_scene_take(turbo_cfg, d_prompt, d_seed, d_cand, f"draft{di}", di, save_latent=True)
                 d_rec["_used_prompt"] = d_prompt
@@ -1869,7 +1883,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     win_hint = direction.correction(win_d)
                     base_r_prompt = str(win_d.get("_used_prompt") or prompt)
                     lock_this_draft = bool(use_lat_refine and win_passed)
-                    r_prompt = base_r_prompt if (lock_this_draft or not win_hint) else build_scene_reroll_prompt(prompt, win_hint)
+                    r_prompt = base_r_prompt if (lock_this_draft or not win_hint) else build_scene_reroll_prompt(prompt, win_hint, single_beat=(len(s.get("beats") or []) <= 1))
                     r_denoise = min(0.42, cfg_denoise) if lock_this_draft else 1.0
                     r_cand = spec.cand_dir / f"shot_{idx:02d}_t{ri}.mp4"
                     win_clip = Path(win_d["clip"])
@@ -1888,7 +1902,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             for attempt in range(max(1, int(s.get("max_takes") or spec.max_tries), int(s.get("min_takes") or spec.min_takes or 1))):
                 seed = int(s["seed"]) + attempt * 7919
                 cand = spec.cand_dir / f"shot_{idx:02d}_t{attempt}.mp4"
-                eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint) if (attempt > 0 and last_fix_hint) else prompt
+                is_single_beat = len(s.get("beats") or []) <= 1
+                eff_prompt = build_scene_reroll_prompt(prompt, last_fix_hint, single_beat=is_single_beat) if (attempt > 0 and (last_fix_hint or is_single_beat)) else prompt
                 rec = _run_and_score_scene_take(shot_cfg, eff_prompt, seed, cand, f"try{attempt}", attempt, save_latent=True)
                 tries.append(rec)
                 last_fix_hint = direction.correction(rec)

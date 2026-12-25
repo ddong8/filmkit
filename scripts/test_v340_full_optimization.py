@@ -716,8 +716,8 @@ def test_three_business_rules_and_decoupling():
     from filmkit.serve.server import FilmServer, create_app
     from filmkit.serve.studio_store import DEFAULT_SETTINGS
 
-    # 1) R-NATURAL-DEAI-REALISM: 默认 auto，实拍剧回退 natural_doc 而非 cinema_35mm
-    assert DEFAULT_SETTINGS["film_mastering"] == "auto"
+    # 1) R-NATURAL-DEAI-REALISM: 默认 none 原生直出，保留可选 auto/luminous_porcelain/natural_doc
+    assert DEFAULT_SETTINGS["film_mastering"] == "none"
 
     # 2) R-MANDARIN-VOICE-ONLY: 无东北话音色 + H3 多模态提示词清洗方言并加普通话约束
     voice_ids = [v["id"] for v in CURATED_VOICES]

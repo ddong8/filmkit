@@ -180,6 +180,75 @@ def test_first_frame_only_mode_drops_competing_portrait_refs_and_keeps_audio_loc
     eng_src = (ROOT / "filmkit" / "serve" / "engines.py").read_text(encoding="utf-8")
     assert "frontal beauty key light" not in eng_src.lower()
     assert "direct frontal eye-line clarity" not in eng_src.lower()
+    assert 'default to `eyeline: "to_camera"`' not in eng_src.lower()
+    assert "animated eyebrows" not in engines.NATURAL_ACTING_CLAUSE.lower()
+
+
+def test_v5113_remaining_negative_optimizations_eliminated() -> None:
+    """v5.11.3 全部 6 项漏网负优化回归验证。"""
+    from filmkit.serve.studio_store import DEFAULT_SETTINGS, H3_SPEED_TIERS, resolve_h3_speed_tier
+
+    # 1) 演播台快封导出与 assemble.py 不再在 room_tone="none" 时偷偷灌粉红底噪或 J/L-Cut 抢话
+    qcs_src = (ROOT / "filmkit" / "serve" / "routes_qc_storage.py").read_text(encoding="utf-8")
+    assert "room_tone=not will_build_rt" not in qcs_src
+    assert 'st.get("room_tone") or "none"' in qcs_src
+    assert 'st.get("audio_jcut_sec", 0.0)' in qcs_src and 'st.get("audio_lcut_sec", 0.0)' in qcs_src
+    asm_src = (ROOT / "filmkit" / "pipeline" / "assemble.py").read_text(encoding="utf-8")
+    assert "explicit_room_tone_off" in asm_src
+    assert 'cfg.get("transition") or "cut"' in asm_src
+
+    # 2) _candidate_rank_key 不再因 0.495 vs 0.534 的 0.005 门槛悬崖错选炫光差片（还原 Ep05 s12 真实场景）
+    clean_fast0 = {
+        "tag": "fast0", "asr_ok": True, "vlm_ok": False,
+        "judge": {"passed": False, "primary_mean": 0.4954, "beat_mean": 0.4954},
+        "identity": {"per_beat": [{"beat": 1, "key": "lin", "mean": 0.4954, "scale": "closeup", "skipped": False}]},
+        "vlm": {"overall_score": 6.20, "scores": {"framing": 6.5, "style": 6.5, "performance": 6.2}},
+        "asr": {"passed": True},
+        "dynamics": {"skipped": False, "dynamics_score": 0.78},
+    }
+    flared_fast1 = {
+        "tag": "fast1", "asr_ok": True, "vlm_ok": False,
+        "judge": {"passed": False, "primary_mean": 0.5345, "beat_mean": 0.5345},
+        "identity": {"per_beat": [{"beat": 1, "key": "lin", "mean": 0.5345, "scale": "closeup", "skipped": False}]},
+        "vlm": {"overall_score": 5.46, "scores": {"framing": 5.0, "style": 4.8, "performance": 5.2}},
+        "asr": {"passed": True},
+        "dynamics": {"skipped": False, "dynamics_score": 0.78},
+    }
+    assert prod._candidate_rank_key(clean_fast0) > prod._candidate_rank_key(flared_fast1)
+    # 真正换脸（0.28）仍被硬门槛挡在下面
+    face_swap = {
+        **clean_fast0,
+        "judge": {"passed": False, "primary_mean": 0.28, "beat_mean": 0.28},
+        "identity": {"per_beat": [{"beat": 1, "key": "lin", "mean": 0.28, "scale": "closeup", "skipped": False}]},
+        "vlm": {"overall_score": 7.5, "scores": {"framing": 8.0, "style": 8.0, "performance": 8.0}},
+    }
+    assert prod._candidate_rank_key(clean_fast0) > prod._candidate_rank_key(face_swap)
+
+    # 3) 单拍重抽锁连续单机位防跳切，多拍整场保留计划切镜
+    rr_single = prod.build_scene_reroll_prompt("desc\noverall_soundscape: wind", "jump cut", single_beat=True)
+    rr_multi = prod.build_scene_reroll_prompt("desc\noverall_soundscape: wind", "jump cut", single_beat=False)
+    assert "ONE unbroken continuous camera take" in rr_single
+    assert "ONE unbroken continuous camera take" not in rr_multi
+
+    # 4) 单拍首帧远景/双人镜自带防跳切连续单镜提示
+    wide_shot = {
+        "idx": 1, "refs": ["lin", "chen"], "cast_names": {"lin": "林知夏", "chen": "陈屿"},
+        "location": "Sunlit cabin", "_first_frame_only": True,
+        "beats": [{"at": 0.0, "scale": "wide", "eyeline": "each_other", "camera": "28mm wide shot", "action": "smile", "speaker": "lin", "line": "好了"}],
+    }
+    assert "without mid-shot jump cuts" in cine.build_multishot_scene_prompt(wide_shot)
+
+    # 5) 全局默认净身：无强制胶片滤镜/二次哑光压制/默认淡入淡出/默认 TeaCache
+    spec = prod.FilmSpec(slug="t", title="t", shots=[], ref_files={}, h3_prompt=lambda *_a, **_k: "")
+    assert spec.film_finish == "none"
+    assert DEFAULT_SETTINGS["film_mastering"] == "none"
+    assert DEFAULT_SETTINGS["upscale_matte_blend"] is False
+    assert DEFAULT_SETTINGS["default_transition"] == "cut"
+    assert DEFAULT_SETTINGS["h3_steps"] == 18
+    assert DEFAULT_SETTINGS["h3_turbo_draft_takes"] == 0
+    for tier in ("quality", "balanced", "fast"):
+        assert H3_SPEED_TIERS[tier]["teacache"] is False
+    assert resolve_h3_speed_tier({"h3_speed_tier": "balanced"}) == (18, False, 0.08)
 
 
 if __name__ == "__main__":
@@ -190,4 +259,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         test_vertical_subtitle_margin_and_studio_motion_hints_debloated(Path(td))
     test_first_frame_only_mode_drops_competing_portrait_refs_and_keeps_audio_lock()
-    print("[ALL PASS] v5.11.1 全部负优化瘦身回正回归通过")
+    test_v5113_remaining_negative_optimizations_eliminated()
+    print("[ALL PASS] v5.11.3 全部负优化瘦身回正回归通过")

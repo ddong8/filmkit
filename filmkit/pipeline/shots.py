@@ -468,7 +468,7 @@ def upscale_shot(client, cfg, models, index, source, dest, ffmpeg=None):
             total = 0        # 探不出来就按整段跑,行为和以前一致
 
     def _maybe_matte_blend():
-        if not bool(cfg.get("upscale_matte_blend", True)):
+        if not bool(cfg.get("upscale_matte_blend", False)):
             return
         try:
             vid.blend_upscale_matte(

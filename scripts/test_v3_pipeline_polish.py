@@ -128,7 +128,7 @@ def test_studio_store_compile_modes():
     assert DEFAULT_SETTINGS["compute_models"] == "h3_bf16,h3_ref2va_bf16,seedvr2_fp16"
     assert DEFAULT_SETTINGS["h3_precision"] == "bf16"
     assert DEFAULT_SETTINGS["h3_resolution"] == "768p"
-    assert DEFAULT_SETTINGS["h3_steps"] == 24
+    assert DEFAULT_SETTINGS["h3_steps"] == 18
     assert DEFAULT_SETTINGS["compute_with_indextts"] is False
     assert DEFAULT_SETTINGS["upscale_enabled"] is False
     assert DEFAULT_SETTINGS["upscale_model"] == "7b_fp16"
@@ -173,8 +173,8 @@ def test_studio_store_compile_modes():
             assert cfg_h3["tts"] == "none", f"H3 must skip external TTS, got {cfg_h3.get('tts')}"
             assert cfg_h3["upscale"] is False
             assert cfg_h3["native_volume"] == 1.0
-            assert cfg_h3["film_finish"] == "natural"
-            assert cfg_h3["natural_audio_glue"] is True
+            assert cfg_h3["film_finish"] == "none"
+            assert cfg_h3["natural_audio_glue"] is False
             assert cfg_h3["trim_dead_air"] is True
             sh0 = cfg_h3["shots"][0]
             assert sh0.get("first_frame") == f"../{img_rel}"

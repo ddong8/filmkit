@@ -180,13 +180,13 @@ def test_studio_store_natural_realism_defaults_and_voice_anchor_scripts():
         root = Path(td)
         store = StudioStore(root / "studio.db")
         try:
-            # 真人短剧 -> natural + room_tone + trim_dead_air
+            # 真人短剧默认原生直出（none + 关闭强制粉噪 + 保留去发呆剪辑）
             p_live = store.create_project("实拍去AI测试", preset="live_action_drama")
             e_live = store.create_episode(p_live["id"], "第1集", engine="h3")
             store.replace_episode_shots(e_live["id"], [{"duration": 4.0, "dialogue": "林晚：开拍。", "prompt": "shot 1"}])
             cfg_live, _ = store.compile_episode_config(root, e_live["id"])
-            assert cfg_live["film_finish"] == "natural"
-            assert cfg_live["natural_audio_glue"] is True
+            assert cfg_live["film_finish"] == "none"
+            assert cfg_live["natural_audio_glue"] is False
             assert cfg_live["trim_dead_air"] is True
 
             # 暗黑悬疑漫剧 -> cinematic + 关闭自然底噪与去发呆剪辑
@@ -335,7 +335,7 @@ def test_h3_bf16_high_precision_and_768p_native():
         assert g["1"]["inputs"]["unet_name"] == "minimax_h3_fl2va_pruned_bf16.safetensors"
         assert g["2"]["inputs"]["clip_name"] == "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
         assert g["5"]["inputs"]["width"] == 768 and g["5"]["inputs"]["height"] == 1344
-        assert g["8"]["inputs"]["steps"] == 24
+        assert g["8"]["inputs"]["steps"] == 18
 
         # 4) 验证单张 96GB G4 / 80GB A100 跑 BF16 时自动单路防 OOM，切回 INT8 自动双路
         srv = FilmServer(root, port=0, auth_password="")

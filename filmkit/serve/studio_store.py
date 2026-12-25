@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     slug                TEXT NOT NULL,
     aspect              TEXT NOT NULL DEFAULT 'vertical',
     engine              TEXT NOT NULL DEFAULT 'external',
-    transition          TEXT NOT NULL DEFAULT 'fade',
+    transition          TEXT NOT NULL DEFAULT 'cut',
     transition_duration REAL NOT NULL DEFAULT 0.35,
     subtitle_preset     TEXT NOT NULL DEFAULT 'manga_gold',
     title_banner        TEXT NOT NULL DEFAULT '',
@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS shots (
     sort_order          INTEGER NOT NULL,
     shot_type           TEXT NOT NULL DEFAULT 'image',
     duration            REAL NOT NULL DEFAULT 3.5,
-    motion              TEXT NOT NULL DEFAULT 'zoom_in',
+    motion              TEXT NOT NULL DEFAULT 'locked_static',
     cast_json           TEXT NOT NULL DEFAULT '[]',
     dialogue            TEXT NOT NULL DEFAULT '',
     subtitle            TEXT NOT NULL DEFAULT '',
@@ -285,9 +285,9 @@ CREATE INDEX IF NOT EXISTS idx_script_rev_ep ON script_revisions(episode_id, cre
 
 QC_FAIL_POLICIES = ("block_render", "warn", "block")
 H3_SPEED_TIERS: dict[str, dict[str, Any]] = {
-    "quality": {"steps": 24, "teacache": False, "teacache_thresh": 0.10, "label": "画质优先（24步，关闭TeaCache）"},
-    "balanced": {"steps": 20, "teacache": True, "teacache_thresh": 0.08, "label": "均衡提速（20步 + 保守TeaCache 0.08，提速约35%）"},
-    "fast": {"steps": 18, "teacache": True, "teacache_thresh": 0.11, "label": "极速出片（18步 + TeaCache 0.11，提速约45%）"},
+    "quality": {"steps": 24, "teacache": False, "teacache_thresh": 0.10, "label": "画质优先（24步 + Spectrum无损加速，关闭TeaCache）"},
+    "balanced": {"steps": 18, "teacache": False, "teacache_thresh": 0.08, "label": "均衡推荐（18步 + Spectrum无损加速，口型零漂移）"},
+    "fast": {"steps": 16, "teacache": False, "teacache_thresh": 0.10, "label": "极速出片（16步 + Spectrum无损加速，关闭TeaCache）"},
 }
 
 
@@ -297,7 +297,7 @@ def resolve_h3_speed_tier(settings: dict[str, Any]) -> tuple[int, bool, float]:
     if tier in H3_SPEED_TIERS:
         p = H3_SPEED_TIERS[tier]
         return int(p["steps"]), bool(p["teacache"]), float(p["teacache_thresh"])
-    steps = max(12, min(30, int(settings.get("h3_steps") or 24)))
+    steps = max(12, min(30, int(settings.get("h3_steps") or 18)))
     tc = bool(settings.get("compute_h3_teacache", False))
     th = max(0.05, min(0.20, float(settings.get("compute_h3_teacache_thresh") or 0.10)))
     return steps, tc, th
@@ -338,7 +338,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
     "upscale_segment_frames": 121,           # Studio/CLI 长镜 SeedVR2 超分自动切段帧数阈值（防长镜/24G卡 OOM）
     "upscale_color_correction": "wavelet",   # SeedVR2 色彩校正：wavelet（柔和防油光，推荐）| lab | adain | none
-    "upscale_matte_blend": True,             # 超分后自动做高光抑制哑光融合（保留 1080p 清晰度同时消掉面部油光反光）
+    "upscale_matte_blend": False,            # 超分后可选哑光高光融合（默认关闭，避免 SeedVR2/FlashVSR 后二次有损压制）
     "auto_voice_anchor": True,               # H3 首次出声自动提取 3~4.5s 干净声纹锚点，后续同角色自动启用 ref2va (<Audio 1>) 锁声线
     "video_i2v_engine": "comfy_h3",          # comfy_h3 | gemini_omni | openai_compat
     "gemini_omni_model": "gemini-omni-1.2-flash",  # 官方 Google Gemini Omni 模型 ID（可随官方更新配置，不硬编码）
@@ -384,7 +384,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voice_qc_min_sim": 0.62,                # 跨镜声纹最低相似度门槛（0.45~0.90，实测同人 >=0.65、异人 <=0.58）
     "h3_precision": "bf16",                  # bf16（高精无量化 40GB + Qwen3-VL INT8，80G/96G 推荐）| int8（21GB 轻量速出，24G 适用）
     "h3_resolution": "768p",                 # 768p（768x1344 官方原生高清画质，推荐）| 576p（576x1024 剧情速出）
-    "h3_steps": 24,                          # MiniMax-H3 默认采样步数（高精 BF16 + 768P 推荐 24 步，12~30 可调）
+    "h3_steps": 18,                          # MiniMax-H3 默认采样步数（18步 BF16 + Spectrum 无损加速，兼顾速度与原生质感，12~30 可调）
     "h3_ref_image_size": "max",              # ref2va 角色参考图分辨率：max（2048px 短边保真锁脸，推荐）| match
     "face_lock_enabled": False,              # 真人生物特征逐帧锁脸（FaceFusion HyperSwap 256 + GPEN-BFR-512，真人微电影推荐开启）
     "face_lock_backend": "auto",             # auto（有远端 GPU 控制通道优先 CUDA 秒级锁脸，否则降级本机）| remote_gpu | local
@@ -404,7 +404,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
     "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
-    "film_mastering": "auto",                # 整片电影母带封装：auto（现代人像默认走 luminous_porcelain 1/8柔光清透，古装走 clean_digital，悬疑漫剧走 cinema_35mm）| luminous_porcelain | luminous_portrait | natural_2383 | cinema_35mm | natural_doc | clean_digital | none
+    "film_mastering": "none",                # 整片电影母带封装：none（默认原生直出零色偏锐化）| auto | luminous_porcelain | luminous_portrait | natural_2383 | cinema_35mm | natural_doc | clean_digital
     "portrait_look": "auto",                 # 人物肤质与面光审美档位：auto（现代默认白皙通透，边塞/战损自动保留电影粗粝）| luminous_fair | natural_balanced | gritty_cinema
     "room_tone": "none",                     # 同场景连续底噪：none（保留 H3 原生现场底噪，不二次叠加合成粉噪）| auto | warm_indoor | office_ac | street_distant | night_quiet | rain_window | hall_air
     "room_tone_volume": 0.04,                # 连续底噪音量（0.0~0.25，开启时极轻黏合切镜）
@@ -423,7 +423,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "monthly_budget_usd": 0.0,               # 月度预算软警戒线（USD，0 表示不限，超限在看板提示）
     "daily_cu_limit": 0.0,                   # 日算力消耗软警戒线（Colab CU，0 表示不限）
     "default_aspect": "vertical",
-    "default_transition": "fade",
+    "default_transition": "cut",
     "default_subtitle_preset": "cinema_sub",
     "default_export_profile": "clean_film",  # clean_film（去说话人前缀/无片头尾卡/自然淡出）| standard（标准花字短剧）
     "publish_agent_url": "",                       # 可选：推模式下的本机分发代理地址；留空时由 Mac 代理主动来取任务（拉模式，推荐）
@@ -445,7 +445,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "h3_scene_mode": True,                         # MiniMax-H3 演播台默认整场戏原生多镜头模式（10~15 秒防呆板拼凑）
     "h3_face_closeup_refs": True,                  # 自动从定妆照裁出 1024x1024 大脸特写增强锁脸
     "h3_multi_angle_refs": True,                   # 存在 3/4 侧脸参考照时自动挂载防转头/OTS 变脸
-    "h3_turbo_draft_takes": 4,                     # Turbo 8 步快抽草稿次数（0=关闭直出，4=4草稿挑优再精拍）
+    "h3_turbo_draft_takes": 0,                     # Turbo 8 步快抽草稿次数（0=默认 18 步全精度+Spectrum 直出无口型漂移，按需可设 2~4）
     "h3_upscale_engine": "h3_latent",              # 确认剧情后 1080P 超分后端：h3_latent（H3原生3D潜空间超分）| seedvr2
     "h3_sol_vae_enabled": True,                    # 自动优先启用高速蒸馏 Sol-H3-VAE 解码
     "h3_sol_attn_enabled": False,                  # 可选启用 NVIDIA SolAttentionPatch Triton 稀疏注意力加速
@@ -3074,9 +3074,9 @@ class StudioStore:
         sub_preset = (ep.get("subtitle_preset") or st.get("default_subtitle_preset") or "cinema_sub").strip()
         if sub_preset not in ("skit_variety", "cinema_sub", "manga_gold", "cyber_neon", "classic_srt"):
             sub_preset = "skit_variety" if proj_preset == "chinese_viral_skit" else "cinema_sub"
-        # 暗黑悬疑漫剧用带暗角电影收口；真人写实短剧默认启用无暗角自然胶片收口（破除 AI 磨皮光滑感、不压暗）+ 连贯片场底噪 + 原生对白去发呆剪辑
-        film_finish: Any = "cinematic" if proj_preset == "suspense_anime" else "natural"
-        natural_audio_glue = proj_preset != "suspense_anime"
+        # 暗黑悬疑漫剧用带暗角电影收口；真人写实短剧默认 none 原生直出（保留可选 "natural" 胶片收口，不强灌粉红底噪）
+        film_finish: Any = "cinematic" if proj_preset == "suspense_anime" else "none"
+        natural_audio_glue = False
         trim_dead_air = bool(ep.get("trim_dead_air", use_native_dialogue and proj_preset != "suspense_anime"))
 
         # R-STORY-BEFORE-UPSCALE：首帧或纯文本即便已确认剧情，也必须先看过生成的动态片。
@@ -3096,7 +3096,7 @@ class StudioStore:
         is_viral_skit = export_profile == "viral_skit"
 
         is_mv_no_speech = proj_preset == "music_video_rhythm" and spoken_shots_total == 0
-        raw_mastering = str(st.get("film_mastering") or "auto").strip()
+        raw_mastering = str(st.get("film_mastering") or "none").strip()
         if raw_mastering == "auto":
             fallback_m = "cinema_35mm" if proj_preset == "suspense_anime" else "natural_doc"
             raw_mastering = str((eng.PROJECT_PRESETS.get(proj_preset) or {}).get("default_mastering") or fallback_m)
@@ -3126,7 +3126,7 @@ class StudioStore:
             "vlm_qc_enabled": bool(st.get("vlm_qc_enabled", True)),
             "vlm_qc_model": str(st.get("vlm_qc_model") or "auto").strip(),
             "vlm_qc_network_retries": max(0, min(2, int(st.get("vlm_qc_network_retries", 1)))),
-            "vlm_qc_min_score": float(st.get("vlm_qc_min_score") or 7.0),
+            "vlm_qc_min_score": float(st.get("vlm_qc_min_score") or 6.3),
             "vlm_qc_max_retries": max(0, min(2, int(st.get("vlm_qc_max_retries", 1)))),
             "qc_fail_policy": normalize_qc_fail_policy(st.get("qc_fail_policy")),
             "asr_qc_enabled": bool(st.get("asr_qc_enabled", True)),
@@ -3135,7 +3135,7 @@ class StudioStore:
             "voice_qc_min_sim": float(st.get("voice_qc_min_sim") or 0.62),
             "upscale_segment_frames": int(st.get("upscale_segment_frames", 121) or 121),
             "color_correction": str(st.get("upscale_color_correction") or "wavelet").strip().lower(),
-            "upscale_matte_blend": bool(st.get("upscale_matte_blend", True)),
+            "upscale_matte_blend": bool(st.get("upscale_matte_blend", False)),
             "face_lock_enabled": bool(st.get("face_lock_enabled", False)),
             "face_lock_backend": str(st.get("face_lock_backend") or "auto").strip(),
             "face_lock_color_match": bool(st.get("face_lock_color_match", True)),
@@ -3166,7 +3166,7 @@ class StudioStore:
             "multi_shot_enabled": bool(st.get("multi_shot_enabled", True)),
             "lip_redrive_mode": str(st.get("lip_redrive_mode") or "auto").strip().lower(),
             "keep_native_audio": True,
-            "transition": ep.get("transition") or ("cut" if engine == "h3" else "fade"),
+            "transition": ep.get("transition") or "cut",
             "transition_duration": float(ep.get("transition_duration") or 0.35),
             "subtitle_preset": sub_preset,
             "subtitle_split": True,

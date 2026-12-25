@@ -89,7 +89,7 @@ def upscale_clip_via_seedvr2_impl(
     color_corr = str(settings.get("upscale_color_correction") or "wavelet").strip().lower()
     if color_corr not in ("wavelet", "lab", "adain", "none"):
         color_corr = "wavelet"
-    matte_blend = bool(settings.get("upscale_matte_blend", True))
+    matte_blend = bool(settings.get("upscale_matte_blend", False))
 
     cfg = {
         "fps": int(round(fps)),

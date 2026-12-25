@@ -169,8 +169,8 @@ def test_voice_timbre_consistency() -> None:
 
 def test_speed_tiers_and_ssh_gpu_config() -> None:
     assert resolve_h3_speed_tier({"h3_speed_tier": "quality"}) == (24, False, 0.10)
-    assert resolve_h3_speed_tier({"h3_speed_tier": "balanced"}) == (20, True, 0.08)
-    assert resolve_h3_speed_tier({"h3_speed_tier": "fast"}) == (18, True, 0.11)
+    assert resolve_h3_speed_tier({"h3_speed_tier": "balanced"}) == (18, False, 0.08)
+    assert resolve_h3_speed_tier({"h3_speed_tier": "fast"}) == (16, False, 0.10)
     assert resolve_h3_speed_tier({"h3_speed_tier": "custom", "h3_steps": 22, "compute_h3_teacache": True, "compute_h3_teacache_thresh": 0.09}) == (22, True, 0.09)
 
     import importlib.util
@@ -180,7 +180,7 @@ def test_speed_tiers_and_ssh_gpu_config() -> None:
     spec.loader.exec_module(bm)
     if (ROOT / "scripts" / "productions" / "render_auction_reveal_h3.py").is_file():
         res = bm.run_benchmark(str(ROOT / "scripts" / "productions" / "render_auction_reveal_h3.py"), 2, dry_run=True)
-        assert res["dry_run"] is True and res["tiers"]["balanced"]["teacache"] is True and res["tiers"]["quality"]["teacache"] is False
+        assert res["dry_run"] is True and res["tiers"]["balanced"]["teacache"] is False and res["tiers"]["quality"]["teacache"] is False
 
     with tempfile.TemporaryDirectory(prefix="test_v198_ssh_") as td:
         mgr = compute_mod.ColabComputeManager(Path(td), studio=None)

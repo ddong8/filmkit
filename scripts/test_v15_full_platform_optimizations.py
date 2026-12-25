@@ -482,7 +482,7 @@ def test_upscale_matte_blend_deoil_and_defaults(tmp: Path, ff: str):
     assert face_lock.DEFAULT_FACE_LOCK_ENHANCER_BLEND == 65
     assert DEFAULT_SETTINGS["face_lock_enhancer_blend"] == 65
     assert DEFAULT_SETTINGS["upscale_color_correction"] == "wavelet"
-    assert DEFAULT_SETTINGS["upscale_matte_blend"] is True
+    assert DEFAULT_SETTINGS["upscale_matte_blend"] is False
 
     f_nat = vid.resolve_film_finish_filter("natural")
     assert f_nat and "curves=" in f_nat and "noise=" in f_nat and "contrast=1.015" not in f_nat and "vignette" not in f_nat, f_nat
@@ -500,7 +500,7 @@ def test_upscale_matte_blend_deoil_and_defaults(tmp: Path, ff: str):
         st.replace_episode_shots(ep["id"], [{"shot_type": "clip", "duration": 3.0, "prompt": "p", "dialogue": ""}])
         compiled, _ = st.compile_episode_config(tmp, ep["id"])
         assert compiled["color_correction"] == "wavelet"
-        assert compiled["upscale_matte_blend"] is True
+        assert compiled["upscale_matte_blend"] is False
     finally:
         st.close()
 
