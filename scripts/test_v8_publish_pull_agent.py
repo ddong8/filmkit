@@ -318,7 +318,7 @@ def test_register_external_film_and_stream_copy():
                 raise AssertionError("越界路径应被拒绝")
             except urllib.error.HTTPError as e:
                 assert e.code == 400
-            # 在线观看版：后台压好后 check 返回 ready，短边 720
+            # 在线观看版：后台压好后 check 返回 ready，保真 1080P 输出（不再强压 720P 糊流）
             eid = eps[0]["id"]
             _wait(lambda: _req_json(base, "GET", f"/api/studio/episodes/{eid}/stream-video?check=true")["ready"], timeout=60)
             out = stream_copy.stream_copy_path(mp4.resolve())
@@ -326,7 +326,7 @@ def test_register_external_film_and_stream_copy():
             import subprocess
             wh = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                                  "-of", "csv=p=0", str(out)], capture_output=True, text=True).stdout.strip()
-            assert wh == "720,1280", wh
+            assert wh == "1080,1920", wh
             with urllib.request.urlopen(f"{base}/api/studio/episodes/{eid}/stream-video", timeout=30) as r:
                 assert r.status == 200 and len(r.read()) == out.stat().st_size
         finally:

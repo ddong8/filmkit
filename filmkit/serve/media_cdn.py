@@ -262,10 +262,10 @@ def ensure_hls_stream(
     hls_dir: Path,
     *,
     segment_time: int = 2,
-    max_short_side: int = 720,
+    max_short_side: int = 1080,
     ffprobe: str | None = None,
 ) -> dict[str, Any]:
-    """将成片 MP4 打包为移动端秒拖的 2 秒分片自适应 HLS（master.m3u8 + index.m3u8 + seg_{sig}_*.ts），按源文件纳秒指纹与互斥锁原子缓存。"""
+    """将成片 MP4 打包为移动端秒拖的 2 秒分片自适应 HLS（默认保真 1080P + Lanczos + BT.709 + 160k AAC），按源文件纳秒指纹与互斥锁原子缓存。"""
     src = Path(src_mp4)
     if not src.is_file():
         raise FileNotFoundError(f"成片不存在: {src}")
@@ -274,7 +274,9 @@ def ensure_hls_stream(
 
     with _hls_lock_for(hls_dir):
         st = src.stat()
-        sig = hashlib.sha256(f"{src}:{st.st_size}:{st.st_mtime_ns}:{segment_time}:{max_short_side}".encode("utf-8")).hexdigest()[:16]
+        sig = hashlib.sha256(
+            f"v2_1080p_bt709:{src}:{st.st_size}:{st.st_mtime_ns}:{segment_time}:{max_short_side}".encode("utf-8")
+        ).hexdigest()[:16]
         seg_prefix = f"seg_{sig[:8]}_"
         sig_file = hls_dir / ".hls_sig"
         master_p = hls_dir / "master.m3u8"
@@ -287,35 +289,50 @@ def ensure_hls_stream(
 
         fp = ffprobe or vid.find_ffprobe(ffmpeg)
         w, h = vid.probe_resolution(src, ffmpeg, fp)
+        scale_expr = ""
         if w >= 120 and h >= 120:
             short_side = min(w, h)
             if short_side > max_short_side:
-                scale_expr = f"scale={max_short_side}:-2" if w <= h else f"scale=-2:{max_short_side}"
+                if w <= h:
+                    w_out = max_short_side - (max_short_side % 2)
+                    h_out = max(2, int(round(w_out * h / w)) // 2 * 2)
+                else:
+                    h_out = max_short_side - (max_short_side % 2)
+                    w_out = max(2, int(round(h_out * w / h)) // 2 * 2)
+                scale_expr = f"scale={w_out}:{h_out}:flags=lanczos"
             else:
-                scale_expr = f"scale={w - (w % 2)}:{h - (h % 2)}"
+                w_out = w - (w % 2)
+                h_out = h - (h % 2)
+                if (w_out, h_out) != (w, h):
+                    scale_expr = f"scale={w_out}:{h_out}:flags=lanczos"
         else:
-            scale_expr = f"scale={max_short_side}:-2"
+            w_out = max_short_side - (max_short_side % 2)
+            h_out = max(2, int(round(w_out * 16 / 9)) // 2 * 2)
+            scale_expr = f"scale={w_out}:-2:flags=lanczos"
 
         tmp_index = hls_dir / f".index.{sig[:8]}.tmp.m3u8"
         seg_pat = str(hls_dir / f"{seg_prefix}%03d.ts")
-        vid.run([
-            str(ffmpeg), "-y", "-v", "error", "-i", str(src),
-            "-vf", scale_expr,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        cmd = [str(ffmpeg), "-y", "-v", "error", "-i", str(src)]
+        if scale_expr:
+            cmd += ["-vf", scale_expr]
+        cmd += [
+            "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
+            "-crf", "19", "-maxrate", "2800k", "-bufsize", "5600k", "-pix_fmt", "yuv420p",
+            *vid._bt709_color_args(),
             "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
-            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
             "-f", "hls", "-hls_time", str(max(1, int(segment_time))),
             "-hls_playlist_type", "vod",
             "-hls_segment_filename", seg_pat,
             str(tmp_index),
-        ])
+        ]
+        vid.run(cmd)
 
-        w_out, h_out = (max_short_side, int(round(max_short_side * 16 / 9))) if (w <= h) else (int(round(max_short_side * 16 / 9)), max_short_side)
         tmp_index.replace(index_p)
         master_p.write_text(
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
-            f"#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION={w_out}x{h_out}\n"
+            f"#EXT-X-STREAM-INF:BANDWIDTH=2600000,RESOLUTION={w_out}x{h_out}\n"
             "index.m3u8\n",
             encoding="utf-8",
         )

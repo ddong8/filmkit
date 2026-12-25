@@ -243,7 +243,7 @@ def _ensure_episode_backdrop(video_path: Path, *, duration_sec: float = 0.0) -> 
     st = video_path.stat()
     poster_dir = video_path.parent / "_public_posters"
     poster_dir.mkdir(parents=True, exist_ok=True)
-    target = poster_dir / f"{video_path.stem}_backdrop_v2_{st.st_mtime_ns}.jpg"
+    target = poster_dir / f"{video_path.stem}_backdrop_v3_{st.st_mtime_ns}.jpg"
     if target.is_file() and target.stat().st_size > 4096:
         return target
 
@@ -267,24 +267,24 @@ def _ensure_episode_backdrop(video_path: Path, *, duration_sec: float = 0.0) -> 
                         "-ss", f"{t0:.2f}", "-i", str(video_path),
                         "-an", "-sn", "-dn",
                         "-frames:v", "1",
-                        "-vf", "scale=1600:720:force_original_aspect_ratio=increase:flags=lanczos,crop=1600:720,eq=brightness=-0.06:contrast=1.06,vignette=PI/4.5",
-                        "-q:v", "3",
+                        "-vf", "scale=1600:720:force_original_aspect_ratio=increase:flags=lanczos,crop=1600:720",
+                        "-q:v", "2",
                         str(tmp),
                     ])
                 else:
-                    # 左屏：片头空景/开场（0.25s 无字幕）微暗烘托文字；中屏：开场核心人物正脸特写高亮；右屏：高潮场景
-                    # 每屏仅裁取画面上方 70% 人物主体区，天然避开底部烧录字幕，杜绝巨幕中出现截断文字
+                    # 左屏：片头开场（0.25s 无字幕）；中屏：核心人物正脸特写；右屏：高潮场景
+                    # 保留原片自然明亮度与肤色通透感，零人工 vignette 暗角与重压暗，仅裁上方 70% 主体区避开字幕
                     t_left = min(0.35, max(0.08, dur * 0.02)) if dur > 1.0 else 0.10
                     t_center = min(2.4, max(0.6, dur * 0.14)) if dur > 2.0 else max(0.15, dur * 0.35)
                     t_right = max(t_center + 0.5, dur * 0.68) if dur > 4.0 else min(max(0.25, dur * 0.78), max(0.25, dur - 0.15))
                     fc = (
                         "[0:v]crop=iw:ih*0.70:0:0,scale=534:720:force_original_aspect_ratio=increase:flags=lanczos,"
-                        "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.18:contrast=1.05:saturation=0.88[p0];"
+                        "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1[p0];"
                         "[1:v]crop=iw:ih*0.70:0:0,scale=532:720:force_original_aspect_ratio=increase:flags=lanczos,"
-                        "crop=532:720:(iw-532)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.02:contrast=1.07:saturation=1.05[p1];"
+                        "crop=532:720:(iw-532)/2:(ih-720)*0.18,setsar=1[p1];"
                         "[2:v]crop=iw:ih*0.70:0:0,scale=534:720:force_original_aspect_ratio=increase:flags=lanczos,"
-                        "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1,eq=brightness=-0.14:contrast=1.04:saturation=0.90[p2];"
-                        "[p0][p1][p2]hstack=inputs=3,vignette=PI/4.6[out]"
+                        "crop=534:720:(iw-534)/2:(ih-720)*0.18,setsar=1[p2];"
+                        "[p0][p1][p2]hstack=inputs=3[out]"
                     )
                     vid.run([
                         ff, "-y", "-v", "error", "-threads", "2",
@@ -293,7 +293,7 @@ def _ensure_episode_backdrop(video_path: Path, *, duration_sec: float = 0.0) -> 
                         "-ss", f"{t_right:.2f}", "-i", str(video_path),
                         "-an", "-sn", "-dn",
                         "-filter_complex", fc,
-                        "-map", "[out]", "-frames:v", "1", "-q:v", "3",
+                        "-map", "[out]", "-frames:v", "1", "-q:v", "2",
                         str(tmp),
                     ])
             if tmp.is_file() and tmp.stat().st_size >= 2048:
@@ -591,7 +591,17 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
             try:
                 man = json.loads(man_p.read_text(encoding="utf-8"))
                 mp4_u = str(man.get("mp4_url") or "").strip()
-                synced_at = float(man.get("synced_at") or 0.0)
+                raw_synced = man.get("synced_at")
+                synced_at = 0.0
+                if isinstance(raw_synced, (int, float)):
+                    synced_at = float(raw_synced)
+                elif isinstance(raw_synced, str) and raw_synced.strip():
+                    s_val = raw_synced.strip()
+                    try:
+                        synced_at = float(s_val)
+                    except ValueError:
+                        from datetime import datetime as _dt
+                        synced_at = _dt.fromisoformat(s_val.replace("Z", "+00:00")).timestamp()
                 has_pub_domain = bool(str(man.get("public_base_url") or "").strip())
                 # 私有桶预签名链接默认 24h 过期：仅在有效期内（<=22h）且清单不早于当前成片时才 302 跳转，否则自动走本地流
                 is_fresh_cdn = man_p.stat().st_mtime >= src.stat().st_mtime and (

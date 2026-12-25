@@ -166,22 +166,22 @@ def audit_script_deterministic(
             spoken_count += 1
             n_chars = _count_spoken_units(line, s.get("cast"))
             cps = n_chars / max(0.8, dur - 0.35)
-            if cps > 5.8 and n_chars >= 12:
+            if cps > 4.6 and n_chars >= 12:
                 scores["dialogue"] -= 14
-                need_sec = round(n_chars / 4.2 + 0.5, 1)
+                need_sec = round(n_chars / 3.6 + 0.5, 1)
                 _add(
                     "error", "dialogue",
                     f"镜 #{idx} 台词过长念不完（{n_chars} 字 / {dur:.1f}s）",
-                    f"按中文自然语速约 {cps:.1f} 字/秒，极易出现抢拍吞字或画面切镜截断。",
-                    f"精简台词至 {max(6, int((dur - 0.5) * 4.2))} 字以内，或把镜头延长至 {min(6.0, need_sec):.1f}s / 拆为两镜。",
+                    f"按中文自然影视语速约 {cps:.1f} 字/秒，极易出现赶拍吞字或画面切镜截断。",
+                    f"精简台词至 {max(6, int((dur - 0.5) * 3.6))} 字以内，或把镜头延长至 {min(6.5, need_sec):.1f}s / 拆为两镜。",
                     shot_idx=idx,
                 )
-            elif cps > 4.9 and n_chars >= 10:
+            elif cps > 3.9 and n_chars >= 10:
                 scores["dialogue"] -= 6
                 _add(
                     "warn", "dialogue",
                     f"镜 #{idx} 台词语速偏赶（{n_chars} 字 / {dur:.1f}s）",
-                    f"当前语速约 {cps:.1f} 字/秒，留白偏少，情绪停顿空间不足。",
+                    f"当前语速约 {cps:.1f} 字/秒（自然从容影视语速建议 3.2~3.8 字/秒），留白与情绪停顿空间偏少。",
                     "适度删去虚词或增加 0.5s 表演停顿。",
                     shot_idx=idx,
                 )

@@ -198,13 +198,8 @@ def polish_cinema_dialogue_audio(
         return {"applied": False, "method": "missing"}
     out_p.parent.mkdir(parents=True, exist_ok=True)
     mode = str(use_demucs or "auto").strip().lower()
-    vocal_eq = (
-        "highpass=f=75,"
-        "equalizer=f=280:t=q:w=1.2:g=-1.6,"
-        "equalizer=f=3200:t=q:w=1.2:g=1.6,"
-        "acompressor=threshold=-18dB:ratio=2.3:attack=8:release=115:makeup=1.0,"
-        "alimiter=limit=0.95"
-    )
+    # 透明温和母带人声链：仅做 65Hz 次低频清理与真峰值防削波保护，杜绝重度 EQ/多级压缩破坏原生质感
+    vocal_eq = "highpass=f=65,alimiter=limit=0.95"
     if mode in ("auto", "on", "true", "1", "remote") and control_url and control_token:
         rem = _enhance_via_remote_gpu(
             ffmpeg, src_p, out_p,
@@ -269,8 +264,8 @@ def polish_cinema_dialogue_audio(
         except Exception:
             pass
 
-    # 零依赖纯 FFmpeg 精准影院人声精修（轻度 FFT 去扩散底噪 + 去闷提清 + 柔顺压限）
-    af = f"aformat=sample_rates=48000:channel_layouts=stereo,afftdn=nf={float(denoise_nf):.1f}:tn=1,{vocal_eq}"
+    # 零依赖纯 FFmpeg 透明保守链（避免无 GPU 降级时 afftdn 频域降噪把 H3 原生人声洗出电音水声）
+    af = f"aformat=sample_rates=48000:channel_layouts=stereo,{vocal_eq}"
     vid.run([
         ffmpeg, "-y", "-v", "error", "-i", str(src_p),
         "-af", af, *_audio_codec_args(out_p), str(out_p),

@@ -1,6 +1,6 @@
-"""在线观看版：成片码率（1080P 约 6.7 Mbps）高过公网入口出口带宽（约 3.25 Mbps），演播台直接播会卡。
-第一次有人看时在后台压一份短边 720、约 1.4 Mbps 的 H.264（faststart），压好之前先播原片；
-原片本身码率就低的不另压。原片只用于下载与分发。"""
+"""在线观看版：成片码率（1080P 约 6.7 Mbps）高于公网入口单路稳态带宽时，
+第一次有人看时在后台生成一份保真 1080P（Lanczos + CRF 20 + VBV 2.6Mbps 封顶 + BT.709 + 160k AAC + faststart）
+的流畅在线高清版，压好之前先播原片；原片本身码率不高时直接零损播原片。原片始终保留用于 HD 切换、下载与分发。"""
 from __future__ import annotations
 
 import json
@@ -10,10 +10,10 @@ from pathlib import Path
 
 from filmkit import video as vid
 
-STREAM_SUFFIX = ".stream720.mp4"
-STREAM_MAX_KBPS = 1800  # 原片低于这个码率就直接播原片
-_VIDEO_KBPS = 1300
-_AUDIO_KBPS = 96
+STREAM_SUFFIX = ".stream1080.mp4"
+STREAM_MAX_KBPS = 2800  # 原片低于该码率直接零损播原片
+_VIDEO_MAX_KBPS = 2600
+_AUDIO_KBPS = 160
 
 _running: set[str] = set()
 _lock = threading.Lock()
@@ -37,17 +37,23 @@ def _probe_kbps(src: Path, ffprobe: str) -> float:
 
 
 def transcode_stream_copy(src: Path, ffmpeg: str | None = None) -> Path:
-    """同步压一份在线观看版（先写临时文件再改名，压到一半不会被当成已完成）。"""
+    """同步压一份保真 1080P 流畅在线观看版（先写临时文件再原子改名，含 Lanczos 与完整 BT.709 元数据）。"""
     ffmpeg = ffmpeg or vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ffmpeg)
     dst = stream_copy_path(src)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".part.mp4")
-    scale = "scale='if(gt(iw,ih),-2,min(720,iw))':'if(gt(iw,ih),min(720,ih),-2)'"
+    w, h = vid.probe_resolution(src, ffmpeg, fp)
+    vf_args: list[str] = []
+    if w >= 120 and h >= 120 and min(w, h) > 1080:
+        vf_args = ["-vf", "scale='if(gt(iw,ih),-2,1080)':'if(gt(iw,ih),1080,-2)':flags=lanczos"]
     subprocess.run([
         ffmpeg, "-y", "-v", "error", "-i", str(src),
-        "-vf", scale, "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-pix_fmt", "yuv420p",
-        "-b:v", f"{_VIDEO_KBPS}k", "-maxrate", f"{int(_VIDEO_KBPS * 1.15)}k", "-bufsize", f"{_VIDEO_KBPS * 2}k",
-        "-c:a", "aac", "-b:a", f"{_AUDIO_KBPS}k", "-ac", "2",
+        *vf_args,
+        "-c:v", "libx264", "-preset", "medium", "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-crf", "20", "-maxrate", f"{_VIDEO_MAX_KBPS}k", "-bufsize", f"{_VIDEO_MAX_KBPS * 2}k",
+        *vid._bt709_color_args(),
+        "-c:a", "aac", "-b:a", f"{_AUDIO_KBPS}k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", str(tmp),
     ], check=True, capture_output=True, timeout=3 * 3600)
     tmp.replace(dst)
