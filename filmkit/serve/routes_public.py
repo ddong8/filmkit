@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -13,11 +14,44 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse
+from pydantic import BaseModel
 
 from filmkit import video as vid
 from filmkit.publish.packager import resolve_episode_video
 from filmkit.serve import media_cdn
 from filmkit.serve.stream_copy import ensure_stream_copy
+
+
+class PublicWatchViewReq(BaseModel):
+    visitor_id: str = ""
+    referrer: str = ""
+
+
+class PublicWatchProgressReq(BaseModel):
+    visitor_id: str = ""
+    watched_sec: float = 0.0
+    duration_sec: float = 0.0
+    pct: float | None = None
+    continued_next: bool = False
+
+
+_MOBILE_UA_RE = re.compile(r"(?:Mobile|Android|iPhone|iPad|iPod|MicroMessenger|HarmonyOS)", re.IGNORECASE)
+
+
+def _classify_device_type(user_agent: str) -> str:
+    return "mobile" if _MOBILE_UA_RE.search(user_agent or "") else "desktop"
+
+
+def _compute_visitor_hash(request: Request, client_visitor_id: str = "") -> str:
+    cid = str(client_visitor_id or "").strip()[:80]
+    if cid:
+        raw = f"cid:{cid}"
+    else:
+        fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        ip = fwd or (request.client.host if request.client else "unknown")
+        ua = (request.headers.get("user-agent") or "")[:160]
+        raw = f"ip:{ip}|ua:{ua}"
+    return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:24]
 
 _SAFE_HLS_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.(?:m3u8|ts)$")
 # 限制并发 FFmpeg 封面/巨幕抽帧数量，防止多张未命中缓存的海报同时抽帧打满 CPU 拖慢首页或触发探针超时
@@ -316,18 +350,59 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
     build_lock = threading.Lock()
     catalog_cache: dict[str, Any] = {"sig": "", "ts": 0.0, "payload": None, "refreshing": False}
 
-    def _public_episode_and_video(eid: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    def _public_episode_meta(eid: str) -> tuple[dict[str, Any], dict[str, Any]]:
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         proj = studio.get_project(ep["project_id"])
         if not proj or str(proj.get("visibility") or "team") == "private":
             raise HTTPException(status_code=404, detail="该作品未公开上映")
+        return proj, ep
+
+    def _public_episode_and_video(eid: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
+        proj, ep = _public_episode_meta(eid)
         last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
         src = resolve_episode_video(srv.root, proj, ep, last_task)
         if not src or not src.is_file():
             raise HTTPException(status_code=404, detail="该剧集尚未完成成片")
         return proj, ep, src
+
+    def _attach_watch_stats(payload: dict[str, Any]) -> dict[str, Any]:
+        """在缓存目录之上实时叠加轻量 SQLite 播放量、UV、完播率与热播分，保证播放量计数即时可见且不破坏目录缓存。"""
+        try:
+            stats_map = studio.get_public_watch_stats_map()
+        except Exception:
+            return payload
+        ep_map = stats_map.get("by_episode") or {}
+        proj_map = stats_map.get("by_project") or {}
+        enriched_dramas: list[dict[str, Any]] = []
+        total_views = 0
+        for d in payload.get("dramas") or []:
+            ps = proj_map.get(d["id"]) or {}
+            d_views = int(ps.get("views_count") or 0)
+            total_views += d_views
+            eps_out: list[dict[str, Any]] = []
+            for e in d.get("episodes") or []:
+                es = ep_map.get(e["id"]) or {}
+                eps_out.append({
+                    **e,
+                    "views_count": int(es.get("views_count") or 0),
+                    "unique_viewers": int(es.get("unique_viewers") or 0),
+                    "completion_rate": float(es.get("completion_rate") or 0.0),
+                })
+            enriched_dramas.append({
+                **d,
+                "views_count": d_views,
+                "unique_viewers": int(ps.get("unique_viewers") or 0),
+                "completion_rate": float(ps.get("completion_rate") or 0.0),
+                "hot_score": float(ps.get("hot_score") or 0.0),
+                "episodes": eps_out,
+            })
+        return {
+            **payload,
+            "total_views": total_views,
+            "dramas": enriched_dramas,
+        }
 
     def _db_signature() -> str:
         try:
@@ -574,15 +649,45 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
             if cached is not None:
                 is_fresh = catalog_cache["sig"] == sig and (now - catalog_cache["ts"]) < 20.0
                 if is_fresh:
-                    return cached
+                    return _attach_watch_stats(cached)
                 # 仅在过期或新剧集落盘时异步刷新：若已有完整旧缓存且仅因 TTL 过期，先秒返旧数据零阻塞；
                 # 若数据库签名已变化（如刚发布新剧/切私密），则同步 singleflight 刷新确保可见性与权限即时一致
                 if catalog_cache["sig"] == sig:
                     if not catalog_cache["refreshing"]:
                         catalog_cache["refreshing"] = True
                         _spawn_background_refresh(sig)
-                    return cached
-        return _refresh_catalog_locked(sig)
+                    return _attach_watch_stats(cached)
+        return _attach_watch_stats(_refresh_catalog_locked(sig))
+
+    @router.post("/episodes/{eid}/view")
+    def public_episode_record_view(eid: str, request: Request, body: PublicWatchViewReq | None = None):
+        proj, ep = _public_episode_meta(eid)
+        vhash = _compute_visitor_hash(request, body.visitor_id if body else "")
+        dev = _classify_device_type(request.headers.get("user-agent") or "")
+        ref = (body.referrer if body and body.referrer else request.headers.get("referer") or "")[:200]
+        return studio.record_watch_view(
+            project_id=str(proj["id"]),
+            episode_id=str(ep["id"]),
+            visitor_hash=vhash,
+            device_type=dev,
+            referrer=ref,
+        )
+
+    @router.post("/episodes/{eid}/progress")
+    def public_episode_record_progress(eid: str, request: Request, body: PublicWatchProgressReq):
+        proj, ep = _public_episode_meta(eid)
+        vhash = _compute_visitor_hash(request, body.visitor_id)
+        dev = _classify_device_type(request.headers.get("user-agent") or "")
+        return studio.record_watch_progress(
+            project_id=str(proj["id"]),
+            episode_id=str(ep["id"]),
+            visitor_hash=vhash,
+            watched_sec=body.watched_sec,
+            duration_sec=body.duration_sec,
+            pct=body.pct,
+            continued_next=body.continued_next,
+            device_type=dev,
+        )
 
     @router.get("/dramas/{slug_or_id}")
     def public_drama_detail(slug_or_id: str):

@@ -25,6 +25,7 @@ from filmkit.serve.studio_schemas import (
     PublishDispatchReq,
     PublishJobPatchReq,
     PublishPrepareReq,
+    PublishSeriesScheduleReq,
 )
 from filmkit.serve.studio_store import StudioStore
 
@@ -134,6 +135,8 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             "description": j.get("description") or "",
             "tags": j.get("tags") or [],
             "scheduled_at": j.get("scheduled_at") or "",
+            "collection_name": j.get("collection_name") or "",
+            "auto_submit": bool(j.get("auto_submit", False)),
             "video_rel": vrel,
             "cover_rel": crel if (cabs and cabs.is_file()) else "",
         }}
@@ -170,6 +173,7 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             "mode": "pull",
             "url": agent_url,
             "playwright": False,
+            "patchright": False,
             "biliup": False,
             "chrome": False,
             "error": "",
@@ -187,6 +191,7 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
         if res:
             agent_info["online"] = bool(hb) or bool(res.get("ok"))
             agent_info["playwright"] = bool(res.get("playwright"))
+            agent_info["patchright"] = bool(res.get("patchright"))
             agent_info["biliup"] = bool(res.get("biliup"))
             agent_info["chrome"] = bool(res.get("chrome"))
             agent_info["last_seen"] = hb["ts"] if hb else None
@@ -202,6 +207,42 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             meta["agent_status"] = agent_info["platform_status"].get(pid) or None
             platforms_out.append(meta)
         return {"platforms": platforms_out, "agent": agent_info}
+
+    @router.get("/publish/cookie-health")
+    def get_publish_cookie_health():
+        """汇总本机 Mac 分发代理各平台 Cookie / OAuth 令牌有效期与预警，提前提醒续登。"""
+        info = get_publish_platforms()
+        agent_info = info["agent"]
+        items: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        for p in info["platforms"]:
+            st = p.get("agent_status") or {}
+            health = str(st.get("cookie_health") or ("healthy" if st.get("logged_in") else "missing"))
+            age_days = st.get("cookie_age_days")
+            exp_hrs = st.get("expires_in_hours")
+            engine = str(st.get("engine") or p.get("adapter") or "")
+            logged_in = bool(st.get("logged_in"))
+            items.append({
+                "platform": p["id"],
+                "name": p["name"],
+                "logged_in": logged_in,
+                "cookie_health": health,
+                "cookie_age_days": age_days,
+                "expires_in_hours": exp_hrs,
+                "engine": engine,
+                "note": str(st.get("note") or ""),
+            })
+            if agent_info.get("online"):
+                if health == "expired":
+                    warnings.append(f"{p['name']} 登录态已过期，请重新扫码/刷新令牌")
+                elif health == "expiring":
+                    warnings.append(f"{p['name']} 登录态即将到期（建议提前扫码续期，避免排期中断）")
+        return {
+            "agent_online": bool(agent_info.get("online")),
+            "patchright": bool(agent_info.get("patchright")),
+            "platforms": items,
+            "warnings": warnings,
+        }
 
     @router.post("/publish/agent/login")
     def trigger_publish_agent_login(body: PublishAgentLoginReq):
@@ -331,6 +372,8 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             cp = copies.get(pid) or {"title": ep["title"], "description": ep.get("story_text") or "", "tags": []}
 
             prev_job = existing.get(pid)
+            col_name = str(body.collection_name or "").strip()
+            auto_sub = bool(body.auto_submit)
             if prev_job and not body.force_copy:
                 j = studio.update_publish_job(
                     prev_job["id"],
@@ -341,6 +384,8 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
                     cover_path=prev_job["cover_path"] or pick_cover,
                     video_path=vid_rel,
                     video_sha256=remux_info["sha256"],
+                    collection_name=col_name or prev_job.get("collection_name") or "",
+                    auto_submit=auto_sub,
                 )
             elif prev_job:
                 j = studio.update_publish_job(
@@ -352,6 +397,8 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
                     cover_path=pick_cover,
                     video_path=vid_rel,
                     video_sha256=remux_info["sha256"],
+                    collection_name=col_name,
+                    auto_submit=auto_sub,
                 )
             else:
                 j = studio.create_publish_job(
@@ -365,6 +412,8 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
                     cover_path=pick_cover,
                     video_path=vid_rel,
                     video_sha256=remux_info["sha256"],
+                    collection_name=col_name,
+                    auto_submit=auto_sub,
                 )
             if j:
                 j["already_published"] = bool(studio.has_completed_publish(eid, pid))
@@ -474,6 +523,8 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             "description": j.get("description") or "",
             "tags": j.get("tags") or [],
             "scheduled_at": j.get("scheduled_at") or "",
+            "collection_name": j.get("collection_name") or "",
+            "auto_submit": bool(j.get("auto_submit", False)),
             "video_path": local_vpath,
             "video_url": f"{asset_base}?path={quote(vrel, safe='/')}",
             "cover_path": local_cpath,
@@ -560,6 +611,185 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             return {"job": updated}
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
+
+    @router.post("/projects/{pid}/publish/batch-series")
+    def batch_schedule_project_series(pid: str, request: Request, body: PublishSeriesScheduleReq):
+        """整剧一键定时排期连发：按集数顺序错峰排期生成全集多平台差异化发布包（合集绑定 + 可选自动排队分发）。"""
+        from datetime import datetime, timedelta, timezone
+        from filmkit import video as vid
+        from filmkit.publish.packager import (
+            PLATFORMS,
+            build_publish_zip,
+            dedup_remux_video,
+            extract_cover_candidates,
+            generate_platform_copy,
+            resolve_episode_video,
+        )
+        from filmkit.serve.routes_public import _extract_episode_num
+
+        proj = studio.get_project(pid)
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        selected = [p for p in (body.platforms or []) if p in PLATFORMS]
+        if not selected:
+            raise HTTPException(status_code=400, detail="请至少选择一个目标发布平台")
+
+        all_eps = studio.list_episodes(pid)
+        wanted_ids = set(body.episode_ids or [])
+        cand_eps = [e for e in all_eps if (not wanted_ids or e["id"] in wanted_ids)]
+        # 按自然集数升序排期
+        cand_eps.sort(key=lambda e: (_extract_episode_num(str(e.get("slug") or ""), str(e.get("title") or ""), 999), str(e.get("slug") or "")))
+
+        ready_eps: list[tuple[dict[str, Any], Path]] = []
+        skipped_eps: list[dict[str, str]] = []
+        for ep in cand_eps:
+            last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
+            vp = resolve_episode_video(srv.root, proj, ep, last_task)
+            if vp and vp.is_file():
+                ready_eps.append((ep, vp))
+            else:
+                skipped_eps.append({"episode_id": ep["id"], "title": ep["title"], "reason": "尚未渲染成片"})
+
+        if not ready_eps:
+            raise HTTPException(status_code=400, detail="该项目所选剧集均尚未生成成片 MP4，无法排期发布")
+
+        base_dt: datetime | None = None
+        if (body.start_at or "").strip():
+            try:
+                base_dt = datetime.fromisoformat(body.start_at.strip().replace("Z", "+00:00"))
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"排期起始时间格式无效（需 ISO 8601）：{e}") from e
+        elif float(body.interval_hours or 0.0) > 0:
+            # 未指定起始时间但设置了错峰间隔时，默认从 5 小时后起步（同时满足 B站 >=4h 定时要求）
+            tz_cn = timezone(timedelta(hours=8))
+            base_dt = (datetime.now(tz_cn) + timedelta(hours=5)).replace(minute=0, second=0, microsecond=0)
+
+        st_cfg = studio.get_settings()
+        mode = body.mode if body.mode in ("draft", "publish") else (st_cfg.get("publish_default_mode") or "draft")
+        enable_dedup = bool(st_cfg.get("publish_dedup_remux", True))
+        col_name = (body.collection_name or proj.get("name") or "").strip()[:80]
+        auto_sub = bool(body.auto_submit)
+        interval_h = max(0.0, float(body.interval_hours or 0.0))
+
+        ffmpeg = vid.find_ffmpeg(None)
+        ffprobe = vid.find_ffprobe(ffmpeg)
+
+        all_jobs: list[dict[str, Any]] = []
+        dispatched_jobs: list[dict[str, Any]] = []
+        dispatch_errors: list[dict[str, Any]] = []
+        schedule_plan: list[dict[str, Any]] = []
+
+        for idx_ep, (ep, vp) in enumerate(ready_eps):
+            eid = ep["id"]
+            shots = studio.list_shots(eid)
+            slug_name = f"{proj['slug']}_{ep['slug']}"
+            pub_root = (srv.root / "films" / slug_name / "publish").resolve()
+            covers_dir = pub_root / "covers"
+            cover_paths = extract_cover_candidates(vp, covers_dir, ffmpeg=ffmpeg, ffprobe=ffprobe, count=3)
+            cover_rels = [p.relative_to(srv.root.resolve()).as_posix() for p in cover_paths]
+            default_cover_rel = cover_rels[0] if cover_rels else ""
+            copies = generate_platform_copy(proj, ep, shots, selected, st_cfg)
+
+            sched_iso = ""
+            if base_dt is not None:
+                dt_ep = base_dt + timedelta(hours=interval_h * idx_ep)
+                sched_iso = dt_ep.isoformat(timespec="seconds")
+
+            existing = {
+                j["platform"]: j
+                for j in studio.list_publish_jobs(episode_id=eid)
+                if j.get("status") == "prepared"
+            }
+            ep_jobs: list[dict[str, Any]] = []
+            for idx_p, plat in enumerate(selected):
+                plat_dir = pub_root / plat
+                dst_mp4 = plat_dir / f"{slug_name}_{plat}.mp4"
+                remux_info = dedup_remux_video(
+                    vp, dst_mp4, plat, slug_name,
+                    ffmpeg=ffmpeg, ffprobe=ffprobe, enable_dedup=enable_dedup,
+                )
+                vid_rel = dst_mp4.relative_to(srv.root.resolve()).as_posix()
+                pick_cover = cover_rels[idx_p % len(cover_rels)] if cover_rels else default_cover_rel
+                cp = copies.get(plat) or {"title": ep["title"], "description": ep.get("story_text") or "", "tags": []}
+                plat_sched = sched_iso if PLATFORMS[plat].get("supports_schedule", False) else ""
+
+                prev = existing.get(plat)
+                if prev and not body.force_copy:
+                    job = studio.update_publish_job(
+                        prev["id"],
+                        mode=mode,
+                        title=prev["title"] or cp["title"],
+                        description=prev["description"] or cp["description"],
+                        tags=prev["tags"] or cp["tags"],
+                        cover_path=prev["cover_path"] or pick_cover,
+                        video_path=vid_rel,
+                        video_sha256=remux_info["sha256"],
+                        scheduled_at=plat_sched,
+                        collection_name=col_name,
+                        auto_submit=auto_sub,
+                    )
+                elif prev:
+                    job = studio.update_publish_job(
+                        prev["id"],
+                        mode=mode,
+                        title=cp["title"],
+                        description=cp["description"],
+                        tags=cp["tags"],
+                        cover_path=pick_cover,
+                        video_path=vid_rel,
+                        video_sha256=remux_info["sha256"],
+                        scheduled_at=plat_sched,
+                        collection_name=col_name,
+                        auto_submit=auto_sub,
+                    )
+                else:
+                    job = studio.create_publish_job(
+                        project_id=pid,
+                        episode_id=eid,
+                        platform=plat,
+                        mode=mode,
+                        title=cp["title"],
+                        description=cp["description"],
+                        tags=cp["tags"],
+                        cover_path=pick_cover,
+                        video_path=vid_rel,
+                        video_sha256=remux_info["sha256"],
+                        scheduled_at=plat_sched,
+                        collection_name=col_name,
+                        auto_submit=auto_sub,
+                    )
+                if job:
+                    ep_jobs.append(job)
+                    all_jobs.append(job)
+                    if body.auto_dispatch:
+                        try:
+                            dispatched_jobs.append(_dispatch_single_publish_job(job["id"], request, force=False))
+                        except HTTPException as he:
+                            dispatch_errors.append({
+                                "episode_id": eid, "job_id": job["id"], "platform": plat, "detail": he.detail,
+                            })
+
+            if ep_jobs:
+                zip_path = pub_root / f"{slug_name}_publish_bundle.zip"
+                build_publish_zip(srv.root, ep_jobs, zip_path)
+            schedule_plan.append({
+                "episode_id": eid,
+                "title": ep["title"],
+                "scheduled_at": sched_iso,
+                "job_count": len(ep_jobs),
+            })
+
+        return {
+            "project_id": pid,
+            "collection_name": col_name,
+            "scheduled_episodes": len(ready_eps),
+            "skipped_episodes": skipped_eps,
+            "schedule_plan": schedule_plan,
+            "total_jobs": len(all_jobs),
+            "dispatched_count": len(dispatched_jobs),
+            "errors": dispatch_errors,
+            "jobs": all_jobs,
+        }
 
     @router.get("/episodes/{eid}/publish/bundle.zip")
     def download_publish_bundle(eid: str):

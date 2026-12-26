@@ -352,10 +352,11 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         }
 
     @router.get("/analytics")
-    def get_analytics(request: Request, limit: int = Query(default=40, ge=5, le=200)):
+    def get_analytics(request: Request, limit: int = Query(default=40, ge=5, le=200), days: int = Query(default=30, ge=1, le=90)):
         user = getattr(request.state, "user", None)
         is_admin = not isinstance(user, dict) or str(user.get("role") or "admin") == "admin"
         tenant_id = None if is_admin else str(user.get("tenant_id") or "default")
+        allowed_pids: set[str] | None = None
         summary = studio.get_usage_summary(limit=limit)
         if not is_admin:
             allowed_pids = {p["id"] for p in studio.list_projects(user=user)}
@@ -371,7 +372,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             "failed": sum(1 for t in tasks if t.get("status") == "failed"),
             "running": sum(1 for t in tasks if t.get("status") in ("running", "queued")),
         }
-        return {**summary, "render_tasks": task_stats}
+        watch_analytics = studio.get_watch_analytics_overview(days=days, allowed_project_ids=allowed_pids)
+        return {**summary, "render_tasks": task_stats, "watch_analytics": watch_analytics}
+
+    @router.get("/analytics/watch")
+    def get_watch_analytics(request: Request, days: int = Query(default=30, ge=1, le=90)):
+        user = getattr(request.state, "user", None)
+        is_admin = not isinstance(user, dict) or str(user.get("role") or "admin") == "admin"
+        allowed_pids = None if is_admin else {p["id"] for p in studio.list_projects(user=user)}
+        return studio.get_watch_analytics_overview(days=days, allowed_project_ids=allowed_pids)
 
     def _with_compute_channel(st_cfg: dict[str, Any]) -> dict[str, Any]:
         """将当前在线云算力或常驻 GPU 集群池节点地址与控制通道注入临时配置字典。"""

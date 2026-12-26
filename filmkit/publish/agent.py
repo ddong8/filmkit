@@ -27,12 +27,14 @@ from pydantic import BaseModel, Field
 from .adapters import (
     login_window_open,
     DEFAULT_PROFILES_ROOT,
+    _has_patchright,
     detect_platform_status,
     find_biliup_binary,
     find_chrome_binary,
     launch_interactive_login,
     publish_via_biliup,
     publish_via_playwright,
+    publish_via_tiktok_api,
     publish_via_youtube_api,
 )
 from .packager import PLATFORM_ORDER, PLATFORMS
@@ -69,6 +71,8 @@ class DispatchJobReq(BaseModel):
     description: str = ""
     tags: list[str] = Field(default_factory=list)
     scheduled_at: str = ""
+    collection_name: str = ""
+    auto_submit: bool = False
     video_path: str = ""
     video_url: str = ""
     cover_path: str = ""
@@ -298,6 +302,8 @@ def execute_publish_job(
                 res = publish_via_biliup(payload, vpath, cpath, profiles_root=profiles_root, on_log=_log)
             elif adapter_kind == "youtube_api":
                 res = publish_via_youtube_api(payload, vpath, cpath, profiles_root=profiles_root, on_log=_log)
+            elif adapter_kind == "tiktok_api":
+                res = publish_via_tiktok_api(payload, vpath, cpath, profiles_root=profiles_root, on_log=_log)
             else:
                 res = publish_via_playwright(
                     body.platform, payload, vpath, cpath,
@@ -360,7 +366,8 @@ def create_publisher_app(
             return base_info
         return {
             **base_info,
-            "playwright": bool(importlib.util.find_spec("playwright")),
+            "playwright": bool(importlib.util.find_spec("playwright")) or _has_patchright(),
+            "patchright": _has_patchright(),
             "biliup": bool(find_biliup_binary()),
             "chrome": bool(find_chrome_binary()),
             "profiles_root": str(prof_root),
@@ -672,7 +679,8 @@ def run_pull_agent(
             if now - last_hb >= heartbeat_sec:
                 hb = _call("/heartbeat", {
                     "agent_id": agent_id,
-                    "playwright": bool(importlib.util.find_spec("playwright")),
+                    "playwright": bool(importlib.util.find_spec("playwright")) or _has_patchright(),
+                    "patchright": _has_patchright(),
                     "biliup": bool(find_biliup_binary()),
                     "chrome": bool(find_chrome_binary()),
                     "platforms": [detect_platform_status(p, prof_root) for p in PLATFORM_ORDER],
@@ -732,6 +740,8 @@ def run_pull_agent(
                         job_id=got["job_id"], platform=got["platform"], mode=got.get("mode") or "draft",
                         title=got.get("title") or "", description=got.get("description") or "",
                         tags=list(got.get("tags") or []), scheduled_at=got.get("scheduled_at") or "",
+                        collection_name=got.get("collection_name") or "",
+                        auto_submit=bool(got.get("auto_submit", False)),
                         video_url=f"{asset_base}?path={quote(got['video_rel'], safe='/')}",
                         cover_url=f"{asset_base}?path={quote(got['cover_rel'], safe='/')}" if got.get("cover_rel") else "",
                         download_headers={"X-Collector-Token": token},

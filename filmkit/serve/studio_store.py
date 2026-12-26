@@ -280,6 +280,35 @@ CREATE TABLE IF NOT EXISTS script_revisions (
     created_at     REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_script_rev_ep ON script_revisions(episode_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS watch_events (
+    id           TEXT PRIMARY KEY,
+    project_id   TEXT NOT NULL,
+    episode_id   TEXT NOT NULL,
+    visitor_hash TEXT NOT NULL,
+    device_type  TEXT NOT NULL DEFAULT 'desktop',
+    referrer     TEXT NOT NULL DEFAULT '',
+    created_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_events_ep_vis ON watch_events(episode_id, visitor_hash, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_watch_events_created ON watch_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_watch_events_proj ON watch_events(project_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS watch_progress (
+    visitor_hash   TEXT NOT NULL,
+    episode_id     TEXT NOT NULL,
+    project_id     TEXT NOT NULL,
+    max_pct        REAL NOT NULL DEFAULT 0.0,
+    watched_sec    REAL NOT NULL DEFAULT 0.0,
+    duration_sec   REAL NOT NULL DEFAULT 0.0,
+    completed      INTEGER NOT NULL DEFAULT 0,
+    continued_next INTEGER NOT NULL DEFAULT 0,
+    device_type    TEXT NOT NULL DEFAULT 'desktop',
+    updated_at     REAL NOT NULL,
+    PRIMARY KEY (visitor_hash, episode_id)
+);
+CREATE INDEX IF NOT EXISTS idx_watch_progress_proj ON watch_progress(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_watch_progress_ep ON watch_progress(episode_id, updated_at DESC);
 """
 
 
@@ -655,6 +684,8 @@ class StudioStore:
             ("usage_logs", "project_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "episode_id", "TEXT NOT NULL DEFAULT ''"),
             ("usage_logs", "compute_units", "REAL NOT NULL DEFAULT 0.0"),
+            ("publish_jobs", "collection_name", "TEXT NOT NULL DEFAULT ''"),
+            ("publish_jobs", "auto_submit", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for table, col, spec in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -2360,6 +2391,8 @@ class StudioStore:
         d = dict(row)
         d["tags"] = json.loads(d.pop("tags_json", "[]") or "[]")
         d["logs"] = json.loads(d.pop("logs_json", "[]") or "[]")
+        d["collection_name"] = str(d.get("collection_name") or "")
+        d["auto_submit"] = bool(d.get("auto_submit", 0))
         return d
 
     def list_publish_jobs(self, episode_id: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
@@ -2404,6 +2437,8 @@ class StudioStore:
         video_path: str = "",
         video_sha256: str = "",
         scheduled_at: str = "",
+        collection_name: str = "",
+        auto_submit: bool = False,
         status: str = "prepared",
     ) -> dict[str, Any]:
         jid = uuid.uuid4().hex[:12]
@@ -2411,13 +2446,15 @@ class StudioStore:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO publish_jobs(id,project_id,episode_id,platform,status,mode,title,description,"
-                "tags_json,cover_path,video_path,video_sha256,scheduled_at,agent_job_id,published_url,error,"
-                "logs_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "tags_json,cover_path,video_path,video_sha256,scheduled_at,collection_name,auto_submit,"
+                "agent_job_id,published_url,error,logs_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     jid, project_id, episode_id, platform, status,
                     mode if mode in ("draft", "publish") else "draft",
                     title, description, json.dumps(list(tags or []), ensure_ascii=False),
                     cover_path, video_path, video_sha256, scheduled_at,
+                    str(collection_name or "").strip()[:80], 1 if auto_submit else 0,
                     "", "", "", "[]", now, now,
                 ),
             )
@@ -2428,10 +2465,12 @@ class StudioStore:
         updates: dict[str, Any] = {}
         for k in (
             "status", "mode", "title", "description", "cover_path", "video_path",
-            "video_sha256", "scheduled_at", "agent_job_id", "published_url", "error",
+            "video_sha256", "scheduled_at", "collection_name", "agent_job_id", "published_url", "error",
         ):
             if k in fields and fields[k] is not None:
-                updates[k] = fields[k]
+                updates[k] = str(fields[k]).strip()[:80] if k == "collection_name" else fields[k]
+        if "auto_submit" in fields and fields["auto_submit"] is not None:
+            updates["auto_submit"] = 1 if fields["auto_submit"] else 0
         if "mode" in updates and updates["mode"] not in ("draft", "publish"):
             updates["mode"] = "draft"
         if "tags" in fields and fields["tags"] is not None:
@@ -2864,6 +2903,307 @@ class StudioStore:
             "by_engine": by_engine,
             "by_episode": by_episode,
             "recent": recent,
+        }
+
+    # ---------- Website Watch Analytics (Public Theater Views & Retention) ----------
+    def record_watch_view(
+        self,
+        *,
+        project_id: str,
+        episode_id: str,
+        visitor_hash: str,
+        device_type: str = "desktop",
+        referrer: str = "",
+        dedup_sec: float = 1800.0,
+    ) -> dict[str, Any]:
+        """记录一次公开放映厅剧集观看（同访客+同剧集在 dedup_sec 窗口内自动去重防刷）。"""
+        now = time.time()
+        vis = str(visitor_hash or "").strip()[:64] or "anon"
+        dev = "mobile" if str(device_type or "").strip().lower() == "mobile" else "desktop"
+        ref = str(referrer or "").strip()[:200]
+        deduplicated = False
+        with self._lock:
+            recent_row = self._conn.execute(
+                "SELECT id FROM watch_events WHERE episode_id=? AND visitor_hash=? AND created_at>=? LIMIT 1",
+                (episode_id, vis, now - max(0.0, float(dedup_sec))),
+            ).fetchone()
+            if recent_row:
+                deduplicated = True
+            else:
+                self._conn.execute(
+                    "INSERT INTO watch_events(id,project_id,episode_id,visitor_hash,device_type,referrer,created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex[:12], project_id, episode_id, vis, dev, ref, now),
+                )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO watch_progress("
+                "visitor_hash,episode_id,project_id,max_pct,watched_sec,duration_sec,completed,continued_next,device_type,updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (vis, episode_id, project_id, 0.0, 0.0, 0.0, 0, 0, dev, now),
+            )
+            self._conn.commit()
+            cnt_row = self._conn.execute(
+                "SELECT COUNT(*) FROM watch_events WHERE episode_id=?",
+                (episode_id,),
+            ).fetchone()
+            views_count = int(cnt_row[0] if cnt_row else 0)
+        return {"ok": True, "deduplicated": deduplicated, "views_count": views_count}
+
+    def record_watch_progress(
+        self,
+        *,
+        project_id: str,
+        episode_id: str,
+        visitor_hash: str,
+        watched_sec: float = 0.0,
+        duration_sec: float = 0.0,
+        pct: float | None = None,
+        continued_next: bool = False,
+        device_type: str = "desktop",
+    ) -> dict[str, Any]:
+        """单调上报观众完播进度与追更下一集转化行为（同访客同剧集保留最高完播占比）。"""
+        now = time.time()
+        vis = str(visitor_hash or "").strip()[:64] or "anon"
+        dev = "mobile" if str(device_type or "").strip().lower() == "mobile" else "desktop"
+        w_sec = max(0.0, float(watched_sec or 0.0))
+        d_sec = max(0.0, float(duration_sec or 0.0))
+        if pct is not None:
+            eff_pct = max(0.0, min(100.0, float(pct)))
+        elif d_sec > 0.1:
+            eff_pct = max(0.0, min(100.0, (w_sec / d_sec) * 100.0))
+        else:
+            eff_pct = 0.0
+        comp = 1 if eff_pct >= 85.0 else 0
+        cont = 1 if continued_next else 0
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO watch_progress("
+                "visitor_hash,episode_id,project_id,max_pct,watched_sec,duration_sec,completed,continued_next,device_type,updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(visitor_hash, episode_id) DO UPDATE SET "
+                "max_pct=MAX(watch_progress.max_pct, excluded.max_pct), "
+                "watched_sec=MAX(watch_progress.watched_sec, excluded.watched_sec), "
+                "duration_sec=MAX(watch_progress.duration_sec, excluded.duration_sec), "
+                "completed=MAX(watch_progress.completed, excluded.completed), "
+                "continued_next=MAX(watch_progress.continued_next, excluded.continued_next), "
+                "device_type=excluded.device_type, "
+                "updated_at=excluded.updated_at",
+                (vis, episode_id, project_id, round(eff_pct, 2), round(w_sec, 2), round(d_sec, 2), comp, cont, dev, now),
+            )
+            self._conn.commit()
+        return {"ok": True, "max_pct": round(eff_pct, 2), "completed": bool(comp), "continued_next": bool(cont)}
+
+    def get_public_watch_stats_map(self) -> dict[str, Any]:
+        """为公开目录提供极轻量实时播放量、UV、完播率与热播分映射。"""
+        recent_cutoff = time.time() - 7.0 * 86400.0
+        with self._lock:
+            ep_ev = self._conn.execute(
+                "SELECT episode_id, COUNT(*) AS views_count, COUNT(DISTINCT visitor_hash) AS uv "
+                "FROM watch_events GROUP BY episode_id"
+            ).fetchall()
+            ep_pr = self._conn.execute(
+                "SELECT episode_id, COUNT(*) AS n, AVG(completed) AS comp_rate "
+                "FROM watch_progress GROUP BY episode_id"
+            ).fetchall()
+            proj_ev = self._conn.execute(
+                "SELECT project_id, COUNT(*) AS views_count, COUNT(DISTINCT visitor_hash) AS uv, "
+                "SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS recent_views "
+                "FROM watch_events GROUP BY project_id",
+                (recent_cutoff,),
+            ).fetchall()
+            proj_pr = self._conn.execute(
+                "SELECT project_id, COUNT(*) AS n, AVG(completed) AS comp_rate "
+                "FROM watch_progress GROUP BY project_id"
+            ).fetchall()
+
+        ep_comp = {str(r["episode_id"]): round(float(r["comp_rate"] or 0.0) * 100.0, 1) for r in ep_pr}
+        proj_comp = {str(r["project_id"]): round(float(r["comp_rate"] or 0.0) * 100.0, 1) for r in proj_pr}
+
+        by_episode: dict[str, dict[str, Any]] = {}
+        for r in ep_ev:
+            eid = str(r["episode_id"])
+            by_episode[eid] = {
+                "views_count": int(r["views_count"] or 0),
+                "unique_viewers": int(r["uv"] or 0),
+                "completion_rate": ep_comp.get(eid, 0.0),
+            }
+
+        by_project: dict[str, dict[str, Any]] = {}
+        for r in proj_ev:
+            pid = str(r["project_id"])
+            total_v = int(r["views_count"] or 0)
+            recent_v = int(r["recent_views"] or 0)
+            cr = proj_comp.get(pid, 0.0)
+            by_project[pid] = {
+                "views_count": total_v,
+                "unique_viewers": int(r["uv"] or 0),
+                "completion_rate": cr,
+                "hot_score": round(recent_v * 3.0 + total_v + cr * 0.25, 2),
+            }
+        return {"by_episode": by_episode, "by_project": by_project}
+
+    def get_watch_analytics_overview(
+        self,
+        *,
+        days: int = 30,
+        allowed_project_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """汇总网站观看数据看板指标（总播放、独立访客 UV、完播率、平均时长、追更转化率、终端分布、剧集榜与每日趋势）。"""
+        win_days = max(1, min(90, int(days or 30)))
+        now = time.time()
+        since = now - win_days * 86400.0
+        with self._lock:
+            ev_rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT project_id, episode_id, visitor_hash, device_type, created_at FROM watch_events"
+                ).fetchall()
+            ]
+            pr_rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT project_id, episode_id, visitor_hash, max_pct, watched_sec, duration_sec, "
+                    "completed, continued_next, device_type, updated_at FROM watch_progress"
+                ).fetchall()
+            ]
+            proj_map = {
+                str(r["id"]): {"name": str(r["name"] or ""), "slug": str(r["slug"] or "")}
+                for r in self._conn.execute("SELECT id, name, slug FROM projects").fetchall()
+            }
+            ep_map = {
+                str(r["id"]): {"title": str(r["title"] or ""), "slug": str(r["slug"] or ""), "project_id": str(r["project_id"] or "")}
+                for r in self._conn.execute("SELECT id, title, slug, project_id FROM episodes").fetchall()
+            }
+
+        if allowed_project_ids is not None:
+            ev_rows = [r for r in ev_rows if r["project_id"] in allowed_project_ids]
+            pr_rows = [r for r in pr_rows if r["project_id"] in allowed_project_ids]
+
+        total_views = len(ev_rows)
+        all_uv = {r["visitor_hash"] for r in ev_rows}
+        period_evs = [r for r in ev_rows if float(r["created_at"] or 0.0) >= since]
+        period_views = len(period_evs)
+        period_uv = len({r["visitor_hash"] for r in period_evs})
+
+        mobile_views = sum(1 for r in ev_rows if r["device_type"] == "mobile")
+        desktop_views = total_views - mobile_views
+        mobile_ratio = round((mobile_views / total_views) * 100.0, 1) if total_views > 0 else 0.0
+
+        pr_total = len(pr_rows)
+        avg_completion_rate = (
+            round(sum(int(r["completed"] or 0) for r in pr_rows) / pr_total * 100.0, 1) if pr_total > 0 else 0.0
+        )
+        avg_watch_sec = (
+            round(sum(float(r["watched_sec"] or 0.0) for r in pr_rows) / pr_total, 1) if pr_total > 0 else 0.0
+        )
+        sequel_conversion_rate = (
+            round(sum(int(r["continued_next"] or 0) for r in pr_rows) / pr_total * 100.0, 1) if pr_total > 0 else 0.0
+        )
+
+        # 按剧集与按项目聚合
+        drama_agg: dict[str, dict[str, Any]] = {}
+        ep_agg: dict[str, dict[str, Any]] = {}
+        for r in ev_rows:
+            pid = str(r["project_id"])
+            eid = str(r["episode_id"])
+            d_ent = drama_agg.setdefault(pid, {"views": 0, "uv": set(), "pr_n": 0, "comp": 0, "cont": 0, "w_sum": 0.0})
+            d_ent["views"] += 1
+            d_ent["uv"].add(r["visitor_hash"])
+            e_ent = ep_agg.setdefault(eid, {"project_id": pid, "views": 0, "uv": set(), "pr_n": 0, "comp": 0, "cont": 0, "w_sum": 0.0})
+            e_ent["views"] += 1
+            e_ent["uv"].add(r["visitor_hash"])
+
+        for r in pr_rows:
+            pid = str(r["project_id"])
+            eid = str(r["episode_id"])
+            d_ent = drama_agg.setdefault(pid, {"views": 0, "uv": set(), "pr_n": 0, "comp": 0, "cont": 0, "w_sum": 0.0})
+            d_ent["pr_n"] += 1
+            d_ent["comp"] += int(r["completed"] or 0)
+            d_ent["cont"] += int(r["continued_next"] or 0)
+            d_ent["w_sum"] += float(r["watched_sec"] or 0.0)
+            e_ent = ep_agg.setdefault(eid, {"project_id": pid, "views": 0, "uv": set(), "pr_n": 0, "comp": 0, "cont": 0, "w_sum": 0.0})
+            e_ent["pr_n"] += 1
+            e_ent["comp"] += int(r["completed"] or 0)
+            e_ent["cont"] += int(r["continued_next"] or 0)
+            e_ent["w_sum"] += float(r["watched_sec"] or 0.0)
+
+        by_drama: list[dict[str, Any]] = []
+        for pid, agg in drama_agg.items():
+            pm = proj_map.get(pid) or {"name": pid, "slug": pid}
+            n_pr = agg["pr_n"]
+            by_drama.append({
+                "project_id": pid,
+                "project_name": pm["name"] or pid,
+                "slug": pm["slug"] or pid,
+                "views_count": agg["views"],
+                "unique_viewers": len(agg["uv"]),
+                "completion_rate": round(agg["comp"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
+                "avg_watch_sec": round(agg["w_sum"] / n_pr, 1) if n_pr > 0 else 0.0,
+                "sequel_rate": round(agg["cont"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
+            })
+        by_drama.sort(key=lambda x: (x["views_count"], x["unique_viewers"]), reverse=True)
+
+        by_episode: list[dict[str, Any]] = []
+        for eid, agg in ep_agg.items():
+            em = ep_map.get(eid) or {"title": eid, "slug": eid, "project_id": agg["project_id"]}
+            pid = em["project_id"] or agg["project_id"]
+            pm = proj_map.get(pid) or {"name": pid, "slug": pid}
+            n_pr = agg["pr_n"]
+            by_episode.append({
+                "episode_id": eid,
+                "project_id": pid,
+                "project_name": pm["name"] or pid,
+                "episode_title": em["title"] or eid,
+                "views_count": agg["views"],
+                "unique_viewers": len(agg["uv"]),
+                "completion_rate": round(agg["comp"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
+                "avg_watch_sec": round(agg["w_sum"] / n_pr, 1) if n_pr > 0 else 0.0,
+                "continued_next_count": agg["cont"],
+                "sequel_rate": round(agg["cont"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
+            })
+        by_episode.sort(key=lambda x: (x["views_count"], x["completion_rate"]), reverse=True)
+
+        # 每日趋势（近 win_days 天，按本地日期聚合）
+        day_buckets: dict[str, dict[str, Any]] = {}
+        for offset in range(min(win_days, 30) - 1, -1, -1):
+            day_str = time.strftime("%Y-%m-%d", time.localtime(now - offset * 86400.0))
+            day_buckets[day_str] = {"views": 0, "uv": set()}
+        for r in period_evs:
+            day_str = time.strftime("%Y-%m-%d", time.localtime(float(r["created_at"] or 0.0)))
+            if day_str in day_buckets:
+                day_buckets[day_str]["views"] += 1
+                day_buckets[day_str]["uv"].add(r["visitor_hash"])
+        daily_trend = [
+            {"date": d_str, "views": b["views"], "uv": len(b["uv"])}
+            for d_str, b in day_buckets.items()
+        ]
+
+        return {
+            "days": win_days,
+            "summary": {
+                "total_views": total_views,
+                "unique_viewers": len(all_uv),
+                "period_views": period_views,
+                "period_uv": period_uv,
+                "avg_completion_rate": avg_completion_rate,
+                "avg_watch_sec": avg_watch_sec,
+                "sequel_conversion_rate": sequel_conversion_rate,
+                "mobile_ratio": mobile_ratio,
+                "mobile_views": mobile_views,
+                "desktop_views": desktop_views,
+            },
+            "device_breakdown": [
+                {"device": "mobile", "label": "移动端", "views": mobile_views, "pct": mobile_ratio},
+                {
+                    "device": "desktop",
+                    "label": "桌面端",
+                    "views": desktop_views,
+                    "pct": round(100.0 - mobile_ratio, 1) if total_views > 0 else 0.0,
+                },
+            ],
+            "by_drama": by_drama[:40],
+            "by_episode": by_episode[:60],
+            "daily_trend": daily_trend,
         }
 
     # ---------- Compiler to filmkit YAML ----------

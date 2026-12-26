@@ -16,6 +16,9 @@ export interface PublicEpisode {
   play_url: string;
   hd_url: string;
   hls_url: string;
+  views_count?: number;
+  unique_viewers?: number;
+  completion_rate?: number;
 }
 
 export interface PublicDrama {
@@ -34,12 +37,17 @@ export interface PublicDrama {
   backdrop_url: string;
   preview_posters: string[];
   episodes: PublicEpisode[];
+  views_count?: number;
+  unique_viewers?: number;
+  completion_rate?: number;
+  hot_score?: number;
 }
 
 export interface PublicCatalog {
   brand: string;
   total_dramas: number;
   total_episodes: number;
+  total_views?: number;
   categories: string[];
   featured_ids: string[];
   dramas: PublicDrama[];
@@ -117,4 +125,79 @@ export function formatTotalMinutes(sec: number): string {
   const mins = Math.floor(total / 60);
   const rem = total % 60;
   return rem >= 20 ? `${mins} 分 ${rem} 秒` : `${mins} 分钟`;
+}
+
+export function formatViewCount(count?: number): string {
+  const n = Math.max(0, Math.floor(Number(count || 0)));
+  if (n >= 10000) {
+    return `${(n / 10000).toFixed(n >= 100000 ? 0 : 1)}万次观看`;
+  }
+  return `${n}次观看`;
+}
+
+const ANON_VISITOR_KEY = "filmkit_anon_visitor_v1";
+
+export function getAnonVisitorId(): string {
+  try {
+    let vid = window.localStorage.getItem(ANON_VISITOR_KEY);
+    if (vid && vid.length >= 8) return vid;
+    const rand =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID().replace(/-/g, "")
+        : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+    vid = `v_${rand.slice(0, 20)}`;
+    window.localStorage.setItem(ANON_VISITOR_KEY, vid);
+    return vid;
+  } catch {
+    return "";
+  }
+}
+
+export function reportEpisodeView(eid: string): void {
+  if (!eid) return;
+  const body = JSON.stringify({
+    visitor_id: getAnonVisitorId(),
+    referrer: typeof document !== "undefined" ? (document.referrer || "").slice(0, 180) : "",
+  });
+  const url = `/api/public/episodes/${encodeURIComponent(eid)}/view`;
+  try {
+    void fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // 静默忽略统计网络异常，绝不干扰观影
+  }
+}
+
+export function reportEpisodeProgress(
+  eid: string,
+  payload: { watched_sec: number; duration_sec: number; pct?: number; continued_next?: boolean },
+  useBeacon = false
+): void {
+  if (!eid) return;
+  const body = JSON.stringify({
+    visitor_id: getAnonVisitorId(),
+    watched_sec: Math.max(0, Number(payload.watched_sec || 0)),
+    duration_sec: Math.max(0, Number(payload.duration_sec || 0)),
+    pct: payload.pct !== undefined ? Math.max(0, Math.min(100, Number(payload.pct))) : undefined,
+    continued_next: Boolean(payload.continued_next),
+  });
+  const url = `/api/public/episodes/${encodeURIComponent(eid)}/progress`;
+  try {
+    if (useBeacon && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+      const blob = new Blob([body], { type: "application/json" });
+      if (navigator.sendBeacon(url, blob)) return;
+    }
+    void fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // 静默忽略
+  }
 }

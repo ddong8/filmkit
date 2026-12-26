@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -146,10 +147,132 @@ def profile_dir_for(platform: str, profiles_root: Path | None = None) -> Path:
     return d
 
 
+def _has_patchright() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("patchright") is not None
+
+
+def _has_playwright() -> bool:
+    import importlib.util
+    return _has_patchright() or importlib.util.find_spec("playwright") is not None
+
+
+def _active_browser_engine() -> str:
+    if _has_patchright():
+        return "patchright"
+    import importlib.util
+    if importlib.util.find_spec("playwright") is not None:
+        return "playwright"
+    return "none"
+
+
+def _load_sync_playwright():
+    """优先加载 Patchright（更贴近真实桌面 Chrome 指纹），未安装时无缝回退 Playwright。"""
+    if _has_patchright():
+        from patchright.sync_api import sync_playwright
+        return sync_playwright, "patchright"
+    from playwright.sync_api import sync_playwright
+    return sync_playwright, "playwright"
+
+
+def _human_pause(min_s: float = 0.35, max_s: float = 0.95) -> None:
+    """温和的自然操作停顿，避免机械瞬时连点。"""
+    time.sleep(random.uniform(min_s, max_s))
+
+
+def _inspect_cookie_health(platform: str, pdir: Path) -> dict[str, Any]:
+    """只读检查各平台 Cookie / OAuth Token 有效期与健康度，用于提前预警重登。"""
+    meta = PLATFORMS[platform]
+    adapter = meta["adapter"]
+    now = time.time()
+
+    if adapter == "biliup":
+        cfile = pdir / "cookies.json"
+        if not cfile.is_file() or cfile.stat().st_size <= 20:
+            return {"cookie_age_days": None, "cookie_health": "missing", "expires_in_hours": None, "engine": "biliup"}
+        age_days = round(max(0.0, (now - cfile.stat().st_mtime) / 86400.0), 1)
+        health = "expiring" if age_days >= 25.0 else "healthy"
+        return {"cookie_age_days": age_days, "cookie_health": health, "expires_in_hours": None, "engine": "biliup"}
+
+    if adapter in ("youtube_api", "tiktok_api"):
+        tfile = pdir / "token.json"
+        if not tfile.is_file() or tfile.stat().st_size <= 20:
+            return {"cookie_age_days": None, "cookie_health": "missing", "expires_in_hours": None, "engine": adapter}
+        age_days = round(max(0.0, (now - tfile.stat().st_mtime) / 86400.0), 1)
+        try:
+            td = json.loads(tfile.read_text(encoding="utf-8"))
+        except Exception:
+            return {"cookie_age_days": age_days, "cookie_health": "expired", "expires_in_hours": 0.0, "engine": adapter}
+        has_refresh = bool((td.get("refresh_token") or "").strip())
+        exp_at = float(td.get("expires_at") or 0.0)
+        if exp_at > 0:
+            hrs = round((exp_at - now) / 3600.0, 1)
+            if hrs <= 0 and not has_refresh:
+                return {"cookie_age_days": age_days, "cookie_health": "expired", "expires_in_hours": 0.0, "engine": adapter}
+            if hrs < 24 and not has_refresh:
+                return {"cookie_age_days": age_days, "cookie_health": "expiring", "expires_in_hours": max(0.0, hrs), "engine": adapter}
+            return {"cookie_age_days": age_days, "cookie_health": "healthy", "expires_in_hours": hrs if hrs > 0 else None, "engine": adapter}
+        return {"cookie_age_days": age_days, "cookie_health": "healthy", "expires_in_hours": None, "engine": adapter}
+
+    engine = _active_browser_engine()
+    login_marker = pdir / "login_ok.json"
+    cookies_db = pdir / "Default" / "Cookies"
+    rule = _AUTH_COOKIE_RULES.get(platform)
+    age_days: float | None = None
+    if login_marker.is_file():
+        age_days = round(max(0.0, (now - login_marker.stat().st_mtime) / 86400.0), 1)
+    elif cookies_db.is_file():
+        age_days = round(max(0.0, (now - cookies_db.stat().st_mtime) / 86400.0), 1)
+
+    has_live_auth = _has_auth_cookies(platform, pdir)
+    min_exp_hours: float | None = None
+    saw_any_auth_cookie = False
+    if rule and cookies_db.is_file() and cookies_db.stat().st_size > 0:
+        domain_suffix, cookie_names, _ = rule
+        now_webkit_us = int((now + 11644473600) * 1_000_000)
+        try:
+            conn = sqlite3.connect(f"file:{cookies_db}?mode=ro", uri=True, timeout=1.5)
+            try:
+                rows = conn.execute(
+                    "SELECT host_key, name, expires_utc, length(encrypted_value), length(value) FROM cookies"
+                ).fetchall()
+            finally:
+                conn.close()
+            for host_key, name, expires_utc, enc_len, val_len in rows:
+                host = str(host_key or "").lstrip(".").lower()
+                if not (host == domain_suffix or host.endswith("." + domain_suffix)):
+                    continue
+                if name not in cookie_names:
+                    continue
+                if (enc_len or 0) <= 0 and (val_len or 0) <= 0:
+                    continue
+                saw_any_auth_cookie = True
+                if expires_utc and int(expires_utc) > 0:
+                    hrs = (int(expires_utc) - now_webkit_us) / 3_600_000_000.0
+                    if min_exp_hours is None or hrs < min_exp_hours:
+                        min_exp_hours = round(hrs, 1)
+        except Exception:
+            pass
+
+    if not login_marker.is_file() and not has_live_auth:
+        if saw_any_auth_cookie and min_exp_hours is not None and min_exp_hours <= 0:
+            return {"cookie_age_days": age_days, "cookie_health": "expired", "expires_in_hours": 0.0, "engine": engine}
+        return {"cookie_age_days": None, "cookie_health": "missing", "expires_in_hours": None, "engine": engine}
+
+    if saw_any_auth_cookie and not has_live_auth:
+        return {"cookie_age_days": age_days, "cookie_health": "expired", "expires_in_hours": 0.0, "engine": engine}
+    if min_exp_hours is not None and min_exp_hours < 48.0:
+        return {"cookie_age_days": age_days, "cookie_health": "expiring", "expires_in_hours": max(0.0, min_exp_hours), "engine": engine}
+    if age_days is not None and age_days >= 20.0:
+        return {"cookie_age_days": age_days, "cookie_health": "expiring", "expires_in_hours": min_exp_hours, "engine": engine}
+    return {"cookie_age_days": age_days, "cookie_health": "healthy", "expires_in_hours": min_exp_hours, "engine": engine}
+
+
 def detect_platform_status(platform: str, profiles_root: Path | None = None) -> dict[str, Any]:
     meta = PLATFORMS[platform]
     pdir = profile_dir_for(platform, profiles_root)
     adapter = meta["adapter"]
+    health_meta = _inspect_cookie_health(platform, pdir)
     if adapter == "biliup":
         cookie_file = pdir / "cookies.json"
         bili_bin = find_biliup_binary()
@@ -160,39 +283,44 @@ def detect_platform_status(platform: str, profiles_root: Path | None = None) -> 
             "ready": bool(bili_bin),
             "logged_in": cookie_file.is_file() and cookie_file.stat().st_size > 20,
             "profile_dir": str(pdir),
+            **health_meta,
             "note": "已检测到 B站 cookies.json" if cookie_file.is_file() else "待执行一次 biliup 扫码登录",
         }
-    if adapter == "youtube_api":
+    if adapter in ("youtube_api", "tiktok_api"):
         tok_file = pdir / "token.json"
+        api_label = "TikTok Content Posting API v2" if adapter == "tiktok_api" else "YouTube OAuth"
         return {
             "platform": platform,
             "name": meta["name"],
             "adapter": adapter,
             "ready": True,
-            "logged_in": tok_file.is_file() and tok_file.stat().st_size > 20,
+            "logged_in": tok_file.is_file() and tok_file.stat().st_size > 20 and health_meta["cookie_health"] != "expired",
             "profile_dir": str(pdir),
-            "note": "已检测到 YouTube OAuth token.json" if tok_file.is_file() else "待放入官方 OAuth token.json",
+            **health_meta,
+            "note": f"已检测到 {api_label} token.json" if tok_file.is_file() else f"待放入官方 {api_label} token.json",
         }
-    # Playwright headed Chrome persistent profile
+    # Playwright / Patchright headed Chrome persistent profile
     has_pw = _has_playwright()
     has_chrome = bool(find_chrome_binary())
-    # 登录窗口写下的 login_ok.json，或 Chrome Profile 中已存在该平台未过期的真实会话 Cookie（如 sessionid + wxuin）
     cookies_marker = (pdir / "login_ok.json").is_file() or _has_auth_cookies(platform, pdir)
+    logged_ok = bool(cookies_marker) and health_meta["cookie_health"] != "expired"
+    note = (
+        "登录态已过期，请重新扫码登录"
+        if health_meta["cookie_health"] == "expired"
+        else ("登录态即将到期，建议提前扫码续期" if health_meta["cookie_health"] == "expiring"
+              else (f"本机 Chrome 会话已缓存 ({health_meta['engine']})" if logged_ok else "首次推送前需点击「扫码登录」在可见 Chrome 登一次"))
+    )
     return {
         "platform": platform,
         "name": meta["name"],
         "adapter": adapter,
         "ready": has_pw,
         "chrome_available": has_chrome,
-        "logged_in": bool(cookies_marker),
+        "logged_in": logged_ok,
         "profile_dir": str(pdir),
-        "note": "本机 Chrome 会话已缓存" if cookies_marker else "首次推送前需点击「扫码登录」在可见 Chrome 登一次",
+        **health_meta,
+        "note": note,
     }
-
-
-def _has_playwright() -> bool:
-    import importlib.util
-    return importlib.util.find_spec("playwright") is not None
 
 
 def _parse_schedule_ts(scheduled_at: str | None) -> int | None:
@@ -264,6 +392,17 @@ def launch_interactive_login(
             "profile_dir": str(pdir),
         }
 
+    if meta["adapter"] == "tiktok_api":
+        return {
+            "ok": True,
+            "platform": platform,
+            "message": (
+                f"请将 TikTok Content Posting API v2 OAuth2 令牌 JSON 放置到 {pdir / 'token.json'}"
+                "（含 access_token，建议同时提供 refresh_token / client_key / client_secret 以便自动续期）"
+            ),
+            "profile_dir": str(pdir),
+        }
+
     if not _has_playwright():
         raise RuntimeError("本机未安装 playwright，请先运行 pip install playwright")
 
@@ -287,7 +426,7 @@ def launch_interactive_login(
                 _LOGIN_WINDOWS.discard(platform)
 
     def _open_login_browser_inner():
-        from playwright.sync_api import sync_playwright
+        sync_playwright, _eng = _load_sync_playwright()
 
         with sync_playwright() as pw:
             launch_kw: dict[str, Any] = {
@@ -513,6 +652,176 @@ def publish_via_youtube_api(
         "status": "draft_saved" if mode == "draft" else "published",
         "published_url": url,
         "detail": f"video_id={vid_id}",
+    }
+
+
+# ---------- TikTok Content Posting API v2 官方适配器 ----------
+def _tiktok_access_token(tok_data: dict[str, Any], tok_file: Path, on_log: Callable[[str], None]) -> str:
+    """TikTok OAuth2 access_token 过期时自动用 refresh_token + client_key/client_secret 按官方接口换新并落盘。"""
+    access_token = (tok_data.get("access_token") or "").strip()
+    expires_at = float(tok_data.get("expires_at") or 0)
+    refresh = (tok_data.get("refresh_token") or "").strip()
+    ckey = (tok_data.get("client_key") or "").strip()
+    csec = (tok_data.get("client_secret") or "").strip()
+    if refresh and ckey and csec and (not access_token or (expires_at > 0 and time.time() > expires_at - 120)):
+        from urllib.parse import urlencode
+        req = urllib.request.Request(
+            str(tok_data.get("token_uri") or "https://open.tiktokapis.com/v2/oauth/token/"),
+            data=urlencode({
+                "client_key": ckey,
+                "client_secret": csec,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            fresh = json.loads(r.read().decode("utf-8"))
+        access_token = str(fresh.get("access_token") or "").strip()
+        if not access_token:
+            raise RuntimeError(f"TikTok 令牌续期未返回 access_token: {fresh}")
+        tok_data["access_token"] = access_token
+        if fresh.get("refresh_token"):
+            tok_data["refresh_token"] = str(fresh["refresh_token"]).strip()
+        tok_data["expires_at"] = time.time() + float(fresh.get("expires_in") or 86400)
+        tok_file.write_text(json.dumps(tok_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tok_file, 0o600)
+        except OSError:
+            pass
+        on_log("已用 refresh_token 换到新的 TikTok Content Posting API 访问令牌")
+    if not access_token:
+        raise RuntimeError("TikTok token.json 缺少 access_token，且没有可用的 refresh_token + client_key/client_secret")
+    return access_token
+
+
+def publish_via_tiktok_api(
+    job: dict[str, Any],
+    video_path: Path,
+    cover_path: Path | None,
+    *,
+    profiles_root: Path | None = None,
+    on_log: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """调用 TikTok 官方 Content Posting API v2（草稿走 Inbox 接口、发布走 Direct Post 接口，官方分片直传）。"""
+    pdir = profile_dir_for("tiktok", profiles_root)
+    tok_file = pdir / "token.json"
+    if not tok_file.is_file():
+        raise RuntimeError(f"尚未配置 TikTok Content Posting API v2 令牌：{tok_file}")
+    tok_data = json.loads(tok_file.read_text(encoding="utf-8"))
+    access_token = _tiktok_access_token(tok_data, tok_file, on_log)
+
+    mode = str(job.get("mode") or "draft").strip().lower()
+    is_draft = mode != "publish"
+    video_size = video_path.stat().st_size
+    if video_size <= 0:
+        raise RuntimeError("待上传视频文件为空")
+    # TikTok FILE_UPLOAD 要求单片 5MB~64MB（小于 10MB 直接单片上传）
+    chunk_size = video_size if video_size <= 10 * 1024 * 1024 else 10 * 1024 * 1024
+    total_chunks = max(1, (video_size + chunk_size - 1) // chunk_size)
+
+    title_raw = str(job.get("title") or video_path.stem).strip()
+    tags = [str(t).lstrip("#").strip() for t in (job.get("tags") or []) if str(t).strip()][:8]
+    tags_str = (" " + " ".join(f"#{t}" for t in tags)) if tags else ""
+    caption = (title_raw + tags_str).strip()[:2200]
+
+    init_url = (
+        "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
+        if is_draft
+        else "https://open.tiktokapis.com/v2/post/publish/video/init/"
+    )
+    payload: dict[str, Any] = {
+        "source_info": {
+            "source": "FILE_UPLOAD",
+            "video_size": video_size,
+            "chunk_size": chunk_size,
+            "total_chunk_count": total_chunks,
+        }
+    }
+    if not is_draft:
+        payload["post_info"] = {
+            "title": caption,
+            "privacy_level": str(tok_data.get("privacy_level") or "PUBLIC_TO_EVERYONE"),
+            "disable_duet": False,
+            "disable_comment": False,
+            "disable_stitch": False,
+            "is_aigc": True,
+        }
+
+    on_log(f"发起 TikTok Content Posting API v2 上传 ({video_size // 1024} KB, {'草稿箱 Inbox' if is_draft else '直接发布'})…")
+    init_req = urllib.request.Request(
+        init_url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(init_req, timeout=60) as r:
+        init_res = json.loads(r.read().decode("utf-8"))
+    err_obj = init_res.get("error") or {}
+    if err_obj.get("code") and err_obj.get("code") != "ok":
+        raise RuntimeError(f"TikTok 初始化上传失败: {err_obj.get('code')} - {err_obj.get('message')}")
+    data_obj = init_res.get("data") or {}
+    upload_url = str(data_obj.get("upload_url") or "").strip()
+    publish_id = str(data_obj.get("publish_id") or "").strip()
+    if not upload_url or not publish_id:
+        raise RuntimeError(f"TikTok 初始化响应缺少 upload_url 或 publish_id: {init_res}")
+
+    with open(video_path, "rb") as fh:
+        for idx in range(total_chunks):
+            start = idx * chunk_size
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            end = start + len(chunk) - 1
+            put_req = urllib.request.Request(
+                upload_url,
+                data=chunk,
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {start}-{end}/{video_size}",
+                },
+                method="PUT",
+            )
+            with urllib.request.urlopen(put_req, timeout=600) as pr:
+                if pr.status not in (200, 201, 206):
+                    raise RuntimeError(f"TikTok 分片 {idx + 1}/{total_chunks} 上传异常 HTTP {pr.status}")
+
+    # 轮询 TikTok 官方任务状态
+    status_url = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
+    final_state = "PROCESSING_UPLOAD"
+    for _ in range(12):
+        st_req = urllib.request.Request(
+            status_url,
+            data=json.dumps({"publish_id": publish_id}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(st_req, timeout=30) as sr:
+                st_res = json.loads(sr.read().decode("utf-8"))
+            final_state = str((st_res.get("data") or {}).get("status") or final_state)
+            if final_state in ("PUBLISH_COMPLETE", "SEND_TO_USER_INBOX"):
+                break
+            if final_state == "FAILED":
+                reason = (st_res.get("data") or {}).get("fail_reason") or "unknown"
+                raise RuntimeError(f"TikTok 发布审核/转码失败: {reason}")
+        except urllib.error.URLError:
+            break
+        time.sleep(2.5)
+
+    on_log(f"TikTok 上传完成：publish_id={publish_id}, status={final_state}")
+    return {
+        "status": "draft_saved" if is_draft else "published",
+        "published_url": "https://www.tiktok.com/tiktokstudio/content",
+        "detail": f"publish_id={publish_id} ({final_state})",
     }
 
 
@@ -922,6 +1231,240 @@ def _wait_success(page: Any, upload_url: str, timeout_sec: float) -> bool:
     return False
 
 
+def _upload_cover_image(
+    page: Any,
+    platform: str,
+    cover_path: Path | None,
+    on_log: Callable[[str], None] = lambda _m: None,
+) -> bool:
+    """尝试自动上传差异化封面图到各创作者后台（不干扰已上传视频输入框）。"""
+    if not cover_path or not cover_path.is_file():
+        return False
+    img_inputs = [
+        "input[type='file'][accept*='image']",
+        "input[type='file'][accept*='jpg']",
+        "input[type='file'][accept*='png']",
+    ]
+    for sel in img_inputs:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0:
+                loc.set_input_files(str(cover_path), timeout=5000)
+                _human_pause(0.8, 1.4)
+                for confirm_sel in ("button:text-is('完成')", "button:text-is('确定')", "button:has-text('确认使用')"):
+                    try:
+                        cb = page.locator(confirm_sel).first
+                        if cb.count() > 0 and cb.is_visible(timeout=800):
+                            cb.click(timeout=2000)
+                            _human_pause(0.4, 0.8)
+                            break
+                    except Exception:
+                        continue
+                on_log(f"已自动上传封面图：{cover_path.name}")
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _fill_hashtags_native(
+    page: Any,
+    platform: str,
+    desc_selectors: list[str],
+    tags: list[str],
+    on_log: Callable[[str], None] = lambda _m: None,
+) -> bool:
+    """在抖音/小红书/快手正文区用 #话题 + Enter 触发原生话题联想绑定，避免纯文本标签无流量加权。"""
+    if not tags or platform == "weixin_channels":
+        return False
+    target_loc = None
+    for sel in desc_selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=1200):
+                target_loc = loc
+                break
+        except Exception:
+            continue
+    if target_loc is None:
+        return False
+    bound = 0
+    try:
+        target_loc.click(timeout=2000)
+        page.keyboard.press("End")
+        for tag in tags:
+            clean_t = str(tag).lstrip("#").strip()
+            if not clean_t:
+                continue
+            page.keyboard.type(f" #{clean_t}", delay=25)
+            _human_pause(0.45, 0.85)
+            page.keyboard.press("Enter")
+            _human_pause(0.25, 0.5)
+            bound += 1
+        if bound > 0:
+            on_log(f"已通过原生话题联想绑定 {bound} 个 #标签")
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _select_platform_ai_declaration(
+    page: Any,
+    platform: str,
+    on_log: Callable[[str], None] = lambda _m: None,
+) -> bool:
+    """全平台 AI 生成内容合规声明（微信视频号 / 抖音 / 小红书 / 快手），绝不误勾声明原创。"""
+    if platform == "weixin_channels":
+        return _select_weixin_ai_declaration(page, on_log)
+
+    trigger_map: dict[str, tuple[str, ...]] = {
+        "douyin": ("text=自主声明", "text=内容声明", "text=添加声明", "text=声明内容"),
+        "xiaohongshu": ("text=内容声明", "text=自主声明", "text=作品声明", "text=添加声明"),
+        "kuaishou": ("text=内容声明", "text=AI生成", "text=作品声明", "text=自主声明"),
+    }
+    option_kws = ("内容由AI生成", "由AI生成", "AI生成内容", "含有AI生成", "使用AI创作", "AI生成")
+    opened = False
+    for sel in trigger_map.get(platform, ()):
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=1200):
+                try:
+                    loc.scroll_into_view_if_needed(timeout=1500)
+                except Exception:
+                    pass
+                loc.click(timeout=2000)
+                opened = True
+                _human_pause(0.4, 0.8)
+                break
+        except Exception:
+            continue
+    for kw in option_kws:
+        for opt_sel in (
+            f"label:has-text('{kw}')",
+            f"li:has-text('{kw}')",
+            f"[role='option']:has-text('{kw}')",
+            f"span:has-text('{kw}')",
+        ):
+            try:
+                opt = page.locator(opt_sel).first
+                if opt.count() > 0 and opt.is_visible(timeout=800):
+                    opt.click(timeout=2000)
+                    _human_pause(0.3, 0.6)
+                    for csel in ("button:text-is('确定')", "button:text-is('完成')"):
+                        try:
+                            cb = page.locator(csel).first
+                            if cb.count() > 0 and cb.is_visible(timeout=500):
+                                cb.click(timeout=1500)
+                                break
+                        except Exception:
+                            continue
+                    on_log(f"已自动勾选 {PLATFORMS[platform]['name']} 合规声明「{kw}」")
+                    return True
+            except Exception:
+                continue
+    if opened:
+        on_log(f"已展开 {PLATFORMS[platform]['name']} 声明区但未匹配到 AI 选项，请在发布前确认 AI 标识")
+    return False
+
+
+def _select_platform_collection(
+    page: Any,
+    platform: str,
+    collection_name: str,
+    on_log: Callable[[str], None] = lambda _m: None,
+) -> bool:
+    """将连续剧集自动归入平台已有合集（如「调香室暗战」），拉升完播与追更连播率。"""
+    cname = str(collection_name or "").strip()
+    if not cname:
+        return False
+    triggers = (
+        "text=添加到合集",
+        "text=选择合集",
+        "text=加入合集",
+        "input[placeholder*='合集']",
+        "[placeholder*='请选择合集']",
+    )
+    opened = False
+    for sel in triggers:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=1200):
+                try:
+                    loc.scroll_into_view_if_needed(timeout=1500)
+                except Exception:
+                    pass
+                loc.click(timeout=2000)
+                opened = True
+                _human_pause(0.4, 0.8)
+                break
+        except Exception:
+            continue
+    if not opened:
+        return False
+    for opt_sel in (f"li:has-text('{cname}')", f"[role='option']:has-text('{cname}')", f"span:has-text('{cname}')"):
+        try:
+            opt = page.locator(opt_sel).first
+            if opt.count() > 0 and opt.is_visible(timeout=1000):
+                opt.click(timeout=2000)
+                _human_pause(0.3, 0.6)
+                on_log(f"已自动关联平台合集：{cname}")
+                return True
+        except Exception:
+            continue
+    on_log(f"未在下拉列表中找到合集「{cname}」，请确认平台后台已创建该合集")
+    return False
+
+
+def _fill_platform_schedule(
+    page: Any,
+    platform: str,
+    scheduled_at: str,
+    on_log: Callable[[str], None] = lambda _m: None,
+) -> bool:
+    """当任务配置了 scheduled_at 时，自动勾选平台「定时发布」并填入格式化日期时间。"""
+    ts = _parse_schedule_ts(scheduled_at)
+    if not ts:
+        return False
+    dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    toggled = False
+    for sel in ("label:has-text('定时发布')", "span:text-is('定时发布')", "text=定时发表", "text=定时发布"):
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=1200):
+                try:
+                    loc.scroll_into_view_if_needed(timeout=1500)
+                except Exception:
+                    pass
+                loc.click(timeout=2000)
+                toggled = True
+                _human_pause(0.5, 0.9)
+                break
+        except Exception:
+            continue
+    if not toggled:
+        return False
+    for inp_sel in (
+        "input[placeholder*='日期']",
+        "input[placeholder*='时间']",
+        "input[placeholder*='选择发布时间']",
+        "input[placeholder*='定时']",
+    ):
+        try:
+            inp = page.locator(inp_sel).first
+            if inp.count() > 0 and inp.is_visible(timeout=1200):
+                inp.click(timeout=1500)
+                inp.fill(dt_str, timeout=2500)
+                page.keyboard.press("Enter")
+                _human_pause(0.3, 0.6)
+                on_log(f"已填入平台定时发布时间：{dt_str}")
+                return True
+        except Exception:
+            continue
+    on_log(f"已开启定时发布开关，但未能自动写入时间 {dt_str}，请在发布前核对")
+    return False
+
+
 def publish_via_playwright(
     platform: str,
     job: dict[str, Any],
@@ -933,15 +1476,19 @@ def publish_via_playwright(
     on_status: Callable[[str, str], None] = lambda _s, _m: None,
     confirm_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """使用本机真实可见 Chrome 自动填表上传，遇登录/验证码主动暂停等待用户亲自处理（不做任何风控绕过）。"""
+    """使用本机真实可见 Chrome (优先 Patchright，自动回退 Playwright) 自动填表上传，遇登录/验证码主动暂停等待用户亲自处理（绝不绕过任何风控或验证码）。"""
     if not _has_playwright():
-        raise RuntimeError("本机未安装 playwright，请先在 Mac 运行 pip install playwright")
-    from playwright.sync_api import sync_playwright
+        raise RuntimeError("本机未安装 playwright/patchright，请先在 Mac 运行 pip install patchright 或 pip install playwright")
+    sync_playwright, browser_engine = _load_sync_playwright()
 
     meta = PLATFORMS[platform]
     sels = _PLATFORM_SELECTORS[platform]
     pdir = profile_dir_for(platform, profiles_root)
     mode = str(job.get("mode") or "draft").strip().lower()
+    # 默认向后兼容：未传 auto_submit 时 publish 模式在无风控弹窗下直接点击提交；显式传 auto_submit=False 则在点击前暂停由用户复核
+    auto_submit = bool(job.get("auto_submit", True))
+    collection_name = str(job.get("collection_name") or "").strip()
+    scheduled_at = str(job.get("scheduled_at") or "").strip()
     title = str(job.get("title") or "")[: meta["max_title"]]
     raw_desc = str(job.get("description") or "").strip()
     tags = list(job.get("tags") or [])[: meta["max_tags"]]
@@ -956,11 +1503,11 @@ def publish_via_playwright(
         )
         if removed_tags:
             on_log(f"视频号防限流校验：已自动剔除易触发短剧限流的高敏话题 {' '.join('#' + t for t in removed_tags)}")
-    tags_suffix = (" " + " ".join(f"#{t}" for t in tags)) if tags else ""
+    tags_suffix = (" " + " ".join(f"#{t}" for t in tags)) if (tags and platform == "weixin_channels") else ""
     full_desc = (raw_desc + tags_suffix).strip()[: meta["max_desc"]]
 
     shot_path = pdir / f"last_publish_{job.get('id', 'job')}.png"
-    on_log(f"正在本机启动可见 Chrome 打开 {meta['name']} 官方创作者后台…")
+    on_log(f"正在本机启动可见 Chrome ({browser_engine}) 打开 {meta['name']} 官方创作者后台…")
 
     with sync_playwright() as pw:
         launch_kw: dict[str, Any] = {
@@ -974,7 +1521,7 @@ def publish_via_playwright(
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(meta["upload_url"], wait_until="domcontentloaded", timeout=45_000)
-            time.sleep(2.5)
+            _human_pause(2.0, 3.0)
 
             # 1) 若需要扫码登录或平台安全验证，暂停等待用户在可见 Chrome 中亲自完成
             blocker = _page_has_challenge_or_login(page, platform)
@@ -997,7 +1544,7 @@ def publish_via_playwright(
                     raise RuntimeError(f"等待用户在可见 Chrome 完成 {meta['name']} 登录/验证超时 (180s)")
                 if meta["upload_url"].split("?")[0] not in (page.url or ""):
                     page.goto(meta["upload_url"], wait_until="domcontentloaded", timeout=45_000)
-                    time.sleep(2.5)
+                    _human_pause(2.0, 3.0)
 
             # 确认登录有效后补齐 login_ok.json
             if not (pdir / "login_ok.json").is_file():
@@ -1016,7 +1563,7 @@ def publish_via_playwright(
                     if entry_btn is not None:
                         on_log(f"点击入口按钮进入 {meta['name']} 视频上传表单…")
                         entry_btn.click(timeout=5000)
-                        time.sleep(3.5)
+                        _human_pause(3.0, 4.0)
                         break
                     time.sleep(1.0)
 
@@ -1026,9 +1573,13 @@ def publish_via_playwright(
             file_loc = page.locator(sels["file_input"]).first
             file_loc.wait_for(state="attached", timeout=30_000)
             file_loc.set_input_files(str(video_path))
-            time.sleep(4.0)
+            _human_pause(3.5, 4.5)
 
-            # 3) 填入标题与简介+话题
+            # 2.5) 自动上传差异化封面图
+            if cover_path and cover_path.is_file():
+                _upload_cover_image(page, platform, cover_path, on_log)
+
+            # 3) 填入标题、简介与原生 #话题绑定
             fill_title = _sanitize_weixin_short_title(title) if platform == "weixin_channels" else title
             if platform == "weixin_channels" and title and title not in full_desc:
                 full_desc = f"{title}\n{full_desc}".strip()[: meta["max_desc"]]
@@ -1036,16 +1587,30 @@ def publish_via_playwright(
                 full_desc = full_desc + " "
             if fill_title and _fill_first_matching(page, sels["title_inputs"], fill_title):
                 on_log(f"已填入标题：{fill_title}")
+                _human_pause(0.4, 0.8)
             if full_desc and _fill_first_matching(page, sels["desc_inputs"], full_desc):
-                on_log(f"已填入简介与话题（共 {len(tags)} 个标签）")
-            time.sleep(1.5)
+                on_log(f"已填入简介正文")
+                _human_pause(0.4, 0.8)
+            if tags and platform != "weixin_channels":
+                if not _fill_hashtags_native(page, platform, sels["desc_inputs"], tags, on_log):
+                    fallback_tags = " " + " ".join(f"#{t}" for t in tags)
+                    _fill_first_matching(page, sels["desc_inputs"], (full_desc + fallback_tags).strip()[: meta["max_desc"]])
+                    on_log(f"已以文本方式填入 {len(tags)} 个话题标签")
+            _human_pause(0.8, 1.3)
 
-            # 3.5) 微信视频号：自动选择官方「视频标注 -> 内容由AI生成」（绝不误勾声明原创）
-            if platform == "weixin_channels":
-                _select_weixin_ai_declaration(page, on_log)
-            time.sleep(1.0)
+            # 3.5) 全平台 AI 生成内容合规声明（绝不误勾声明原创）
+            _select_platform_ai_declaration(page, platform, on_log)
+            _human_pause(0.4, 0.8)
 
-            # 4) 二次检测是否有弹窗验证
+            # 3.6) 连续剧自动关联平台合集 + 原生定时发布时间填充
+            if collection_name:
+                _select_platform_collection(page, platform, collection_name, on_log)
+                _human_pause(0.4, 0.8)
+            if scheduled_at:
+                _fill_platform_schedule(page, platform, scheduled_at, on_log)
+                _human_pause(0.4, 0.8)
+
+            # 4) 二次检测是否有弹窗验证（绝不尝试绕过验证码/短信风控）
             if _page_has_challenge_or_login(page, platform):
                 msg = f"{meta['name']} 弹出安全校验，请在可见 Chrome 中亲自完成"
                 on_status("awaiting_user", msg)
@@ -1062,20 +1627,25 @@ def publish_via_playwright(
             upload_wait = min(3600.0, 180.0 + size_mb * 6.0)
             ready = _wait_upload_done(page, btn_list, upload_wait, on_log)
             clicked = False
-            if ready:
-                btn = _first_enabled_button(page, btn_list)
-                if btn is not None:
-                    try:
-                        btn.click(timeout=3000)
-                        clicked = True
-                        on_log(f"已点击「{action}」按钮")
-                    except Exception as ce:
-                        on_log(f"点击「{action}」失败：{ce}")
+            manual_review_pause = (mode == "publish" and not auto_submit)
+            if ready and not manual_review_pause:
+                # 点击前再做一次安全挑战检查，确保无弹窗拦截
+                if not _page_has_challenge_or_login(page, platform):
+                    btn = _first_enabled_button(page, btn_list)
+                    if btn is not None:
+                        try:
+                            btn.click(timeout=3000)
+                            clicked = True
+                            on_log(f"已自动点击「{action}」按钮")
+                        except Exception as ce:
+                            on_log(f"点击「{action}」失败：{ce}")
             confirmed = clicked and _wait_success(page, meta["upload_url"], 25.0)
 
             if not confirmed:
-                # 没点上或没看到平台确认：窗口留着让用户在 Mac 上亲手完成，不猜结果
-                why = "上传未在预期时间内完成" if not ready else (f"没找到可点的「{action}」按钮" if not clicked else "点了按钮但没看到平台的成功提示")
+                if manual_review_pause and ready:
+                    why = "已自动填完视频/封面/文案/标签/AI声明（半自动复核模式，未勾选自动提交）"
+                else:
+                    why = "上传未在预期时间内完成" if not ready else (f"没找到可点的「{action}」按钮" if not clicked else "点了按钮但没看到平台的成功提示")
                 msg = f"{meta['name']}：{why}，请在 Mac 弹出的 Chrome 窗口里检查并手动{action}（10 分钟内）"
                 on_status("awaiting_user", msg)
                 confirmed = _wait_success(page, meta["upload_url"], 600.0)

@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  CalendarClock,
   CheckCircle2,
   Download,
   ExternalLink,
   KeyRound,
+  Layers,
   RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -16,11 +19,14 @@ import {
   type Episode,
   type EpisodePublishOverview,
   type PublishAgentInfo,
+  type PublishCookieHealthResponse,
   type PublishJob,
   type PublishPlatformMeta,
 } from "../api/studio";
 
 interface Props {
+  projectId: string;
+  projectName?: string;
   episodes: Episode[];
   activeEpisodeId: string | null;
   onSelectEpisode: (eid: string) => void;
@@ -42,6 +48,8 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
 const ACTIVE_STATES = new Set(["queued", "dispatched", "downloading", "uploading", "awaiting_user"]);
 
 export function PublishCenter({
+  projectId,
+  projectName = "",
   episodes,
   activeEpisodeId,
   onSelectEpisode,
@@ -49,6 +57,7 @@ export function PublishCenter({
 }: Props) {
   const [platforms, setPlatforms] = useState<PublishPlatformMeta[]>([]);
   const [agent, setAgent] = useState<PublishAgentInfo | null>(null);
+  const [cookieHealth, setCookieHealth] = useState<PublishCookieHealthResponse | null>(null);
   const [overview, setOverview] = useState<EpisodePublishOverview | null>(null);
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>([
     "weixin_channels",
@@ -58,20 +67,43 @@ export function PublishCenter({
     "bilibili",
   ]);
   const [defaultMode, setDefaultMode] = useState<"draft" | "publish">("draft");
+  const [collectionName, setCollectionName] = useState<string>(projectName);
+  const [defaultAutoSubmit, setDefaultAutoSubmit] = useState<boolean>(false);
+  const [seriesOpen, setSeriesOpen] = useState<boolean>(false);
+  const [seriesStartAt, setSeriesStartAt] = useState<string>("");
+  const [seriesIntervalHours, setSeriesIntervalHours] = useState<number>(24);
+  const [seriesAutoDispatch, setSeriesAutoDispatch] = useState<boolean>(false);
   const [busy, setBusy] = useState<string>("");
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
   const [draftEdits, setDraftEdits] = useState<
-    Record<string, { title: string; description: string; tagsText: string; scheduled_at: string; mode: "draft" | "publish" }>
+    Record<
+      string,
+      {
+        title: string;
+        description: string;
+        tagsText: string;
+        scheduled_at: string;
+        collection_name: string;
+        auto_submit: boolean;
+        mode: "draft" | "publish";
+      }
+    >
   >({});
+
+  useEffect(() => {
+    setCollectionName(projectName);
+  }, [projectName]);
 
   const loadAll = useCallback(async () => {
     try {
-      const [platRes, ovRes] = await Promise.all([
+      const [platRes, healthRes, ovRes] = await Promise.all([
         studioApi.getPublishPlatforms(),
+        studioApi.getPublishCookieHealth().catch(() => null),
         activeEpisodeId ? studioApi.getEpisodePublish(activeEpisodeId) : Promise.resolve(null),
       ]);
       setPlatforms(platRes.platforms);
       setAgent(platRes.agent);
+      if (healthRes) setCookieHealth(healthRes);
       if (ovRes) {
         setOverview(ovRes);
         setDraftEdits((prev) => {
@@ -83,6 +115,8 @@ export function PublishCenter({
                 description: j.description,
                 tagsText: (j.tags || []).join(" "),
                 scheduled_at: j.scheduled_at || "",
+                collection_name: j.collection_name || "",
+                auto_submit: Boolean(j.auto_submit),
                 mode: j.mode === "publish" ? "publish" : "draft",
               };
             }
@@ -150,6 +184,8 @@ export function PublishCenter({
         platforms: selectedPlatforms,
         mode: defaultMode,
         force_copy: forceCopy,
+        collection_name: collectionName.trim(),
+        auto_submit: defaultMode === "publish" && defaultAutoSubmit,
       });
       setDraftEdits({});
       await loadAll();
@@ -160,6 +196,41 @@ export function PublishCenter({
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
       setNotice({ text: err instanceof Error ? err.message : "生成发布包失败", ok: false });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function handleBatchSeriesSchedule() {
+    if (!projectId) return;
+    if (selectedPlatforms.length === 0) {
+      setNotice({ text: "请先勾选目标发布平台", ok: false });
+      return;
+    }
+    setBusy("series");
+    setNotice(null);
+    try {
+      const isoStart = seriesStartAt ? new Date(seriesStartAt).toISOString() : "";
+      const res = await studioApi.batchScheduleSeriesPublish(projectId, {
+        platforms: selectedPlatforms,
+        start_at: isoStart,
+        interval_hours: seriesIntervalHours,
+        mode: defaultMode,
+        collection_name: collectionName.trim(),
+        auto_submit: defaultMode === "publish" && defaultAutoSubmit,
+        auto_dispatch: seriesAutoDispatch,
+      });
+      setDraftEdits({});
+      await loadAll();
+      setNotice({
+        text: `整剧排期完成：已为 ${res.scheduled_episodes} 集生成 ${res.total_jobs} 条差异化任务${
+          res.dispatched_count > 0 ? `，并自动入队 ${res.dispatched_count} 条` : ""
+        }${res.skipped_episodes.length > 0 ? `（跳过未成片 ${res.skipped_episodes.length} 集）` : ""}`,
+        ok: res.errors.length === 0,
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "整剧排期失败", ok: false });
     } finally {
       setBusy("");
     }
@@ -180,6 +251,8 @@ export function PublishCenter({
         tags,
         mode: ed.mode,
         scheduled_at: ed.scheduled_at,
+        collection_name: ed.collection_name,
+        auto_submit: ed.auto_submit,
       });
       if (res?.job) {
         setDraftEdits((prev) => ({
@@ -189,6 +262,8 @@ export function PublishCenter({
             description: res.job.description,
             tagsText: (res.job.tags || []).join(" "),
             scheduled_at: res.job.scheduled_at || "",
+            collection_name: res.job.collection_name || "",
+            auto_submit: Boolean(res.job.auto_submit),
             mode: res.job.mode === "publish" ? "publish" : "draft",
           },
         }));
@@ -215,6 +290,8 @@ export function PublishCenter({
           tags: ed.tagsText.split(/[\s,，#]+/).map((x) => x.trim()).filter(Boolean),
           mode: ed.mode,
           scheduled_at: ed.scheduled_at,
+          collection_name: ed.collection_name,
+          auto_submit: ed.auto_submit,
         });
       }
       await studioApi.dispatchPublishJob(job.id, force);
@@ -293,7 +370,7 @@ export function PublishCenter({
             <span className={`h-2 w-2 shrink-0 rounded-full ${agent?.online ? "bg-emerald-400" : "bg-amber-400"}`} />
             <span className="min-w-0 break-words">
               {agent?.online
-                ? `本机 Mac 分发代理在线 (${agent.chrome ? "Chrome" : "Chromium"}${agent.biliup ? " + biliup" : ""})`
+                ? `本机 Mac 分发代理在线 (${agent.patchright ? "Patchright" : "Playwright"} · ${agent.chrome ? "Chrome" : "Chromium"}${agent.biliup ? " + biliup" : ""})`
                 : "本机 Mac 分发代理未连接（仍可生成并下载全平台发布包）"}
             </span>
           </span>
@@ -318,13 +395,28 @@ export function PublishCenter({
           </div>
         )}
 
+        {cookieHealth && cookieHealth.warnings.length > 0 && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-700/80 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div className="min-w-0 space-y-0.5">
+              {cookieHealth.warnings.map((w, idx) => (
+                <div key={idx}>{w}</div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* 目标平台勾选与一键扫码登录 */}
         <div className="mt-3 border-t border-slate-800 pt-3">
           <div className="mb-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-            <span className="text-xs font-medium text-slate-300">选择目标分发平台（支持一键本机扫码登录）</span>
+            <span className="text-xs font-medium text-slate-300">选择目标分发平台（支持全平台 AI 声明、封面/话题自动填充与一键扫码续期）</span>
             <select
               value={defaultMode}
-              onChange={(e) => setDefaultMode(e.target.value as "draft" | "publish")}
+              onChange={(e) => {
+                const nextM = e.target.value as "draft" | "publish";
+                setDefaultMode(nextM);
+                setDefaultAutoSubmit(nextM === "publish");
+              }}
               className="w-full min-w-0 max-w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 sm:w-auto sm:max-w-xs"
             >
               <option value="draft">默认模式：自动上传填表存草稿（推荐最稳）</option>
@@ -336,6 +428,17 @@ export function PublishCenter({
             {platforms.map((p) => {
               const checked = selectedPlatforms.includes(p.id);
               const logged = Boolean(p.agent_status?.logged_in);
+              const health = p.agent_status?.cookie_health;
+              const adapterText =
+                p.adapter === "biliup"
+                  ? "biliup 直传"
+                  : p.adapter === "youtube_api"
+                  ? "YouTube 官方 API"
+                  : p.adapter === "tiktok_api"
+                  ? "TikTok 官方 API v2"
+                  : p.agent_status?.engine === "patchright"
+                  ? "本机 Chrome (Patchright)"
+                  : "本机可见 Chrome";
               return (
                 <div
                   key={p.id}
@@ -353,13 +456,17 @@ export function PublishCenter({
                       className="h-4 w-4 shrink-0 rounded accent-blue-600"
                     />
                     <div className="min-w-0">
-                      <div className="truncate font-medium text-slate-100">{p.name}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium text-slate-100">{p.name}</span>
+                        {agent?.online && health === "expiring" && (
+                          <span className="shrink-0 rounded bg-amber-950 px-1.5 py-0.5 text-[10px] text-amber-300">即将到期</span>
+                        )}
+                        {agent?.online && health === "expired" && (
+                          <span className="shrink-0 rounded bg-red-950 px-1.5 py-0.5 text-[10px] text-red-300">已过期</span>
+                        )}
+                      </div>
                       <div className="truncate text-[11px] text-slate-400">
-                        {p.adapter === "biliup"
-                          ? "biliup 直传"
-                          : p.adapter === "youtube_api"
-                          ? "官方 OAuth API"
-                          : "本机可见 Chrome"}
+                        {adapterText}
                         {agent?.online ? (logged ? " · 已登录" : " · 未登录") : ""}
                       </div>
                     </div>
@@ -378,6 +485,33 @@ export function PublishCenter({
                 </div>
               );
             })}
+          </div>
+
+          {/* 自动化增强参数行（合集绑定 + 分级自动提交） */}
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs">
+              <Layers className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+              <span className="shrink-0 text-slate-400">合集名</span>
+              <input
+                value={collectionName}
+                onChange={(e) => setCollectionName(e.target.value)}
+                placeholder="可选，如：调香室暗战"
+                className="min-w-0 flex-1 bg-transparent text-slate-100 placeholder-slate-500 outline-none"
+              />
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={defaultMode === "publish" && defaultAutoSubmit}
+                disabled={defaultMode !== "publish"}
+                onChange={(e) => setDefaultAutoSubmit(e.target.checked)}
+                className="h-4 w-4 shrink-0 rounded accent-blue-600"
+              />
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <span className="min-w-0 truncate">
+                无验证码/风控弹窗时自动点击提交（遇验证立即暂停交给你处理）
+              </span>
+            </label>
           </div>
         </div>
 
@@ -403,6 +537,19 @@ export function PublishCenter({
             {busy === "batch" ? "推送中…" : `批量推送待发任务 (${preparedCount})`}
           </button>
 
+          <button
+            type="button"
+            onClick={() => setSeriesOpen((v) => !v)}
+            className={`inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold sm:w-auto ${
+              seriesOpen
+                ? "border-blue-500 bg-blue-950/50 text-blue-200"
+                : "border-slate-700 bg-slate-950 text-slate-200 hover:border-blue-500"
+            }`}
+          >
+            <CalendarClock className="h-4 w-4 shrink-0 text-blue-400" />
+            整剧定时排期连发 ({episodes.length} 集)
+          </button>
+
           {overview?.has_zip && overview.zip_url && (
             <a
               href={overview.zip_url}
@@ -423,6 +570,69 @@ export function PublishCenter({
             </span>
           )}
         </div>
+
+        {seriesOpen && (
+          <div className="mt-3 space-y-3 rounded-lg border border-blue-900/70 bg-slate-950 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-100">
+                整剧一键错峰排期连发（按集数顺序为全部已成片剧集批量生成发布包）
+              </span>
+              <span className="text-[11px] text-slate-400">
+                已勾选 {selectedPlatforms.length} 个平台 · 合并至合集「{collectionName || projectName || "默认"}」
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">第 1 集发布起始时间（留空自动 5 小时后整点起）</label>
+                <input
+                  type="datetime-local"
+                  value={seriesStartAt}
+                  onChange={(e) => setSeriesStartAt(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">每集错峰间隔（小时）</label>
+                <select
+                  value={seriesIntervalHours}
+                  onChange={(e) => setSeriesIntervalHours(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value={0}>不定时（立即入草稿箱/发布）</option>
+                  <option value={6}>每 6 小时发一集</option>
+                  <option value={12}>每 12 小时发一集（早晚双更）</option>
+                  <option value={24}>每 24 小时发一集（每日准点追更，推荐）</option>
+                  <option value={48}>每 48 小时发一集</option>
+                </select>
+              </div>
+              <div className="flex items-end">
+                <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={seriesAutoDispatch}
+                    onChange={(e) => setSeriesAutoDispatch(e.target.checked)}
+                    className="h-4 w-4 rounded accent-blue-600"
+                  />
+                  <span>生成后立即排入 Mac 分发队列</span>
+                </label>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy === "series"}
+                onClick={handleBatchSeriesSchedule}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45"
+              >
+                <CalendarClock className="h-3.5 w-3.5" />
+                {busy === "series" ? "正在为整剧批量生成与排期…" : "执行整剧一键排期"}
+              </button>
+              <span className="text-[11px] text-slate-400">
+                支持抖音 / 视频号 / 小红书 / 快手 / B站 / YouTube 原生定时；TikTok 暂自动写入草稿或立即发布。
+              </span>
+            </div>
+          </div>
+        )}
 
         {notice && (
           <div
@@ -452,6 +662,8 @@ export function PublishCenter({
               description: job.description,
               tagsText: (job.tags || []).join(" "),
               scheduled_at: job.scheduled_at || "",
+              collection_name: job.collection_name || "",
+              auto_submit: Boolean(job.auto_submit),
               mode: job.mode,
             };
             return (
@@ -582,7 +794,7 @@ export function PublishCenter({
                       />
                     </div>
 
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                       <div>
                         <label className="mb-1 block text-[11px] text-slate-400">
                           话题标签（空格分隔，上限 {meta?.max_tags ?? 5} 个）
@@ -602,11 +814,42 @@ export function PublishCenter({
                           onChange={(e) =>
                             setDraftEdits((prev) => ({ ...prev, [job.id]: { ...ed, scheduled_at: e.target.value } }))
                           }
-                          placeholder="2026-11-24T18:00:00+08:00"
+                          placeholder="2026-12-28T18:00:00+08:00"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">关联平台合集（可选）</label>
+                        <input
+                          value={ed.collection_name}
+                          onChange={(e) =>
+                            setDraftEdits((prev) => ({
+                              ...prev,
+                              [job.id]: { ...ed, collection_name: e.target.value },
+                            }))
+                          }
+                          placeholder="如：调香室暗战"
                           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                         />
                       </div>
                     </div>
+
+                    {ed.mode === "publish" && (
+                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={ed.auto_submit}
+                          onChange={(e) =>
+                            setDraftEdits((prev) => ({
+                              ...prev,
+                              [job.id]: { ...ed, auto_submit: e.target.checked },
+                            }))
+                          }
+                          className="h-3.5 w-3.5 rounded accent-blue-600"
+                        />
+                        <span>自动提交发布（无验证码弹窗时直接点击发表/发布；不勾选则填完表暂停等你最后一眼确认）</span>
+                      </label>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button

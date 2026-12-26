@@ -16,6 +16,9 @@ import {
 import { AdaptiveVideo } from "../studio/AdaptiveVideo";
 import {
   formatDuration,
+  formatViewCount,
+  reportEpisodeProgress,
+  reportEpisodeView,
   type PublicDrama,
   type PublicEpisode,
 } from "../../api/public";
@@ -82,6 +85,9 @@ export function TheaterPlayer({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastSavedRef = useRef<number>(0);
   const pendingSeekRef = useRef<{ time: number; resumePlay: boolean } | null>(null);
+  const viewedEpisodeRef = useRef<string>("");
+  const reportedMilestonesRef = useRef<Set<number>>(new Set());
+  const latestProgressRef = useRef<{ eid: string; cur: number; dur: number }>({ eid: "", cur: 0, dur: 0 });
 
   useEffect(() => {
     const idx = resolveInitialIndex();
@@ -136,14 +142,40 @@ export function TheaterPlayer({
   const goToEpisode = useCallback(
     (idx: number) => {
       if (idx < 0 || idx >= drama.episodes.length) return;
+      if (episode && idx === epIndex + 1) {
+        const curT = videoRef.current?.currentTime ?? latestProgressRef.current.cur;
+        const durT = videoRef.current?.duration || duration || latestProgressRef.current.dur;
+        reportEpisodeProgress(
+          episode.id,
+          { watched_sec: curT, duration_sec: durT, continued_next: true },
+          true
+        );
+      }
       setNextCountdown(null);
       setEpIndex(idx);
       setCurrentTime(0);
       setDuration(drama.episodes[idx].duration_sec || 0);
       onEpisodeUrlChange(drama.episodes[idx].id);
     },
-    [drama.episodes, onEpisodeUrlChange]
+    [drama.episodes, duration, epIndex, episode, onEpisodeUrlChange]
   );
+
+  // 切换剧集时重置单集里程碑上报标记，并在离开当前集时用 sendBeacon 补报一次最终进度
+  useEffect(() => {
+    reportedMilestonesRef.current = new Set();
+    const activeEid = episode?.id || "";
+    latestProgressRef.current = { eid: activeEid, cur: 0, dur: episode?.duration_sec || 0 };
+    return () => {
+      const snap = latestProgressRef.current;
+      if (snap.eid && snap.cur >= 2 && snap.dur > 1) {
+        reportEpisodeProgress(
+          snap.eid,
+          { watched_sec: snap.cur, duration_sec: snap.dur },
+          true
+        );
+      }
+    };
+  }, [episode?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -434,11 +466,20 @@ export function TheaterPlayer({
                   setPlaying(true);
                   setBuffering(false);
                   setNextCountdown(null);
+                  if (episode && viewedEpisodeRef.current !== episode.id) {
+                    viewedEpisodeRef.current = episode.id;
+                    reportEpisodeView(episode.id);
+                  }
                 }}
                 onPause={() => {
                   setPlaying(false);
                   if (videoRef.current) {
-                    persistProgress(videoRef.current.currentTime, videoRef.current.duration || duration, true);
+                    const curT = videoRef.current.currentTime;
+                    const durT = videoRef.current.duration || duration;
+                    persistProgress(curT, durT, true);
+                    if (episode && curT >= 2 && durT > 1) {
+                      reportEpisodeProgress(episode.id, { watched_sec: curT, duration_sec: durT });
+                    }
                   }
                 }}
                 onWaiting={() => setBuffering(true)}
@@ -450,11 +491,31 @@ export function TheaterPlayer({
                   if (d > 0) {
                     setDuration(d);
                     persistProgress(v.currentTime, d, false);
+                    latestProgressRef.current = { eid: episode.id, cur: v.currentTime, dur: d };
+                    const pct = (v.currentTime / d) * 100;
+                    for (const mark of [25, 50, 75, 95]) {
+                      if (pct >= mark && !reportedMilestonesRef.current.has(mark)) {
+                        reportedMilestonesRef.current.add(mark);
+                        reportEpisodeProgress(episode.id, {
+                          watched_sec: v.currentTime,
+                          duration_sec: d,
+                          pct: Math.min(100, pct),
+                        });
+                      }
+                    }
                   }
                 }}
                 onEnded={() => {
                   setPlaying(false);
                   persistProgress(duration, duration, true);
+                  if (episode && duration > 0) {
+                    reportedMilestonesRef.current.add(100);
+                    reportEpisodeProgress(episode.id, {
+                      watched_sec: duration,
+                      duration_sec: duration,
+                      pct: 100,
+                    });
+                  }
                   if (autoNext && canAutoNext) {
                     setNextCountdown(3);
                   }
@@ -642,6 +703,7 @@ export function TheaterPlayer({
             <p className="mt-1.5 text-[13px] text-[#8E8E9E] tabular-nums">
               {drama.category} · 共 {drama.episode_count} 集 · 正在观看
               {episode.is_compilation ? "完整合集" : `第 ${episode.episode_num} 集`}
+              {(drama.views_count || 0) > 0 && ` · ${formatViewCount(drama.views_count)}`}
             </p>
             <p className="mt-3 text-[14px] leading-relaxed text-[#A8A8B6]">{drama.synopsis}</p>
 

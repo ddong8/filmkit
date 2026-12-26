@@ -924,6 +924,8 @@ export function App() {
 
           {nav === "publish" && activeProject && (
             <PublishCenter
+              projectId={activeProject.id}
+              projectName={activeProject.name}
               episodes={episodes}
               activeEpisodeId={activeEpId}
               onSelectEpisode={handleSelectEpisode}

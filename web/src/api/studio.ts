@@ -724,6 +724,10 @@ export interface PublishPlatformAgentStatus {
   logged_in: boolean;
   profile_dir: string;
   note: string;
+  cookie_age_days?: number | null;
+  cookie_health?: "healthy" | "expiring" | "expired" | "missing" | string;
+  expires_in_hours?: number | null;
+  engine?: string;
 }
 
 export interface PublishPlatformMeta {
@@ -745,10 +749,29 @@ export interface PublishAgentInfo {
   online: boolean;
   url: string;
   playwright: boolean;
+  patchright?: boolean;
   biliup: boolean;
   chrome: boolean;
   error: string;
   platform_status: Record<string, PublishPlatformAgentStatus>;
+}
+
+export interface PublishCookieHealthItem {
+  platform: string;
+  name: string;
+  logged_in: boolean;
+  cookie_health: "healthy" | "expiring" | "expired" | "missing" | string;
+  cookie_age_days: number | null;
+  expires_in_hours: number | null;
+  engine: string;
+  note: string;
+}
+
+export interface PublishCookieHealthResponse {
+  agent_online: boolean;
+  patchright: boolean;
+  platforms: PublishCookieHealthItem[];
+  warnings: string[];
 }
 
 export interface PublishJob {
@@ -765,6 +788,8 @@ export interface PublishJob {
   video_path: string;
   video_sha256: string;
   scheduled_at: string;
+  collection_name?: string;
+  auto_submit?: boolean;
   agent_job_id: string;
   published_url: string;
   error: string;
@@ -772,6 +797,18 @@ export interface PublishJob {
   already_published?: boolean;
   created_at: number;
   updated_at: number;
+}
+
+export interface BatchSeriesPublishResponse {
+  project_id: string;
+  collection_name: string;
+  scheduled_episodes: number;
+  skipped_episodes: Array<{ episode_id: string; title: string; reason: string }>;
+  schedule_plan: Array<{ episode_id: string; title: string; scheduled_at: string; job_count: number }>;
+  total_jobs: number;
+  dispatched_count: number;
+  errors: Array<{ episode_id: string; job_id: string; platform: string; detail: string }>;
+  jobs: PublishJob[];
 }
 
 export interface EpisodePublishOverview {
@@ -1124,6 +1161,50 @@ export interface UsageLogItem {
   created_at: number;
 }
 
+export interface WatchAnalyticsDramaStat {
+  project_id: string;
+  project_name: string;
+  slug: string;
+  views_count: number;
+  unique_viewers: number;
+  completion_rate: number;
+  avg_watch_sec: number;
+  sequel_rate: number;
+}
+
+export interface WatchAnalyticsEpisodeStat {
+  episode_id: string;
+  project_id: string;
+  project_name: string;
+  episode_title: string;
+  views_count: number;
+  unique_viewers: number;
+  completion_rate: number;
+  avg_watch_sec: number;
+  continued_next_count: number;
+  sequel_rate: number;
+}
+
+export interface WatchAnalyticsOverview {
+  days: number;
+  summary: {
+    total_views: number;
+    unique_viewers: number;
+    period_views: number;
+    period_uv: number;
+    avg_completion_rate: number;
+    avg_watch_sec: number;
+    sequel_conversion_rate: number;
+    mobile_ratio: number;
+    mobile_views: number;
+    desktop_views: number;
+  };
+  device_breakdown: Array<{ device: string; label: string; views: number; pct: number }>;
+  by_drama: WatchAnalyticsDramaStat[];
+  by_episode: WatchAnalyticsEpisodeStat[];
+  daily_trend: Array<{ date: string; views: number; uv: number }>;
+}
+
 export interface AnalyticsSummary {
   inventory: {
     projects: number;
@@ -1155,6 +1236,7 @@ export interface AnalyticsSummary {
   by_engine: UsageEngineStat[];
   by_episode?: EpisodeCostStat[];
   recent: UsageLogItem[];
+  watch_analytics?: WatchAnalyticsOverview;
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -1199,7 +1281,10 @@ export const studioApi = {
     });
   },
 
-  getAnalytics: (limit = 40) => req<AnalyticsSummary>(`/api/studio/analytics?limit=${limit}`),
+  getAnalytics: (limit = 40, days = 30) =>
+    req<AnalyticsSummary>(`/api/studio/analytics?limit=${limit}&days=${days}`),
+  getWatchAnalytics: (days = 30) =>
+    req<WatchAnalyticsOverview>(`/api/studio/analytics/watch?days=${days}`),
   storageBackupUrl: () => "/api/studio/storage/backup",
   computeInstallModels: (models = "seedvr2_fp16") =>
     req<{ ok: boolean; via: string; models: string[]; compute: ComputeState }>(
@@ -1577,6 +1662,8 @@ export const studioApi = {
 
   getPublishPlatforms: () =>
     req<{ platforms: PublishPlatformMeta[]; agent: PublishAgentInfo }>("/api/studio/publish/platforms"),
+  getPublishCookieHealth: () =>
+    req<PublishCookieHealthResponse>("/api/studio/publish/cookie-health"),
   triggerPublishLogin: (platform: string) =>
     req<{ ok: boolean; platform: string; message: string }>(
       "/api/studio/publish/agent/login",
@@ -1584,14 +1671,49 @@ export const studioApi = {
     ),
   getEpisodePublish: (eid: string) =>
     req<EpisodePublishOverview>(`/api/studio/episodes/${eid}/publish`),
-  prepareEpisodePublish: (eid: string, payload: { platforms: string[]; mode?: string; force_copy?: boolean }) =>
+  prepareEpisodePublish: (
+    eid: string,
+    payload: {
+      platforms: string[];
+      mode?: string;
+      force_copy?: boolean;
+      collection_name?: string;
+      auto_submit?: boolean;
+    }
+  ) =>
     req<{
       covers: Array<{ name: string; path: string; url: string }>;
       jobs: PublishJob[];
       zip_url: string;
       dedup_remux: boolean;
     }>(`/api/studio/episodes/${eid}/publish/prepare`, jsonInit("POST", payload)),
-  patchPublishJob: (jid: string, patch: Partial<Pick<PublishJob, "title" | "description" | "tags" | "cover_path" | "mode" | "scheduled_at">>) =>
+  batchScheduleSeriesPublish: (
+    pid: string,
+    payload: {
+      platforms: string[];
+      episode_ids?: string[];
+      start_at?: string;
+      interval_hours?: number;
+      mode?: "draft" | "publish";
+      collection_name?: string;
+      auto_submit?: boolean;
+      auto_dispatch?: boolean;
+      force_copy?: boolean;
+    }
+  ) =>
+    req<BatchSeriesPublishResponse>(
+      `/api/studio/projects/${pid}/publish/batch-series`,
+      jsonInit("POST", payload)
+    ),
+  patchPublishJob: (
+    jid: string,
+    patch: Partial<
+      Pick<
+        PublishJob,
+        "title" | "description" | "tags" | "cover_path" | "mode" | "scheduled_at" | "collection_name" | "auto_submit"
+      >
+    >
+  ) =>
     req<{ job: PublishJob }>(`/api/studio/publish/jobs/${jid}`, jsonInit("PATCH", patch)),
   deletePublishJob: (jid: string) =>
     req<{ ok: boolean }>(`/api/studio/publish/jobs/${jid}`, { method: "DELETE" }),

@@ -26,6 +26,7 @@ PLATFORM_ORDER = [
     "kuaishou",
     "bilibili",
     "youtube",
+    "tiktok",
 ]
 
 PLATFORMS: dict[str, dict[str, Any]] = {
@@ -112,6 +113,19 @@ PLATFORMS: dict[str, dict[str, Any]] = {
         "supports_draft": True,
         "supports_schedule": True,
         "style_hint": "吸睛剧情标题 + 简短简介 + #Shorts 话题",
+    },
+    "tiktok": {
+        "id": "tiktok",
+        "name": "TikTok",
+        "adapter": "tiktok_api",
+        "login_url": "https://www.tiktok.com/tiktokstudio/upload",
+        "upload_url": "https://open.tiktokapis.com/v2/post/publish/video/init/",
+        "max_title": 150,
+        "max_desc": 2200,
+        "max_tags": 8,
+        "supports_draft": True,
+        "supports_schedule": False,
+        "style_hint": "强开场冲突钩子短句（支持中英双语）+ 紧扣竖屏短剧/微电影海外标签 (#ShortDrama #VerticalDrama #FYP)",
     },
 }
 
@@ -651,6 +665,11 @@ def _fallback_platform_copy(
                 "description": f"{summary or proj_name}\n{gprof['desc_tail']['youtube']}",
                 "tags": list(gprof["tags"]["youtube"]),
             },
+            "tiktok": {
+                "title": f"{proj_name}{extra_zh} | {gprof['label']}"[:150],
+                "description": f"{summary or proj_name}\n{gprof['desc_tail']['youtube']} #TikTok #FYP",
+                "tags": list(dict.fromkeys([*gprof["tags"]["youtube"], "VerticalFilm", "FYP"]))[:8],
+            },
         }
     else:
         templates: dict[str, dict[str, Any]] = {
@@ -683,6 +702,11 @@ def _fallback_platform_copy(
                 "title": f"{proj_name}{(' - ' + hook_short) if hook_short else ''} #Shorts"[:100],
                 "description": f"{summary or proj_name}\n#Shorts #ShortFilm #AIStory",
                 "tags": ["Shorts", "ShortFilm", "Story", "AIStory"],
+            },
+            "tiktok": {
+                "title": f"{proj_name}{(' · ' + hook_short) if hook_short else ''}"[:150],
+                "description": f"{summary or proj_name}\nWait for the twist at the end. #ShortDrama #VerticalDrama #CinematicShort #FYP",
+                "tags": ["ShortDrama", "VerticalDrama", "PlotTwist", "CinematicShort", "AIStory", "FYP"],
             },
         }
     result: dict[str, dict[str, Any]] = {}
@@ -758,7 +782,7 @@ def generate_platform_copy(
             from filmkit import google_models as gm
             from filmkit import storyboard as gs
 
-            key = gs._api_key()
+            key = "" if gm.zero_gemini_mode() else gs._api_key()
             if key:
                 explicit_model = (settings.get("gemini_model") or "").strip() or None
                 models = gs.rank_gemini_models(key, explicit_model)
@@ -840,6 +864,7 @@ def build_publish_zip(
                 f"模式：{job.get('mode', 'draft')}\n"
                 f"标题：{job.get('title', '')}\n"
                 f"话题：{tags_str}\n"
+                f"合集：{job.get('collection_name') or '无'}\n"
                 f"定时：{job.get('scheduled_at') or '立即/手动确认'}\n"
                 f"视频 SHA-256：{job.get('video_sha256', '')}\n\n"
                 f"简介正文：\n{job.get('description', '')}\n"
@@ -852,6 +877,7 @@ def build_publish_zip(
                 "title": job.get("title", ""),
                 "description": job.get("description", ""),
                 "tags": tags,
+                "collection_name": job.get("collection_name") or "",
                 "scheduled_at": job.get("scheduled_at") or "",
                 "video_sha256": job.get("video_sha256") or "",
                 "files": {"copy": f"{folder}/copy.txt"},

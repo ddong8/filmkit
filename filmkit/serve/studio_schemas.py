@@ -448,6 +448,8 @@ class PublishPrepareReq(BaseModel):
     platforms: list[str] = Field(default_factory=lambda: ["weixin_channels", "douyin", "xiaohongshu", "kuaishou", "bilibili"])
     mode: str = ""
     force_copy: bool = False
+    collection_name: str = ""
+    auto_submit: bool = False
 
 
 class PublishJobPatchReq(BaseModel):
@@ -457,6 +459,20 @@ class PublishJobPatchReq(BaseModel):
     cover_path: str | None = None
     mode: str | None = None
     scheduled_at: str | None = None
+    collection_name: str | None = None
+    auto_submit: bool | None = None
+
+
+class PublishSeriesScheduleReq(BaseModel):
+    platforms: list[str] = Field(default_factory=lambda: ["weixin_channels", "douyin", "xiaohongshu", "kuaishou", "bilibili"])
+    episode_ids: list[str] = Field(default_factory=list)
+    start_at: str = ""
+    interval_hours: float = Field(default=24.0, ge=0.0, le=720.0)
+    mode: str = "draft"
+    collection_name: str = ""
+    auto_submit: bool = False
+    auto_dispatch: bool = False
+    force_copy: bool = False
 
 
 class PublishDispatchReq(BaseModel):
@@ -488,6 +504,7 @@ class RegisterFilmReq(BaseModel):
 class PublishAgentHeartbeatReq(BaseModel):
     agent_id: str = "mac"
     playwright: bool = False
+    patchright: bool = False
     biliup: bool = False
     chrome: bool = False
     platforms: list[dict[str, Any]] = Field(default_factory=list)

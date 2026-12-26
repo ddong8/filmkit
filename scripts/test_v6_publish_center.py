@@ -220,7 +220,7 @@ def test_publish_center_e2e_with_real_agent():
             # 2) 探测平台列表与代理在线状态
             _, pres_plat = _req_json(base, "GET", "/api/studio/publish/platforms")
             assert pres_plat["agent"]["online"] is True
-            assert len(pres_plat["platforms"]) == 6
+            assert len(pres_plat["platforms"]) == 7
 
             # 3) 创建项目、剧集并写入成片 MP4
             _, pres = _req_json(base, "POST", "/api/studio/projects", {"name": "分发测试微电影"})

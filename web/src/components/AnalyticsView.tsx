@@ -1,5 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
-import { Activity, AlertTriangle, Database, DollarSign, Film, Layers, RefreshCw, Sparkles, Users } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  Clock,
+  Database,
+  DollarSign,
+  Eye,
+  Film,
+  Layers,
+  PlayCircle,
+  RefreshCw,
+  Smartphone,
+  Sparkles,
+  TrendingUp,
+  Users,
+} from "lucide-react";
 import { UnauthorizedError } from "../api/client";
 import { studioApi, type AnalyticsSummary } from "../api/studio";
 
@@ -31,22 +47,25 @@ function fmtTime(ts: number): string {
 
 export function AnalyticsView({ onUnauthorized }: Props) {
   const [data, setData] = useState<AnalyticsSummary | null>(null);
+  const [watchDays, setWatchDays] = useState<number>(30);
+  const [watchTab, setWatchTab] = useState<"drama" | "episode">("drama");
   const [loading, setLoading] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (daysArg?: number) => {
+    const targetDays = daysArg ?? watchDays;
     setLoading(true);
     try {
-      setData(await studioApi.getAnalytics(50));
+      setData(await studioApi.getAnalytics(50, targetDays));
     } catch (err) {
       if (err instanceof UnauthorizedError) onUnauthorized();
     } finally {
       setLoading(false);
     }
-  }, [onUnauthorized]);
+  }, [onUnauthorized, watchDays]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    load(watchDays);
+  }, [load, watchDays]);
 
   if (!data) {
     return <div className="p-6 text-xs text-slate-400">正在加载数据看板…</div>;
@@ -92,7 +111,7 @@ export function AnalyticsView({ onUnauthorized }: Props) {
           <button
             type="button"
             disabled={loading}
-            onClick={load}
+            onClick={() => load(watchDays)}
             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-blue-500 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -100,6 +119,259 @@ export function AnalyticsView({ onUnauthorized }: Props) {
           </button>
         </div>
       </div>
+
+      {/* 观众观看与完播数据看板（公开站 https://film.ihasy.com 实时聚合） */}
+      {data.watch_analytics && (
+        <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <BarChart3 className="h-4 w-4 text-rose-400" />
+                观众观看与完播数据看板
+              </h3>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                公开站 30 分钟去重防刷播放量、独立访客 UV、完播率与连播追更转化率（隐私哈希匿名统计）
+              </p>
+            </div>
+            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+              {[7, 30, 90].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setWatchDays(d)}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    watchDays === d
+                      ? "bg-blue-600 text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  近 {d} 天
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            {[
+              {
+                label: "总播放量",
+                value: data.watch_analytics.summary.total_views.toLocaleString(),
+                sub: `近${watchDays}天 ${data.watch_analytics.summary.period_views}`,
+                icon: Eye,
+                accent: "text-rose-400",
+              },
+              {
+                label: "独立访客 UV",
+                value: data.watch_analytics.summary.unique_viewers.toLocaleString(),
+                sub: `近${watchDays}天 ${data.watch_analytics.summary.period_uv}`,
+                icon: Users,
+                accent: "text-blue-400",
+              },
+              {
+                label: "平均完播率",
+                value: `${data.watch_analytics.summary.avg_completion_rate.toFixed(1)}%`,
+                sub: "观看进度 ≥ 85%",
+                icon: PlayCircle,
+                accent: "text-emerald-400",
+              },
+              {
+                label: "追更转化率",
+                value: `${data.watch_analytics.summary.sequel_conversion_rate.toFixed(1)}%`,
+                sub: "自动/点击连播下集",
+                icon: TrendingUp,
+                accent: "text-amber-400",
+              },
+              {
+                label: "平均观看时长",
+                value: `${Math.round(data.watch_analytics.summary.avg_watch_sec)}s`,
+                sub: "单集有效停留",
+                icon: Clock,
+                accent: "text-cyan-400",
+              },
+              {
+                label: "移动端占比",
+                value: `${data.watch_analytics.summary.mobile_ratio.toFixed(1)}%`,
+                sub: `移动 ${data.watch_analytics.summary.mobile_views} / 桌面 ${data.watch_analytics.summary.desktop_views}`,
+                icon: Smartphone,
+                accent: "text-indigo-400",
+              },
+            ].map(({ label, value, sub, icon: Icon, accent }) => (
+              <div key={label} className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="truncate text-[11px] text-slate-400">{label}</span>
+                  <Icon className={`h-3.5 w-3.5 shrink-0 ${accent}`} />
+                </div>
+                <div className="mt-1.5 text-lg font-bold tabular-nums text-slate-100">{value}</div>
+                <div className="mt-0.5 truncate text-[10px] text-slate-500">{sub}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* 每日播放趋势柱图 */}
+          {data.watch_analytics.daily_trend.length > 0 && (() => {
+            const trend = data.watch_analytics.daily_trend.slice(-14);
+            const maxViews = Math.max(1, ...trend.map((t) => t.views));
+            return (
+              <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+                <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>近 14 日播放趋势</span>
+                  <span className="tabular-nums">峰值 {Math.max(...trend.map((t) => t.views))} 次/日</span>
+                </div>
+                <div className="flex h-24 items-end gap-1.5">
+                  {trend.map((day) => {
+                    const hPct = Math.max(6, Math.round((day.views / maxViews) * 100));
+                    return (
+                      <div key={day.date} className="flex min-w-0 flex-1 flex-col items-center gap-1">
+                        <div className="flex h-16 w-full items-end">
+                          <div
+                            title={`${day.date}: ${day.views} 次播放 / ${day.uv} UV`}
+                            className={`w-full rounded-t ${day.views > 0 ? "bg-rose-500" : "bg-slate-800"}`}
+                            style={{ height: `${hPct}%` }}
+                          />
+                        </div>
+                        <span className="w-full truncate text-center font-mono text-[9px] text-slate-500">
+                          {day.date.slice(5)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* 按剧目 / 按分集切换榜 */}
+          <div>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setWatchTab("drama")}
+                  className={`rounded-md px-3 py-1 font-medium ${
+                    watchTab === "drama" ? "bg-slate-800 text-slate-100" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  按剧目表现 ({data.watch_analytics.by_drama.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWatchTab("episode")}
+                  className={`rounded-md px-3 py-1 font-medium ${
+                    watchTab === "episode" ? "bg-slate-800 text-slate-100" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  按单集完播 ({data.watch_analytics.by_episode.length})
+                </button>
+              </div>
+            </div>
+
+            {watchTab === "drama" ? (
+              data.watch_analytics.by_drama.length === 0 ? (
+                <p className="py-4 text-center text-xs text-slate-500">
+                  暂无观众播放记录；访客在公开站观看短剧后将自动统计播放量、完播率与追更转化率。
+                </p>
+              ) : (
+                <>
+                  <div className="space-y-2 sm:hidden">
+                    {data.watch_analytics.by_drama.map((d) => (
+                      <div key={`wd-m-${d.project_id}`} className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="min-w-0 truncate font-medium text-slate-100">{d.project_name}</span>
+                          <span className="shrink-0 font-mono text-rose-300">{d.views_count} 播放</span>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                          <span>UV {d.unique_viewers}</span>
+                          <span>完播 {d.completion_rate.toFixed(1)}%</span>
+                          <span>追更 {d.sequel_rate.toFixed(1)}%</span>
+                          <span>均时 {Math.round(d.avg_watch_sec)}s</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="hidden overflow-x-auto sm:block">
+                    <table className="w-full min-w-[540px] text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-slate-400">
+                          <th className="py-2 pr-3 font-medium">短剧作品</th>
+                          <th className="py-2 pr-3 font-medium">播放量</th>
+                          <th className="py-2 pr-3 font-medium">独立访客</th>
+                          <th className="py-2 pr-3 font-medium">平均完播率</th>
+                          <th className="py-2 pr-3 font-medium">追更转化率</th>
+                          <th className="py-2 text-right font-medium">平均观看</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70 text-slate-200">
+                        {data.watch_analytics.by_drama.map((d) => (
+                          <tr key={`wd-${d.project_id}`}>
+                            <td className="max-w-64 truncate py-2 pr-3 font-medium text-slate-100">{d.project_name}</td>
+                            <td className="py-2 pr-3 font-mono text-rose-300">{d.views_count}</td>
+                            <td className="py-2 pr-3 font-mono text-slate-300">{d.unique_viewers}</td>
+                            <td className="py-2 pr-3 font-mono text-emerald-400">{d.completion_rate.toFixed(1)}%</td>
+                            <td className="py-2 pr-3 font-mono text-amber-300">{d.sequel_rate.toFixed(1)}%</td>
+                            <td className="py-2 text-right font-mono text-slate-400">{Math.round(d.avg_watch_sec)}s</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )
+            ) : data.watch_analytics.by_episode.length === 0 ? (
+              <p className="py-4 text-center text-xs text-slate-500">暂无单集观看记录</p>
+            ) : (
+              <>
+                <div className="space-y-2 sm:hidden">
+                  {data.watch_analytics.by_episode.map((ep) => (
+                    <div key={`we-m-${ep.episode_id}`} className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="min-w-0 truncate font-medium text-slate-100">
+                          {ep.project_name} · {ep.episode_title}
+                        </span>
+                        <span className="shrink-0 font-mono text-rose-300">{ep.views_count} 播放</span>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                        <span>UV {ep.unique_viewers}</span>
+                        <span>完播 {ep.completion_rate.toFixed(1)}%</span>
+                        <span>追更 {ep.sequel_rate.toFixed(1)}%</span>
+                        <span>均时 {Math.round(ep.avg_watch_sec)}s</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="hidden overflow-x-auto sm:block">
+                  <table className="w-full min-w-[560px] text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-slate-400">
+                        <th className="py-2 pr-3 font-medium">剧目 / 分集</th>
+                        <th className="py-2 pr-3 font-medium">播放量</th>
+                        <th className="py-2 pr-3 font-medium">独立访客</th>
+                        <th className="py-2 pr-3 font-medium">完播率</th>
+                        <th className="py-2 pr-3 font-medium">下集追更率</th>
+                        <th className="py-2 text-right font-medium">平均停留</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70 text-slate-200">
+                      {data.watch_analytics.by_episode.map((ep) => (
+                        <tr key={`we-${ep.episode_id}`}>
+                          <td className="max-w-72 truncate py-2 pr-3">
+                            <span className="text-slate-400">{ep.project_name} · </span>
+                            <span className="text-slate-100">{ep.episode_title}</span>
+                          </td>
+                          <td className="py-2 pr-3 font-mono text-rose-300">{ep.views_count}</td>
+                          <td className="py-2 pr-3 font-mono text-slate-300">{ep.unique_viewers}</td>
+                          <td className="py-2 pr-3 font-mono text-emerald-400">{ep.completion_rate.toFixed(1)}%</td>
+                          <td className="py-2 pr-3 font-mono text-amber-300">{ep.sequel_rate.toFixed(1)}%</td>
+                          <td className="py-2 text-right font-mono text-slate-400">{Math.round(ep.avg_watch_sec)}s</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 月度预算 / 日算力软警戒提示 */}
       {data.budget && (data.budget.month_over_budget || data.budget.day_over_cu) && (

@@ -12,6 +12,7 @@ import {
 import {
   formatDuration,
   formatTotalMinutes,
+  formatViewCount,
   type PublicCatalog,
   type PublicDrama,
 } from "../../api/public";
@@ -33,7 +34,7 @@ interface CinemaHomeProps {
 }
 
 type FormatFilter = "all" | "series" | "single";
-type SortMode = "featured" | "latest" | "episodes";
+type SortMode = "featured" | "hot" | "latest" | "episodes";
 
 function BrandApertureMark() {
   return (
@@ -108,9 +109,11 @@ function DramaPosterCard({ drama, rank, resumeEntry, onClick }: PosterCardProps)
           </div>
 
           {/* 底部集数/时长字幕条（纯实底半透明，零渐变，影视站清晰可读） */}
-          <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-[#09090D]/82 px-2.5 py-1.5 text-[12px] text-[#E8E6E0] tabular-nums">
+          <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-[#09090D]/82 px-2.5 py-1.5 text-[12px] text-[#E8E6E0] tabular-nums">
             <span className="truncate">{statusText}</span>
-            <span className="shrink-0 text-[#A1A1AF]">{drama.category.slice(0, 2)}</span>
+            <span className="shrink-0 text-[#A1A1AF]">
+              {(drama.views_count || 0) >= 10 ? formatViewCount(drama.views_count) : drama.category.slice(0, 2)}
+            </span>
           </div>
 
           {resumePct > 0 && (
@@ -323,7 +326,18 @@ export function CinemaHome({
       );
   }, [dramas, history]);
 
-  const rankingDramas = useMemo(() => dramas.slice(0, 10), [dramas]);
+  const rankingDramas = useMemo(() => {
+    const hasViews = dramas.some((d) => (d.hot_score || d.views_count || 0) > 0);
+    if (!hasViews) return dramas.slice(0, 10);
+    return [...dramas]
+      .sort(
+        (a, b) =>
+          (b.hot_score || b.views_count || 0) - (a.hot_score || a.views_count || 0) ||
+          b.episode_count - a.episode_count ||
+          b.updated_at - a.updated_at
+      )
+      .slice(0, 10);
+  }, [dramas]);
   const serializedDramas = useMemo(
     () => dramas.filter((d) => d.episode_count >= 2),
     [dramas]
@@ -351,6 +365,14 @@ export function CinemaHome({
       if (d.synopsis.toLowerCase().includes(needle)) return true;
       return d.episodes.some((e) => e.title.toLowerCase().includes(needle));
     });
+    if (sortMode === "hot") {
+      return [...list].sort(
+        (a, b) =>
+          (b.hot_score || b.views_count || 0) - (a.hot_score || a.views_count || 0) ||
+          (b.views_count || 0) - (a.views_count || 0) ||
+          b.updated_at - a.updated_at
+      );
+    }
     if (sortMode === "latest") {
       return [...list].sort((a, b) => b.updated_at - a.updated_at);
     }
@@ -757,7 +779,9 @@ export function CinemaHome({
                       {activeFeatured.episode_count > 1
                         ? `更新至 ${activeFeatured.episode_count} 集`
                         : formatTotalMinutes(activeFeatured.total_duration_sec)}{" "}
-                      · 高清原画连播
+                      {(activeFeatured.views_count || 0) >= 10
+                        ? `· ${formatViewCount(activeFeatured.views_count)}`
+                        : "· 高清原画连播"}
                     </p>
                     <div className="mt-4 flex flex-wrap items-center gap-3">
                       <button
@@ -1011,7 +1035,8 @@ export function CinemaHome({
                     <span className="text-[#7B7B8A]">排序</span>
                     {(
                       [
-                        ["featured", "热播推荐"],
+                        ["featured", "编辑推荐"],
+                        ["hot", "热播榜"],
                         ["latest", "最近更新"],
                         ["episodes", "集数最多"],
                       ] as const
