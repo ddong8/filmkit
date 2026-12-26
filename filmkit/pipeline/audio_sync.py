@@ -300,6 +300,10 @@ def asr_audit_clip(
     """用最新 Gemini Flash（动态优先 gemini-3.8-flash）对单镜音轨做严格逐字听写 + 完整性与声调口音审计。"""
     from filmkit import google_models as gm
 
+    fatal = gm.gemini_fatal_error()
+    if fatal is not None:
+        raise RuntimeError(fatal["message"])
+
     key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not key:
         raise RuntimeError("asr_audit_clip 缺少 GEMINI_API_KEY")
@@ -351,8 +355,14 @@ def asr_audit_clip(
     }
     url = f"{base}/v1beta/models/{eff_model}:generateContent?key={key}"
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        fatal_err = gm.check_and_trip_gemini_http_error(exc)
+        if fatal_err is not None:
+            raise RuntimeError(fatal_err["message"]) from exc
+        raise
     raw_txt = (gm.extract_gemini_text(data) or "").strip()
     if not raw_txt:
         raise ValueError("ASR 返回空响应")
@@ -722,6 +732,18 @@ def evaluate_shot_audio(
     from filmkit import video as vid
     ff = ffmpeg or vid.find_ffmpeg(None)
     if asr_caller is None:
+        from filmkit import google_models as gm
+
+        fatal = gm.gemini_fatal_error()
+        if fatal is not None:
+            return {
+                "passed": False,
+                "skipped": True,
+                "degraded": True,
+                "reason": f"circuit_open_http_{fatal['code']}",
+                "degraded_reason": fatal["message"],
+                "match_ratio": 0.0,
+            }
         key = _load_gemini_key(str(st.get("asr_api_key") or st.get("gemini_api_key") or ""))
         if not key:
             return {"passed": True, "skipped": True, "reason": "no_api_key", "match_ratio": 1.0}
@@ -735,9 +757,22 @@ def evaluate_shot_audio(
             model = str(st.get("asr_qc_model") or "").strip()
             raw = asr_audit_clip(ff, clip_path, clean_line, api_key=key, model=model)
     except Exception as exc:
+        from filmkit import google_models as gm
+
+        fatal = gm.check_and_trip_gemini_http_error(exc) if asr_caller is None else None
         if log:
-            log(f"  [asr-qc] 听写异常，待复核 ({type(exc).__name__})")
-        return {"passed": False, "skipped": True, "degraded": True, "reason": f"error:{type(exc).__name__}", "match_ratio": 0.0}
+            if fatal is not None:
+                log(f"  [asr-qc] {fatal['message']}")
+            else:
+                log(f"  [asr-qc] 听写异常，待复核 ({type(exc).__name__})")
+        return {
+            "passed": False,
+            "skipped": True,
+            "degraded": True,
+            "reason": (f"circuit_open_http_{fatal['code']}" if fatal is not None else f"error:{type(exc).__name__}"),
+            "degraded_reason": (fatal["message"] if fatal is not None else str(exc)[:200]),
+            "match_ratio": 0.0,
+        }
 
     if not isinstance(raw, dict) or not isinstance(raw.get("spoken_text"), str):
         return {"passed": False, "skipped": True, "degraded": True, "reason": "invalid_payload", "match_ratio": 0.0}

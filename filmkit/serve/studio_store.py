@@ -318,11 +318,12 @@ def qc_failed_shot_numbers(shots: list[dict[str, Any]]) -> list[int]:
     return out
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "llm_provider": "gemini",                # gemini | openai_compat
+    "llm_provider": "gemini",                # gemini | openai_compat | antigravity
     "llm_base_url": "",
     "llm_api_key": "",
     "llm_model": "",
     "gemini_model": "",
+    "antigravity_model": "",                 # 可选 Antigravity CLI (`agy --model`) 指定模型名，留空用默认模型
     "image_engine": "gemini_image",          # gemini_image | openai_compat | manual
     "gemini_image_model": "gemini-nano-banana-3",
     "openai_image_base_url": "",

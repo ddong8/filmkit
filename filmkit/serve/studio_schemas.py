@@ -298,6 +298,7 @@ class SettingsPatchReq(BaseModel):
     llm_api_key: str | None = None
     llm_model: str | None = None
     gemini_model: str | None = None
+    antigravity_model: str | None = None
     image_engine: str | None = None
     gemini_image_model: str | None = None
     openai_image_base_url: str | None = None

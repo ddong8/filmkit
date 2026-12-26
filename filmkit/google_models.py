@@ -55,6 +55,81 @@ _LEGACY_AUTO_TOKENS = frozenset({"", "auto", "default", "latest"})
 
 _CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: dict[str, tuple[float, list[str]]] = {}
+_FATAL_HTTP_LOCK = threading.Lock()
+_FATAL_HTTP_STATE: dict[str, Any] | None = None
+_DETERMINISTIC_FATAL_HTTP_CODES = frozenset({401, 402, 403})
+
+
+def _format_fatal_http_hint(status_code: int, detail: str = "") -> str:
+    low = (detail or "").lower()
+    if status_code == 402 or "prepayment" in low or "billing" in low or "depleted" in low:
+        return (
+            "Gemini API HTTP 402：Google AI Studio 预付额度已耗尽，"
+            "请前往 https://aistudio.google.com/billing 补充余额，"
+            "或将编剧引擎切换为 antigravity / openai_compat（本次进程内已自动熔断，后续镜头直接走离线质检与气口对齐）"
+        )
+    if status_code in (401, 403):
+        return (
+            f"Gemini API HTTP {status_code}：API Key 无效、过期或缺少权限，"
+            "请核对 GEMINI_API_KEY / 代理网关密钥，或将编剧引擎切换为 antigravity / openai_compat"
+            "（本次进程内已自动熔断）"
+        )
+    return f"Gemini API HTTP {status_code}: {detail[:200]}"
+
+
+def gemini_fatal_error() -> dict[str, Any] | None:
+    """查询当前进程内是否已触发 Gemini 确定性计费/鉴权熔断（401/402/403）。"""
+    with _FATAL_HTTP_LOCK:
+        return dict(_FATAL_HTTP_STATE) if _FATAL_HTTP_STATE else None
+
+
+def trip_gemini_fatal_error(status_code: int, detail: str = "") -> dict[str, Any]:
+    """记录确定性计费/鉴权故障并熔断同进程后续无效 Gemini 请求。"""
+    global _FATAL_HTTP_STATE
+    rec = {
+        "code": int(status_code),
+        "detail": (detail or "")[:300],
+        "message": _format_fatal_http_hint(int(status_code), detail),
+        "tripped_at": time.time(),
+    }
+    with _FATAL_HTTP_LOCK:
+        if _FATAL_HTTP_STATE is None:
+            _FATAL_HTTP_STATE = rec
+        return dict(_FATAL_HTTP_STATE)
+
+
+def check_and_trip_gemini_http_error(exc: BaseException) -> dict[str, Any] | None:
+    """识别 urllib HTTPError 或带 status_code 的 401/402/403 故障并触发进程级熔断。"""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code is None:
+        m = re.search(r"HTTP\s+Error\s+(401|402|403)\b", str(exc), re.I)
+        if m:
+            code = int(m.group(1))
+    try:
+        code_int = int(code) if code is not None else 0
+    except (TypeError, ValueError):
+        code_int = 0
+    if code_int not in _DETERMINISTIC_FATAL_HTTP_CODES:
+        return None
+    detail = str(exc)
+    read_fn = getattr(exc, "read", None)
+    if callable(read_fn):
+        try:
+            body = read_fn()
+            if isinstance(body, bytes):
+                body = body.decode("utf-8", errors="ignore")
+            if body:
+                detail = str(body)[:300]
+        except Exception:
+            pass
+    return trip_gemini_fatal_error(code_int, detail)
+
+
+def reset_gemini_fatal_error() -> None:
+    """重置进程级 Gemini 熔断状态（主要供单元测试与切换密钥后调用）。"""
+    global _FATAL_HTTP_STATE
+    with _FATAL_HTTP_LOCK:
+        _FATAL_HTTP_STATE = None
 
 
 def _api_root(api_base: str = "") -> str:

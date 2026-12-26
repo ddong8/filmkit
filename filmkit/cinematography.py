@@ -1785,11 +1785,18 @@ def build_multishot_scene_prompt(
                 seg += "Maintain one continuous unbroken wide take without mid-shot jump cuts or abrupt close-up cuts. "
             if b_eye in EYELINE_DIRECTIVES:
                 seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
+        elif b_scale == "medium" and len(beats) == 1 and first_frame_only and (len(refs) >= 2 or (listener and listener != spk)):
+            if not any(k in cam_low for k in ("cut to", "zoom", "push-in", "push in")):
+                seg += "Maintain one continuous unbroken medium two-shot keeping both characters clearly framed without cutting away from the speaker. "
+            if b_eye in EYELINE_DIRECTIVES:
+                seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
         elif b_eye in EYELINE_DIRECTIVES:
             seg += EYELINE_DIRECTIVES[b_eye].rstrip(".") + ". "
         if listener and listener != spk and not b.get("no_face"):
             if reaction and reaction not in act:
                 seg += f"Silent reaction from {who(listener)}: {reaction.rstrip('.')}. "
+            if line and spk and not any(k in act.lower() for k in ("mouth closed", "listens silently", "listen silently")):
+                seg += f"Only {who(spk)} speaks while {who(listener)} listens silently with mouth closed. "
         if act:
             seg += act.rstrip(".") + ". "
         if micro and not b.get("no_face"):

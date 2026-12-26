@@ -789,6 +789,10 @@ def resolve_stage_route(stage: str, settings: dict[str, Any] | None = None) -> d
                 eff_mod = discover_openai_compat_model(mb, mk, family=eff_mod.split(":", 1)[1].strip() or "claude") or eff_mod
             return {"provider": "openai_compat", "base_url": mb, "api_key": mk, "model": eff_mod, "stage": stg}
 
+    if main_provider == "antigravity":
+        eff_mod = stage_model or str(st.get("antigravity_model") or st.get("llm_model") or "").strip()
+        return {"provider": "antigravity", "model": eff_mod, "stage": stg}
+
     if main_provider == "openai_compat" and str(st.get("llm_base_url") or "").strip() and str(st.get("llm_api_key") or "").strip():
         mb = str(st.get("llm_base_url") or "").strip()
         mk = str(st.get("llm_api_key") or "").strip()
@@ -916,6 +920,15 @@ def invoke_stage_text(
     if llm_caller is not None:
         return f"custom:{stage}", str(llm_caller(stage, prompt, st) or "").strip()
     route = resolve_stage_route(stage, st)
+    if route["provider"] == "antigravity":
+        from filmkit import antigravity_llm as agy_llm
+
+        return agy_llm.call_antigravity_text(
+            prompt,
+            system_prompt=system_prompt or "你是华语顶级电视剧编剧与台词大师。请直接用纯文学中文自由创作，严禁输出任何 JSON 或工程字段。",
+            model=route.get("model") or "",
+            timeout=timeout,
+        )
     if route["provider"] == "openai_compat":
         txt = _call_openai_compat_text(
             route["base_url"], route["api_key"], route["model"], prompt,
@@ -958,7 +971,16 @@ def invoke_stage_json(
             last_mod = f"custom:{stage}"
         else:
             route = resolve_stage_route(stage, st)
-            if route["provider"] == "openai_compat":
+            if route["provider"] == "antigravity":
+                from filmkit import antigravity_llm as agy_llm
+
+                last_mod, raw = agy_llm.call_antigravity_text(
+                    cur_prompt,
+                    system_prompt="你是顶级华语爆款影视编剧室专家。请严格只输出有效 JSON 对象，不要附加 markdown 围栏或解释文字。",
+                    model=route.get("model") or "",
+                    timeout=timeout,
+                )
+            elif route["provider"] == "openai_compat":
                 raw = _call_openai_compat_text(
                     route["base_url"], route["api_key"], route["model"], cur_prompt,
                     temperature=cur_temp, timeout=timeout,

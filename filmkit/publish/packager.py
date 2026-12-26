@@ -742,8 +742,16 @@ def generate_platform_copy(
     parsed: dict[str, Any] | None = None
     try:
         from filmkit.serve import engines
-        provider = (settings.get("llm_provider") or "gemini").strip()
-        if provider == "openai_compat" and settings.get("llm_base_url") and settings.get("llm_api_key"):
+        provider = (settings.get("llm_provider") or "gemini").strip().lower()
+        if provider == "antigravity":
+            from filmkit import antigravity_llm as agy_llm
+
+            _, parsed = agy_llm.call_antigravity_json(
+                prompt,
+                model=str(settings.get("antigravity_model") or settings.get("llm_model") or "").strip(),
+                timeout=60,
+            )
+        elif provider == "openai_compat" and settings.get("llm_base_url") and settings.get("llm_api_key"):
             _, parsed = engines._call_openai_compat_storyboard(prompt, settings)
         else:
             import os

@@ -405,12 +405,13 @@ export interface VoiceOption {
 }
 
 export interface StudioSettings {
-  llm_provider?: "gemini" | "openai_compat";
+  llm_provider?: "gemini" | "openai_compat" | "antigravity";
   llm_base_url?: string;
   llm_api_key?: string;
   llm_api_key_set?: boolean;
   llm_model?: string;
   gemini_model: string;
+  antigravity_model?: string;
   image_engine: "gemini_image" | "openai_compat" | "manual";
   gemini_image_model: string;
   openai_image_base_url: string;
@@ -562,6 +563,7 @@ export interface StudioSettings {
   cdn_public_base_url?: string;
   cdn_auto_upload?: boolean;
   gemini_key_set?: boolean;
+  antigravity_cli_available?: boolean;
 }
 
 export interface ScriptReviewFinding {

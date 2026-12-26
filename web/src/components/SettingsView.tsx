@@ -91,7 +91,11 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
           <h2 className="text-sm font-semibold text-slate-100">1. 剧本与分镜拆解引擎（LLM）</h2>
           <span
             className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs ${
-              form.llm_provider === "openai_compat"
+              form.llm_provider === "antigravity"
+                ? form.antigravity_cli_available
+                  ? "bg-emerald-950 text-emerald-400"
+                  : "bg-amber-950 text-amber-300"
+                : form.llm_provider === "openai_compat"
                 ? form.llm_api_key_set
                   ? "bg-emerald-950 text-emerald-400"
                   : "bg-amber-950 text-amber-300"
@@ -101,7 +105,11 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             }`}
           >
             <CheckCircle2 className="h-3.5 w-3.5" />
-            {form.llm_provider === "openai_compat"
+            {form.llm_provider === "antigravity"
+              ? form.antigravity_cli_available
+                ? "本机 Antigravity CLI 已就绪"
+                : "当前运行环境未检测到 agy CLI"
+              : form.llm_provider === "openai_compat"
               ? form.llm_api_key_set
                 ? "兼容网关 Key 已就绪"
                 : "待填写网关 Key"
@@ -124,6 +132,7 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
           >
             <option value="gemini">Google Gemini（自动探测最新模型，支持 429 自动顺延）</option>
+            <option value="antigravity">Antigravity 本机编剧（复用本机 agy 订阅，零 Gemini API 费用）</option>
             <option value="openai_compat">OpenAI 兼容网关（如 oneapi，切换最新 Claude / DeepSeek / Qwen）</option>
           </select>
         </div>
@@ -139,6 +148,23 @@ export function SettingsView({ onUnauthorized, onSaved }: Props) {
               placeholder="留空自动选型"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             />
+          </div>
+        ) : form.llm_provider === "antigravity" ? (
+          <div className="space-y-2">
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">
+                指定 Antigravity 模型（留空使用本机 agy 当前默认模型）
+              </label>
+              <input
+                value={form.antigravity_model || ""}
+                onChange={(e) => setForm({ ...form, antigravity_model: e.target.value })}
+                placeholder="留空默认（如 pro / flash）"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <p className="text-xs leading-relaxed text-slate-400">
+              覆盖圆桌编剧室、AI 拆镜、五维审稿、连贯性审校与宣发文案生成，全程调用本机 agy CLI（零 Gemini API 费用）。集群容器环境若无本机 agy 登录态，可在本地 Antigravity 编剧后同步到演播台，或切回兼容网关。
+            </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">

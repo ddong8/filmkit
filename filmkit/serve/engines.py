@@ -769,7 +769,16 @@ def run_ai_breakdown(
             "- Keep natural 180-degree inter-character eyelines (`off_left`, `off_right`, `each_other`, `near_axis`, `at_prop`) so actors look at each other naturally across cuts; reserve `to_camera` strictly for rare deliberate POV beats.\n"
         )
     prompt = prompt + drama_addon
-    if (settings.get("llm_provider") or "gemini").strip() == "openai_compat":
+    llm_provider = (settings.get("llm_provider") or "gemini").strip().lower()
+    if llm_provider == "antigravity":
+        from filmkit import antigravity_llm as agy_llm
+
+        used_model, spec = agy_llm.call_antigravity_json(
+            prompt,
+            model=str(settings.get("antigravity_model") or settings.get("llm_model") or "").strip(),
+            timeout=180,
+        )
+    elif llm_provider == "openai_compat":
         used_model, spec = _call_openai_compat_storyboard(prompt, settings)
     else:
         key = gs._api_key()

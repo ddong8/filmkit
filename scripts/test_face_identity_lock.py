@@ -164,6 +164,7 @@ def test_engines_cast_ref_priority_and_optional_face_lock() -> None:
             "keep_ref_images_with_first_frame": True,
         }
         with mock.patch("filmkit.comfy.ComfyClient", _FakeComfy), \
+             mock.patch.object(face_lock, "match_reference_face_positions", return_value=None), \
              mock.patch.object(face_lock, "lock_video_faces", side_effect=_fake_lock):
             _, tag = engines.animate_shot_i2v(
                 img, "Grandpa hands paper bag to Grandma", "vertical", 4.0, st, out_mp4,

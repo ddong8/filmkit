@@ -1366,6 +1366,25 @@ def evaluate_shot_clip(
                 out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
         return unchecked_events(out, req_events)
 
+    if vision_caller is None and provider == "gemini":
+        fatal = _gm.gemini_fatal_error()
+        if fatal is not None:
+            face_ok = True if (not face_id_res or face_id_res.get("passed", True)) else False
+            out_fatal = {
+                "passed": False,
+                "skipped": face_ok,
+                "review_pending": True,
+                "degraded": True,
+                "degraded_reason": f"gemini_circuit_open: HTTP {fatal['code']} ({fatal['message']})",
+                "overall_score": 0.0,
+                "issues": ([] if face_ok else [_face_issue_text(face_id_res)]) + [f"在线质检已熔断(HTTP {fatal['code']})，待复核"],
+                "fix_hint": "" if face_ok else "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait.",
+                "reason": f"circuit_open_http_{fatal['code']}",
+            }
+            if face_id_res:
+                out_fatal["face_id"] = face_id_res
+            return unchecked_events(out_fatal, req_events)
+
     with tempfile.TemporaryDirectory(prefix="filmkit_qcstrip_") as td:
         strip_jpg = Path(td) / "qc_strip.jpg"
         try:
@@ -1406,8 +1425,12 @@ def evaluate_shot_clip(
                         res["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
             return res
         except Exception as exc:
+            fatal = _gm.check_and_trip_gemini_http_error(exc) if (vision_caller is None and provider == "gemini") else None
             if log:
-                log(f"  [vlm-qc] 在线质检未完成，保留素材待复核: {type(exc).__name__}")
+                if fatal is not None:
+                    log(f"  [vlm-qc] {fatal['message']}")
+                else:
+                    log(f"  [vlm-qc] 在线质检未完成，保留素材待复核: {type(exc).__name__}")
             # VLM 异常降级时不得吞掉前面已失败的生物特征人脸硬门禁
             face_ok = True if (not face_id_res or face_id_res.get("passed", True)) else False
             out_err = {
@@ -1415,11 +1438,17 @@ def evaluate_shot_clip(
                 "skipped": face_ok,
                 "review_pending": True,
                 "degraded": True,
-                "degraded_reason": f"vlm_error: {type(exc).__name__}",
+                "degraded_reason": (
+                    f"gemini_http_{fatal['code']}: {fatal['message']}"
+                    if fatal is not None
+                    else f"vlm_error: {type(exc).__name__}"
+                ),
                 "overall_score": 0.0,
-                "issues": ([] if face_ok else [_face_issue_text(face_id_res)]) + ["画面质检异常，待复核"],
+                "issues": ([] if face_ok else [_face_issue_text(face_id_res)]) + [
+                    f"在线质检已熔断(HTTP {fatal['code']})，待复核" if fatal is not None else "画面质检异常，待复核"
+                ],
                 "fix_hint": "" if face_ok else "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait.",
-                "reason": f"error: {type(exc).__name__}",
+                "reason": (f"circuit_open_http_{fatal['code']}" if fatal is not None else f"error: {type(exc).__name__}"),
             }
             if face_id_res:
                 out_err["face_id"] = face_id_res

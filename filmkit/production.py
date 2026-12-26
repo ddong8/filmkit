@@ -1373,13 +1373,24 @@ def _candidate_rank_key(t: dict[str, Any]) -> tuple[int, int, int, int, int, flo
         ]
         if non_skipped_scales and all(sc in ("wide", "medium_wide") for sc in non_skipped_scales):
             rank_scale = non_skipped_scales[0]
+    vlm_pending = vlm_qc.review_pending(vlm)
+    asr_pending = vlm_qc.review_pending(t.get("asr"))
+    pending = vlm_pending or asr_pending
+    vlm_measured = (
+        isinstance(vlm, dict)
+        and "overall_score" in vlm
+        and vlm.get("overall_score") is not None
+        and not vlm.get("skipped")
+        and not vlm_pending
+    )
+    vlm_val = vlm_qc.review_score(vlm)
     bal = balanced_candidate_score(
         p_mean,
-        vlm_qc.review_score(vlm),
-        float(perf) if perf is not None else None,
-        framing_score=float(framing) if framing is not None else None,
-        style_score=float(style) if style is not None else None,
-        artifact_score=float(artifact) if artifact is not None else None,
+        vlm_val if vlm_measured else 6.0,
+        float(perf) if (vlm_measured and perf is not None) else None,
+        framing_score=float(framing) if (vlm_measured and framing is not None) else None,
+        style_score=float(style) if (vlm_measured and style is not None) else None,
+        artifact_score=float(artifact) if (vlm_measured and artifact is not None) else None,
         shot_scale=rank_scale,
     )
     tag_s = str(t.get("tag") or "").strip().lower()
@@ -1421,27 +1432,38 @@ def _candidate_rank_key(t: dict[str, Any]) -> tuple[int, int, int, int, int, flo
         id_skipped = bool(ident_d.get("skipped")) and not no_face_hit
         id_severe_ok = 0 if no_face_hit else (1 if (id_skipped or min_mean >= 0.36) else 0)
 
-    pending = vlm_qc.review_pending(vlm) or vlm_qc.review_pending(t.get("asr"))
-    vlm_measured = (
-        isinstance(vlm, dict)
-        and "overall_score" in vlm
-        and vlm.get("overall_score") is not None
-        and not vlm.get("skipped")
-        and not vlm_qc.review_pending(vlm)
-    )
-    vlm_val = vlm_qc.review_score(vlm)
-    # 阻止灾难级废片（如完全无人/换脸且 VLM<5.5，或 VLM<4.5 严重崩坏）仅靠多对 1 个 ASR 字反超优质候选
+    min_sub = vlm.get("min_subscore")
+    if min_sub is None and isinstance(scores, dict):
+        num_scores = [float(v) for v in scores.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if num_scores:
+            min_sub = min(num_scores)
+    art_val = float(artifact) if isinstance(artifact, (int, float)) and not isinstance(artifact, bool) else None
+    # 阻止灾难级视觉崩坏废片（如 VLM<=5.0、artifact<=3.5 双曝光重影鬼脸、任一核心分项<=3.5，或严重换脸/无人且 VLM<5.5）
+    # 仅靠多对 1 个 ASR 字反超干净候选
     catastrophic = bool(
         (id_severe_ok == 0 and ((vlm_measured and vlm_val < 5.5) or no_face_hit))
-        or (vlm_measured and vlm_val < 4.5)
+        or (vlm_measured and (
+            vlm_val <= 5.0
+            or (art_val is not None and art_val <= 3.5)
+            or (min_sub is not None and float(min_sub) <= 3.5)
+        ))
     )
+    gnm_face = (t.get("dynamics") or {}).get("gnm_face") or {}
+    face_distorted = bool(gnm_face.get("face_distortion_flag"))
+    # 已通过全量质检的候选永远占最高档(1)；若双方均未通过，但某候选仅因在线 VLM 偶发超时/熔断待复核
+    # 且台词+人脸+本地面部几何完整无失真，不将其硬压到 -1 垫底（避免败给已判面部失真的差片）。
+    vlm_only_clean_pending = bool(
+        vlm_pending and not asr_pending and t["asr_ok"] and id_severe_ok == 1 and not face_distorted
+    )
+    top_tier = 1 if (not pending and bool(t["judge"]["passed"])) else (0 if (not pending or vlm_only_clean_pending) else -1)
+    vlm_tier = 1 if (bool(t["vlm_ok"]) and not vlm.get("skipped") and not vlm_pending) else 0
     return (
-        -1 if pending else int(bool(t["judge"]["passed"])),
+        top_tier,
         0 if catastrophic else 1,
-        1 if t["asr_ok"] else 0,
+        1 if (t["asr_ok"] and not asr_pending) else 0,
         id_severe_ok,
-        int(bool(t["vlm_ok"]) and not vlm.get("skipped")),
-        bal,
+        vlm_tier,
+        round(bal - (0.35 if face_distorted else 0.0), 4),
         p_mean,
     )
 

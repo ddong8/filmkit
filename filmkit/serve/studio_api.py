@@ -481,6 +481,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             safe[f"{sk}_set"] = bool(safe.get(sk))
             safe[sk] = ""
         safe["gemini_key_set"] = gemini_key_set
+        from filmkit.antigravity_llm import antigravity_available
+        safe["antigravity_cli_available"] = antigravity_available()
         return {"settings": safe}
 
     @router.put("/settings")

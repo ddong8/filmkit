@@ -180,7 +180,19 @@ def _extract_continuity_via_llm(
         provider = (st.get("llm_provider") or "gemini").strip().lower()
         llm_key = (st.get("llm_api_key") or "").strip()
         llm_base = (st.get("llm_base_url") or "").strip()
-        if provider == "openai_compat" and llm_base and llm_key:
+        if provider == "antigravity":
+            from filmkit import antigravity_llm as agy_llm
+
+            try:
+                _, raw_text = agy_llm.call_antigravity_text(
+                    prompt,
+                    system_prompt="Return strict valid JSON only.",
+                    model=str(st.get("antigravity_model") or st.get("llm_model") or "").strip(),
+                    timeout=45,
+                )
+            except Exception:
+                return None
+        elif provider == "openai_compat" and llm_base and llm_key:
             from filmkit.serve.security import validate_outbound_url
             url = validate_outbound_url(_eng._resolve_endpoint(llm_base, "/chat/completions"))
             model = (st.get("llm_model") or "gemini-flash-latest").strip()
