@@ -66,14 +66,22 @@ export const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
           }
           const hls = new Hls({
             lowLatencyMode: false,
-            maxBufferLength: 16,
+            maxBufferLength: 30,
+            maxMaxBufferLength: 60,
             backBufferLength: 30,
+            startLevel: -1,
+            abrEwmaDefaultEstimate: 2500000,
+            capLevelToPlayerSize: false,
+            fragLoadingMaxRetry: 4,
+            manifestLoadingMaxRetry: 3,
             enableWorker: true,
             xhrSetup: (xhr: XMLHttpRequest, url: string) => {
-              // 同源接口请求携带 filmkit_session Cookie；跨源公网 CDN 不带凭证以避免通配符 CORS 冲突
+              // 仅同源后台鉴权接口携带 Cookie；公开放映厅 (/api/public/*) 与跨源 R2/CDN 绝不带凭证，防止 302/CORS 拦截
               try {
                 const target = new URL(url, window.location.href);
-                xhr.withCredentials = target.origin === window.location.origin;
+                xhr.withCredentials =
+                  target.origin === window.location.origin &&
+                  !target.pathname.startsWith("/api/public/");
               } catch {
                 xhr.withCredentials = false;
               }

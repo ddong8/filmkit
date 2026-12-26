@@ -83,6 +83,7 @@ def _sigv4_headers(
     payload_sha256: str,
     *,
     content_type: str = "",
+    cache_control: str = "",
     now_utc: datetime.datetime | None = None,
 ) -> dict[str, str]:
     now = now_utc or datetime.datetime.now(datetime.timezone.utc)
@@ -98,6 +99,8 @@ def _sigv4_headers(
     }
     if content_type:
         hdrs["content-type"] = content_type
+    if cache_control:
+        hdrs["cache-control"] = cache_control
 
     signed_keys = sorted(hdrs.keys())
     canonical_headers = "".join(f"{k}:{hdrs[k]}\n" for k in signed_keys)
@@ -130,6 +133,8 @@ def _sigv4_headers(
     }
     if content_type:
         out["Content-Type"] = content_type
+    if cache_control:
+        out["Cache-Control"] = cache_control
     return out
 
 
@@ -203,8 +208,13 @@ def s3_put_file(cfg: S3Config, local_path: Path, object_key: str, *, timeout: fl
         "application/vnd.apple.mpegurl" if lp.suffix == ".m3u8"
         else ("video/mp2t" if lp.suffix == ".ts" else "application/octet-stream")
     )
+    cache_ctrl = (
+        "public, max-age=60"
+        if lp.suffix == ".m3u8"
+        else ("public, max-age=31536000, immutable" if lp.suffix in (".ts", ".mp4", ".jpg", ".jpeg", ".webp", ".png") else "")
+    )
     canonical_uri = f"/{urllib.parse.quote(cfg.bucket, safe='')}/{urllib.parse.quote(clean_key, safe='/')}"
-    headers = _sigv4_headers(cfg, "PUT", canonical_uri, payload_hash, content_type=ctype)
+    headers = _sigv4_headers(cfg, "PUT", canonical_uri, payload_hash, content_type=ctype, cache_control=cache_ctrl)
     headers["Content-Length"] = str(file_size)
 
     # 小文件直接 PUT，大文件流式分块发送避免整片 MP4 驻留 RAM
@@ -261,31 +271,37 @@ def ensure_hls_stream(
     src_mp4: Path,
     hls_dir: Path,
     *,
-    segment_time: int = 2,
+    segment_time: int = 3,
     max_short_side: int = 1080,
     ffprobe: str | None = None,
 ) -> dict[str, Any]:
-    """将成片 MP4 打包为移动端秒拖的 2 秒分片自适应 HLS（默认保真 1080P + Lanczos + BT.709 + 160k AAC），按源文件纳秒指纹与互斥锁原子缓存。"""
+    """将成片 MP4 打包为双档自适应 ABR HLS（流畅高清 720P + 保真原画 1080P，Lanczos + BT.709 + 160k AAC），
+    按源文件纳秒指纹与互斥锁原子缓存；弱网自动平滑降档不卡顿，高网速自动切回 1080P。"""
     src = Path(src_mp4)
     if not src.is_file():
         raise FileNotFoundError(f"成片不存在: {src}")
     hls_dir = Path(hls_dir)
     hls_dir.mkdir(parents=True, exist_ok=True)
+    seg_sec = max(1, int(segment_time))
 
     with _hls_lock_for(hls_dir):
         st = src.stat()
         sig = hashlib.sha256(
-            f"v2_1080p_bt709:{src}:{st.st_size}:{st.st_mtime_ns}:{segment_time}:{max_short_side}".encode("utf-8")
+            f"v3_abr_1080p_720p_bt709:{src}:{st.st_size}:{st.st_mtime_ns}:{seg_sec}:{max_short_side}".encode("utf-8")
         ).hexdigest()[:16]
         seg_prefix = f"seg_{sig[:8]}_"
+        seg_720_prefix = f"seg_{sig[:8]}_720_"
         sig_file = hls_dir / ".hls_sig"
         master_p = hls_dir / "master.m3u8"
         index_p = hls_dir / "index.m3u8"
+        v720_p = hls_dir / "v720.m3u8"
 
         if sig_file.is_file() and master_p.is_file() and index_p.is_file() and sig_file.read_text(encoding="utf-8").strip() == sig:
-            segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}*.ts"))
-            if segs:
-                return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": segs, "cached": True}
+            hi_segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}[0-9]*.ts"))
+            lo_segs = sorted(p.name for p in hls_dir.glob(f"{seg_720_prefix}[0-9]*.ts"))
+            if hi_segs:
+                pls = [p.name for p in (master_p, index_p, v720_p) if p.is_file()]
+                return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": hi_segs + lo_segs, "playlists": pls, "cached": True}
 
         fp = ffprobe or vid.find_ffprobe(ffmpeg)
         w, h = vid.probe_resolution(src, ffmpeg, fp)
@@ -310,39 +326,75 @@ def ensure_hls_stream(
             h_out = max(2, int(round(w_out * 16 / 9)) // 2 * 2)
             scale_expr = f"scale={w_out}:-2:flags=lanczos"
 
+        gop = max(24, seg_sec * 24)
         tmp_index = hls_dir / f".index.{sig[:8]}.tmp.m3u8"
         seg_pat = str(hls_dir / f"{seg_prefix}%03d.ts")
+        has_720 = min(w_out, h_out) > 720
+        hi_maxrate = "2400k" if has_720 else "1500k"
+        hi_bufsize = "4800k" if has_720 else "3000k"
+        hi_bw = 2600000 if has_720 else 1600000
+
+        # 1) 高清/原画档 (index.m3u8)
         cmd = [str(ffmpeg), "-y", "-v", "error", "-i", str(src)]
         if scale_expr:
             cmd += ["-vf", scale_expr]
         cmd += [
             "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
-            "-crf", "19", "-maxrate", "2800k", "-bufsize", "5600k", "-pix_fmt", "yuv420p",
+            "-crf", "20", "-maxrate", hi_maxrate, "-bufsize", hi_bufsize, "-pix_fmt", "yuv420p",
             *vid._bt709_color_args(),
-            "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+            "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
             "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
-            "-f", "hls", "-hls_time", str(max(1, int(segment_time))),
+            "-f", "hls", "-hls_time", str(seg_sec),
             "-hls_playlist_type", "vod",
             "-hls_segment_filename", seg_pat,
             str(tmp_index),
         ]
         vid.run(cmd)
-
         tmp_index.replace(index_p)
-        master_p.write_text(
-            "#EXTM3U\n"
-            "#EXT-X-VERSION:3\n"
-            f"#EXT-X-STREAM-INF:BANDWIDTH=2600000,RESOLUTION={w_out}x{h_out}\n"
-            "index.m3u8\n",
-            encoding="utf-8",
-        )
+
+        # 2) 720P 流畅自适应档 (v720.m3u8)：首帧秒开且弱网/晚高峰零卡顿
+        master_lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
+        if has_720:
+            if w_out <= h_out:
+                w720 = 720
+                h720 = max(2, int(round(w720 * h_out / w_out)) // 2 * 2)
+            else:
+                h720 = 720
+                w720 = max(2, int(round(h720 * w_out / h_out)) // 2 * 2)
+            tmp_v720 = hls_dir / f".v720.{sig[:8]}.tmp.m3u8"
+            seg720_pat = str(hls_dir / f"{seg_720_prefix}%03d.ts")
+            cmd720 = [
+                str(ffmpeg), "-y", "-v", "error", "-i", str(src),
+                "-vf", f"scale={w720}:{h720}:flags=lanczos",
+                "-c:v", "libx264", "-preset", "fast", "-profile:v", "high",
+                "-crf", "22", "-maxrate", "1350k", "-bufsize", "2700k", "-pix_fmt", "yuv420p",
+                *vid._bt709_color_args(),
+                "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
+                "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+                "-f", "hls", "-hls_time", str(seg_sec),
+                "-hls_playlist_type", "vod",
+                "-hls_segment_filename", seg720_pat,
+                str(tmp_v720),
+            ]
+            vid.run(cmd720)
+            tmp_v720.replace(v720_p)
+            master_lines.append(f"#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION={w720}x{h720}")
+            master_lines.append("v720.m3u8")
+        elif v720_p.exists():
+            v720_p.unlink(missing_ok=True)
+
+        master_lines.append(f"#EXT-X-STREAM-INF:BANDWIDTH={hi_bw},RESOLUTION={w_out}x{h_out}")
+        master_lines.append("index.m3u8")
+        master_p.write_text("\n".join(master_lines) + "\n", encoding="utf-8")
         sig_file.write_text(sig, encoding="utf-8")
         # 原子更新完成后再清理旧版本分片，避免并发读 404
         for old in hls_dir.glob("seg_*.ts"):
             if not old.name.startswith(seg_prefix):
                 old.unlink(missing_ok=True)
-        segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}*.ts"))
-        return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": segs, "cached": False}
+        hi_segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}[0-9]*.ts"))
+        lo_segs = sorted(p.name for p in hls_dir.glob(f"{seg_720_prefix}[0-9]*.ts"))
+        pls = [p.name for p in (master_p, index_p, v720_p) if p.is_file()]
+        return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": hi_segs + lo_segs, "playlists": pls, "cached": False}
 
 
 def sync_episode_to_cdn(
@@ -354,7 +406,9 @@ def sync_episode_to_cdn(
     *,
     ffmpeg: str | None = None,
 ) -> dict[str, Any]:
-    """将剧集成片与自适应 HLS 分片上传到 S3/MinIO CDN，写入本地 _cdn_manifest.json 供边缘直出加速。"""
+    """将剧集在线流 MP4 与双档自适应 ABR HLS 分片上传到 S3/R2/MinIO CDN，写入本地 _cdn_manifest.json 供边缘直出加速。"""
+    from filmkit.serve.stream_copy import stream_copy_path, transcode_stream_copy
+
     cfg = S3Config.from_settings(settings)
     if cfg is None:
         raise ValueError("尚未配置对象存储 CDN（请先在设置中填写 S3/MinIO 端点、Bucket、Access Key 与 Secret Key）")
@@ -366,7 +420,18 @@ def sync_episode_to_cdn(
 
     base_key = f"{cfg.prefix}/{slug}"
     uploaded: list[str] = []
-    mp4_key = s3_put_file(cfg, src_mp4, f"{base_key}/{src_mp4.name}")
+    # 若原片过大（>25MB），优先上传带 faststart 的流畅在线高清 MP4，兼顾边缘秒开与 R2 免费存储空间
+    mp4_upload_src = Path(src_mp4)
+    if mp4_upload_src.stat().st_size > 25 * 1024 * 1024:
+        sc_p = stream_copy_path(mp4_upload_src)
+        try:
+            if not (sc_p.is_file() and sc_p.stat().st_mtime >= mp4_upload_src.stat().st_mtime and sc_p.stat().st_size > 10_000):
+                sc_p = transcode_stream_copy(mp4_upload_src, ff)
+            if sc_p.is_file() and sc_p.stat().st_size > 10_000:
+                mp4_upload_src = sc_p
+        except Exception:
+            pass
+    mp4_key = s3_put_file(cfg, mp4_upload_src, f"{base_key}/{mp4_upload_src.name}")
     uploaded.append(mp4_key)
 
     hls_dir: Path = hls_info["hls_dir"]
@@ -376,33 +441,36 @@ def sync_episode_to_cdn(
             k = s3_put_file(cfg, p, f"{base_key}/hls/{name}")
             uploaded.append(k)
 
-    # 私有 S3/MinIO 桶无 public_base_url 时，将 m3u8 内的相对分片重写为预签名 URL，确保私有桶 HLS 可直接播放
-    index_src = hls_dir / "index.m3u8"
+    # 私有 S3/MinIO 桶无 public_base_url 时，将 m3u8 内的相对分片与子清单重写为预签名 URL，确保私有桶 HLS 可直接播放
+    playlist_names = [n for n in ("index.m3u8", "v720.m3u8") if (hls_dir / n).is_file()]
     master_src = hls_dir / "master.m3u8"
-    if not cfg.public_base_url and index_src.is_file() and master_src.is_file():
-        signed_idx_lines = []
-        for line in index_src.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if s and not s.startswith("#") and s.endswith(".ts"):
-                signed_idx_lines.append(s3_presign_get_url(cfg, f"{base_key}/hls/{s}", expires_sec=86400))
-            else:
-                signed_idx_lines.append(line)
-        signed_idx = hls_dir / "index.signed.m3u8"
-        signed_idx.write_text("\n".join(signed_idx_lines) + "\n", encoding="utf-8")
-        uploaded.append(s3_put_file(cfg, signed_idx, f"{base_key}/hls/index.m3u8"))
-        signed_idx.unlink(missing_ok=True)
+    if not cfg.public_base_url and playlist_names and master_src.is_file():
+        signed_sub_urls: dict[str, str] = {}
+        for pl_name in playlist_names:
+            pl_src = hls_dir / pl_name
+            signed_lines = []
+            for line in pl_src.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#") and s.endswith(".ts"):
+                    signed_lines.append(s3_presign_get_url(cfg, f"{base_key}/hls/{s}", expires_sec=86400))
+                else:
+                    signed_lines.append(line)
+            signed_tmp = hls_dir / f".{pl_name}.signed.m3u8"
+            signed_tmp.write_text("\n".join(signed_lines) + "\n", encoding="utf-8")
+            uploaded.append(s3_put_file(cfg, signed_tmp, f"{base_key}/hls/{pl_name}"))
+            signed_tmp.unlink(missing_ok=True)
+            signed_sub_urls[pl_name] = s3_presign_get_url(cfg, f"{base_key}/hls/{pl_name}", expires_sec=86400)
 
-        idx_presigned = s3_presign_get_url(cfg, f"{base_key}/hls/index.m3u8", expires_sec=86400)
         signed_master_lines = [
-            idx_presigned if line.strip() == "index.m3u8" else line
+            signed_sub_urls.get(line.strip(), line)
             for line in master_src.read_text(encoding="utf-8").splitlines()
         ]
-        signed_master = hls_dir / "master.signed.m3u8"
+        signed_master = hls_dir / ".master.signed.m3u8"
         signed_master.write_text("\n".join(signed_master_lines) + "\n", encoding="utf-8")
         uploaded.append(s3_put_file(cfg, signed_master, f"{base_key}/hls/master.m3u8"))
         signed_master.unlink(missing_ok=True)
     else:
-        for name in ("index.m3u8", "master.m3u8"):
+        for name in (*playlist_names, "master.m3u8"):
             p = hls_dir / name
             if p.is_file():
                 uploaded.append(s3_put_file(cfg, p, f"{base_key}/hls/{name}"))

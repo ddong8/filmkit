@@ -381,6 +381,24 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                 clean_title = _clean_public_title(raw_t, ep_num, is_compilation=is_comp)
                 eid = str(ep["id"])
                 story_by_ep_id[eid] = str(ep.get("story_text") or "").strip()
+                ep_slug_full = f"{proj['slug']}_{slug_s}"
+                ep_film_dir = (srv.root / "films" / ep_slug_full).resolve()
+                cdn_hls_url = f"/api/public/episodes/{eid}/hls/master.m3u8"
+                cdn_play_url = f"/api/public/episodes/{eid}/play"
+                man_p = ep_film_dir / "_cdn_manifest.json"
+                if man_p.is_file():
+                    try:
+                        if man_p.stat().st_mtime >= mtime:
+                            man = json.loads(man_p.read_text(encoding="utf-8"))
+                            pub = str(man.get("public_base_url") or "").strip().rstrip("/")
+                            pref = str(man.get("prefix") or "").strip().strip("/")
+                            if pub and pref:
+                                cdn_hls_url = f"{pub}/{pref}/{ep_slug_full}/hls/master.m3u8?v={int(mtime)}"
+                                mp4_k = str(man.get("mp4_key") or "").strip().lstrip("/")
+                                if mp4_k:
+                                    cdn_play_url = f"{pub}/{mp4_k}?v={int(mtime)}"
+                    except Exception:
+                        pass
                 ep_items.append({
                     "id": eid,
                     "slug": slug_s,
@@ -396,9 +414,9 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                     "poster_url": f"/api/public/episodes/{eid}/poster?size=card&v={int(mtime)}",
                     "hero_poster_url": f"/api/public/episodes/{eid}/poster?size=hero&v={int(mtime)}",
                     "backdrop_url": f"/api/public/episodes/{eid}/backdrop?v={int(mtime)}",
-                    "play_url": f"/api/public/episodes/{eid}/play",
+                    "play_url": cdn_play_url,
                     "hd_url": f"/api/public/episodes/{eid}/play?quality=hd",
-                    "hls_url": f"/api/public/episodes/{eid}/hls/master.m3u8",
+                    "hls_url": cdn_hls_url,
                 })
 
             if not ep_items:
@@ -515,6 +533,33 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
                         _ensure_episode_backdrop(src)
                 except Exception:
                     continue
+            # 若环境或设置已配置对象存储 CDN (如 Cloudflare R2)，后台温和补齐缺失/过期的 ABR HLS + R2 同步
+            try:
+                st_cfg = studio.get_settings()
+                if media_cdn.S3Config.from_settings(st_cfg) is not None:
+                    ff = vid.find_ffmpeg(None)
+                    synced_any = False
+                    for d in payload.get("dramas") or []:
+                        for ep_item in d.get("episodes") or []:
+                            if getattr(srv, "_stopping", False):
+                                return
+                            eid = str(ep_item.get("id") or "")
+                            if not eid:
+                                continue
+                            try:
+                                proj_d, ep_d, src_d = _public_episode_and_video(eid)
+                                slug_d = f"{proj_d['slug']}_{ep_d['slug']}"
+                                man_d = (srv.root / "films" / slug_d / "_cdn_manifest.json").resolve()
+                                if man_d.is_file() and man_d.stat().st_mtime >= src_d.stat().st_mtime:
+                                    continue
+                                media_cdn.sync_episode_to_cdn(srv.root, proj_d, ep_d, src_d, st_cfg, ffmpeg=ff)
+                                synced_any = True
+                            except Exception:
+                                continue
+                    if synced_any and not getattr(srv, "_stopping", False):
+                        _refresh_catalog_locked(_db_signature())
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -628,10 +673,11 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
         cdn_manifest_p = film_dir / "_cdn_manifest.json"
         if cdn_manifest_p.is_file():
             try:
-                man = json.loads(cdn_manifest_p.read_text(encoding="utf-8"))
-                pub = str(man.get("public_base_url") or "").strip().rstrip("/")
-                if pub and man.get("prefix"):
-                    return RedirectResponse(url=f"{pub}/{man['prefix']}/{slug}/hls/{asset_name}", status_code=302)
+                if cdn_manifest_p.stat().st_mtime >= src.stat().st_mtime:
+                    man = json.loads(cdn_manifest_p.read_text(encoding="utf-8"))
+                    pub = str(man.get("public_base_url") or "").strip().rstrip("/")
+                    if pub and man.get("prefix"):
+                        return RedirectResponse(url=f"{pub}/{man['prefix']}/{slug}/hls/{asset_name}", status_code=302)
             except Exception:
                 pass
         hls_dir = film_dir / "_hls"
