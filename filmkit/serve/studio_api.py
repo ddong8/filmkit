@@ -292,11 +292,16 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         t0 = time.time()
         used_engine = "lyria"
         used_model = "lyria-4"
+        from filmkit import google_models as _gm
         try:
+            if _gm.zero_gemini_mode() or _gm.gemini_fatal_error() is not None:
+                raise RuntimeError("skip_lyria_zero_gemini")
             res = sfx_mod.generate_lyria_bgm(prompt, target, model="")
             used_model = res.get("model") or used_model
             est_cost = 0.06
-        except Exception:
+        except Exception as _bgm_exc:
+            if "skip_lyria_zero_gemini" not in str(_bgm_exc):
+                _gm.check_and_trip_gemini_http_error(_bgm_exc)
             # 二级兜底：若用户已启动自有云端 GPU 控制端，优先调用开源商用音乐模型 (/generate-bgm: ACE-Step / MusicGen)
             st_cur = studio.get_settings()
             ctrl_url = str(st_cur.get("face_lock_control_url") or st_cur.get("_compute_control_url") or "").strip()

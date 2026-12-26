@@ -2422,11 +2422,13 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
         if bgm_dur >= max(30.0, total * 0.85) or (saved_sig == want_sig and bgm_dur >= 25.0):
             return spec.bgm_file
         log(f"[BGM] 检测到旧配乐时长 ({bgm_dur:.1f}s) 与当前成片 ({total:.1f}s) 不匹配，尝试重新生成完整配乐...")
-    if spec.bgm_prompt and api_key:
-        try:
-            from filmkit.pipeline import audio_post
+    from filmkit import google_models as _gm
+    from filmkit.pipeline import audio_post
 
-            act_bgm = audio_post.build_act_structured_score_prompt(spec.shots, spec.bgm_prompt)
+    act_bgm = audio_post.build_act_structured_score_prompt(spec.shots, spec.bgm_prompt) if spec.bgm_prompt else None
+    skip_lyria = _gm.zero_gemini_mode() or (_gm.gemini_fatal_error() is not None)
+    if spec.bgm_prompt and api_key and not skip_lyria:
+        try:
             res = sfx_mod.generate_lyria_bgm(act_bgm["prompt"], spec.bgm_file, api_key=api_key, model="", timeout=150)
             try:
                 meta_p.write_text(json.dumps({"sig": want_sig, "source": "lyria", "total": round(total, 1)}), encoding="utf-8")
@@ -2435,7 +2437,33 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
             log(f"[BGM] Google Lyria 分幕动态配乐 ({res.get('model')}, {act_bgm['bpm']}BPM {act_bgm['keyscale']}) {res.get('bytes', 0) // 1024}KB")
             return spec.bgm_file
         except Exception as exc:
+            _gm.check_and_trip_gemini_http_error(exc)
             log(f"[BGM] Lyria 生成失败: {exc}")
+    # 零 Gemini API 二级通道：若自有云端 GPU 控制端在线，自动调用开源 ACE-Step / MusicGen (/generate-bgm)
+    if spec.bgm_prompt and spec.session_file and spec.session_file.is_file():
+        try:
+            sess_info = json.loads(spec.session_file.read_text(encoding="utf-8"))
+            ctrl_url = str(sess_info.get("control_url") or "").strip()
+            ctrl_tok = str(sess_info.get("control_token") or "").strip()
+            if ctrl_url and ctrl_tok:
+                r_bgm = sfx_mod.generate_remote_gpu_bgm(
+                    ctrl_url,
+                    ctrl_tok,
+                    (act_bgm["prompt"] if act_bgm else spec.bgm_prompt),
+                    spec.bgm_file,
+                    duration_sec=max(45.0, float(total or 60.0) + 6.0),
+                )
+                try:
+                    meta_p.write_text(
+                        json.dumps({"sig": want_sig, "source": str(r_bgm.get("engine") or "remote_gpu"), "total": round(total, 1)}),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+                log(f"[BGM] 自有 GPU 开源配乐 ({r_bgm.get('model', 'acestep')}) {r_bgm.get('bytes', 0) // 1024}KB")
+                return spec.bgm_file
+        except Exception as exc:
+            log(f"[BGM] 云端 GPU 开源配乐跳过: {exc}")
     if existing_valid and existing_source != "cinematic_synth":
         log(f"[BGM] 保留现有高质量配乐 ({spec.bgm_file.name})，跳过内置合成降级")
         return spec.bgm_file

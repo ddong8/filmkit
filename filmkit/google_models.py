@@ -132,6 +132,11 @@ def reset_gemini_fatal_error() -> None:
         _FATAL_HTTP_STATE = None
 
 
+def zero_gemini_mode() -> bool:
+    """当环境变量 FILMKIT_ZERO_GEMINI=1 时主动跳过所有 Gemini API 扣费调用（同时完整保留 API 渠道供随时切回）。"""
+    return os.environ.get("FILMKIT_ZERO_GEMINI", "0").strip().lower() in ("1", "true", "on", "yes")
+
+
 def _api_root(api_base: str = "") -> str:
     return (api_base or os.environ.get("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
 

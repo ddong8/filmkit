@@ -1366,6 +1366,22 @@ def evaluate_shot_clip(
                 out["fix_hint"] = "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait."
         return unchecked_events(out, req_events)
 
+    if vision_caller is None and provider == "gemini" and _gm.zero_gemini_mode():
+        if log:
+            log("  [vlm-qc] 已开启 FILMKIT_ZERO_GEMINI=1，跳过 Gemini 在线视觉质检（本地人脸硬门禁保持生效）")
+        passed_flag = True if (not face_id_res or face_id_res.get("passed", True)) else False
+        out_zero = {
+            "passed": passed_flag,
+            "skipped": passed_flag,
+            "overall_score": 0.0,
+            "issues": ([] if passed_flag else [_face_issue_text(face_id_res)]),
+            "fix_hint": "" if passed_flag else "Preserve exact facial bone structure, eyes, nose, and jawline from the reference portrait.",
+            "reason": "zero_gemini_mode",
+        }
+        if face_id_res:
+            out_zero["face_id"] = face_id_res
+        return unchecked_events(out_zero, req_events)
+
     if vision_caller is None and provider == "gemini":
         fatal = _gm.gemini_fatal_error()
         if fatal is not None:

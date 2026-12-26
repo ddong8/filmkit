@@ -300,6 +300,8 @@ def asr_audit_clip(
     """用最新 Gemini Flash（动态优先 gemini-3.8-flash）对单镜音轨做严格逐字听写 + 完整性与声调口音审计。"""
     from filmkit import google_models as gm
 
+    if gm.zero_gemini_mode():
+        raise RuntimeError("FILMKIT_ZERO_GEMINI=1 已启用，跳过 Gemini ASR 在线听写")
     fatal = gm.gemini_fatal_error()
     if fatal is not None:
         raise RuntimeError(fatal["message"])
@@ -734,6 +736,8 @@ def evaluate_shot_audio(
     if asr_caller is None:
         from filmkit import google_models as gm
 
+        if gm.zero_gemini_mode():
+            return {"passed": True, "skipped": True, "reason": "zero_gemini_mode", "match_ratio": 1.0}
         fatal = gm.gemini_fatal_error()
         if fatal is not None:
             return {
