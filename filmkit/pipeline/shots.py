@@ -223,6 +223,26 @@ def collect_qc_failures(clips, *, shot=None) -> list[dict]:
     return failed
 
 
+def resolve_shot_engine(cfg: dict, shot: dict, models: dict | None = None) -> str:
+    """分镜级多引擎路由器（100% 向后兼容整集单一引擎配置）：
+    1) 镜头显式声明 `engine`（h3 / ltx25 / wan22）时直接尊重单镜覆写；
+    2) 开启 `multi_engine_router: true` 且未显式覆写时：
+       - 有对白镜头始终锁定 H3（原生中文普通话音画口型最强）；
+       - 纯无对白大动态物理/群演/灾变镜头（`action_physics: true` 且无台词）在云端已装 Wan 2.2 权重时自动路由至 wan22。
+    """
+    default_eng = str(cfg.get("engine") or "h3").strip().lower()
+    explicit = str((shot or {}).get("engine") or "").strip().lower()
+    if explicit in ("h3", "ltx25", "wan22"):
+        return explicit
+    if bool(cfg.get("multi_engine_router")):
+        has_dialogue = bool(str((shot or {}).get("dialogue") or (shot or {}).get("line") or "").strip())
+        wants_physics = bool((shot or {}).get("action_physics"))
+        has_wan = bool(isinstance(models, dict) and (models.get("wan22_high") or models.get("wan_i2v_high") or models.get("wan_high")))
+        if (not has_dialogue) and wants_physics and has_wan:
+            return "wan22"
+    return default_eng
+
+
 def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None,
                   first_frame=None, ffmpeg=None, ref_audio_names=None,
                   last_frame=None, first_frame_local=None, vlm_qc_caller=None,
@@ -239,7 +259,7 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         base_text = raw_prompt
     else:
         base_text = (cfg.get("style", "") or "") + raw_prompt
-    engine = cfg.get("engine", "h3")
+    engine = resolve_shot_engine(cfg, shot, models)
     eff_cfg = dict(cfg)
     if engine == "h3":
         if shot.get("context_windows") is not None:
@@ -273,6 +293,12 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
                 eff_cfg, models, cur_text, cur_seed, length,
                 ref_names or [], f"filmkit/{cfg['title']}_shot{index:02d}",
                 ref_audio_names=ref_audio_names, first_frame=first_frame, last_frame=last_frame,
+            )
+        if engine == "wan22":
+            return graphs.wan22_i2v_graph(
+                eff_cfg, models, cur_text, cur_seed, length,
+                f"filmkit/{cfg['title']}_shot{index:02d}",
+                first_frame=first_frame, last_frame=last_frame,
             )
         build = graphs.ltx25_graph if engine == "ltx25" else graphs.h3_graph
         if engine == "ltx25":

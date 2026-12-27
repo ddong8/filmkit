@@ -144,6 +144,7 @@ def push_film_to_studio(
     res = json.loads(_kubectl("exec", "-i", pod, "--", "python3", "-c", _REGISTER_PY, input_text=json.dumps(payload)))
     ep = res.get("episode") or {}
     sc_txt = f"，已拆入 {res.get('shot_count')} 镜" if res.get("shot_count") else ""
+    cdn_txt = "，公网 R2 CDN 后台同步中" if res.get("cdn_sync_scheduled") else ""
     print(f"[studio-sync] 已登记到演播台：{(res.get('project') or {}).get('name')} / {ep.get('title')}"
-          f"（{'新建' if res.get('created') else '更新'}，剧集 {ep.get('id')}{sc_txt}），在线观看版后台生成中", flush=True)
+          f"（{'新建' if res.get('created') else '更新'}，剧集 {ep.get('id')}{sc_txt}），在线观看版后台生成中{cdn_txt}", flush=True)
     return res

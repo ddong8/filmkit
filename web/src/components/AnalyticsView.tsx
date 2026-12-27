@@ -207,6 +207,47 @@ export function AnalyticsView({ onUnauthorized }: Props) {
             ))}
           </div>
 
+          {/* 观众留存漏斗（3秒钩子 → 30秒剧情 → 完播 → 追更下集） */}
+          {data.watch_analytics.retention_funnel && data.watch_analytics.retention_funnel.length > 0 && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span>观众留存漏斗（选题与前 3 秒钩子效果诊断）</span>
+                <span className="tabular-nums text-amber-300">
+                  首集→次集跨集转化 {(data.watch_analytics.summary.ep1_to_ep2_rate ?? 0).toFixed(1)}%
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                {data.watch_analytics.retention_funnel.map((st, idx) => (
+                  <div key={st.stage} className="rounded-md border border-slate-800/80 bg-slate-900/70 p-2">
+                    <div className="flex items-center justify-between gap-1 text-[10px] text-slate-400">
+                      <span className="truncate">{st.label}</span>
+                      <span className="font-mono text-slate-300">{st.count}</span>
+                    </div>
+                    <div className="mt-1 text-sm font-bold tabular-nums text-slate-100">
+                      {st.rate.toFixed(1)}%
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className={`h-full rounded-full ${
+                          idx === 0
+                            ? "bg-rose-500"
+                            : idx === 1
+                              ? "bg-amber-400"
+                              : idx === 2
+                                ? "bg-cyan-400"
+                                : idx === 3
+                                  ? "bg-emerald-400"
+                                  : "bg-indigo-400"
+                        }`}
+                        style={{ width: `${Math.max(4, Math.min(100, st.rate))}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* 每日播放趋势柱图 */}
           {data.watch_analytics.daily_trend.length > 0 && (() => {
             const trend = data.watch_analytics.daily_trend.slice(-14);
@@ -281,9 +322,10 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                         </div>
                         <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                           <span>UV {d.unique_viewers}</span>
+                          <span>3s {(d.hook_3s_rate ?? 0).toFixed(0)}%</span>
                           <span>完播 {d.completion_rate.toFixed(1)}%</span>
-                          <span>追更 {d.sequel_rate.toFixed(1)}%</span>
-                          <span>均时 {Math.round(d.avg_watch_sec)}s</span>
+                          <span>追更 {(d.ep1_to_ep2_rate ?? d.sequel_rate).toFixed(1)}%</span>
+                          <span className="text-amber-300">热度 {(d.hit_score ?? 0).toFixed(0)}</span>
                         </div>
                       </div>
                     ))}
@@ -295,9 +337,10 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                           <th className="py-2 pr-3 font-medium">短剧作品</th>
                           <th className="py-2 pr-3 font-medium">播放量</th>
                           <th className="py-2 pr-3 font-medium">独立访客</th>
+                          <th className="py-2 pr-3 font-medium">3s留存</th>
                           <th className="py-2 pr-3 font-medium">平均完播率</th>
-                          <th className="py-2 pr-3 font-medium">追更转化率</th>
-                          <th className="py-2 text-right font-medium">平均观看</th>
+                          <th className="py-2 pr-3 font-medium">首集追更</th>
+                          <th className="py-2 text-right font-medium">爆款留存分</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/70 text-slate-200">
@@ -306,9 +349,10 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                             <td className="max-w-64 truncate py-2 pr-3 font-medium text-slate-100">{d.project_name}</td>
                             <td className="py-2 pr-3 font-mono text-rose-300">{d.views_count}</td>
                             <td className="py-2 pr-3 font-mono text-slate-300">{d.unique_viewers}</td>
+                            <td className="py-2 pr-3 font-mono text-cyan-300">{(d.hook_3s_rate ?? 0).toFixed(1)}%</td>
                             <td className="py-2 pr-3 font-mono text-emerald-400">{d.completion_rate.toFixed(1)}%</td>
-                            <td className="py-2 pr-3 font-mono text-amber-300">{d.sequel_rate.toFixed(1)}%</td>
-                            <td className="py-2 text-right font-mono text-slate-400">{Math.round(d.avg_watch_sec)}s</td>
+                            <td className="py-2 pr-3 font-mono text-amber-300">{(d.ep1_to_ep2_rate ?? d.sequel_rate).toFixed(1)}%</td>
+                            <td className="py-2 text-right font-mono font-semibold text-amber-200">{(d.hit_score ?? 0).toFixed(1)}</td>
                           </tr>
                         ))}
                       </tbody>

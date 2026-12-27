@@ -947,6 +947,10 @@ def _dynamics_rank_bonus(dyn: dict[str, Any] | None) -> float:
         bonus -= 0.6
     if dyn.get("stiff_flag"):
         bonus -= 1.2
+    if dyn.get("unplanned_cut_flag"):
+        bonus -= 2.0
+    if dyn.get("burned_subtitle_flag"):
+        bonus -= 2.2
     gnm = dyn.get("gnm_face") or {}
     if gnm and not gnm.get("skipped"):
         if gnm.get("lip_sync_score") is not None:
@@ -1026,7 +1030,7 @@ def _is_high_score_draft(rec: dict[str, Any]) -> bool:
         return False
     dyn = rec.get("dynamics") or {}
     if not dyn.get("skipped"):
-        if dyn.get("stiff_flag"):
+        if dyn.get("stiff_flag") or dyn.get("unplanned_cut_flag") or dyn.get("burned_subtitle_flag"):
             return False
         gnm = dyn.get("gnm_face") or {}
         if gnm and not gnm.get("skipped"):
@@ -1048,6 +1052,10 @@ def _format_dynamics_log(dyn_res: dict[str, Any] | None) -> str:
         f" | DYN={dyn_res.get('dynamics_score', 0):.2f}"
         f"(动={dyn_res.get('dynamic_degree', 0):.2f}/滑={dyn_res.get('motion_smoothness', 0):.2f}/口型={dyn_res.get('av_sync_score', 0):.2f})"
     )
+    if dyn_res.get("unplanned_cut_flag"):
+        txt += f" [跳切!h3={float(dyn_res.get('min_hist_corr_3', 0)):.2f}]"
+    if dyn_res.get("burned_subtitle_flag"):
+        txt += f" [内烧字幕!p75={int(dyn_res.get('burned_sub_p75', 0))}]"
     gnm = dyn_res.get("gnm_face") or {}
     if gnm and not gnm.get("skipped"):
         txt += (
@@ -1656,10 +1664,17 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             + ", ".join(f"{x['name']}@{float(x['strength']):.2f}" for x in realism_loras)
             + (f" (trigger={','.join(realism_triggers)})" if realism_triggers else "")
         )
+    sched_sol_env = str(os.environ.get("FILMKIT_H3_SCHED_SOL_ATTN", "1") or "1").strip().lower()
+    has_sched_sol = bool(sched_sol_env not in ("0", "false", "off", "none") and graphs.resolve_h3_sched_sol_attn(client))
     sol_attn_mode = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "draft") or "draft").strip().lower()
     has_sol_attn = graphs.resolve_sol_attn(client)
     sol_attn_on_drafts = bool(has_sol_attn and sol_attn_mode not in ("0", "false", "off", "none"))
-    if has_sol_attn and sol_attn_mode in ("1", "true", "on", "all"):
+    if has_sched_sol:
+        cfg["h3_sched_sol_attn"] = dict(graphs.H3_SCHED_SOL_ATTN_DEFAULTS)
+        cfg["h3_sol_attn"] = False
+        cfg["h3_safe_sage_attention"] = False
+        log("[COMFY READY] 已自动启用 v5.13.0 MiniMaxH3ScheduledSolAttentionPatch (SM120 int8_qk + exact_kv 锁脸口型保护)")
+    elif has_sol_attn and sol_attn_mode in ("1", "true", "on", "all"):
         cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
         cfg["h3_safe_sage_attention"] = False
         log("[COMFY READY] 已全局启用 SolAttentionPatch (tau=1.0) Triton 稀疏注意力加速")
@@ -1670,8 +1685,14 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     if graphs.resolve_h3_tara(client):
         cfg["h3_tara"] = True
         log("[COMFY READY] 已检测到 TARA-H3（带参考视频镜将自动启用 RoPE 时序对齐动作迁移）")
+    liteca_env = str(os.environ.get("FILMKIT_H3_LITECA", "1") or "1").strip().lower()
+    want_liteca = liteca_env not in ("0", "false", "off", "none")
     want_spectrum = spec.h3_spectrum not in ("off", "0", "false", "no", "none")
-    if want_spectrum and graphs.resolve_h3_spectrum(client):
+    if want_liteca and graphs.resolve_h3_liteca(client):
+        cfg["h3_liteca"] = dict(graphs.H3_LITECA_DEFAULTS)
+        cfg["h3_spectrum"] = False
+        log("[COMFY READY] 已自动激活 v5.13.0 LiteCaFeatureCache (per_stream video:3/audio:1, end=0.75 无损缓存加速)")
+    elif want_spectrum and graphs.resolve_h3_spectrum(client):
         cfg["h3_spectrum"] = True
         log("[COMFY READY] 已自动激活 SpectrumApplyMiniMaxH3 无损加速（仅作用于 >=13 步全精度精拍，音频零漂移模式）")
     can_save_latent = bool(spec.save_video_latent and client.has_node("LTXVSeparateAVLatent") and client.has_node("SaveLatent"))
@@ -1992,9 +2013,16 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 for _oom_try in range(2):
                     try:
                         pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                        sol_tag = f"+solattn({float(run_cfg['h3_sol_attn'].get('tau', 1.0)):.1f})" if isinstance(run_cfg.get("h3_sol_attn"), dict) else ("+solattn" if run_cfg.get("h3_sol_attn") else "")
+                        sol_tag = (
+                            "+sched_sol" if run_cfg.get("h3_sched_sol_attn")
+                            else (f"+solattn({float(run_cfg['h3_sol_attn'].get('tau', 1.0)):.1f})" if isinstance(run_cfg.get("h3_sol_attn"), dict) else ("+solattn" if run_cfg.get("h3_sol_attn") else ""))
+                        )
+                        cache_tag = (
+                            "+liteca" if (run_cfg.get("h3_liteca") and int(run_cfg.get("steps", 24)) >= 13)
+                            else ("+spectrum" if (run_cfg.get("h3_spectrum") and int(run_cfg.get("steps", 24)) >= 13) else "")
+                        )
                         eng_tag = "+fl2va" if (use_fl2va and not use_lat_ref) else ("+ff_ref" if first_frame_only else "")
-                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={['ff'] if (first_frame_only and not use_fl2va) else ([] if use_fl2va else refs)}{eng_tag}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{'+spectrum' if (run_cfg.get('h3_spectrum') and int(run_cfg.get('steps', 24)) >= 13) else ''}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
+                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={['ff'] if (first_frame_only and not use_fl2va) else ([] if use_fl2va else refs)}{eng_tag}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{cache_tag}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
                             f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
                         entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                         break
@@ -2057,7 +2085,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                     if (line_text and anchors_local)
                     else None
                 )
-                f_dyn = _qc_pool.submit(motion_qc.evaluate_clip_dynamics, cand, ffmpeg=ff, has_speech=bool(line_text))
+                f_dyn = _qc_pool.submit(
+                    motion_qc.evaluate_clip_dynamics,
+                    cand,
+                    ffmpeg=ff,
+                    has_speech=bool(line_text),
+                    expected_cuts=max(0, len(wins) - 1),
+                )
                 ident = f_ident.result()
                 vlm_res = f_vlm.result()
                 asr_res = f_asr.result() if f_asr is not None else {"passed": True, "skipped": True, "match_ratio": 1.0, "accent_issues": "无"}
@@ -2073,6 +2107,22 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             )
             if not vt_res.get("skipped") and not vt_res.get("passed"):
                 judge = {**judge, "reasons": list(judge.get("reasons") or []) + list(vt_res.get("issues") or [])}
+            if len(wins) <= 1 and not dyn_res.get("skipped") and bool(dyn_res.get("unplanned_cut_flag")):
+                judge = {
+                    **judge,
+                    "passed": False,
+                    "reasons": list(judge.get("reasons") or []) + [
+                        f"单镜中途非预期跳切(h3={float(dyn_res.get('min_hist_corr_3', 0)):.2f},g3={float(dyn_res.get('max_gray_diff_3', 0)):.2f})"
+                    ],
+                }
+            if not dyn_res.get("skipped") and bool(dyn_res.get("burned_subtitle_flag")):
+                judge = {
+                    **judge,
+                    "passed": False,
+                    "reasons": list(judge.get("reasons") or []) + [
+                        f"画面内烧出AI假字幕(p75={int(dyn_res.get('burned_sub_p75', 0))},max={int(dyn_res.get('burned_sub_max', 0))})"
+                    ],
+                }
             rec = {
                 "shot": idx, "speaker": s.get("speaker", ""), "attempt": attempt_no, "tag": tag, "seed": seed,
                 "clip": str(cand), "face_keys": refs, "identity": ident, "vlm": vlm_res, "asr": asr_res,
@@ -2102,7 +2152,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             if fast_use_turbo_lora and turbo_lora_name:
                 fast_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
                 fast_cfg.pop("h3_spectrum", None)
-                if sol_attn_on_drafts and not fast_cfg.get("h3_sol_attn"):
+                fast_cfg.pop("h3_liteca", None)
+                if sol_attn_on_drafts and not fast_cfg.get("h3_sol_attn") and not fast_cfg.get("h3_sched_sol_attn"):
                     fast_cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
                     fast_cfg["h3_safe_sage_attention"] = False
                 fast_cfg["loras"] = _merge_lora_stack(list(shot_cfg.get("loras") or []), (turbo_lora_name, float(graphs.H3_TURBO_PRESET.get("lora_strength", 1.0))))
@@ -2133,7 +2184,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             # 阶段 1：用 LightX2V Turbo 8 步加速插件 + SolAttentionPatch(tau=1.0) 低成本快抽多版草稿（G4 实测 ~2.46x 叠加提速）
             turbo_cfg = {**shot_cfg, **graphs.H3_TURBO_PRESET}
             turbo_cfg.pop("h3_spectrum", None)
-            if sol_attn_on_drafts and not turbo_cfg.get("h3_sol_attn"):
+            turbo_cfg.pop("h3_liteca", None)
+            if sol_attn_on_drafts and not turbo_cfg.get("h3_sol_attn") and not turbo_cfg.get("h3_sched_sol_attn"):
                 turbo_cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
                 turbo_cfg["h3_safe_sage_attention"] = False
             turbo_cfg["loras"] = _merge_lora_stack(list(shot_cfg.get("loras") or []), (turbo_lora_name, float(graphs.H3_TURBO_PRESET.get("lora_strength", 1.0))))

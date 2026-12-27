@@ -911,3 +911,195 @@ def build_publish_zip(
             manifest.append(entry)
         zf.writestr("manifest.json", json.dumps({"platforms": manifest}, ensure_ascii=False, indent=2).encode("utf-8"))
     return zip_path
+
+
+def extract_emotion_peak_cover(
+    src_mp4: str | Path,
+    out_jpg: str | Path,
+    *,
+    ffmpeg: str | None = None,
+    candidates: int = 8,
+) -> dict[str, Any]:
+    """情绪峰值与锐度联合自动挑封面（0-GPU）：
+    综合各时间段音频人声爆发能量（冲突峰值）与拉普拉斯画面清晰度，避开黑场/片尾淡出，自动截取高点击率封面帧。
+    """
+    import array
+    import math
+    import subprocess
+    import tempfile
+
+    src = Path(src_mp4)
+    dst = Path(out_jpg)
+    if not src.is_file():
+        raise FileNotFoundError(f"视频不存在: {src}")
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    dur = float(vid.probe_duration(src, ff, fp) or 10.0)
+    t_lo = min(dur * 0.08, 2.5)
+    t_hi = max(t_lo + 0.5, dur * 0.88)
+    n_cand = max(3, min(16, int(candidates)))
+    times = [round(t_lo + (t_hi - t_lo) * (i / max(1, n_cand - 1)), 2) for i in range(n_cand)]
+
+    # 1) 提取 8kHz 单声道波形，统计每个候选点附近 ±0.8s 的人声冲突能量
+    energy_at: dict[float, float] = {t: 0.5 for t in times}
+    try:
+        proc = subprocess.run(
+            [ff, "-v", "error", "-i", str(src), "-vn", "-af", "highpass=f=240,lowpass=f=3400,aresample=8000", "-ac", "1", "-f", "s16le", "-"],
+            capture_output=True, timeout=30,
+        )
+        if proc.returncode == 0 and len(proc.stdout) >= 1600:
+            pcm = array.array("h")
+            pcm.frombytes(proc.stdout[: (len(proc.stdout) // 2) * 2])
+            sr = 8000
+            raw_rms: list[float] = []
+            for t in times:
+                i0 = max(0, int((t - 0.8) * sr))
+                i1 = min(len(pcm), int((t + 0.8) * sr))
+                seg = pcm[i0:i1]
+                rms = math.sqrt(sum(v * v for v in seg) / max(1, len(seg))) if seg else 0.0
+                raw_rms.append(rms)
+            mx = max(raw_rms) or 1.0
+            energy_at = {t: r / mx for t, r in zip(times, raw_rms)}
+    except Exception:
+        pass
+
+    # 2) 对每个候选点抽帧测拉普拉斯清晰度 + 亮度适中度（避开死黑或死白过曝）
+    best_t = times[len(times) // 2]
+    best_score = -1.0
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="filmkit_peakcov_") as td:
+        td_p = Path(td)
+        best_file: Path | None = None
+        for idx, t in enumerate(times):
+            cand_p = td_p / f"c_{idx:02d}.jpg"
+            try:
+                vid.run([ff, "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1", "-q:v", "2", str(cand_p)])
+            except Exception:
+                continue
+            if not cand_p.is_file():
+                continue
+            sharp = 50.0
+            luma_ok = 1.0
+            try:
+                import cv2
+                import numpy as np
+
+                im = cv2.imread(str(cand_p), cv2.IMREAD_GRAYSCALE)
+                if im is not None and im.size > 0:
+                    sharp = float(cv2.Laplacian(im, cv2.CV_64F).var())
+                    mean_l = float(np.mean(im))
+                    if mean_l < 28.0 or mean_l > 230.0:
+                        luma_ok = 0.25
+            except Exception:
+                pass
+            sharp_norm = min(1.0, sharp / 320.0)
+            score = luma_ok * (0.55 * energy_at.get(t, 0.5) + 0.45 * sharp_norm)
+            if score > best_score:
+                best_score = score
+                best_t = t
+                best_file = cand_p
+        if best_file is not None and best_file.is_file():
+            dst.write_bytes(best_file.read_bytes())
+        else:
+            vid.run([ff, "-y", "-v", "error", "-ss", f"{best_t:.2f}", "-i", str(src), "-frames:v", "1", "-q:v", "2", str(dst)])
+    return {"cover_path": str(dst), "peak_sec": best_t, "score": round(max(0.0, best_score), 4)}
+
+
+def build_viral_hook_trailer(
+    episode_mp4s: list[str | Path],
+    out_mp4: str | Path,
+    *,
+    max_sec: float = 32.0,
+    clip_sec: float = 8.0,
+    ffmpeg: str | None = None,
+) -> dict[str, Any]:
+    """自动将前 1~3 集的高能冲突片段快剪为 30 秒竖屏引流预告片（供抖音/视频号/YouTube Shorts 导流正片）。"""
+    import tempfile
+
+    srcs = [Path(p) for p in episode_mp4s if Path(p).is_file()]
+    if not srcs:
+        raise FileNotFoundError("未提供有效剧集 MP4")
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    dst = Path(out_mp4)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    picked = srcs[: max(1, min(4, int(round(max_sec / max(4.0, clip_sec)))))]
+    per_sec = max(3.0, min(clip_sec, max_sec / len(picked)))
+
+    with tempfile.TemporaryDirectory(prefix="filmkit_trailer_") as td:
+        td_p = Path(td)
+        segs: list[Path] = []
+        for idx, s in enumerate(picked):
+            dur = float(vid.probe_duration(s, ff, fp) or per_sec)
+            # 第 1 集直接取前 3 秒强冲突开场；后续集数取中后段情绪峰值窗口
+            if idx == 0:
+                ss = 0.0
+            else:
+                pk = extract_emotion_peak_cover(s, td_p / f"pk_{idx}.jpg", ffmpeg=ff, candidates=6)
+                ss = max(0.0, min(max(0.0, dur - per_sec), float(pk["peak_sec"]) - per_sec * 0.4))
+            seg_p = td_p / f"seg_{idx:02d}.mp4"
+            use_d = min(per_sec, max(1.0, dur - ss))
+            vid.run([
+                ff, "-y", "-v", "error", "-ss", f"{ss:.2f}", "-i", str(s), "-t", f"{use_d:.2f}",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k", str(seg_p),
+            ])
+            segs.append(seg_p)
+        list_f = td_p / "concat.txt"
+        list_f.write_text("\n".join(f"file '{p.as_posix()}'" for p in segs) + "\n", encoding="utf-8")
+        vid.run([
+            ff, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(list_f),
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(dst),
+        ])
+    final_dur = float(vid.probe_duration(dst, ff, fp) or 0.0)
+    return {"trailer_path": str(dst), "segment_count": len(segs), "duration_sec": round(final_dur, 2)}
+
+
+def embed_ai_compliance_metadata(
+    src_mp4: str | Path,
+    out_mp4: str | Path,
+    *,
+    generator: str = "FilmKit AI Studio (MiniMax-H3)",
+    c2pa_manifest_json: str | Path | None = None,
+    ffmpeg: str | None = None,
+) -> dict[str, Any]:
+    """在 MP4 封装层写入符合 TikTok / YouTube / 抖音合规要求的 AI 生成隐式元数据，并可选调用 c2patool 签发 C2PA 内容凭证。"""
+    import shutil
+    import subprocess
+
+    src = Path(src_mp4)
+    dst = Path(out_mp4)
+    if not src.is_file():
+        raise FileNotFoundError(f"成片不存在: {src}")
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    ai_note = f"AI-generated content created by {generator} (AIGC/C2PA disclosure)"
+    vid.run([
+        ff, "-y", "-v", "error", "-i", str(src),
+        "-map", "0", "-c", "copy", "-movflags", "+faststart+use_metadata_tags",
+        "-metadata", f"comment={ai_note}",
+        "-metadata", "ai_generated=true",
+        "-metadata", f"aigc_generator={generator}",
+        "-metadata", "digital_source_type=trainedAlgorithmicMedia",
+        str(dst),
+    ])
+    c2pa_signed = False
+    c2pa_bin = shutil.which("c2patool")
+    if c2pa_bin and c2pa_manifest_json and Path(c2pa_manifest_json).is_file():
+        signed_tmp = dst.with_suffix(".c2pa.mp4")
+        proc = subprocess.run(
+            [c2pa_bin, str(dst), "-m", str(c2pa_manifest_json), "-o", str(signed_tmp), "-f"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if proc.returncode == 0 and signed_tmp.is_file() and signed_tmp.stat().st_size > 10_000:
+            signed_tmp.replace(dst)
+            c2pa_signed = True
+        else:
+            signed_tmp.unlink(missing_ok=True)
+    return {
+        "output_path": str(dst),
+        "metadata_embedded": dst.is_file(),
+        "c2pa_signed": c2pa_signed,
+        "generator": generator,
+    }

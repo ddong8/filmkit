@@ -115,6 +115,10 @@ def has_demucs() -> bool:
     return shutil.which("demucs") is not None
 
 
+def has_deepfilternet() -> bool:
+    return shutil.which("deepFilter") is not None
+
+
 def has_clearvoice() -> bool:
     try:
         import clearvoice  # noqa: F401
@@ -250,17 +254,58 @@ def polish_cinema_dialogue_audio(
                 vocals = next((td_p / "sep").rglob("vocals.wav"), None)
                 no_vocals = next((td_p / "sep").rglob("no_vocals.wav"), None)
                 if vocals and no_vocals and vocals.is_file() and no_vocals.is_file():
+                    vocal_in = vocals
+                    # 若本机同时装有轻量级 DeepFilterNet，则仅对分离后的人声轨做非平稳降噪，完好保留立体声环境拟音
+                    if has_deepfilternet():
+                        df_dir = td_p / "df_out"
+                        df_dir.mkdir(parents=True, exist_ok=True)
+                        df_res = subprocess.run(
+                            ["deepFilter", "-o", str(df_dir), str(vocals)],
+                            capture_output=True, text=True, timeout=180,
+                        )
+                        df_wav = next(df_dir.glob("*.wav"), None)
+                        if df_res.returncode == 0 and df_wav and df_wav.is_file() and df_wav.stat().st_size > 4096:
+                            vocal_in = df_wav
                     fc = (
                         f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,{vocal_eq}[v];"
                         f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=45,volume={float(ambient_gain):.2f}[amb];"
                         "[v][amb]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[out]"
                     )
                     vid.run([
-                        ffmpeg, "-y", "-v", "error", "-i", str(vocals), "-i", str(no_vocals),
+                        ffmpeg, "-y", "-v", "error", "-i", str(vocal_in), "-i", str(no_vocals),
                         "-filter_complex", fc, "-map", "[out]", *_audio_codec_args(out_p), str(out_p),
                     ])
                     if out_p.is_file() and out_p.stat().st_size > 4096:
-                        return {"applied": True, "method": "demucs_adr", "output": str(out_p)}
+                        meth = "demucs_deepfilternet_adr" if vocal_in != vocals else "demucs_adr"
+                        return {"applied": True, "method": meth, "output": str(out_p)}
+        except Exception:
+            pass
+
+    if has_deepfilternet():
+        try:
+            with tempfile.TemporaryDirectory(prefix="filmkit_df_") as td:
+                td_p = Path(td)
+                wav_in = td_p / "in48.wav"
+                df_dir = td_p / "df_out"
+                df_dir.mkdir(parents=True, exist_ok=True)
+                vid.run([ffmpeg, "-y", "-v", "error", "-i", str(src_p), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(wav_in)])
+                df_res = subprocess.run(
+                    ["deepFilter", "-o", str(df_dir), str(wav_in)],
+                    capture_output=True, text=True, timeout=180,
+                )
+                df_wav = next(df_dir.glob("*.wav"), None)
+                if df_res.returncode == 0 and df_wav and df_wav.is_file() and df_wav.stat().st_size > 4096:
+                    fc = (
+                        f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,{vocal_eq},volume=0.86[cln];"
+                        f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=60,volume=0.14[amb];"
+                        "[cln][amb]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[out]"
+                    )
+                    vid.run([
+                        ffmpeg, "-y", "-v", "error", "-i", str(df_wav), "-i", str(src_p),
+                        "-filter_complex", fc, "-map", "[out]", *_audio_codec_args(out_p), str(out_p),
+                    ])
+                    if out_p.is_file() and out_p.stat().st_size > 4096:
+                        return {"applied": True, "method": "deepfilternet_adr", "output": str(out_p)}
         except Exception:
             pass
 

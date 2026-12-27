@@ -58,8 +58,9 @@ def evaluate_clip_dynamics(
     has_speech: bool = True,
     max_width: int = 192,
     use_gnm: bool = True,
+    expected_cuts: int = 0,
 ) -> dict[str, Any]:
-    """零 GPU 测算单段视频的动态自然度、运动平滑度、防闪烁分与 GNM 729 点演艺/口型同步。"""
+    """零 GPU 测算单段视频的动态自然度、运动平滑度、防闪烁分、单镜非预期跳切检测与 GNM 729 点演艺/口型同步。"""
     p = Path(clip_path)
     if not p.is_file():
         return {"ok": False, "skipped": True, "reason": "missing_file", "dynamics_score": 0.5}
@@ -81,6 +82,9 @@ def evaluate_clip_dynamics(
 
     grays: list[Any] = []
     rgbs_for_gnm: list[Any] = []
+    hsv_hists: list[Any] = []
+    small_grays: list[Any] = []
+    sub_row_counts: list[int] = []
     luma_means: list[float] = []
     frame_idx = 0
     try:
@@ -105,6 +109,31 @@ def evaluate_clip_dynamics(
                 g = cv2.cvtColor(bgr_small, cv2.COLOR_BGR2GRAY)
                 grays.append(g)
                 luma_means.append(float(np.mean(g)))
+                # 轻量级 HSV 颜色直方图 + 缩略灰度帧（~0.2ms/帧），用于纯离线检测单拍镜头中途非预期硬切/叠化跳切
+                thumb = cv2.resize(bgr_small, (96, 168), interpolation=cv2.INTER_AREA)
+                hsv_t = cv2.cvtColor(thumb, cv2.COLOR_BGR2HSV)
+                hh = cv2.calcHist([hsv_t], [0, 1], None, [16, 8], [0, 180, 0, 256])
+                cv2.normalize(hh, hh)
+                hsv_hists.append(hh.flatten().astype(np.float32))
+                small_grays.append(cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0)
+                # 轻量级 AI 内烧假字幕检测（每 3 抽帧跑 1 次，<0.5ms/镜）：扫描中下区水平对齐的高亮低饱和字符连通域
+                if len(grays) % 3 == 1 and h >= 240 and w >= 180:
+                    band = bgr[int(h * 0.55) : int(h * 0.95), int(w * 0.10) : int(w * 0.90)]
+                    bh, bw = band.shape[:2]
+                    hsv_b = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
+                    white_m = ((hsv_b[..., 1] < 38) & (hsv_b[..., 2] > 228)).astype(np.uint8)
+                    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(white_m, connectivity=8)
+                    c_ys: list[float] = []
+                    for k_cc in range(1, n_lbl):
+                        _, cy_t, cw, ch, area = stats[k_cc]
+                        if 6 <= ch <= bh * 0.16 and 3 <= cw <= bw * 0.12 and 12 <= area <= cw * ch * 0.92:
+                            c_ys.append(float(cy_t) + float(ch) * 0.5)
+                    best_r = 0
+                    for cy_v in c_ys:
+                        cnt_r = sum(1 for cy2 in c_ys if abs(cy2 - cy_v) <= 14.0)
+                        if cnt_r > best_r:
+                            best_r = cnt_r
+                    sub_row_counts.append(best_r)
             frame_idx += 1
     finally:
         cap.release()
@@ -166,6 +195,41 @@ def evaluate_clip_dynamics(
     ld_nc = ld_arr[~cut_mask] if (~cut_mask).sum() >= 3 else ld_arr
     mean_flicker = float(np.mean(ld_nc))
     flicker_score = max(0.0, min(1.0, 1.0 - max(0.0, mean_flicker - 1.2) / 14.0))
+
+    # 3.5) 纯离线单镜非预期跳切检测（覆盖 1 帧硬切与 3 帧叠化误切，在 FILMKIT_ZERO_GEMINI=1 跳过 VLM 时补齐盲区）
+    min_hist_corr_1 = 1.0
+    min_hist_corr_3 = 1.0
+    max_gray_diff_1 = 0.0
+    max_gray_diff_3 = 0.0
+    unplanned_cut_flag = False
+    if len(hsv_hists) >= 4:
+        min_hist_corr_1 = min(
+            float(cv2.compareHist(hsv_hists[k], hsv_hists[k + 1], cv2.HISTCMP_CORREL))
+            for k in range(len(hsv_hists) - 1)
+        )
+        max_gray_diff_1 = max(
+            float(np.mean(np.abs(small_grays[k] - small_grays[k + 1])))
+            for k in range(len(small_grays) - 1)
+        )
+        min_hist_corr_3 = min(
+            float(cv2.compareHist(hsv_hists[k], hsv_hists[k + 3], cv2.HISTCMP_CORREL))
+            for k in range(len(hsv_hists) - 3)
+        )
+        max_gray_diff_3 = max(
+            float(np.mean(np.abs(small_grays[k] - small_grays[k + 3])))
+            for k in range(len(small_grays) - 3)
+        )
+        if int(expected_cuts or 0) <= 0:
+            # 实测校准：正常连续运镜/激烈表演/舱内转头 min_h3 >= 0.91；误切/叠化跳场景 min_h3 <= 0.40 且 max_g3 >= 0.32
+            if (min_hist_corr_3 <= 0.62 and max_gray_diff_3 >= 0.26) or (
+                min_hist_corr_1 <= 0.68 and max_gray_diff_1 >= 0.22
+            ):
+                unplanned_cut_flag = True
+
+    # 3.6) 纯离线 AI 内烧字幕检测（实测校准：干净实拍含白衣/白须/银锭 p75<=7,max<=11；模型内烧白字假字幕 p75=18,max=22）
+    burned_sub_p75 = int(np.percentile(sub_row_counts, 75)) if sub_row_counts else 0
+    burned_sub_max = max(sub_row_counts) if sub_row_counts else 0
+    burned_subtitle_flag = bool(burned_sub_p75 >= 12 and burned_sub_max >= 15)
 
     # 4) 音画口型同步相关度（先提取共享人声包络，再做光流基线 + GNM 729 点精算）
     av_sync_score = 0.80
@@ -238,6 +302,10 @@ def evaluate_clip_dynamics(
         and (bool(gnm_face.get("dead_stare_flag")) or bool(gnm_face.get("lip_frozen_flag")))
     )
     issues: list[str] = []
+    if unplanned_cut_flag:
+        issues.append(f"unplanned_mid_shot_cut(h1={min_hist_corr_1:.2f},h3={min_hist_corr_3:.2f},g3={max_gray_diff_3:.2f})")
+    if burned_subtitle_flag:
+        issues.append(f"burned_in_ai_subtitle(p75={burned_sub_p75},max={burned_sub_max})")
     if static_frozen:
         issues.append(f"stiff_static_motion(dyn={dynamic_degree:.2f},face={face_raw_dyn:.3f})")
     if motion_smoothness < 0.52:
@@ -276,6 +344,14 @@ def evaluate_clip_dynamics(
         "av_lag_ms": int(av_lag_ms),
         "av_sync_method": av_sync_method,
         "detected_cuts": int(np.sum(cut_mask)),
+        "unplanned_cut_flag": bool(unplanned_cut_flag),
+        "burned_subtitle_flag": bool(burned_subtitle_flag),
+        "burned_sub_p75": int(burned_sub_p75),
+        "burned_sub_max": int(burned_sub_max),
+        "min_hist_corr_1": round(min_hist_corr_1, 4),
+        "min_hist_corr_3": round(min_hist_corr_3, 4),
+        "max_gray_diff_1": round(max_gray_diff_1, 4),
+        "max_gray_diff_3": round(max_gray_diff_3, 4),
         "mean_flow_px": round(mean_flow, 3),
         "face_flow_px": round(face_raw_dyn, 3),
         "stiff_flag": bool(stiff_flag),

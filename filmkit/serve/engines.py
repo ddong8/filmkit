@@ -1596,10 +1596,23 @@ def _animate_via_comfy_h3(
             h3_prompt = " ".join(ref_clauses) + "\n\n" + h3_prompt
     from filmkit.serve.studio_store import resolve_h3_speed_tier
     h3_steps, use_tc, tc_thresh = resolve_h3_speed_tier(settings)
+    sched_sol_env = str(os.environ.get("FILMKIT_H3_SCHED_SOL_ATTN", "1") or "1").strip().lower()
+    use_sched_sol = bool(
+        settings.get("h3_sched_sol_attn_enabled", True)
+        and sched_sol_env not in ("0", "false", "off", "none")
+        and graphs.resolve_h3_sched_sol_attn(client)
+    )
     sol_env = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "draft") or "draft").strip().lower()
     sol_explicit_on = bool(settings.get("h3_sol_attn_enabled") or sol_env in ("1", "true", "on", "all"))
     sol_draft_auto = bool(sol_env not in ("0", "false", "off", "none") and int(h3_steps) <= 10)
-    use_sol_attn = bool((sol_explicit_on or sol_draft_auto) and graphs.resolve_sol_attn(client))
+    use_sol_attn = bool((not use_sched_sol) and (sol_explicit_on or sol_draft_auto) and graphs.resolve_sol_attn(client))
+    liteca_env = str(os.environ.get("FILMKIT_H3_LITECA", "1") or "1").strip().lower()
+    use_liteca = bool(
+        settings.get("h3_liteca_enabled", True)
+        and liteca_env not in ("0", "false", "off", "none")
+        and h3_steps >= 13
+        and graphs.resolve_h3_liteca(client)
+    )
     cfg = {
         "width": dims[0],
         "height": dims[1],
@@ -1608,14 +1621,17 @@ def _animate_via_comfy_h3(
         "sampler": "res_multistep",
         "scheduler": "simple",
         "ref_image_size": str(settings.get("h3_ref_image_size") or "max").strip() or "max",
+        "h3_sched_sol_attn": (dict(graphs.H3_SCHED_SOL_ATTN_DEFAULTS) if use_sched_sol else False),
         "h3_sol_attn": ({"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False} if use_sol_attn else False),
-        "h3_safe_sage_attention": (False if use_sol_attn else bool(
+        "h3_safe_sage_attention": (False if (use_sched_sol or use_sol_attn) else bool(
             settings.get("compute_h3_safe_sage_attention", True)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
         )),
         "h3_tara": bool(uploaded_ref_videos and graphs.resolve_h3_tara(client)),
+        "h3_liteca": (dict(graphs.H3_LITECA_DEFAULTS) if use_liteca else False),
         "h3_spectrum": bool(
-            settings.get("h3_spectrum_enabled", True)
+            (not use_liteca)
+            and settings.get("h3_spectrum_enabled", True)
             and h3_steps >= 13
             and graphs.resolve_h3_spectrum(client)
         ),

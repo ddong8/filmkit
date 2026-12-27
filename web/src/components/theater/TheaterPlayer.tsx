@@ -86,6 +86,8 @@ export function TheaterPlayer({
   const lastSavedRef = useRef<number>(0);
   const pendingSeekRef = useRef<{ time: number; resumePlay: boolean } | null>(null);
   const viewedEpisodeRef = useRef<string>("");
+  const prefetchedNextRef = useRef<string>("");
+  const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const reportedMilestonesRef = useRef<Set<number>>(new Set());
   const latestProgressRef = useRef<{ eid: string; cur: number; dur: number }>({ eid: "", cur: 0, dur: 0 });
 
@@ -445,6 +447,29 @@ export function TheaterPlayer({
             }`}
           >
             <div
+              onTouchStart={(e) => {
+                if (e.touches.length !== 1) return;
+                const t = e.touches[0];
+                touchStartRef.current = { x: t.clientX, y: t.clientY, t: Date.now() };
+              }}
+              onTouchEnd={(e) => {
+                const st = touchStartRef.current;
+                touchStartRef.current = null;
+                if (!st || e.changedTouches.length !== 1) return;
+                const dt = Date.now() - st.t;
+                if (dt > 650) return;
+                const endT = e.changedTouches[0];
+                const dx = endT.clientX - st.x;
+                const dy = endT.clientY - st.y;
+                // 抖音/红果式竖滑手势：纵向滑动 >= 64px 且明显大于横向位移时切换上/下一集
+                if (Math.abs(dy) >= 64 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+                  if (dy < 0 && hasNext) {
+                    goToEpisode(epIndex + 1);
+                  } else if (dy > 0 && hasPrev) {
+                    goToEpisode(epIndex - 1);
+                  }
+                }
+              }}
               className={`relative flex items-center justify-center overflow-hidden bg-black ${
                 isFullscreen
                   ? "h-full w-full"
@@ -493,6 +518,61 @@ export function TheaterPlayer({
                     persistProgress(v.currentTime, d, false);
                     latestProgressRef.current = { eid: episode.id, cur: v.currentTime, dur: d };
                     const pct = (v.currentTime / d) * 100;
+                    // 播到 65% 时静默预取下一集 HLS 清单 + 首片与封面图，实现连播 0ms 瞬切秒播
+                    if (
+                      pct >= 65 &&
+                      nextEpisode &&
+                      prefetchedNextRef.current !== nextEpisode.id
+                    ) {
+                      prefetchedNextRef.current = nextEpisode.id;
+                      try {
+                        if (nextEpisode.poster_url) {
+                          const img = new Image();
+                          img.src = nextEpisode.poster_url;
+                        }
+                        if (nextEpisode.hls_url) {
+                          const masterUrl = nextEpisode.hls_url;
+                          fetch(masterUrl, { credentials: "same-origin" })
+                            .then((r) => (r.ok ? r.text() : ""))
+                            .then((m3u) => {
+                              const variantLine = m3u
+                                .split(/\r?\n/)
+                                .map((l) => l.trim())
+                                .find((l) => l && !l.startsWith("#") && l.endsWith(".m3u8"));
+                              if (!variantLine) return;
+                              const variantUrl = new URL(variantLine, new URL(masterUrl, window.location.origin)).toString();
+                              return fetch(variantUrl, { credentials: "same-origin" })
+                                .then((r) => (r.ok ? r.text() : ""))
+                                .then((pl) => {
+                                  const segLine = pl
+                                    .split(/\r?\n/)
+                                    .map((l) => l.trim())
+                                    .find((l) => l && !l.startsWith("#"));
+                                  if (!segLine) return;
+                                  const segUrl = new URL(segLine, variantUrl).toString();
+                                  fetch(segUrl, { credentials: "same-origin" }).catch(() => {});
+                                });
+                            })
+                            .catch(() => {});
+                        }
+                      } catch {
+                        // 预加载失败静默忽略，不影响当前播放
+                      }
+                    }
+                    // 3 秒黄金钩子留存与 30 秒剧情留存心跳（用于观众留存漏斗分析）
+                    for (const [secKey, secMark] of [
+                      [3003, 3],
+                      [3030, 30],
+                    ] as const) {
+                      if (v.currentTime >= secMark && !reportedMilestonesRef.current.has(secKey)) {
+                        reportedMilestonesRef.current.add(secKey);
+                        reportEpisodeProgress(episode.id, {
+                          watched_sec: v.currentTime,
+                          duration_sec: d,
+                          pct: Math.min(100, pct),
+                        });
+                      }
+                    }
                     for (const mark of [25, 50, 75, 95]) {
                       if (pct >= mark && !reportedMilestonesRef.current.has(mark)) {
                         reportedMilestonesRef.current.add(mark);

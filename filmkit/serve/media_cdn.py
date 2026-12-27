@@ -206,12 +206,14 @@ def s3_put_file(cfg: S3Config, local_path: Path, object_key: str, *, timeout: fl
     payload_hash = _sha256_file_streaming(lp)
     ctype = mimetypes.guess_type(str(lp))[0] or (
         "application/vnd.apple.mpegurl" if lp.suffix == ".m3u8"
-        else ("video/mp2t" if lp.suffix == ".ts" else "application/octet-stream")
+        else ("video/mp2t" if lp.suffix == ".ts"
+              else ("video/mp4" if lp.suffix in (".m4s", ".mp4")
+                    else ("image/avif" if lp.suffix == ".avif" else "application/octet-stream")))
     )
     cache_ctrl = (
         "public, max-age=60"
         if lp.suffix == ".m3u8"
-        else ("public, max-age=31536000, immutable" if lp.suffix in (".ts", ".mp4", ".jpg", ".jpeg", ".webp", ".png") else "")
+        else ("public, max-age=31536000, immutable" if lp.suffix in (".ts", ".m4s", ".mp4", ".jpg", ".jpeg", ".webp", ".avif", ".png") else "")
     )
     canonical_uri = f"/{urllib.parse.quote(cfg.bucket, safe='')}/{urllib.parse.quote(clean_key, safe='/')}"
     headers = _sigv4_headers(cfg, "PUT", canonical_uri, payload_hash, content_type=ctype, cache_control=cache_ctrl)
@@ -274,34 +276,40 @@ def ensure_hls_stream(
     segment_time: int = 3,
     max_short_side: int = 1080,
     ffprobe: str | None = None,
+    hls_format: str = "ts",
 ) -> dict[str, Any]:
     """将成片 MP4 打包为双档自适应 ABR HLS（流畅高清 720P + 保真原画 1080P，Lanczos + BT.709 + 160k AAC），
-    按源文件纳秒指纹与互斥锁原子缓存；弱网自动平滑降档不卡顿，高网速自动切回 1080P。"""
+    按源文件纳秒指纹与互斥锁原子缓存；支持传统 MPEG-TS（默认，全端零兼容风险）与 CMAF fMP4（hls_format='fmp4'）。"""
     src = Path(src_mp4)
     if not src.is_file():
         raise FileNotFoundError(f"成片不存在: {src}")
     hls_dir = Path(hls_dir)
     hls_dir.mkdir(parents=True, exist_ok=True)
     seg_sec = max(1, int(segment_time))
+    use_fmp4 = str(hls_format or "ts").strip().lower() in ("fmp4", "cmaf", "m4s")
+    seg_ext = "m4s" if use_fmp4 else "ts"
 
     with _hls_lock_for(hls_dir):
         st = src.stat()
         sig = hashlib.sha256(
-            f"v3_abr_1080p_720p_bt709:{src}:{st.st_size}:{st.st_mtime_ns}:{seg_sec}:{max_short_side}".encode("utf-8")
+            f"v3_abr_1080p_720p_bt709:{src}:{st.st_size}:{st.st_mtime_ns}:{seg_sec}:{max_short_side}:{seg_ext}".encode("utf-8")
         ).hexdigest()[:16]
         seg_prefix = f"seg_{sig[:8]}_"
         seg_720_prefix = f"seg_{sig[:8]}_720_"
+        init_hi = f"init_{sig[:8]}.mp4"
+        init_720 = f"init_{sig[:8]}_720.mp4"
         sig_file = hls_dir / ".hls_sig"
         master_p = hls_dir / "master.m3u8"
         index_p = hls_dir / "index.m3u8"
         v720_p = hls_dir / "v720.m3u8"
 
         if sig_file.is_file() and master_p.is_file() and index_p.is_file() and sig_file.read_text(encoding="utf-8").strip() == sig:
-            hi_segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}[0-9]*.ts"))
-            lo_segs = sorted(p.name for p in hls_dir.glob(f"{seg_720_prefix}[0-9]*.ts"))
+            hi_segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}[0-9]*.{seg_ext}"))
+            lo_segs = sorted(p.name for p in hls_dir.glob(f"{seg_720_prefix}[0-9]*.{seg_ext}"))
+            init_files = [n for n in (init_hi, init_720) if use_fmp4 and (hls_dir / n).is_file()]
             if hi_segs:
                 pls = [p.name for p in (master_p, index_p, v720_p) if p.is_file()]
-                return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": hi_segs + lo_segs, "playlists": pls, "cached": True}
+                return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": init_files + hi_segs + lo_segs, "playlists": pls, "cached": True, "hls_format": ("fmp4" if use_fmp4 else "ts")}
 
         fp = ffprobe or vid.find_ffprobe(ffmpeg)
         w, h = vid.probe_resolution(src, ffmpeg, fp)
@@ -328,7 +336,8 @@ def ensure_hls_stream(
 
         gop = max(24, seg_sec * 24)
         tmp_index = hls_dir / f".index.{sig[:8]}.tmp.m3u8"
-        seg_pat = str(hls_dir / f"{seg_prefix}%03d.ts")
+        seg_pat = str(hls_dir / f"{seg_prefix}%03d.{seg_ext}")
+        fmp4_hi_args = (["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", init_hi] if use_fmp4 else [])
         has_720 = min(w_out, h_out) > 720
         hi_maxrate = "2400k" if has_720 else "1500k"
         hi_bufsize = "4800k" if has_720 else "3000k"
@@ -346,6 +355,7 @@ def ensure_hls_stream(
             "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
             "-f", "hls", "-hls_time", str(seg_sec),
             "-hls_playlist_type", "vod",
+            *fmp4_hi_args,
             "-hls_segment_filename", seg_pat,
             str(tmp_index),
         ]
@@ -353,7 +363,7 @@ def ensure_hls_stream(
         tmp_index.replace(index_p)
 
         # 2) 720P 流畅自适应档 (v720.m3u8)：首帧秒开且弱网/晚高峰零卡顿
-        master_lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
+        master_lines = ["#EXTM3U", f"#EXT-X-VERSION:{7 if use_fmp4 else 3}"]
         if has_720:
             if w_out <= h_out:
                 w720 = 720
@@ -362,7 +372,8 @@ def ensure_hls_stream(
                 h720 = 720
                 w720 = max(2, int(round(h720 * w_out / h_out)) // 2 * 2)
             tmp_v720 = hls_dir / f".v720.{sig[:8]}.tmp.m3u8"
-            seg720_pat = str(hls_dir / f"{seg_720_prefix}%03d.ts")
+            seg720_pat = str(hls_dir / f"{seg_720_prefix}%03d.{seg_ext}")
+            fmp4_720_args = (["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", init_720] if use_fmp4 else [])
             cmd720 = [
                 str(ffmpeg), "-y", "-v", "error", "-i", str(src),
                 "-vf", f"scale={w720}:{h720}:flags=lanczos",
@@ -373,6 +384,7 @@ def ensure_hls_stream(
                 "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
                 "-f", "hls", "-hls_time", str(seg_sec),
                 "-hls_playlist_type", "vod",
+                *fmp4_720_args,
                 "-hls_segment_filename", seg720_pat,
                 str(tmp_v720),
             ]
@@ -388,13 +400,15 @@ def ensure_hls_stream(
         master_p.write_text("\n".join(master_lines) + "\n", encoding="utf-8")
         sig_file.write_text(sig, encoding="utf-8")
         # 原子更新完成后再清理旧版本分片，避免并发读 404
-        for old in hls_dir.glob("seg_*.ts"):
-            if not old.name.startswith(seg_prefix):
-                old.unlink(missing_ok=True)
-        hi_segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}[0-9]*.ts"))
-        lo_segs = sorted(p.name for p in hls_dir.glob(f"{seg_720_prefix}[0-9]*.ts"))
+        for pat in ("seg_*.ts", "seg_*.m4s", "init_*.mp4"):
+            for old in hls_dir.glob(pat):
+                if not old.name.startswith(seg_prefix) and old.name not in (init_hi, init_720):
+                    old.unlink(missing_ok=True)
+        hi_segs = sorted(p.name for p in hls_dir.glob(f"{seg_prefix}[0-9]*.{seg_ext}"))
+        lo_segs = sorted(p.name for p in hls_dir.glob(f"{seg_720_prefix}[0-9]*.{seg_ext}"))
+        init_files = [n for n in (init_hi, init_720) if use_fmp4 and (hls_dir / n).is_file()]
         pls = [p.name for p in (master_p, index_p, v720_p) if p.is_file()]
-        return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": hi_segs + lo_segs, "playlists": pls, "cached": False}
+        return {"hls_dir": hls_dir, "master": master_p, "index": index_p, "segments": init_files + hi_segs + lo_segs, "playlists": pls, "cached": False, "hls_format": ("fmp4" if use_fmp4 else "ts")}
 
 
 def sync_episode_to_cdn(

@@ -18,6 +18,8 @@ from filmkit.serve.studio_store import StudioStore, is_qc_failed_source, make_sl
 
 _MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 _SAFE_EXT = re.compile(r"^\.[a-z0-9]{1,6}$")
+_CDN_SYNC_INFLIGHT: set[str] = set()
+_CDN_SYNC_INFLIGHT_LOCK = threading.Lock()
 
 
 from filmkit.serve.studio_schemas import (  # noqa: E402
@@ -1738,6 +1740,45 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         except OSError:
             pass
         ensure_stream_copy(abs_path)
+        cdn_sync_scheduled = False
+        try:
+            st_cfg = studio.get_settings()
+            if bool(st_cfg.get("cdn_auto_upload", False)):
+                from filmkit.serve import media_cdn
+                if media_cdn.S3Config.from_settings(st_cfg) is not None:
+                    proj_obj = res.get("project") if isinstance(res, dict) else None
+                    ep_obj = res.get("episode") if isinstance(res, dict) else None
+                    ep_id_sync = str((ep_obj or {}).get("id") or "")
+                    if proj_obj and ep_obj and ep_id_sync:
+                        with _CDN_SYNC_INFLIGHT_LOCK:
+                            already_running = ep_id_sync in _CDN_SYNC_INFLIGHT
+                            if not already_running:
+                                _CDN_SYNC_INFLIGHT.add(ep_id_sync)
+                        if not already_running:
+                            def _bg_cdn_sync(
+                                _root=srv.root, _proj=dict(proj_obj), _ep=dict(ep_obj),
+                                _src=abs_path, _st=dict(st_cfg), _eid=ep_id_sync,
+                            ) -> None:
+                                try:
+                                    from filmkit import video as _vid_mod
+                                    ff_bin = _vid_mod.find_ffmpeg(None)
+                                    media_cdn.sync_episode_to_cdn(_root, _proj, _ep, _src, _st, ffmpeg=ff_bin)
+                                    try:
+                                        studio.update_episode(_eid)
+                                    except Exception:
+                                        pass
+                                except Exception:
+                                    pass
+                                finally:
+                                    with _CDN_SYNC_INFLIGHT_LOCK:
+                                        _CDN_SYNC_INFLIGHT.discard(_eid)
+
+                            threading.Thread(target=_bg_cdn_sync, daemon=True, name=f"cdn-sync-{ep_id_sync[:8]}").start()
+                        cdn_sync_scheduled = True
+        except Exception:
+            cdn_sync_scheduled = False
+        if isinstance(res, dict):
+            res = {**res, "cdn_sync_scheduled": cdn_sync_scheduled}
         return res
 
     @router.get("/episodes/{eid}/stream-video")

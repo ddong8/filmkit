@@ -881,6 +881,19 @@ _QC_SYSTEM_PROMPT = (
 def resolve_vlm_credentials(settings: dict[str, Any] | None = None) -> tuple[str, str, str, str]:
     """返回 (provider, api_key, base_url, model)。provider 为 'gemini' | 'openai_compat' | ''。"""
     st = settings or {}
+    # 零费用本地/局域网多模态质检优先（支持 Qwen3-VL / Qwen2.5-VL / Ollama / vLLM / MLX-VLM，即使 FILMKIT_ZERO_GEMINI=1 也生效）
+    local_vlm_url = str(st.get("vlm_qc_local_url") or os.environ.get("FILMKIT_LOCAL_VLM_URL") or "").strip().rstrip("/")
+    if local_vlm_url:
+        local_vlm_model = (
+            str(st.get("vlm_qc_local_model") or os.environ.get("FILMKIT_LOCAL_VLM_MODEL") or "").strip()
+            or "Qwen3-VL-8B-Instruct"
+        )
+        local_vlm_key = (
+            str(st.get("vlm_qc_local_api_key") or os.environ.get("FILMKIT_LOCAL_VLM_API_KEY") or "").strip()
+            or "local"
+        )
+        return "openai_compat", local_vlm_key, local_vlm_url, local_vlm_model
+
     provider = str(st.get("vlm_qc_provider") or st.get("llm_provider") or "gemini").strip().lower()
     raw_model = str(st.get("vlm_qc_model") or "").strip()
     model = raw_model or DEFAULT_VLM_QC_MODEL

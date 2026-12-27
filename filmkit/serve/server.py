@@ -878,7 +878,31 @@ def create_app(srv: "FilmServer") -> FastAPI:
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web-assets")
 
-    def _serve_spa_index():
+    def _inject_og_meta(html_text: str, *, title: str, description: str, image: str, url: str) -> str:
+        """为 /watch/{eid} 与 /drama/{slug} 动态注入 OpenGraph 与 Twitter Card，分享微信/X/Telegram 即现电影海报大图。"""
+        import html as _html
+
+        t_esc = _html.escape(title[:120], quote=True)
+        d_esc = _html.escape(description[:220], quote=True)
+        i_esc = _html.escape(image, quote=True)
+        u_esc = _html.escape(url, quote=True)
+        tags = (
+            f'<meta property="og:type" content="video.episode" />'
+            f'<meta property="og:title" content="{t_esc}" />'
+            f'<meta property="og:description" content="{d_esc}" />'
+            + (f'<meta property="og:image" content="{i_esc}" />' if i_esc else "")
+            + (f'<meta property="og:url" content="{u_esc}" />' if u_esc else "")
+            + f'<meta name="twitter:card" content="summary_large_image" />'
+            f'<meta name="twitter:title" content="{t_esc}" />'
+            f'<meta name="twitter:description" content="{d_esc}" />'
+            + (f'<meta name="twitter:image" content="{i_esc}" />' if i_esc else "")
+        )
+        out = re.sub(r"<title>.*?</title>", f"<title>{t_esc}</title>", html_text, count=1, flags=re.S | re.I)
+        if "</head>" in out:
+            return out.replace("</head>", f"  {tags}\n  </head>", 1)
+        return tags + out
+
+    def _serve_spa_index(og_meta: dict[str, str] | None = None):
         no_cache = {
             "Cache-Control": "no-cache, no-store, must-revalidate",
             "Pragma": "no-cache",
@@ -886,8 +910,68 @@ def create_app(srv: "FilmServer") -> FastAPI:
         }
         dist_index = dist_dir / "index.html"
         if dist_index.is_file():
+            if og_meta:
+                raw_html = dist_index.read_text(encoding="utf-8")
+                return HTMLResponse(
+                    _inject_og_meta(
+                        raw_html,
+                        title=og_meta.get("title", "FilmKit"),
+                        description=og_meta.get("description", ""),
+                        image=og_meta.get("image", ""),
+                        url=og_meta.get("url", ""),
+                    ),
+                    headers=no_cache,
+                )
             return FileResponse(str(dist_index), media_type="text/html; charset=utf-8", headers=no_cache)
-        return HTMLResponse(Path(__file__).with_name("ui.html").read_text(encoding="utf-8"), headers=no_cache)
+        raw_ui = Path(__file__).with_name("ui.html").read_text(encoding="utf-8")
+        if og_meta:
+            raw_ui = _inject_og_meta(
+                raw_ui,
+                title=og_meta.get("title", "FilmKit"),
+                description=og_meta.get("description", ""),
+                image=og_meta.get("image", ""),
+                url=og_meta.get("url", ""),
+            )
+        return HTMLResponse(raw_ui, headers=no_cache)
+
+    def _resolve_share_og_meta(request: Request, kind: str, rest: str) -> dict[str, str] | None:
+        key = (rest or "").strip().strip("/").split("/")[0]
+        if not key:
+            return None
+        try:
+            base = str(request.base_url).rstrip("/")
+            if kind == "watch":
+                ep = srv.studio.get_episode(key)
+                if not ep:
+                    return None
+                proj = srv.studio.get_project(ep["project_id"]) or {}
+                p_name = str(proj.get("name") or "FilmKit 原创剧场")
+                ep_title = str(ep.get("title") or "")
+                desc = str(ep.get("story_text") or proj.get("description") or f"{p_name} · {ep_title}").strip()
+                return {
+                    "title": f"{p_name} - {ep_title}" if ep_title else p_name,
+                    "description": desc,
+                    "image": f"{base}/api/public/episodes/{ep['id']}/poster?hero=1",
+                    "url": f"{base}/watch/{ep['id']}",
+                }
+            if kind == "drama":
+                projs = srv.studio.list_projects()
+                proj = next((p for p in projs if p.get("slug") == key or p.get("id") == key), None)
+                if not proj:
+                    return None
+                eps = srv.studio.list_episodes(proj["id"])
+                poster_u = f"{base}/api/public/episodes/{eps[0]['id']}/poster?hero=1" if eps else ""
+                p_name = str(proj.get("name") or key)
+                desc = str(proj.get("description") or f"在线免费观看原创 AI 精品短剧《{p_name}》全集").strip()
+                return {
+                    "title": f"{p_name} - FilmKit 放映厅",
+                    "description": desc,
+                    "image": poster_u,
+                    "url": f"{base}/drama/{proj.get('slug') or key}",
+                }
+        except Exception:
+            return None
+        return None
 
     @app.api_route("/", methods=["GET", "HEAD"])
     def index():
@@ -895,10 +979,16 @@ def create_app(srv: "FilmServer") -> FastAPI:
 
     @app.api_route("/studio", methods=["GET", "HEAD"])
     @app.api_route("/studio/{rest:path}", methods=["GET", "HEAD"])
-    @app.api_route("/drama/{rest:path}", methods=["GET", "HEAD"])
-    @app.api_route("/watch/{rest:path}", methods=["GET", "HEAD"])
-    def spa_routes(rest: str = ""):
+    def spa_studio_routes(rest: str = ""):
         return _serve_spa_index()
+
+    @app.api_route("/drama/{rest:path}", methods=["GET", "HEAD"])
+    def spa_drama_routes(request: Request, rest: str = ""):
+        return _serve_spa_index(_resolve_share_og_meta(request, "drama", rest))
+
+    @app.api_route("/watch/{rest:path}", methods=["GET", "HEAD"])
+    def spa_watch_routes(request: Request, rest: str = ""):
+        return _serve_spa_index(_resolve_share_og_meta(request, "watch", rest))
 
     return app
 

@@ -3071,8 +3071,13 @@ class StudioStore:
                 for r in self._conn.execute("SELECT id, name, slug FROM projects").fetchall()
             }
             ep_map = {
-                str(r["id"]): {"title": str(r["title"] or ""), "slug": str(r["slug"] or ""), "project_id": str(r["project_id"] or "")}
-                for r in self._conn.execute("SELECT id, title, slug, project_id FROM episodes").fetchall()
+                str(r["id"]): {
+                    "title": str(r["title"] or ""),
+                    "slug": str(r["slug"] or ""),
+                    "project_id": str(r["project_id"] or ""),
+                    "created_at": float(r["created_at"] or 0.0),
+                }
+                for r in self._conn.execute("SELECT id, title, slug, project_id, created_at FROM episodes").fetchall()
             }
 
         if allowed_project_ids is not None:
@@ -3099,6 +3104,56 @@ class StudioStore:
         sequel_conversion_rate = (
             round(sum(int(r["continued_next"] or 0) for r in pr_rows) / pr_total * 100.0, 1) if pr_total > 0 else 0.0
         )
+        # 5 阶观众留存漏斗统计（3 秒钩子 / 30 秒剧情留存 / 50% 中段 / 85% 完播 / 连播追更 + 首集->次集跨集留存）
+        hook_3s_n = sum(
+            1 for r in pr_rows if float(r["watched_sec"] or 0.0) >= 3.0 or float(r["max_pct"] or 0.0) >= 5.0
+        )
+        stay_30s_n = sum(
+            1 for r in pr_rows if float(r["watched_sec"] or 0.0) >= 30.0 or float(r["max_pct"] or 0.0) >= 50.0
+        )
+        mid_50pct_n = sum(1 for r in pr_rows if float(r["max_pct"] or 0.0) >= 50.0)
+        comp_total_n = sum(1 for r in pr_rows if int(r["completed"] or 0) > 0)
+        cont_total_n = sum(1 for r in pr_rows if int(r["continued_next"] or 0) > 0)
+        funnel_base = max(total_views, pr_total)
+        hook_3s_rate = round((hook_3s_n / pr_total) * 100.0, 1) if pr_total > 0 else 0.0
+        retention_30s_rate = round((stay_30s_n / pr_total) * 100.0, 1) if pr_total > 0 else 0.0
+        retention_50pct_rate = round((mid_50pct_n / pr_total) * 100.0, 1) if pr_total > 0 else 0.0
+
+        # 按项目识别首集与次集（优先解析 epNN / 第N集，否则按 created_at 升序），核算真实跨集追剧 UV 转化率
+        proj_eps_sorted: dict[str, list[tuple[int, float, str, str]]] = {}
+        for eid_k, em_v in ep_map.items():
+            pid_k = em_v["project_id"]
+            if not pid_k:
+                continue
+            slug_l = em_v["slug"].lower()
+            if "full" in slug_l or "compilation" in slug_l or "heji" in slug_l:
+                continue
+            m_ep = re.search(r"(?:ep|e)0*(\d+)", slug_l) or re.search(r"第\s*0*(\d+)\s*集", em_v["title"])
+            ep_num = int(m_ep.group(1)) if m_ep else 9999
+            proj_eps_sorted.setdefault(pid_k, []).append((ep_num, float(em_v.get("created_at") or 0.0), slug_l, eid_k))
+        proj_ep1_id: dict[str, str] = {}
+        proj_ep2_plus_ids: dict[str, set[str]] = {}
+        for pid_k, items in proj_eps_sorted.items():
+            items.sort(key=lambda x: (x[0], x[1], x[2]))
+            if len(items) >= 2:
+                proj_ep1_id[pid_k] = items[0][3]
+                proj_ep2_plus_ids[pid_k] = {x[3] for x in items[1:]}
+
+        proj_ep1_uv: dict[str, set[str]] = {}
+        proj_ep2_uv: dict[str, set[str]] = {}
+        for r in ev_rows:
+            pid_k = str(r["project_id"])
+            eid_k = str(r["episode_id"])
+            vh = str(r["visitor_hash"])
+            if proj_ep1_id.get(pid_k) == eid_k:
+                proj_ep1_uv.setdefault(pid_k, set()).add(vh)
+            elif eid_k in proj_ep2_plus_ids.get(pid_k, set()):
+                proj_ep2_uv.setdefault(pid_k, set()).add(vh)
+        ep1_uv_total = sum(len(s) for s in proj_ep1_uv.values())
+        ep1_to_ep2_uv_total = sum(
+            len(uv1 & proj_ep2_uv.get(pid_k, set())) for pid_k, uv1 in proj_ep1_uv.items()
+        )
+        ep1_to_ep2_rate = round((ep1_to_ep2_uv_total / ep1_uv_total) * 100.0, 1) if ep1_uv_total > 0 else 0.0
 
         # 按剧集与按项目聚合
         drama_agg: dict[str, dict[str, Any]] = {}
@@ -3106,23 +3161,37 @@ class StudioStore:
         for r in ev_rows:
             pid = str(r["project_id"])
             eid = str(r["episode_id"])
-            d_ent = drama_agg.setdefault(pid, {"views": 0, "uv": set(), "pr_n": 0, "comp": 0, "cont": 0, "w_sum": 0.0})
+            d_ent = drama_agg.setdefault(
+                pid, {"views": 0, "uv": set(), "pr_n": 0, "h3": 0, "s30": 0, "comp": 0, "cont": 0, "w_sum": 0.0}
+            )
             d_ent["views"] += 1
             d_ent["uv"].add(r["visitor_hash"])
-            e_ent = ep_agg.setdefault(eid, {"project_id": pid, "views": 0, "uv": set(), "pr_n": 0, "comp": 0, "cont": 0, "w_sum": 0.0})
+            e_ent = ep_agg.setdefault(
+                eid, {"project_id": pid, "views": 0, "uv": set(), "pr_n": 0, "h3": 0, "s30": 0, "comp": 0, "cont": 0, "w_sum": 0.0}
+            )
             e_ent["views"] += 1
             e_ent["uv"].add(r["visitor_hash"])
 
         for r in pr_rows:
             pid = str(r["project_id"])
             eid = str(r["episode_id"])
-            d_ent = drama_agg.setdefault(pid, {"views": 0, "uv": set(), "pr_n": 0, "comp": 0, "cont": 0, "w_sum": 0.0})
+            is_h3 = 1 if (float(r["watched_sec"] or 0.0) >= 3.0 or float(r["max_pct"] or 0.0) >= 5.0) else 0
+            is_s30 = 1 if (float(r["watched_sec"] or 0.0) >= 30.0 or float(r["max_pct"] or 0.0) >= 50.0) else 0
+            d_ent = drama_agg.setdefault(
+                pid, {"views": 0, "uv": set(), "pr_n": 0, "h3": 0, "s30": 0, "comp": 0, "cont": 0, "w_sum": 0.0}
+            )
             d_ent["pr_n"] += 1
+            d_ent["h3"] += is_h3
+            d_ent["s30"] += is_s30
             d_ent["comp"] += int(r["completed"] or 0)
             d_ent["cont"] += int(r["continued_next"] or 0)
             d_ent["w_sum"] += float(r["watched_sec"] or 0.0)
-            e_ent = ep_agg.setdefault(eid, {"project_id": pid, "views": 0, "uv": set(), "pr_n": 0, "comp": 0, "cont": 0, "w_sum": 0.0})
+            e_ent = ep_agg.setdefault(
+                eid, {"project_id": pid, "views": 0, "uv": set(), "pr_n": 0, "h3": 0, "s30": 0, "comp": 0, "cont": 0, "w_sum": 0.0}
+            )
             e_ent["pr_n"] += 1
+            e_ent["h3"] += is_h3
+            e_ent["s30"] += is_s30
             e_ent["comp"] += int(r["completed"] or 0)
             e_ent["cont"] += int(r["continued_next"] or 0)
             e_ent["w_sum"] += float(r["watched_sec"] or 0.0)
@@ -3131,17 +3200,29 @@ class StudioStore:
         for pid, agg in drama_agg.items():
             pm = proj_map.get(pid) or {"name": pid, "slug": pid}
             n_pr = agg["pr_n"]
+            h3_r = round(agg["h3"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0
+            s30_r = round(agg["s30"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0
+            comp_r = round(agg["comp"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0
+            seq_r = round(agg["cont"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0
+            uv1 = proj_ep1_uv.get(pid, set())
+            d_ep12_r = round(len(uv1 & proj_ep2_uv.get(pid, set())) / len(uv1) * 100.0, 1) if uv1 else seq_r
+            # 综合爆款留存分（0~100）：前 3 秒钩子 25% + 30 秒留存 25% + 完播 30% + 首集追更转化 20%
+            hit_score = round(0.25 * h3_r + 0.25 * s30_r + 0.30 * comp_r + 0.20 * d_ep12_r, 1) if n_pr > 0 else 0.0
             by_drama.append({
                 "project_id": pid,
                 "project_name": pm["name"] or pid,
                 "slug": pm["slug"] or pid,
                 "views_count": agg["views"],
                 "unique_viewers": len(agg["uv"]),
-                "completion_rate": round(agg["comp"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
+                "hook_3s_rate": h3_r,
+                "retention_30s_rate": s30_r,
+                "completion_rate": comp_r,
                 "avg_watch_sec": round(agg["w_sum"] / n_pr, 1) if n_pr > 0 else 0.0,
-                "sequel_rate": round(agg["cont"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
+                "sequel_rate": seq_r,
+                "ep1_to_ep2_rate": d_ep12_r,
+                "hit_score": hit_score,
             })
-        by_drama.sort(key=lambda x: (x["views_count"], x["unique_viewers"]), reverse=True)
+        by_drama.sort(key=lambda x: (x["views_count"], x["hit_score"], x["unique_viewers"]), reverse=True)
 
         by_episode: list[dict[str, Any]] = []
         for eid, agg in ep_agg.items():
@@ -3156,6 +3237,8 @@ class StudioStore:
                 "episode_title": em["title"] or eid,
                 "views_count": agg["views"],
                 "unique_viewers": len(agg["uv"]),
+                "hook_3s_rate": round(agg["h3"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
+                "retention_30s_rate": round(agg["s30"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
                 "completion_rate": round(agg["comp"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
                 "avg_watch_sec": round(agg["w_sum"] / n_pr, 1) if n_pr > 0 else 0.0,
                 "continued_next_count": agg["cont"],
@@ -3177,6 +3260,13 @@ class StudioStore:
             {"date": d_str, "views": b["views"], "uv": len(b["uv"])}
             for d_str, b in day_buckets.items()
         ]
+        retention_funnel = [
+            {"stage": "play", "label": "开始播放", "count": funnel_base, "rate": 100.0 if funnel_base > 0 else 0.0},
+            {"stage": "hook_3s", "label": "3秒钩子留存", "count": hook_3s_n, "rate": hook_3s_rate},
+            {"stage": "stay_30s", "label": "30秒剧情留存", "count": stay_30s_n, "rate": retention_30s_rate},
+            {"stage": "complete", "label": "单集完播(≥85%)", "count": comp_total_n, "rate": avg_completion_rate},
+            {"stage": "sequel", "label": "追更连播下集", "count": cont_total_n, "rate": sequel_conversion_rate},
+        ]
 
         return {
             "days": win_days,
@@ -3185,13 +3275,18 @@ class StudioStore:
                 "unique_viewers": len(all_uv),
                 "period_views": period_views,
                 "period_uv": period_uv,
+                "hook_3s_rate": hook_3s_rate,
+                "retention_30s_rate": retention_30s_rate,
+                "retention_50pct_rate": retention_50pct_rate,
                 "avg_completion_rate": avg_completion_rate,
                 "avg_watch_sec": avg_watch_sec,
                 "sequel_conversion_rate": sequel_conversion_rate,
+                "ep1_to_ep2_rate": ep1_to_ep2_rate,
                 "mobile_ratio": mobile_ratio,
                 "mobile_views": mobile_views,
                 "desktop_views": desktop_views,
             },
+            "retention_funnel": retention_funnel,
             "device_breakdown": [
                 {"device": "mobile", "label": "移动端", "views": mobile_views, "pct": mobile_ratio},
                 {

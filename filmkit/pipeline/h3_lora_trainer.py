@@ -16,6 +16,23 @@ from typing import Any
 from filmkit import video as vid
 
 
+def build_change_focused_caption(
+    trigger_word: str,
+    *,
+    angle: str = "",
+    action: str = "",
+    clothing: str = "",
+    lighting: str = "",
+) -> str:
+    """2026 MiniMax-H3 角色 LoRA 最佳实践打标：触发词独占不可变五官身份，提示词只描述可变视角、动作、服装与光线。"""
+    parts = [str(trigger_word or "").strip()]
+    for seg in (angle, action, clothing, lighting):
+        s = str(seg or "").strip(" ,.")
+        if s:
+            parts.append(s)
+    return ", ".join(p for p in parts if p)
+
+
 def snap_h3_train_frames(raw_frames: int, *, min_frames: int = 22, max_frames: int = 124) -> int:
     """把训练片段帧数对齐到 MiniMax-H3 合法的 17n + 5 帧网格（默认 22 ~ 124 帧）。"""
     k = int(round((max(min_frames, min(max_frames, int(raw_frames))) - 5) / 17.0))

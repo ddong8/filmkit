@@ -1167,9 +1167,13 @@ export interface WatchAnalyticsDramaStat {
   slug: string;
   views_count: number;
   unique_viewers: number;
+  hook_3s_rate?: number;
+  retention_30s_rate?: number;
   completion_rate: number;
   avg_watch_sec: number;
   sequel_rate: number;
+  ep1_to_ep2_rate?: number;
+  hit_score?: number;
 }
 
 export interface WatchAnalyticsEpisodeStat {
@@ -1179,10 +1183,19 @@ export interface WatchAnalyticsEpisodeStat {
   episode_title: string;
   views_count: number;
   unique_viewers: number;
+  hook_3s_rate?: number;
+  retention_30s_rate?: number;
   completion_rate: number;
   avg_watch_sec: number;
   continued_next_count: number;
   sequel_rate: number;
+}
+
+export interface WatchRetentionStage {
+  stage: string;
+  label: string;
+  count: number;
+  rate: number;
 }
 
 export interface WatchAnalyticsOverview {
@@ -1192,13 +1205,18 @@ export interface WatchAnalyticsOverview {
     unique_viewers: number;
     period_views: number;
     period_uv: number;
+    hook_3s_rate?: number;
+    retention_30s_rate?: number;
+    retention_50pct_rate?: number;
     avg_completion_rate: number;
     avg_watch_sec: number;
     sequel_conversion_rate: number;
+    ep1_to_ep2_rate?: number;
     mobile_ratio: number;
     mobile_views: number;
     desktop_views: number;
   };
+  retention_funnel?: WatchRetentionStage[];
   device_breakdown: Array<{ device: string; label: string; views: number; pct: number }>;
   by_drama: WatchAnalyticsDramaStat[];
   by_episode: WatchAnalyticsEpisodeStat[];

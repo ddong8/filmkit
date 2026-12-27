@@ -29,7 +29,11 @@ from typing import Any
 
 
 _PUNCT_RE = re.compile(r"[\s，,。\.！？!?\-—…·、；;：:\"'“”‘’（）()《》【】\[\]]+")
-_CLAUSE_DELIM_RE = re.compile(r"(?:……|\.{3}|——|—|[，,。！？!?；;])[”’」』）\)]*")
+# 吞并连用终止/分句标点（如 "？！"、"！？"、"！！"），杜绝下一条字幕行首出现孤立标点
+_CLAUSE_DELIM_RE = re.compile(r"(?:……|\.{3}|——|—|[，,。！？!?；;])+[”’」』）\)]*")
+_LEADING_ORPHAN_PUNCT_RE = re.compile(r"^[，,。！？!?；;、]+")
+_NON_ZH_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_LOCAL_ASR_MODEL_CACHE: dict[str, Any] = {}
 
 
 def _strip_punct(text: str) -> str:
@@ -37,7 +41,7 @@ def _strip_punct(text: str) -> str:
 
 
 def _split_clauses(text: str) -> list[str]:
-    """按中文自然分句标点（含省略号、破折号、分号）拆句，避免长句整块折成 3 行大字幕遮挡人脸。"""
+    """按中文自然分句标点（含省略号、破折号、分号及连用标点）拆句，避免长句整块折成 3 行大字幕遮挡人脸。"""
     s = (text or "").strip()
     if not s:
         return []
@@ -45,17 +49,185 @@ def _split_clauses(text: str) -> list[str]:
     start = 0
     for m in _CLAUSE_DELIM_RE.finditer(s):
         end = m.end()
-        chunk = s[start:end].strip()
+        chunk = _LEADING_ORPHAN_PUNCT_RE.sub("", s[start:end].strip()).strip()
         if chunk and _strip_punct(chunk):
             parts.append(chunk)
             start = end
-    tail = s[start:].strip()
+    tail = _LEADING_ORPHAN_PUNCT_RE.sub("", s[start:].strip()).strip()
     if tail:
         if parts and not _strip_punct(tail):
             parts[-1] = parts[-1] + tail
         else:
             parts.append(tail)
     return parts or [s]
+
+
+def local_asr_available() -> str | None:
+    """探测本机可用的零成本离线中文 ASR 后端。
+
+    默认仅在显式开启 `FILMKIT_LOCAL_ASR=1` 时启用（或在 auto 模式下确认对应模型缓存已就绪），
+    避免制片热跑中途向 HuggingFace 发起 GB 级在线拉模导致超时或误标 ASR=0.0。
+    """
+    flag = os.environ.get("FILMKIT_LOCAL_ASR", "auto").strip().lower()
+    if flag in ("0", "false", "off", "no", "disabled"):
+        return None
+    explicit_on = flag in ("1", "true", "on", "yes", "force")
+    import importlib.util
+
+    preferred = os.environ.get("FILMKIT_LOCAL_ASR_BACKEND", "").strip().lower()
+    order = [preferred] if preferred in ("mlx_whisper", "faster_whisper", "whisper", "funasr") else [
+        "mlx_whisper", "faster_whisper", "whisper", "funasr",
+    ]
+    for mod in order:
+        try:
+            if importlib.util.find_spec(mod) is None:
+                continue
+            if explicit_on:
+                return mod
+            # auto 模式只在本地权重已缓存时静默启用，绝不在渲染中途在线下载大模型
+            if mod == "faster_whisper":
+                model_name = os.environ.get("FILMKIT_LOCAL_ASR_MODEL", "small").strip()
+                hf_cache = Path.home() / ".cache" / "huggingface" / "hub"
+                slug = model_name.replace("/", "--")
+                if Path(model_name).is_dir() or (hf_cache.is_dir() and any(slug in p.name for p in hf_cache.iterdir())):
+                    return mod
+            elif mod == "whisper":
+                w_cache = Path.home() / ".cache" / "whisper"
+                if w_cache.is_dir() and any(w_cache.glob("*.pt")):
+                    return mod
+        except Exception:
+            continue
+    return None
+
+
+def _run_local_asr_backend(backend: str, wav_path: Path, expected_line: str) -> dict[str, Any]:
+    """调用具体本地 ASR 引擎听写 16kHz 单声道 WAV，返回 {spoken_text, segments, language}。"""
+    if backend == "mlx_whisper":
+        import mlx_whisper  # type: ignore[import-not-found]
+
+        repo = os.environ.get("FILMKIT_LOCAL_ASR_MODEL", "mlx-community/whisper-large-v3-turbo").strip()
+        out = mlx_whisper.transcribe(
+            str(wav_path),
+            path_or_hf_repo=repo,
+            language="zh",
+            initial_prompt=(expected_line or "以下为标准中文普通话对白。")[:160],
+            condition_on_previous_text=False,
+        ) or {}
+        raw_segs = out.get("segments") or []
+        segs = [
+            {"start": round(float(x.get("start") or 0.0), 3), "end": round(float(x.get("end") or 0.0), 3), "text": str(x.get("text") or "").strip()}
+            for x in raw_segs if isinstance(x, dict) and str(x.get("text") or "").strip()
+        ]
+        spoken = str(out.get("text") or "").strip() or "".join(x["text"] for x in segs)
+        return {"spoken_text": spoken, "segments": segs, "language": str(out.get("language") or "zh")}
+
+    if backend == "faster_whisper":
+        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+        model_name = os.environ.get("FILMKIT_LOCAL_ASR_MODEL", "small").strip()
+        device = os.environ.get("FILMKIT_LOCAL_ASR_DEVICE", "cpu").strip()
+        compute_type = os.environ.get("FILMKIT_LOCAL_ASR_COMPUTE", "int8").strip()
+        cache_key = f"fw:{model_name}:{device}:{compute_type}"
+        mdl = _LOCAL_ASR_MODEL_CACHE.get(cache_key)
+        if mdl is None:
+            mdl = WhisperModel(model_name, device=device, compute_type=compute_type)
+            _LOCAL_ASR_MODEL_CACHE[cache_key] = mdl
+        seg_iter, info = mdl.transcribe(
+            str(wav_path),
+            language="zh",
+            vad_filter=True,
+            initial_prompt=(expected_line or "以下为标准中文普通话对白。")[:160],
+        )
+        segs = []
+        for x in seg_iter:
+            txt = str(getattr(x, "text", "") or "").strip()
+            if txt:
+                segs.append({"start": round(float(x.start), 3), "end": round(float(x.end), 3), "text": txt})
+        spoken = "".join(x["text"] for x in segs)
+        return {"spoken_text": spoken, "segments": segs, "language": str(getattr(info, "language", "zh") or "zh")}
+
+    if backend == "whisper":
+        import whisper  # type: ignore[import-not-found]
+
+        model_name = os.environ.get("FILMKIT_LOCAL_ASR_MODEL", "turbo").strip()
+        cache_key = f"oai:{model_name}"
+        mdl = _LOCAL_ASR_MODEL_CACHE.get(cache_key)
+        if mdl is None:
+            mdl = whisper.load_model(model_name)
+            _LOCAL_ASR_MODEL_CACHE[cache_key] = mdl
+        out = mdl.transcribe(str(wav_path), language="zh", initial_prompt=(expected_line or "")[:160]) or {}
+        segs = [
+            {"start": round(float(x.get("start") or 0.0), 3), "end": round(float(x.get("end") or 0.0), 3), "text": str(x.get("text") or "").strip()}
+            for x in (out.get("segments") or []) if isinstance(x, dict) and str(x.get("text") or "").strip()
+        ]
+        spoken = str(out.get("text") or "").strip() or "".join(x["text"] for x in segs)
+        return {"spoken_text": spoken, "segments": segs, "language": str(out.get("language") or "zh")}
+
+    if backend == "funasr":
+        from funasr import AutoModel  # type: ignore[import-not-found]
+
+        model_name = os.environ.get("FILMKIT_LOCAL_ASR_MODEL", "iic/SenseVoiceSmall").strip()
+        cache_key = f"fun:{model_name}"
+        mdl = _LOCAL_ASR_MODEL_CACHE.get(cache_key)
+        if mdl is None:
+            mdl = AutoModel(model=model_name, disable_update=True)
+            _LOCAL_ASR_MODEL_CACHE[cache_key] = mdl
+        res = mdl.generate(input=str(wav_path), language="zh", use_itn=True) or []
+        raw_txt = str((res[0] or {}).get("text") or "") if res and isinstance(res[0], dict) else ""
+        # 剔除 SenseVoice 情绪/语种控制标签 <|zh|><|NEUTRAL|> 等
+        spoken = re.sub(r"<\|[^|>]+\|>", "", raw_txt).strip()
+        lang_m = re.search(r"<\|([a-z]{2})\|>", raw_txt)
+        return {"spoken_text": spoken, "segments": [], "language": (lang_m.group(1) if lang_m else "zh")}
+
+    raise RuntimeError(f"不支持的本地 ASR 后端: {backend}")
+
+
+def local_asr_audit_clip(
+    ffmpeg: str,
+    media_path: Path | str,
+    expected_line: str = "",
+    *,
+    backend: str | None = None,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """零成本本地离线中文语音听写 + 外语漏出检测，输出与 asr_audit_clip 完全一致的结构。"""
+    eff_backend = backend or (None if runner is not None else local_asr_available())
+    if runner is None and not eff_backend:
+        raise RuntimeError("未安装本地 ASR 引擎（可安装 faster-whisper / mlx-whisper / funasr）")
+    p = Path(media_path)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        tmp_wav = Path(tf.name)
+    try:
+        subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-i", str(p), "-vn", "-ac", "1", "-ar", "16000", str(tmp_wav)],
+            check=True,
+            timeout=30,
+        )
+        raw = runner(tmp_wav, expected_line) if runner is not None else _run_local_asr_backend(str(eff_backend), tmp_wav, expected_line)
+    finally:
+        tmp_wav.unlink(missing_ok=True)
+
+    spoken = str((raw or {}).get("spoken_text") or "").strip()
+    segs = [x for x in ((raw or {}).get("segments") or []) if isinstance(x, dict) and str(x.get("text") or "").strip()]
+    lang = str((raw or {}).get("language") or "zh").strip().lower()
+    ratio = char_coverage_ratio(spoken, expected_line) if expected_line else 1.0
+    accent_issues = "无"
+    if _NON_ZH_KANA_RE.search(spoken):
+        accent_issues = "检出日语假名混入，请重抽标准普通话"
+    elif lang and not lang.startswith("zh") and lang not in ("cmn", "yue", "auto"):
+        accent_issues = f"检出非中文语种({lang})"
+    complete = (ratio >= 0.85) and (accent_issues == "无")
+    missing = "" if complete else (f"覆盖率{ratio:.2f}" if expected_line else "")
+    return {
+        "spoken_text": spoken,
+        "segments": segs,
+        "expected_line": expected_line,
+        "match_ratio": ratio,
+        "complete": complete,
+        "missing": missing,
+        "accent_issues": accent_issues,
+        "backend": f"local_{eff_backend or 'custom'}",
+    }
 
 
 def _map_asr_segments_to_expected(
@@ -301,6 +473,8 @@ def asr_audit_clip(
     from filmkit import google_models as gm
 
     if gm.zero_gemini_mode():
+        if local_asr_available():
+            return local_asr_audit_clip(ffmpeg, media_path, expected_line)
         raise RuntimeError("FILMKIT_ZERO_GEMINI=1 已启用，跳过 Gemini ASR 在线听写")
     fatal = gm.gemini_fatal_error()
     if fatal is not None:
@@ -733,34 +907,54 @@ def evaluate_shot_audio(
     min_ratio = max(0.5, min(1.0, float(st.get("asr_qc_min_ratio") or 0.85)))
     from filmkit import video as vid
     ff = ffmpeg or vid.find_ffmpeg(None)
+    use_local_asr = False
     if asr_caller is None:
         from filmkit import google_models as gm
 
         if gm.zero_gemini_mode():
-            return {"passed": True, "skipped": True, "reason": "zero_gemini_mode", "match_ratio": 1.0}
-        fatal = gm.gemini_fatal_error()
-        if fatal is not None:
-            return {
-                "passed": False,
-                "skipped": True,
-                "degraded": True,
-                "reason": f"circuit_open_http_{fatal['code']}",
-                "degraded_reason": fatal["message"],
-                "match_ratio": 0.0,
-            }
-        key = _load_gemini_key(str(st.get("asr_api_key") or st.get("gemini_api_key") or ""))
-        if not key:
-            return {"passed": True, "skipped": True, "reason": "no_api_key", "match_ratio": 1.0}
+            if local_asr_available():
+                use_local_asr = True
+            else:
+                return {"passed": True, "skipped": True, "reason": "zero_gemini_mode", "match_ratio": 1.0}
+        if not use_local_asr:
+            fatal = gm.gemini_fatal_error()
+            if fatal is not None:
+                if local_asr_available():
+                    use_local_asr = True
+                else:
+                    return {
+                        "passed": False,
+                        "skipped": True,
+                        "degraded": True,
+                        "reason": f"circuit_open_http_{fatal['code']}",
+                        "degraded_reason": fatal["message"],
+                        "match_ratio": 0.0,
+                    }
+        key = ""
+        if not use_local_asr:
+            key = _load_gemini_key(str(st.get("asr_api_key") or st.get("gemini_api_key") or ""))
+            if not key:
+                if local_asr_available():
+                    use_local_asr = True
+                else:
+                    return {"passed": True, "skipped": True, "reason": "no_api_key", "match_ratio": 1.0}
         ffp = vid.find_ffprobe(ff)
         if not vid.has_audio(clip_path, ff, ffp):
             return {"passed": False, "skipped": False, "reason": "no_audio_stream", "match_ratio": 0.0, "issues": ["对白片段缺少音轨"]}
     try:
         if asr_caller is not None:
             raw = asr_caller(Path(clip_path), clean_line)
+        elif use_local_asr:
+            raw = local_asr_audit_clip(ff, clip_path, clean_line)
         else:
             model = str(st.get("asr_qc_model") or "").strip()
             raw = asr_audit_clip(ff, clip_path, clean_line, api_key=key, model=model)
     except Exception as exc:
+        if use_local_asr:
+            # 本地离线 ASR 加载或模型缺失时平滑回落跳过，绝不因缺权重阻断热机拍摄或误报台词失败
+            if log:
+                log(f"  [asr-qc] 本地离线 ASR 不可用，已回落波形对齐 ({type(exc).__name__}: {str(exc)[:100]})")
+            return {"passed": True, "skipped": True, "reason": f"local_asr_unavailable:{type(exc).__name__}", "match_ratio": 1.0}
         from filmkit import google_models as gm
 
         fatal = gm.check_and_trip_gemini_http_error(exc) if asr_caller is None else None

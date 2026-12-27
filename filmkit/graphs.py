@@ -170,6 +170,63 @@ def resolve_sol_attn(client) -> bool:
         return False
 
 
+def resolve_h3_sched_sol_attn(client) -> bool:
+    """探测服务端是否已安装 Saganaki22/ComfyUI-sol-attn 的 H3 专用分步调度稀疏注意力节点（SM120 int8_qk + exact_kv）。"""
+    try:
+        return bool(client is not None and client.has_node("MiniMaxH3ScheduledSolAttentionPatch"))
+    except Exception:
+        return False
+
+
+def resolve_h3_liteca(client) -> bool:
+    """探测服务端是否已安装 WASasquatch/liteca-comfyui 低秩分流特征缓存节点（G4 实测叠加提速至 159s 且锐度/锁脸反超基线）。"""
+    try:
+        return bool(client is not None and client.has_node("LiteCaFeatureCache"))
+    except Exception:
+        return False
+
+
+def resolve_h3_audio_refine(client) -> bool:
+    """探测服务端是否已安装 Adudeguyman/ComfyUI-H3-AudioRefine（冻结视频潜变量单独精修音频流）。"""
+    try:
+        return bool(client is not None and client.has_node("H3AudioRefineSampler"))
+    except Exception:
+        return False
+
+
+# v5.13.0 G4 Blackwell (sm_120) 同镜同种 6 臂 A/B 实测最优无损加速默认参数（159.7s, ArcFace 0.8114 > 0.7967, 锐度 66.57 > 66.02）
+H3_SCHED_SOL_ATTN_DEFAULTS: dict[str, object] = {
+    "enabled": True,
+    "tau_start": 1.3,
+    "tau_end": 0.8,
+    "curve": "linear",
+    "min_tokens": 4096,
+    "strict": False,
+    "dense_percent": 0.2,
+    "thresh_type": "diag",
+    "int8_qk": True,
+    "int8_pv": False,
+    "sink_conditioning": "exact_kv",
+    "dense_blocks": "0-1,-1",
+}
+
+H3_LITECA_DEFAULTS: dict[str, object] = {
+    "settings": "balanced",
+    "start_percent": 0.15,
+    "end_percent": 0.75,
+    "gate_rank": 3,
+    "warmup_steps": 4,
+    "refresh_interval": 3,
+    "max_order": 1,
+    "forecast": "taylor",
+    "correction": "ttc",
+    "cache_device": "gpu",
+    "rank_scope": "per_stream",
+    "basis_scope": "per_stream",
+    "stream_ranks": "video:3, audio:1",
+}
+
+
 def resolve_sol_vae(client):
     """探测服务端是否已安装官方蒸馏高速解码器 minimax_h3_sol_vae_fp16（2K 解码从 ~14s 压缩至 <1s，45dB PSNR）。"""
     try:
@@ -595,7 +652,45 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
         graph["5"]["inputs"]["last_frame"] = ["51", 0]
     if loras or cfg.get("loras"):
         model_out = _chain_loras(graph, model_out, loras or cfg.get("loras"), id_prefix="h3_lora")
-    if cfg.get("h3_sol_attn"):
+    cn_cfg = cfg.get("h3_controlnet") if isinstance(cfg.get("h3_controlnet"), dict) else None
+    if cn_cfg and cn_cfg.get("model_patch") and cn_cfg.get("control_video"):
+        # 可选接入 ComfyUI 0.50+ 原生 MiniMaxH3FunControlNetApply（Pose/Depth/Canny 动作迁移控制流）
+        graph["52p"] = {
+            "class_type": "ModelPatchLoader",
+            "inputs": {"name": str(cn_cfg["model_patch"])},
+        }
+        graph["52v"] = {
+            "class_type": "LoadVideo",
+            "inputs": {"file": str(cn_cfg["control_video"])},
+        }
+        graph["52c"] = {
+            "class_type": "GetVideoComponents",
+            "inputs": {"video": ["52v", 0]},
+        }
+        graph["52cn"] = {
+            "class_type": "MiniMaxH3FunControlNetApply",
+            "inputs": {
+                "model": model_out,
+                "model_patch": ["52p", 0],
+                "vae": ["3", 0],
+                "control_video": ["52c", 0],
+                "strength": float(cn_cfg.get("strength", 0.75)),
+                "start_percent": float(cn_cfg.get("start_percent", 0.0)),
+                "end_percent": float(cn_cfg.get("end_percent", 0.85)),
+            },
+        }
+        model_out = ["52cn", 0]
+    if cfg.get("h3_sched_sol_attn"):
+        # v5.13.0：H3 专用分步调度 Sol-Attn（tau 1.3->0.8, int8_qk, exact_kv 保护参考脸/口型；与普通 SolAttentionPatch/SafeSage 互斥）
+        ss_cfg = dict(H3_SCHED_SOL_ATTN_DEFAULTS)
+        if isinstance(cfg.get("h3_sched_sol_attn"), dict):
+            ss_cfg.update(cfg["h3_sched_sol_attn"])
+        graph["15ssol"] = {
+            "class_type": "MiniMaxH3ScheduledSolAttentionPatch",
+            "inputs": {"model": model_out, **ss_cfg},
+        }
+        model_out = ["15ssol", 0]
+    elif cfg.get("h3_sol_attn"):
         # NVIDIA Sol-Attn Triton 稀疏注意力加速（与 SafeSageAttention 互斥防冲突，与 h3_reference_graph 完全对齐）
         sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
         graph["15sol"] = {
@@ -639,7 +734,17 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
                                   "shift_audio": float(cfg.get("shift_audio", 3.0))}}
         model_out = ["15", 0]
     eff_steps = int(cfg.get("steps", 24))
-    if cfg.get("h3_spectrum") and eff_steps >= 13:
+    if cfg.get("h3_liteca") and eff_steps >= 13:
+        # v5.13.0：WASasquatch/liteca-comfyui 分流低秩特征缓存（与 Spectrum 互斥；G4 实测锐度反超基线且音画零损）
+        lc_cfg = dict(H3_LITECA_DEFAULTS)
+        if isinstance(cfg.get("h3_liteca"), dict):
+            lc_cfg.update(cfg["h3_liteca"])
+        graph["15lc"] = {
+            "class_type": "LiteCaFeatureCache",
+            "inputs": {"model": model_out, **lc_cfg},
+        }
+        model_out = ["15lc", 0]
+    elif cfg.get("h3_spectrum") and eff_steps >= 13:
         sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}
         graph["15s"] = {
             "class_type": "SpectrumApplyMiniMaxH3",
@@ -884,7 +989,17 @@ def h3_reference_graph(
         graph["65"] = {"class_type": "MiniMaxH3FunControlNetApply", "inputs": fc_inputs}
         model_out = ["65", 0]
 
-    if cfg.get("h3_sol_attn"):
+    if cfg.get("h3_sched_sol_attn"):
+        # v5.13.0：H3 专用分步调度 Sol-Attn（G4 Blackwell SM120 实测 int8_qk + exact_kv 锁脸/口型/锐度全无损）
+        ss_cfg = dict(H3_SCHED_SOL_ATTN_DEFAULTS)
+        if isinstance(cfg.get("h3_sched_sol_attn"), dict):
+            ss_cfg.update(cfg["h3_sched_sol_attn"])
+        graph["16ssol"] = {
+            "class_type": "MiniMaxH3ScheduledSolAttentionPatch",
+            "inputs": {"model": model_out, **ss_cfg},
+        }
+        model_out = ["16ssol", 0]
+    elif cfg.get("h3_sol_attn"):
         # NVIDIA Sol-Attn Triton 稀疏注意力加速（与 SafeSageAttention 互斥防冲突；G4 96G 实测 tau=1.0 提速 2.46x 且 DYN/GNM/口型/ASR/声纹全保真）
         sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
         graph["16sol"] = {
@@ -945,7 +1060,17 @@ def h3_reference_graph(
                                   "shift_video": float(cfg.get("shift_video", 12.0)),
                                   "shift_audio": float(cfg.get("shift_audio", 3.0))}}
         model_out = ["16", 0]
-    if cfg.get("h3_spectrum") and eff_steps >= 13:
+    if cfg.get("h3_liteca") and eff_steps >= 13:
+        # v5.13.0：LiteCa per_stream 低秩特征缓存（与 Spectrum 互斥；G4 同镜同种 A/B 实测 159.7s、ArcFace 0.8114、锐度 66.57 全场最高）
+        lc_cfg = dict(H3_LITECA_DEFAULTS)
+        if isinstance(cfg.get("h3_liteca"), dict):
+            lc_cfg.update(cfg["h3_liteca"])
+        graph["16lc"] = {
+            "class_type": "LiteCaFeatureCache",
+            "inputs": {"model": model_out, **lc_cfg},
+        }
+        model_out = ["16lc", 0]
+    elif cfg.get("h3_spectrum") and eff_steps >= 13:
         # ComfyUI-Spectrum-MiniMax-H3 无损切比雪夫特征预测（置于 MiniMaxH3SigmaShift 之后，且仅实际执行步数 >=13 时挂载，杜绝低噪短步精修与 8 步 Turbo 糊画质）
         sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}
         graph["16s"] = {

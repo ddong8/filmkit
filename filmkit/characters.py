@@ -56,7 +56,20 @@ def load_characters(cfg, config_path):
                 ref_path = rp
             if not ref_path.is_file():
                 sys.exit(f"角色「{name}」的 reference 找不到:{ref_path}")
+        turnaround = {}
+        raw_ta = spec.get("turnaround")
+        if isinstance(raw_ta, dict):
+            for ang_k, ang_ref in raw_ta.items():
+                if not ang_ref:
+                    continue
+                ap = Path(ang_ref)
+                if not ap.is_absolute():
+                    cand_a = (base / ap).resolve()
+                    ap = cand_a if cand_a.is_file() else (ext_base / ap).resolve()
+                if ap.is_file():
+                    turnaround[str(ang_k).strip().lower()] = ap
         out[name] = {"reference": ref_path,
+                     "turnaround": turnaround,
                      "voice": spec.get("voice"),
                      "look": (spec.get("look") or "").strip()}
     return out
@@ -94,20 +107,88 @@ def expand_prompt(text, cast, characters, ref_index):
     return re.sub(r"\{([^{}]+)\}", sub, text or "")
 
 
-def plan_shot_references(cast, characters, extra_refs):
+def build_turnaround_sheet_prompt(name: str, look: str, *, style: str = "") -> str:
+    """生成 4 视角角色定妆三视图提示词（正面 / 45°微侧 / 90°正侧 / 背面），适配 MiniMax-H3-Image / Qwen-Image-Edit / FLUX Kontext。"""
+    base_look = (look or name or "character").strip()
+    st_prefix = f"{style.strip()}, " if (style or "").strip() else ""
+    return (
+        f"{st_prefix}Professional 4-panel horizontal character turnaround reference sheet of the exact same person "
+        f"({base_look}) from the reference portrait, arranged cleanly left-to-right in 4 equal columns on a plain "
+        "neutral matte studio grey background: [Panel 1] front view, [Panel 2] three-quarter 45-degree view, "
+        "[Panel 3] 90-degree side profile view, [Panel 4] back view. Identical face bone structure, hairstyle, "
+        "garment folds, collar trim, and natural matte skin texture across all four angles; strictly zero text, "
+        "zero labels, zero watermarks."
+    )
+
+
+def slice_turnaround_sheet(sheet_path: str | Path, out_dir: str | Path) -> dict[str, Path]:
+    """将横向 4 联角色三视图等宽裁切为 front / three_quarter / side / back 四张标准角参考图。"""
+    from PIL import Image
+
+    src = Path(sheet_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"角色三视图不存在: {src}")
+    dst = Path(out_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    stem = src.stem
+    names = ("front", "three_quarter", "side", "back")
+    out: dict[str, Path] = {}
+    with Image.open(src) as im:
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        col_w = w / 4.0
+        # 每列左右各内缩 1.5% 边缘防拼接缝黑线混入
+        margin = int(round(col_w * 0.015))
+        for i, ang in enumerate(names):
+            x0 = max(0, int(round(i * col_w)) + margin)
+            x1 = min(w, int(round((i + 1) * col_w)) - margin)
+            if x1 <= x0 + 8:
+                x0, x1 = int(round(i * col_w)), int(round((i + 1) * col_w))
+            tile = rgb.crop((x0, 0, x1, h))
+            p_out = dst / f"{stem}_{ang}.jpg"
+            tile.save(p_out, quality=94)
+            out[ang] = p_out
+    return out
+
+
+def _pick_character_angle_ref(char_spec: dict, shot_angle: str = "") -> Path | None:
+    """按镜头角度优先取角色三视图对应角度参考图，无对应角度时平滑回落主定妆照 reference。"""
+    ta = char_spec.get("turnaround") if isinstance(char_spec, dict) else None
+    ang = str(shot_angle or "").strip().lower()
+    if isinstance(ta, dict) and ta and ang:
+        if any(k in ang for k in ("back", "rear", "ots", "over_shoulder")):
+            for cand_k in ("back", "three_quarter", "side"):
+                if ta.get(cand_k):
+                    return ta[cand_k]
+        elif any(k in ang for k in ("side", "profile")):
+            for cand_k in ("side", "three_quarter"):
+                if ta.get(cand_k):
+                    return ta[cand_k]
+        elif any(k in ang for k in ("three_quarter", "3/4", "angle")):
+            if ta.get("three_quarter"):
+                return ta["three_quarter"]
+        elif "front" in ang and ta.get("front"):
+            return ta["front"]
+    return char_spec.get("reference") if isinstance(char_spec, dict) else None
+
+
+def plan_shot_references(cast, characters, extra_refs, *, shot_angle: str = ""):
     """算出本镜要用哪些参考图,以及每个角色对应的下标。
 
     extra_refs 是配置里显式写的 reference_images(老写法),排在角色图前面,
     保证老配置里 <Picture 1> 仍然指向同一张图。
+    当提供 shot_angle 且角色配置了 turnaround 多角度表时，自动匹配对应视角参考图。
     返回 (本镜参考图 Path 列表, {名字: 下标})。
     """
     paths = list(extra_refs)
     index = {}
     for name in cast:
         c = characters.get(name)
-        if not c or not c.get("reference"):
+        if not c:
             continue
-        p = c["reference"]
+        p = _pick_character_angle_ref(c, shot_angle=shot_angle)
+        if not p:
+            continue
         if p not in paths:
             paths.append(p)
         index[name] = paths.index(p) + 1

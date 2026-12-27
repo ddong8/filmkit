@@ -53,6 +53,12 @@ MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
     "h3_latent_2d": [
         ("LBH-123-AI/Minimax_h3_latent_Upscaler", "minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors", "latent_upscale_models/minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors"),
     ],
+    # v5.13.0：本地零 API 原生配乐引擎 MiniMax-Music-3 (ComfyUI 0.50+ 内置节点 MiniMaxMusic3TextEncode)
+    "minimax_music3": [
+        ("Comfy-Org/MiniMax-Music-3", "diffusion_models/minimax_music3_dit_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-Music-3", "text_encoders/minimax_music3_text_encoder_pruned_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-Music-3", "vae/minimax_music3_dav.safetensors"),
+    ],
     "flashvsr": [
         ("1038lab/FlashVSR", "FlashVSR1_1.safetensors", "FlashVSR/FlashVSR1_1.safetensors"),
         ("1038lab/FlashVSR", "Wan2.1_VAE.safetensors", "FlashVSR/Wan2.1_VAE.safetensors"),

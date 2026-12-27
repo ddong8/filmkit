@@ -398,9 +398,10 @@ def _build_setup_code(
     need_flashvsr_nodes = any(k == "flashvsr" for k in model_keys)
     need_latentsync_nodes = any(k == "latentsync" for k in model_keys)
     need_musetalk_nodes = any(k == "musetalk" for k in model_keys)
-    need_h3_safe_sage = bool(enable_h3_safe_sage) and any(
+    need_h3_accel_nodes = any(
         k in ("h3", "h3_ref2va", "h3_bf16", "h3_ref2va_bf16") for k in model_keys
     )
+    need_h3_safe_sage = bool(enable_h3_safe_sage) and need_h3_accel_nodes
     need_teacache = bool(enable_teacache) and any(
         k in ("h3", "h3_ref2va", "h3_bf16", "h3_ref2va_bf16", "wan22_i2v") for k in model_keys
     )
@@ -558,6 +559,34 @@ if {bool(need_musetalk_nodes)!r}:
                     Path(tmp).write_text("\\n".join(lines) + "\\n")
                     subprocess.run(f"pip install -q -r {{tmp}}", shell=True)
     patches_applied.append("comfyui_musetalk_installed")
+
+if {bool(need_h3_accel_nodes)!r}:
+    cn = comfy_dir / "custom_nodes"
+    for name, url in [
+        ("ComfyUI-sol-attn", "https://github.com/Saganaki22/ComfyUI-sol-attn.git"),
+        ("liteca-comfyui", "https://github.com/WASasquatch/liteca-comfyui.git"),
+        ("ComfyUI-Spectrum-MiniMax-H3", "https://github.com/xmarre/ComfyUI-Spectrum-MiniMax-H3.git"),
+        ("ComfyUI-H3-AudioRefine", "https://github.com/Adudeguyman/ComfyUI-H3-AudioRefine.git"),
+    ]:
+        try:
+            d = cn / name
+            if not d.exists():
+                subprocess.run(f"git clone --depth 1 {{url}} {{d}}", shell=True, check=False, timeout=90)
+                req = d / "requirements.txt"
+                if req.is_file():
+                    lines = [
+                        l for l in req.read_text().splitlines()
+                        if l.strip() and not l.strip().startswith("#")
+                        and not any(l.strip().lower().startswith(p) for p in ("torch", "triton", "sageattention"))
+                    ]
+                    if lines:
+                        tmp = f"/tmp/req_{{name}}.txt"
+                        Path(tmp).write_text("\\n".join(lines) + "\\n")
+                        subprocess.run(f"pip install -q -r {{tmp}}", shell=True, check=False, timeout=120)
+            if d.exists():
+                patches_applied.append(f"h3_accel_{{name}}")
+        except Exception as _ha_e:
+            print(f"H3_ACCEL_SKIP {{name}}:", _ha_e, flush=True)
 
 if {bool(need_h3_safe_sage)!r}:
     cn = comfy_dir / "custom_nodes"
