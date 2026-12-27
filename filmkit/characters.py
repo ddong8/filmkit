@@ -122,8 +122,8 @@ def build_turnaround_sheet_prompt(name: str, look: str, *, style: str = "") -> s
 
 
 def slice_turnaround_sheet(sheet_path: str | Path, out_dir: str | Path) -> dict[str, Path]:
-    """将横向 4 联角色三视图等宽裁切为 front / three_quarter / side / back 四张标准角参考图。"""
-    from PIL import Image
+    """将横向 4 联角色三视图等宽裁切为 front / three_quarter / side / back 四张标准角参考图（优先 PIL，无 Pillow 时自动降级 ffmpeg）。"""
+    import subprocess
 
     src = Path(sheet_path)
     if not src.is_file():
@@ -133,22 +133,38 @@ def slice_turnaround_sheet(sheet_path: str | Path, out_dir: str | Path) -> dict[
     stem = src.stem
     names = ("front", "three_quarter", "side", "back")
     out: dict[str, Path] = {}
-    with Image.open(src) as im:
-        rgb = im.convert("RGB")
-        w, h = rgb.size
-        col_w = w / 4.0
-        # 每列左右各内缩 1.5% 边缘防拼接缝黑线混入
-        margin = int(round(col_w * 0.015))
+    try:
+        from PIL import Image
+
+        with Image.open(src) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            col_w = w / 4.0
+            # 每列左右各内缩 1.5% 边缘防拼接缝黑线混入
+            margin = int(round(col_w * 0.015))
+            for i, ang in enumerate(names):
+                x0 = max(0, int(round(i * col_w)) + margin)
+                x1 = min(w, int(round((i + 1) * col_w)) - margin)
+                if x1 <= x0 + 8:
+                    x0, x1 = int(round(i * col_w)), int(round((i + 1) * col_w))
+                tile = rgb.crop((x0, 0, x1, h))
+                p_out = dst / f"{stem}_{ang}.jpg"
+                tile.save(p_out, quality=94)
+                out[ang] = p_out
+        return out
+    except ImportError:
+        from filmkit import video as vid
+
+        ff = vid.find_ffmpeg(None)
         for i, ang in enumerate(names):
-            x0 = max(0, int(round(i * col_w)) + margin)
-            x1 = min(w, int(round((i + 1) * col_w)) - margin)
-            if x1 <= x0 + 8:
-                x0, x1 = int(round(i * col_w)), int(round((i + 1) * col_w))
-            tile = rgb.crop((x0, 0, x1, h))
             p_out = dst / f"{stem}_{ang}.jpg"
-            tile.save(p_out, quality=94)
+            crop_expr = f"crop=iw/4*0.97:ih:iw/4*{i}+iw/4*0.015:0"
+            subprocess.run(
+                [ff, "-y", "-v", "error", "-i", str(src), "-vf", crop_expr, "-q:v", "2", str(p_out)],
+                check=True,
+            )
             out[ang] = p_out
-    return out
+        return out
 
 
 def _pick_character_angle_ref(char_spec: dict, shot_angle: str = "") -> Path | None:

@@ -288,24 +288,26 @@ def test_register_external_film_triggers_background_cdn_sync(tmp_path: Path):
 
 
 def test_turnaround_sheet_slicing_and_angle_ref_selection(tmp_path: Path):
-    """验证 4 视角角色三视图提示词、4 等分裁切与 plan_shot_references 按镜头角度自动挑图。"""
-    from PIL import Image
+    """验证 4 视角角色三视图提示词、4 等分裁切与 plan_shot_references 按镜头角度自动挑图（兼容无 Pillow 精简环境）。"""
     from filmkit import characters
 
     p_prompt = characters.build_turnaround_sheet_prompt("林昭月", "25岁素衣民女", style="明代实拍电影")
     assert "front view" in p_prompt and "side profile" in p_prompt and "back view" in p_prompt
 
-    # 生成 800x400 四色条纹三视图样张
+    # 用 FFmpeg 生成 800x400 样张，避免 CI 精简镜像缺少 Pillow
     sheet = tmp_path / "lin_sheet.jpg"
-    im = Image.new("RGB", (800, 400))
-    colors = [(220, 40, 40), (40, 200, 40), (40, 80, 220), (210, 190, 40)]
-    for i, col in enumerate(colors):
-        im.paste(Image.new("RGB", (200, 400), col), (i * 200, 0))
-    im.save(sheet)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=800x400:rate=1",
+            "-frames:v", "1", str(sheet),
+        ],
+        check=True,
+    )
 
     sliced = characters.slice_turnaround_sheet(sheet, tmp_path / "sliced")
     assert set(sliced.keys()) == {"front", "three_quarter", "side", "back"}
-    assert all(p.is_file() for p in sliced.values())
+    assert all(p.is_file() and p.stat().st_size > 1000 for p in sliced.values())
 
     chars = {"lin": {"reference": sliced["front"], "turnaround": sliced, "look": "素衣民女"}}
     paths_side, idx_side = characters.plan_shot_references(["lin"], chars, [], shot_angle="side_profile")
