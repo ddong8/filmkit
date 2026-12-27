@@ -1645,6 +1645,17 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         cfg["steps"] = max(4, min(40, int(os.environ["FILMKIT_H3_STEPS"])))
     if spec.extra_loras:
         cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(spec.extra_loras))
+    realism_loras, realism_triggers = graphs.resolve_h3_realism_loras(
+        client,
+        enabled=bool(cfg.get("h3_realism_loras", True)),
+        preset=str(getattr(spec, "preset", "") or ""),
+    )
+    if realism_loras:
+        log(
+            "[COMFY READY] 已自动挂载写实去油+动作连续性 LoRA: "
+            + ", ".join(f"{x['name']}@{float(x['strength']):.2f}" for x in realism_loras)
+            + (f" (trigger={','.join(realism_triggers)})" if realism_triggers else "")
+        )
     sol_attn_mode = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "draft") or "draft").strip().lower()
     has_sol_attn = graphs.resolve_sol_attn(client)
     sol_attn_on_drafts = bool(has_sol_attn and sol_attn_mode not in ("0", "false", "off", "none"))
@@ -1903,6 +1914,10 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         shot_cfg = dict(cfg)
         if s.get("loras"):
             shot_cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(s.get("loras") or []))
+        if realism_loras and bool(s.get("h3_realism_loras", True)):
+            shot_cfg, prompt = graphs.apply_h3_realism_loras(
+                shot_cfg, prompt, loras=realism_loras, triggers=realism_triggers,
+            )
         shot_cfg, prompt = _apply_auto_character_loras(spec, client, refs, shot_cfg, prompt)
         if s.get("context_windows"):
             shot_cfg["context_windows"] = s["context_windows"]
@@ -2275,9 +2290,16 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         face_keys = spec.face_refs_for(s)
         face_paths = [spec.ref_files[k] for k in face_keys]
         prompt = spec.h3_prompt(s, has_voice_anchor=bool(anc_name))
+        shot_cfg_single = dict(cfg)
+        if s.get("loras"):
+            shot_cfg_single["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(s.get("loras") or []))
+        if realism_loras and bool(s.get("h3_realism_loras", True)):
+            shot_cfg_single, prompt = graphs.apply_h3_realism_loras(
+                shot_cfg_single, prompt, loras=realism_loras, triggers=realism_triggers,
+            )
         refs = [spec.ref_files.get(k) or spec.prop_bible[k]["path"] for k in shot_ref_keys if k in uploaded]
         sources = [*refs, ff_local, lf_local, anchors_local.get(anc_key) if anc_name else None]
-        key = digest((cfg, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
+        key = digest((shot_cfg_single, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
             m = read_record(meta_file)
@@ -2305,15 +2327,16 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 shot_eff_refs = ([ff_remote] if (ff_remote and not ref_names and "<Picture 1>" in eff_prompt) else ref_names)
                 if hasattr(client, "ensure_model_clean"):
                     _m_tag = (fl2va_models["diffusion"] if use_shot_fl2va else models["diffusion"])
-                    client.ensure_model_clean(f"h3:{_m_tag}:shot")
+                    _l_sig = json.dumps(shot_cfg_single.get("loras") or shot_cfg_single.get("lora") or "", sort_keys=True, ensure_ascii=False)
+                    client.ensure_model_clean(f"h3:{_m_tag}:shot:loras={_l_sig}")
                 if use_shot_fl2va:
                     g = graphs.h3_graph(
-                        cfg, _resolve_run_models(fl2va_models, cfg, sol_vae_name), _normalize_fl2va_prompt(eff_prompt), seed, int(s.get("length", 141)), f"{spec.slug}_s{idx:02d}_t{attempt}",
+                        shot_cfg_single, _resolve_run_models(fl2va_models, shot_cfg_single, sol_vae_name), _normalize_fl2va_prompt(eff_prompt), seed, int(s.get("length", 141)), f"{spec.slug}_s{idx:02d}_t{attempt}",
                         first_frame=ff_remote, last_frame=lf_remote,
                     )
                 else:
                     g = graphs.h3_reference_graph(
-                        cfg, _resolve_run_models(models, cfg, sol_vae_name), eff_prompt, seed, int(s.get("length", 141)), shot_eff_refs, f"{spec.slug}_s{idx:02d}_t{attempt}",
+                        shot_cfg_single, _resolve_run_models(models, shot_cfg_single, sol_vae_name), eff_prompt, seed, int(s.get("length", 141)), shot_eff_refs, f"{spec.slug}_s{idx:02d}_t{attempt}",
                         ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote, last_frame=lf_remote,
                     )
                 t0 = time.time()

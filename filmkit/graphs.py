@@ -137,10 +137,21 @@ H3_TURBO_PRESET = {
     "lora_strength": 1.0,
 }
 
-# LBH-123-AI Minimax-H3 3D Latent Upscaler 二段低噪精修时间表（v4.3 实测修正：0.9035 会轻微重排嘴型，0.55 低噪精修严格锁死确认版口型与表情同时补足 1080P 皮肤/布料微肌理）
+# LBH-123-AI Minimax-H3 3D/2D Latent Upscaler 二段低噪精修时间表
+# v5.12.1：补充 0.22 极低重绘时间表供低显存/无 SeedVR2 环境锁脸锁口型调用；默认高精超分仍走双进程 SeedVR2 7B FP16
 H3_LATENT_REFINE_SIGMAS = "0.55, 0.32, 0.14, 0.0000"
+H3_LATENT_REFINE_SIGMAS_LOW_DENOISE = "0.22, 0.13, 0.05, 0.0000"
 # 未挂载 Turbo 蒸馏 LoRA 时的安全多步低噪精修时间表（杜绝非蒸馏底座强跑 3 步 Euler 欠去噪糊脸）
 H3_LATENT_REFINE_SIGMAS_FULL = "0.55, 0.47, 0.39, 0.31, 0.23, 0.15, 0.08, 0.03, 0.0000"
+
+# v5.12.1 实测验证的 H3 写实去油 + 动作连续性修复默认一采组合（G4 同镜同种 A/B 实测锁脸 +0.0756、盯镜 0%、零额外耗时）
+H3_REALISM_DEFAULT_LORAS: tuple[tuple[str, str, float, str], ...] = (
+    ("h3-realism-people-t2v-i2v-r2v.safetensors", "h3-realism-people", 0.45, "r34l1sm"),
+    ("Motion_Repair_V2.safetensors", "motion_repair_v2", 0.40, ""),
+)
+H3_NON_REALISTIC_PRESETS: frozenset[str] = frozenset({
+    "anime", "2d_anime", "cel_shaded", "ink_wash", "cyberpunk_anime", "cartoon", "comic", "manga", "pixar_3d",
+})
 
 
 def resolve_h3_spectrum(client) -> bool:
@@ -214,6 +225,99 @@ def resolve_lora_model(client, wanted="turbo_fusion"):
         return None
     except Exception:
         return None
+
+
+def is_realistic_h3_preset(preset: str = "") -> bool:
+    """判断剧集画风是否为真人写实类（二次元/水墨/卡通画风严禁误挂写实人像去油 LoRA）。"""
+    p = str(preset or "").strip().lower()
+    if not p:
+        return True
+    if p in H3_NON_REALISTIC_PRESETS:
+        return False
+    return not any(tok in p for tok in ("anime", "manga", "comic", "cartoon", "cel_shaded", "ink_wash", "2d_"))
+
+
+def resolve_h3_realism_loras(
+    client,
+    *,
+    enabled: bool = True,
+    preset: str = "",
+) -> tuple[list[dict[str, object]], list[str]]:
+    """探测远端 ComfyUI 是否已安装实测验证的写实去油 + Motion_Repair_V2 双 LoRA（未装静默回落，不报错）。"""
+    import os
+
+    if not enabled or not is_realistic_h3_preset(preset):
+        return [], []
+    env_flag = str(os.environ.get("FILMKIT_H3_REALISM_LORAS", "1") or "1").strip().lower()
+    if env_flag in ("0", "false", "off", "none", "no"):
+        return [], []
+    try:
+        if not (hasattr(client, "has_node") and client.has_node("LoraLoaderModelOnly")):
+            return [], []
+        avail = client.combo_options("LoraLoaderModelOnly", "lora_name") or []
+        if not avail:
+            return [], []
+    except Exception:
+        return [], []
+
+    resolved: list[dict[str, object]] = []
+    triggers: list[str] = []
+    avail_list = [str(x) for x in avail if str(x or "").strip()]
+    for exact_name, token, default_strength, trigger in H3_REALISM_DEFAULT_LORAS:
+        picked = None
+        if exact_name in avail_list:
+            picked = exact_name
+        else:
+            hits = [o for o in avail_list if token in o.lower()]
+            if hits:
+                hits.sort()
+                picked = hits[0]
+        if picked:
+            resolved.append({"name": picked, "strength": float(default_strength)})
+            if trigger and trigger not in triggers:
+                triggers.append(trigger)
+    return resolved, triggers
+
+
+def apply_h3_realism_loras(
+    cfg: dict,
+    prompt_text: str,
+    *,
+    loras: list[dict[str, object]] | None,
+    triggers: list[str] | None = None,
+) -> tuple[dict, str]:
+    """将探测到的写实去油/动作修复 LoRA 去重并入 cfg['loras']，并仅在触发词缺失时前置注入。"""
+    if not loras:
+        return dict(cfg), str(prompt_text)
+    out_cfg = dict(cfg)
+    existing = list(out_cfg.get("loras") or [])
+    seen: set[str] = set()
+    for item in existing:
+        if isinstance(item, str) and item.strip():
+            seen.add(item.strip().lower())
+        elif isinstance(item, dict) and str(item.get("name") or "").strip():
+            seen.add(str(item["name"]).strip().lower())
+        elif isinstance(item, (tuple, list)) and item and str(item[0] or "").strip():
+            seen.add(str(item[0]).strip().lower())
+    if out_cfg.get("lora"):
+        seen.add(str(out_cfg["lora"]).strip().lower())
+    merged = list(existing)
+    added_any = False
+    for entry in loras:
+        lname = str(entry.get("name") or "").strip()
+        if not lname or lname.lower() in seen:
+            continue
+        merged.append({"name": lname, "strength": float(entry.get("strength", 0.45))})
+        seen.add(lname.lower())
+        added_any = True
+    if merged:
+        out_cfg["loras"] = merged
+    out_prompt = str(prompt_text)
+    if added_any and triggers:
+        missing = [tg for tg in triggers if tg and tg.lower() not in out_prompt.lower()]
+        if missing:
+            out_prompt = ", ".join(missing) + ", " + out_prompt
+    return out_cfg, out_prompt
 
 
 def resolve_h3_latent_upscaler(client, wanted=""):

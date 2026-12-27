@@ -253,6 +253,16 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         has_tc_node = bool(hasattr(client, "has_node") and client.has_node("TeaCache"))
         if not has_tc_node:
             eff_cfg["h3_teacache"] = False
+    if engine == "h3":
+        _rl_loras, _rl_trigs = graphs.resolve_h3_realism_loras(
+            client,
+            enabled=bool(eff_cfg.get("h3_realism_loras", True) and shot.get("h3_realism_loras", True)),
+            preset=str(eff_cfg.get("preset") or ""),
+        )
+        if _rl_loras:
+            eff_cfg, base_text = graphs.apply_h3_realism_loras(
+                eff_cfg, base_text, loras=_rl_loras, triggers=_rl_trigs,
+            )
     use_ref2va = engine == "h3" and (bool(ref_audio_names) or bool(ref_names))
     if use_ref2va and ref_names:
         eff_cfg.setdefault("ref_image_size", "max")

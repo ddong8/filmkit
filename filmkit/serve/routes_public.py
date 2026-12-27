@@ -122,7 +122,9 @@ def _clean_public_title(raw_title: str, ep_num: int, *, is_compilation: bool = F
     if is_compilation:
         t = re.sub(r"^\d+分[半\d秒]*", "", t).strip()
         return t if (t and len(t) <= 24 and not _INTERNAL_NOTE_RE.search(t)) else "完整合集版"
+    t = re.sub(r"^(第\s*\d+\s*集)\s*[：:·]\s*\1\s*[：:·]?\s*", r"\1 · ", t)
     t = re.sub(r"^(第\s*\d+\s*集)\s*[：:]\s*", r"\1 · ", t)
+    t = re.sub(r"^(第[一二三四五六七八九十]+[集幕])\s*[：:·]\s*\1\s*[：:·]?\s*", r"\1 · ", t)
     t = re.sub(r"^(第[一二三四五六七八九十]+[集幕])\s*[：:]\s*", r"\1 · ", t)
     return t or f"第{ep_num}集"
 

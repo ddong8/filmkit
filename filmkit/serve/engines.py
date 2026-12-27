@@ -1668,6 +1668,17 @@ def _animate_via_comfy_h3(
                     added_trigs.append(tg)
             if cur_loras:
                 cfg["loras"] = cur_loras
+    # v5.12.1：真人写实画风且云端已装去油/动作修复 LoRA 时自动挂载（与 CLI production.py/shots.py 逻辑保持 100% 一致）
+    _rl_loras, _rl_trigs = graphs.resolve_h3_realism_loras(
+        client,
+        enabled=bool(settings.get("h3_realism_loras", True)),
+        preset=preset,
+    )
+    if _rl_loras:
+        cfg, _ = graphs.apply_h3_realism_loras(cfg, "", loras=_rl_loras, triggers=None)
+        for _tg in _rl_trigs:
+            if _tg and _tg not in added_trigs:
+                added_trigs.append(_tg)
     want_latent_upscale = str(settings.get("h3_upscale_engine") or "seedvr2").strip().lower() == "h3_latent"
     can_save_latent = bool(
         settings.get("h3_save_video_latent", True)
