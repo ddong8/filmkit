@@ -2240,7 +2240,8 @@ def _build_architect_prompt(
         "2) 黄金 3 秒与清晰筹码（第 1 场）：开局直接亮明具体冲突筹码（哪套房/哪笔钱/哪份合同/哪件证物、谁在逼谁做什么），让新观众第一眼就完全看懂局势，严禁没头没脑的半截黑话谜语，严禁末场突然天降前文零铺垫的陌生大佬（如某董/某总）；\n"
         "3) 让观众看到人物互相改变选择。写清关键双方的姓名和位置，重要冲突场用 duel 列出同处一地的两个直接对手。把相邻的亮底牌和抢证物交给不同人，禁止用主角连讲结论代替行动。标题只写困境，保留结局；\n"
         "4) 物理与空间因果严密：任何角色离开盯防、转场汇合、取证反制都必须写出经得起推敲的物理逻辑，都市/古装文戏一律用真实纸质契约/钢印公证/账册信物，严禁编造执法记录仪、领夹录音笔、对讲机等违和保安小道具；\n"
-        "5) 严守信息差矩阵与结尾强高潮/悬念：每场明确「谁比谁多知道一条情报」，结尾爽点或悬念必须真正落到末场的具体动作与台词拍中。\n\n"
+        "5) 严守信息差矩阵与结尾强高潮/悬念：每场明确「谁比谁多知道一条情报」，结尾爽点或悬念必须真正落到末场的具体动作与台词拍中；\n"
+        "6) 商业爆款多场景空间律动：单集必须跨越 2~4 个有光影与材质反差的独立物理空间（每 20~30 秒切换一次空间，全剧 6 集规划 6~8 个不同场景），严禁整集困在同一个房间里站桩对话。\n\n"
         f"剧集信息：第 {episode_num} 集《{title or '未命名'}》｜题材/风格：{genre or '古装历史悬疑精品短剧'}\n"
         f"本集核心指令/梗概：\n{topic.strip()}\n\n"
         f"{pitch_block}\n"
@@ -2651,7 +2652,8 @@ def _build_director_prompt(
             "3) 自然影视 180 度视线轴线（必须遵守）：人物在真实空间里彼此对话和互动，默认按机位使用 `off_left` / `off_right`（正反打看画外对手）、`each_other`（双人同框互看）、`near_axis`（近轴对话微偏镜头一侧）或 `at_prop`（低头看关键道具），严禁把整部剧拍成全员盯着镜头播报！`to_camera` 仅限极少数刻意打破第四面墙的主观镜头；\n"
             "3b) 3D 场景光源地理锁 + 动作遮丑快切 + 带字信物防乱码（2026 院线级短剧铁律）：每场戏必须输出 `light_geography` 锁死主光与阴影方位（例如主光恒定在镜头左侧 3/4、右侧柔和补光，同一场所有正反打/切镜绝不左右翻光）；遇到拔刀/擒拿/摔杯/近身格斗等复杂肢体交互时，严禁单拍连续扭打 >4 秒，必须按「起势 1s -> 撞击瞬切 -> 对手震惊反应」切镜遮丑；遇到证书、合同、密信、手机屏等道具时，拍清持握与交接，保留参考图案，没有原稿时展示无字背面或侧面，禁止编造字样。\n"
             "4) 英文 `sound` 写明具体物理拟音词（供 MMAudio v2 44k 帧级拟音使用）；\n"
-            "5) 保留原台词和发言人，英文 tone 写重音与呼吸。对白按每秒约 2.4 字另留 0.65 秒气口；无声反应 1.8~3 秒。超预算时保留完整语句交由后续分段，不压缩口播。\n\n"
+            "5) 保留原台词和发言人，英文 tone 写重音与呼吸。对白按每秒约 2.4 字另留 0.65 秒气口；无声反应 1.8~3 秒。超预算时保留完整语句交由后续分段，不压缩口播；\n"
+            "6) 商业多场景与黄金 3 秒钩子：第 1 场首拍须在 3.5 秒内直给强冲突动作/物证微距爆点（绝不做慢吞吞 6 秒空镜），全集涵盖 2~4 个有光影反差的独立场景，跨场景切镜配 `audio_bridge: \"jcut\"` 声音先导、听者反应镜配 `\"lcut\"` 台词尾音自然延展。\n\n"
             f"角色外貌表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
             f"{('画面连戏约束：' + continuity_summary) if continuity_summary else ''}\n"
             f"终审锁定完整文学剧本：\n{_dump_full_json(locked_draft, max_chars=32000)}\n\n"
@@ -2707,7 +2709,8 @@ def _build_director_prompt(
         "连续三句以上，第一条关键信息出现后就让听者介入，拍他被打断的动作。反应镜从第一帧即为目标景别，表演时保持人脸大小。\n"
         "3) `prompt` 必须写细致的英文电影画面描述，把文学剧本里的 `physical_tell` 具象化为镜头、光线、道具交互与自然微动作（按题材匹配清透柔光人像或对应时代电影质感，无文字水印）；\n"
         "4) `acting` 把 `subtext` 与 `tone` 凝练为给视频模型与配音的表演指导；\n"
-        "5) 写明 scene_idx 对应文学场次。两人对峙优先让真正对手同框 two_shot 或过肩 ots，镜头在对手方向。反转优先拍听者或物证的无词动作，保留朝向与持有人。对白时长按每秒约 2.4 字另留气口，不要整齐的念稿节奏。\n\n"
+        "5) 写明 scene_idx 对应文学场次。两人对峙优先让真正对手同框 two_shot 或过肩 ots，镜头在对手方向。反转优先拍听者或物证的无词动作，保留朝向与持有人。对白时长按每秒约 2.4 字另留气口，不要整齐的念稿节奏；\n"
+        "6) 2026 商业爆款节奏铁律：单集跨越 2~4 个有光影材质反差的独立物理空间（每 20~30s 切场），第 1 镜为 <=3.5s 黄金 3 秒强冲突/特写视觉钩子（绝不慢摇空镜），单集约 16~20 镜（均镜 2.0~4.0s，穿插 1.8~2.8s 无词反应/道具微距插镜），切场与插入镜善用 `audio_bridge: \"jcut\"`（声先入画）与 `\"lcut\"`（话尾拖入反应镜）。\n\n"
         f"角色表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
         f"{('画面连戏约束：' + continuity_summary) if continuity_summary else ''}\n"
         f"终审锁定完整文学剧本：\n{_dump_full_json(locked_draft, max_chars=32000)}\n\n"
@@ -3081,6 +3084,9 @@ def _finalize_direction(draft: dict[str, Any], director: dict[str, Any] | None, 
     if studio:
         result["shots"] = h3_scenes_to_studio(scenes, raw)
         result["storyboard_audit"] = cine.audit_storyboard_diversity(result["shots"])
+        result["viral_pacing_audit"] = cine.audit_viral_pacing_and_scenes(result["shots"])
+    else:
+        result["viral_pacing_audit"] = cine.audit_viral_pacing_and_scenes(scenes)
     result["camera_choreography_audit"] = cine.audit_camera_choreography(scenes)
     return result
 
@@ -3278,7 +3284,7 @@ def run_writers_room(
     episode_num: int = 1,
     genre: str = "",
     num_scenes: int = 5,
-    num_shots: int = 12,
+    num_shots: int = 18,
     characters: list[dict[str, Any]] | None = None,
     story_ledger: dict[str, Any] | None = None,
     lorebook_entries: list[dict[str, Any]] | None = None,
@@ -3310,7 +3316,7 @@ def run_writers_room(
     chars = list(characters or [])
     base_ledger = normalize_story_ledger(story_ledger)
     n_scenes = max(2, min(8, int(num_scenes or 5)))
-    n_shots = max(4, min(24, int(num_shots or 12)))
+    n_shots = max(4, min(24, int(num_shots or 18)))
     max_rd = max(1, min(4, int(max_rounds or 2)))
     tgt = max(65, min(98, int(target_score or 85)))
     p_cnt = int(pitch_count if pitch_count is not None else (st.get("writers_room_pitch_count") if st.get("writers_room_pitch_count") is not None else 3))
@@ -3813,7 +3819,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--ep", type=int, default=1, help="集数序号")
     ap.add_argument("--genre", default="古装历史悬疑精品短剧", help="题材风格")
     ap.add_argument("--scenes", type=int, default=5, help="场次数（2~8）")
-    ap.add_argument("--shots", type=int, default=12, help="目标分镜数（studio_shots 模式）")
+    ap.add_argument("--shots", type=int, default=18, help="目标分镜数（studio_shots 模式，商业竖屏短剧默认 18 镜）")
     ap.add_argument("--pitches", type=int, default=3, help="3 路提案头脑风暴数（1~3）")
     ap.add_argument("--format", dest="fmt", choices=["h3_scenes", "studio_shots"], default="h3_scenes")
     ap.add_argument("--rounds", type=int, default=2, help="审稿改稿最大轮次（1~4）")

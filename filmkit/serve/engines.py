@@ -760,6 +760,10 @@ def run_ai_breakdown(
         "[Anti-Repetition & Cross-Episode Evolution Rules]\n"
         "- Avoid repeating the exact same `shot_scale` and `camera_angle` for more than 2 consecutive shots.\n"
         "- For sequel episodes (Ep 2+), evolve the physical location, lighting atmosphere, wardrobe styling, and dramatic conflict beat order so episodes feel fresh.\n"
+        "[2026 Commercial Micro-Drama Multi-Scene & Golden-3s Hook Standard]\n"
+        "- Multi-Scene Spatial Rhythm: Every 60–90s episode MUST span 2–4 distinct physical locations with clear lighting/material contrast (shifting physical space every 20–30s; 6–8 distinct spaces across a 6-episode series) — NEVER trap an entire episode in a single room.\n"
+        "- Golden 0–3s Explosive Opening Hook: Shot #1 MUST open immediately on high-conflict visual impact, dramatic prop macro, or sudden confrontation (`<= 3.5s`), NEVER a slow 5–6s calm establishing wide shot.\n"
+        "- Commercial Vertical Pacing & Cinema Sound Bridges: Aim for crisp 2.0–4.2s shots (`16–20` cuts per 60–80s episode, ASL `<= 3.6s`), alternating concise dialogue shots with 1.8–2.8s reaction/prop inserts. Use `audio_bridge: \"jcut\"` on scene-shift/insert cuts so incoming room tone/foley leads the picture by ~0.28s, and `audio_bridge: \"lcut\"` when a speaker's tail voice bridges into the listener's silent reaction.\n"
     )
     if str(engine or "").strip().lower() == "h3" and bool(settings.get("h3_scene_mode", False)):
         drama_addon += (
@@ -798,6 +802,7 @@ def run_ai_breakdown(
                 planned["duration"] = max(float(planned.get("duration") or 0), float(source["duration"]))
         spec["shots"] = cine.enforce_camera_choreography(spec["shots"])
         spec["storyboard_audit"] = cine.audit_storyboard_diversity(spec["shots"])
+        spec["viral_pacing_audit"] = cine.audit_viral_pacing_and_scenes(spec["shots"])
     return used_model, spec
 
 

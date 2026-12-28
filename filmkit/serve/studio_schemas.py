@@ -130,7 +130,7 @@ class WritersRoomReq(BaseModel):
     story_text: str = ""
     title: str = ""
     num_scenes: int = 5
-    shots: int = 12
+    shots: int = 18
     pitch_count: int | None = None
     max_rounds: int | None = None
     target_score: int | None = None

@@ -473,11 +473,158 @@ def _flatten_scene_beats_for_audit(shots: list[dict[str, Any]]) -> list[dict[str
                 "camera_angle": str(b.get("camera_angle") or "") or infer_camera_angle({"action": cam}),
                 "eyeline": str(b.get("eyeline") or "") or ("each_other" if len(s.get("refs") or []) >= 2 else "off_right"),
                 "location": s.get("location"),
+                "scene_id": s.get("scene_id"),
+                "color_group": s.get("color_group"),
                 "outfit": s.get("outfit"),
+                "emotion": s.get("emotion"),
+                "audio_bridge": b.get("audio_bridge") or s.get("audio_bridge"),
+                "reaction_cut": bool(b.get("reaction_cut") or s.get("reaction_cut")),
+                "reaction_duration": b.get("reaction_duration") if b.get("reaction_duration") is not None else s.get("reaction_duration"),
+                "no_face": bool(b.get("no_face") or s.get("no_face")),
+                "last_frame": s.get("last_frame") or s.get("last_frame_path"),
+                "trim_target_sec": s.get("trim_target_sec"),
                 "weapon_action": bool(b.get("weapon_action") or s.get("weapon_action")),
                 "must_show_events": b.get("must_show_events") or [],
             })
     return flat
+
+
+def _effective_cut_duration_sec(shot: dict[str, Any]) -> float:
+    """估算单镜成片实际停留时长（计入无词反应/插镜的 reaction_duration 与可选 trim_target_sec）。"""
+    base = infer_duration_sec(shot)
+    line = str(shot.get("line") or shot.get("dialogue") or "").strip()
+    if not line and bool(shot.get("reaction_cut")):
+        rd = shot.get("reaction_duration")
+        if rd is not None:
+            try:
+                rd_f = float(rd)
+                if 0.8 <= rd_f < base:
+                    return round(rd_f, 2)
+            except (TypeError, ValueError):
+                pass
+    tt = shot.get("trim_target_sec")
+    if tt is not None:
+        try:
+            tt_f = float(tt)
+            if 0.8 <= tt_f < base:
+                return round(tt_f, 2)
+        except (TypeError, ValueError):
+            pass
+    return round(base, 2)
+
+
+def _scene_space_key(shot: dict[str, Any]) -> str:
+    """归并镜头所属的独立物理场景空间键（优先 color_group / scene_id，回落 location）。"""
+    for field in ("color_group", "scene_id", "location"):
+        val = str(shot.get(field) or "").strip().lower()
+        if val:
+            return val
+    return ""
+
+
+def audit_viral_pacing_and_scenes(
+    shots: list[dict[str, Any]],
+    *,
+    min_distinct_scenes: int = 2,
+    target_max_asl_sec: float = 4.4,
+    max_opening_hook_sec: float = 4.2,
+    min_shots_for_series: int = 14,
+) -> dict[str, Any]:
+    """2026 商业爆款微短剧多场景与快节奏专项审计（v5.15.0）。
+
+    检查 5 项直接决定抖音/红果/ReelShort 完播率与付费转化的导演硬指标：
+    1) 单集独立物理场景数（建议 >= 2~4 个有光影材质反差的空间，每 20~30s 切场）；
+    2) 平均镜长 ASL（商业微短剧 2.0~4.2s，避免 5.8s 慢拖）；
+    3) 黄金 0~3 秒开场强钩子（第 1 镜避免 >4.2s 平缓全景站桩）；
+    4) J/L-Cut 声画交错桥接数量（消除硬切机械感）；
+    5) 首尾帧双锚定（last_frame）关键动作锁定计数。
+    """
+    flat = _flatten_scene_beats_for_audit(list(shots or []))
+    n = len(flat)
+    if n == 0:
+        return {"passed": False, "score": 0, "warnings": ["分镜列表为空"], "metrics": {}}
+
+    eff_durs = [_effective_cut_duration_sec(s) for s in flat]
+    total_dur = round(sum(eff_durs), 2)
+    asl = round(total_dur / n, 2)
+
+    spaces = [_scene_space_key(s) for s in flat]
+    distinct_spaces = sorted({sp for sp in spaces if sp})
+    scene_switches = sum(1 for i in range(1, n) if spaces[i] and spaces[i - 1] and spaces[i] != spaces[i - 1])
+
+    first = flat[0]
+    hook_sec = eff_durs[0]
+    hook_scale = infer_shot_scale(first)
+    hook_emotion = str(first.get("emotion") or "").strip().lower()
+    hook_tight_or_intense = (
+        hook_scale in ("closeup", "extreme_closeup", "two_shot", "ots")
+        or hook_emotion in ("hook", "climax", "conflict", "tension", "shock", "twist", "confrontation")
+        or bool(first.get("reaction_cut") or first.get("no_face"))
+    )
+    opening_hook_ok = bool(hook_sec <= max_opening_hook_sec or (hook_tight_or_intense and hook_sec <= max_opening_hook_sec + 1.0))
+
+    jcut_lcut_bridges = 0
+    for i, s in enumerate(flat):
+        br = str(s.get("audio_bridge") or "").strip().lower()
+        if br in ("jcut", "lcut", "jlcut", "crossfade"):
+            jcut_lcut_bridges += 1
+        elif (
+            i > 0
+            and bool(s.get("reaction_cut"))
+            and not str(s.get("line") or s.get("dialogue") or "").strip()
+            and bool(str(flat[i - 1].get("line") or flat[i - 1].get("dialogue") or "").strip())
+            and (not spaces[i] or not spaces[i - 1] or spaces[i] == spaces[i - 1])
+        ):
+            jcut_lcut_bridges += 1
+
+    last_frame_pins = sum(1 for s in flat if str(s.get("last_frame") or s.get("last_frame_path") or "").strip())
+
+    warnings: list[str] = []
+    score = 100
+    if n >= 6:
+        if distinct_spaces and len(distinct_spaces) < min_distinct_scenes:
+            warnings.append(
+                f"单集仅 {len(distinct_spaces)} 个独立场景（{', '.join(distinct_spaces)}），建议至少 {min_distinct_scenes}~4 个有光影反差的物理空间以消除视觉疲劳"
+            )
+            score -= 25
+        if asl > target_max_asl_sec:
+            warnings.append(
+                f"平均镜长偏慢（ASL={asl:.2f}s > {target_max_asl_sec:.1f}s），商业爆款竖屏短剧建议控制在 2.0~4.2s，多穿插 2~2.8s 反应与道具特写快切"
+            )
+            score -= 20
+        if total_dur >= 45.0 and n < min_shots_for_series:
+            warnings.append(
+                f"全集 {total_dur:.0f}s 仅 {n} 镜（建议 >= {min_shots_for_series}~20 镜），切镜密度偏低"
+            )
+            score -= 15
+        if not opening_hook_ok:
+            warnings.append(
+                f"开场第 1 镜偏缓（{hook_sec:.2f}s / {hook_scale}），黄金 3 秒钩子建议 <= {max_opening_hook_sec:.1f}s 直接切入强冲突动作或特写"
+            )
+            score -= 20
+        if jcut_lcut_bridges == 0:
+            warnings.append("全集未配置 J-Cut/L-Cut 声画桥接（可在切场镜加 audio_bridge='jcut' 或反应镜启用 L-Cut 消除硬切感）")
+            score -= 10
+
+    score = max(0, min(100, score))
+    return {
+        "passed": len(warnings) == 0,
+        "score": score,
+        "warnings": warnings,
+        "metrics": {
+            "shot_count": n,
+            "total_duration_sec": total_dur,
+            "avg_shot_duration_sec": asl,
+            "distinct_scene_spaces": len(distinct_spaces),
+            "scene_spaces": distinct_spaces,
+            "scene_switches": scene_switches,
+            "opening_hook_sec": hook_sec,
+            "opening_hook_scale": hook_scale,
+            "opening_hook_ok": opening_hook_ok,
+            "jcut_lcut_bridges": jcut_lcut_bridges,
+            "last_frame_pins": last_frame_pins,
+        },
+    }
 
 
 def audit_storyboard_diversity(
@@ -553,6 +700,8 @@ def audit_storyboard_diversity(
         score -= 8
 
     action_audit = audit_action_causality(shots)
+    distinct_spaces = sorted({_scene_space_key(s) for s in shots if _scene_space_key(s)})
+    avg_cut_dur = round(sum(_effective_cut_duration_sec(s) for s in shots) / n, 2) if n else 0.0
     score = max(0, min(100, score))
     return {
         "passed": len(issues) == 0,
@@ -564,11 +713,13 @@ def audit_storyboard_diversity(
             "distinct_angles": distinct_angles,
             "max_consecutive_same": max_run,
             "duration_spread_sec": dur_spread,
+            "avg_shot_duration_sec": avg_cut_dur,
             "to_camera_ratio": to_cam_ratio,
             "has_wide": has_wide_or_mw,
             "has_ots_or_off_eyeline": has_ots_or_off,
             "has_insert_or_fast_beat": has_insert_or_reaction,
             "distinct_locations": len(set(locations)),
+            "distinct_scene_spaces": len(distinct_spaces),
             "distinct_outfits": len(set(outfits)),
             "overloaded_action_shots": len(action_audit["overloaded_shots"]),
             "fast_action_beats": action_audit["fast_action_beats"],

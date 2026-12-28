@@ -57,10 +57,12 @@ DEFAULT_H3_CFG = {
 }
 
 # MiniMax-H3 官方原生训练整段时长网格：17k + 5 帧，有声戏 k ∈ [7, 21] 对应 124~362 帧（5.17s ~ 15.08s @ 24fps）
-# 无台词微距/道具/反应短插入镜允许下探至 k=5（90 帧 = 3.75s），避免多生 1.5 秒尾段幻生穿帮
+# 无台词微距/道具/黄金3秒钩子/反应短插入镜允许下探至 k=4（73 帧 = 3.04s，k=5 为 90 帧 = 3.75s），消除尾段幻生并省 20% 算力
+# 显式标记 fast_cut=True 的短台词商业快切镜允许 k=5/6（90f=3.75s / 107f=4.46s）
 # 启用 MiniMaxH3ContextWindows 滑窗时可放宽至 k=42（719 帧 ≈ 30s）
 H3_SCENE_MIN_K = 7
-H3_SILENT_INSERT_MIN_K = 5
+H3_SILENT_INSERT_MIN_K = 4
+H3_FAST_SPOKEN_MIN_K = 5
 H3_SCENE_MAX_K = 21
 H3_SCENE_LONG_MAX_K = 42
 H3_SCENE_MIN_FRAMES = 17 * H3_SCENE_MIN_K + 5
@@ -205,6 +207,8 @@ class FilmSpec:
     auto_impact_sfx: bool = False
     audio_vacuum: bool = False
     acoustic_space_match: bool = False
+    audio_jcut_sec: float = 0.0
+    audio_lcut_sec: float = 0.0
 
     @property
     def raw_dir(self) -> Path:
@@ -319,6 +323,8 @@ class FilmSpec:
             auto_impact_sfx=bool(g("AUTO_IMPACT_SFX", os.environ.get("FILMKIT_AUTO_IMPACT_SFX", "0") in ("1", "true", "on"))),
             audio_vacuum=bool(g("AUDIO_VACUUM", os.environ.get("FILMKIT_AUDIO_VACUUM", "0") in ("1", "true", "on"))),
             acoustic_space_match=bool(g("ACOUSTIC_SPACE_MATCH", os.environ.get("FILMKIT_ACOUSTIC_SPACE_MATCH", "0") in ("1", "true", "on"))),
+            audio_jcut_sec=max(0.0, min(0.55, float(g("AUDIO_JCUT_SEC", float(os.environ.get("FILMKIT_AUDIO_JCUT_SEC") or 0.0))))),
+            audio_lcut_sec=max(0.0, min(0.65, float(g("AUDIO_LCUT_SEC", float(os.environ.get("FILMKIT_AUDIO_LCUT_SEC") or 0.0))))),
         )
 
     def person(self, ref_key: str) -> str:
@@ -386,7 +392,8 @@ def normalize_scene_shot(s: dict[str, Any]) -> dict[str, Any]:
         and not bool(str(out.get("line") or "").strip())
         and (bool(out.get("reaction_cut")) or bool(out.get("no_face")) or bool(beats[0].get("no_face")))
     )
-    min_k = H3_SILENT_INSERT_MIN_K if is_silent_insert else H3_SCENE_MIN_K
+    is_fast_spoken = len(beats) == 1 and bool(out.get("fast_cut"))
+    min_k = H3_SILENT_INSERT_MIN_K if is_silent_insert else (H3_FAST_SPOKEN_MIN_K if is_fast_spoken else H3_SCENE_MIN_K)
     if out.get("length"):
         raw_len = int(out["length"])
         k = max(min_k, min(max_k, int(round((raw_len - 5) / 17.0))))
@@ -1239,6 +1246,19 @@ def _resolve_shot_first_frame(spec: FilmSpec, s: dict[str, Any]) -> Path | None:
     return None
 
 
+def _resolve_shot_last_frame(spec: FilmSpec, s: dict[str, Any]) -> Path | None:
+    """解析单镜可选尾帧锚定图路径（支持绝对路径与相对 spec.film_dir 路径），供 FL2VA / Ref2VA 首尾双锚锁定。"""
+    raw = s.get("last_frame") or s.get("last_frame_path")
+    if not raw or raw is False:
+        return None
+    p = Path(str(raw))
+    if not p.is_absolute():
+        p = spec.film_dir / p
+    if p.is_file() and p.stat().st_size > 1024:
+        return p
+    return None
+
+
 def _extract_tail_guide_clip(
     ff: str,
     fp: str,
@@ -1477,8 +1497,8 @@ def _candidate_rank_key(t: dict[str, Any]) -> tuple[int, int, int, int, int, flo
 
 
 def _shot_cache_spec(s: dict[str, Any]) -> dict[str, Any]:
-    """生成用于渲染缓存键的规范化分镜字典（首帧文件内容由 sources 摘要追踪，避免路径字段抖动）。"""
-    return {k: v for k, v in s.items() if k != "first_frame"}
+    """生成用于渲染缓存键的规范化分镜字典（首尾帧文件内容由 sources 摘要追踪，避免路径字段抖动）。"""
+    return {k: v for k, v in s.items() if k not in ("first_frame", "last_frame", "last_frame_path")}
 
 
 def _anchor_source_ok(shot, record, clip, *, fast_mode: bool | None = None):
@@ -1920,6 +1940,14 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 int(cfg["width"]), int(cfg["height"]), ffprobe=fp,
             )
         ff_remote = _upload(spec, client, ff_local, f"{spec.slug}_s{idx:02d}_ff{ff_local.suffix}") if ff_local else None
+        lf_local = _resolve_shot_last_frame(spec, s)
+        if lf_local is not None and lf_local.is_file():
+            lf_local = vid.normalize_first_frame_image(
+                ff, lf_local,
+                spec.film_dir / "assets" / f"lf_aligned_s{idx:02d}_{int(cfg['width'])}x{int(cfg['height'])}.jpg",
+                int(cfg["width"]), int(cfg["height"]), ffprobe=fp,
+            )
+        lf_remote = _upload(spec, client, lf_local, f"{spec.slug}_s{idx:02d}_lf{lf_local.suffix}") if lf_local else None
         # 原生首帧路由（对齐原版《离婚冷静期》）：
         # 1) 单拍首帧镜无外挂声纹/动作视频/尾帧引导/ControlNet 且云端装有 fl2va 时，走原生 MiniMaxH3ImageToVideo (fl2va)，零跳切零变脸；
         # 2) 若需走 ref2va（带声纹锁或云端无 fl2va），严禁把 ref_images 传空还悬空写 <Picture 1>：
@@ -1951,7 +1979,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             shot_cfg = graphs.apply_h3_fl2va_turbo8(shot_cfg, fl2va_turbo8_lora)
         if s.get("context_windows"):
             shot_cfg["context_windows"] = s["context_windows"]
-        sources = [*ref_locals, *[anchors_local[k] for k in spk_list], *motion_locals, guide_vid_local, ctrl_local, inp_src_local, inp_mask_local, ff_local]
+        sources = [*ref_locals, *[anchors_local[k] for k in spk_list], *motion_locals, guide_vid_local, ctrl_local, inp_src_local, inp_mask_local, ff_local, lf_local]
         key = digest((shot_cfg, active_models, "fl2va" if use_fl2va else "ref2va", eff_ref_names, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
@@ -1998,13 +2026,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 if use_fl2va and not use_lat_ref:
                     g = graphs.h3_graph(
                         run_cfg, run_models, eff_prompt, seed, int(s["length"]), f"{spec.slug}_s{idx:02d}_{tag}",
-                        first_frame=ff_remote, last_frame=None,
+                        first_frame=ff_remote, last_frame=lf_remote,
                         save_video_latent=bool(save_latent and can_save_latent),
                     )
                 else:
                     g = graphs.h3_reference_graph(
                         run_cfg, run_models, eff_prompt, seed, int(s["length"]), eff_ref_names, f"{spec.slug}_s{idx:02d}_{tag}",
-                        ref_audio_names=(aud_names or None), first_frame=ff_remote, last_frame=None,
+                        ref_audio_names=(aud_names or None), first_frame=ff_remote, last_frame=lf_remote,
                         ref_video_names=(motion_names or None),
                         ref_video_audio_names=(motion_audio_flags if any(motion_audio_flags) else None),
                         guide_video_name=guide_vid_remote, guide_frame_idx=0, guide_with_audio=True,
@@ -2032,7 +2060,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                         )
                         eng_tag = "+fl2va" if (use_fl2va and not use_lat_ref) else ("+ff_ref" if first_frame_only else "")
                         turbo8_tag = "+turbo8" if (use_fl2va and not use_lat_ref and int(run_cfg.get("steps", 24)) == 8 and any("8step" in str(x.get("name") if isinstance(x, dict) else (x[0] if isinstance(x, (list, tuple)) else x)).lower() for x in (run_cfg.get("loras") or []))) else ""
-                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={['ff'] if (first_frame_only and not use_fl2va) else ([] if use_fl2va else refs)}{eng_tag}{turbo8_tag}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{cache_tag}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
+                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={['ff'] if (first_frame_only and not use_fl2va) else ([] if use_fl2va else refs)}{eng_tag}{turbo8_tag}{'+lf' if lf_remote else ''}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{cache_tag}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
                             f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
                         entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                         break
@@ -2940,7 +2968,7 @@ def _assemble(
 
     native_audio = vid.concat_audio(
         ff, work, segments, durations, "_cat_audio.wav", fp,
-        room_tone=False, jcut_sec=0.0, lcut_sec=0.0, lip_sync_flags=lip_flags,
+        room_tone=False, jcut_sec=spec.audio_jcut_sec, lcut_sec=spec.audio_lcut_sec, lip_sync_flags=lip_flags,
         shot_audio_bridges=[str(s.get("audio_bridge") or "") for s in spec.shots],
         audio_segments=ac_audio_segments, audio_durations=audio_durations,
         shot_starts=shot_starts, cut_overlaps=cut_overlaps, normalize_shots=True,
@@ -4011,16 +4039,26 @@ def preflight(spec: FilmSpec) -> None:
                 + "\n  请先拉大角色年龄/五官/胡须/帽饰与服装色系重绘定妆照（若确定要豁免可设 FILMKIT_ALLOW_TWIN_CAST=1）"
             )
 
-    # 3) 电影分镜多样性、动作因果拆分与跨集防复刻审计（防 85mm 平视站桩套路）
+    # 3) 电影分镜多样性、商业多场景快节奏、动作因果拆分与跨集防复刻审计（防 85mm 平视站桩套路）
     div = cine.audit_storyboard_diversity(spec.shots)
+    viral = cine.audit_viral_pacing_and_scenes(spec.shots)
     act_audit = cine.audit_action_causality(spec.shots)
+    vm = viral.get("metrics") or {}
     log(
         f"  [CINEMA AUDIT] 分镜多样性评分 {div['score']}/100 | 景别={div['metrics'].get('distinct_scales')} | "
         f"角度={div['metrics'].get('distinct_angles')} | 时长极差={div['metrics'].get('duration_spread_sec')}s | "
         f"快切动作拍={act_audit['fast_action_beats']} | 过载镜={len(act_audit['overloaded_shots'])}"
     )
+    log(
+        f"  [VIRAL PACING] 商业短剧节奏评分 {viral['score']}/100 | 独立场景={vm.get('distinct_scene_spaces', 0)} "
+        f"(切场{vm.get('scene_switches', 0)}次) | 镜数={vm.get('shot_count', 0)} | 均镜={vm.get('avg_shot_duration_sec', 0)}s | "
+        f"黄金3秒钩子={'OK' if vm.get('opening_hook_ok') else '偏慢'}({vm.get('opening_hook_sec', 0)}s) | "
+        f"J/L-Cut桥接={vm.get('jcut_lcut_bridges', 0)} | 尾帧锚定={vm.get('last_frame_pins', 0)}"
+    )
     for iss in div["issues"]:
         log(f"  [CINEMA WARN] {iss}")
+    for vw in viral.get("warnings") or []:
+        log(f"  [VIRAL PACING HINT] {vw}")
     for rec in act_audit["recommendations"]:
         log(f"  [ACTION CAUSALITY HINT] {rec}")
     if spec.strict_cinematography and div["score"] < 70:
@@ -4055,6 +4093,7 @@ def preflight(spec: FilmSpec) -> None:
             [f"{k}.jpg" for k in all_ref_keys], f"{spec.slug}_s{s['idx']:02d}",
             ref_audio_names=(["anchor.wav"] if s.get("use_anchor") else None),
             first_frame=("ff.jpg" if (_resolve_shot_first_frame(spec, s) or s.get("first_frame")) else None),
+            last_frame=("lf.jpg" if (_resolve_shot_last_frame(spec, s) or s.get("last_frame") or s.get("last_frame_path")) else None),
             ref_video_names=([f"motion_{mi}.mp4" for mi in range(len(mrefs))] if mrefs else None),
         )
         assert "5" in g

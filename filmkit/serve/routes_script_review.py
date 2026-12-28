@@ -590,7 +590,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
                 **context,
                 genre=str(proj.get("preset") or proj.get("style") or ""),
                 num_scenes=max(2, min(8, int(req_b.num_scenes or 5))),
-                num_shots=max(4, min(24, int(req_b.shots or 12))),
+                num_shots=max(4, min(24, int(req_b.shots or 18))),
                 pitch_count=req_b.pitch_count,
                 characters=chars,
                 engine=ep.get("engine") or "h3",
