@@ -1695,6 +1695,13 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     elif want_spectrum and graphs.resolve_h3_spectrum(client):
         cfg["h3_spectrum"] = True
         log("[COMFY READY] 已自动激活 SpectrumApplyMiniMaxH3 无损加速（仅作用于 >=13 步全精度精拍，音频零漂移模式）")
+    fl2va_turbo8_lora = (
+        None
+        if os.environ.get("FILMKIT_H3_STEPS")
+        else graphs.resolve_h3_fl2va_turbo8_lora(client, enabled=bool(cfg.get("h3_fl2va_turbo8", True)))
+    )
+    if fl2va_turbo8_lora and fl2va_models:
+        log(f"[COMFY READY] 已自动激活 v5.14.0 FL2VA Turbo 8步 v1.2 加速 ({fl2va_turbo8_lora} + Scheduled SolAttention，单集 ~22min 且画质口型零损)")
     can_save_latent = bool(spec.save_video_latent and client.has_node("LTXVSeparateAVLatent") and client.has_node("SaveLatent"))
     previous_shot: dict[str, Any] = {}
     previous_raw: Path | None = None
@@ -1940,6 +1947,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 shot_cfg, prompt, loras=realism_loras, triggers=realism_triggers,
             )
         shot_cfg, prompt = _apply_auto_character_loras(spec, client, refs, shot_cfg, prompt)
+        if use_fl2va and fl2va_turbo8_lora and bool(s.get("h3_fl2va_turbo8", True)):
+            shot_cfg = graphs.apply_h3_fl2va_turbo8(shot_cfg, fl2va_turbo8_lora)
         if s.get("context_windows"):
             shot_cfg["context_windows"] = s["context_windows"]
         sources = [*ref_locals, *[anchors_local[k] for k in spk_list], *motion_locals, guide_vid_local, ctrl_local, inp_src_local, inp_mask_local, ff_local]
@@ -2022,7 +2031,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                             else ("+spectrum" if (run_cfg.get("h3_spectrum") and int(run_cfg.get("steps", 24)) >= 13) else "")
                         )
                         eng_tag = "+fl2va" if (use_fl2va and not use_lat_ref) else ("+ff_ref" if first_frame_only else "")
-                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={['ff'] if (first_frame_only and not use_fl2va) else ([] if use_fl2va else refs)}{eng_tag}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{cache_tag}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
+                        turbo8_tag = "+turbo8" if (use_fl2va and not use_lat_ref and int(run_cfg.get("steps", 24)) == 8 and any("8step" in str(x.get("name") if isinstance(x, dict) else (x[0] if isinstance(x, (list, tuple)) else x)).lower() for x in (run_cfg.get("loras") or []))) else ""
+                        log(f"[s{idx:02d}] SUBMIT scene {tag} beats={len(s.get('beats') or [])} refs={['ff'] if (first_frame_only and not use_fl2va) else ([] if use_fl2va else refs)}{eng_tag}{turbo8_tag}{'+faces' if face_idx else ''}{'+angle34' if angle_idx else ''}{'+scene' if scene_idx else ''}{'+motion' if motion_names else ''}{'+tail5' if guide_vid_remote else ''}{'+ctrl' if (ctrl_remote or inp_mask_remote) else ''}{sol_tag}{cache_tag}{f'+latref({float(refine_denoise):.2f})' if use_lat_ref else ''} "
                             f"voices={spk_list} len={s['length']}f steps={run_cfg['steps']} seed={seed} pid={pid}")
                         entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=3600)
                         break
@@ -2342,6 +2352,7 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
         face_keys = spec.face_refs_for(s)
         face_paths = [spec.ref_files[k] for k in face_keys]
         prompt = spec.h3_prompt(s, has_voice_anchor=bool(anc_name))
+        use_shot_fl2va = bool(ff_remote and fl2va_models and not anc_name and not bool(s.get("keep_ref_images_with_first_frame", False)) and not bool(s.get("force_ref2va", False)))
         shot_cfg_single = dict(cfg)
         if s.get("loras"):
             shot_cfg_single["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(s.get("loras") or []))
@@ -2349,9 +2360,11 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             shot_cfg_single, prompt = graphs.apply_h3_realism_loras(
                 shot_cfg_single, prompt, loras=realism_loras, triggers=realism_triggers,
             )
+        if use_shot_fl2va and fl2va_turbo8_lora and bool(s.get("h3_fl2va_turbo8", True)):
+            shot_cfg_single = graphs.apply_h3_fl2va_turbo8(shot_cfg_single, fl2va_turbo8_lora)
         refs = [spec.ref_files.get(k) or spec.prop_bible[k]["path"] for k in shot_ref_keys if k in uploaded]
         sources = [*refs, ff_local, lf_local, anchors_local.get(anc_key) if anc_name else None]
-        key = digest((shot_cfg_single, models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
+        key = digest((shot_cfg_single, fl2va_models if use_shot_fl2va else models, prompt, _shot_cache_spec(s), [file_digest(p) if p else None for p in sources]))
         cache.force = only is not None
         if cache.check(out_raw, key) and meta_file.is_file():
             m = read_record(meta_file)
@@ -2375,7 +2388,6 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 else prompt
             )
             if not cache.check(cand, digest((key, seed, eff_prompt))):
-                use_shot_fl2va = bool(ff_remote and fl2va_models and not anc_name and not bool(s.get("keep_ref_images_with_first_frame", False)) and not bool(s.get("force_ref2va", False)))
                 shot_eff_refs = ([ff_remote] if (ff_remote and not ref_names and "<Picture 1>" in eff_prompt) else ref_names)
                 if hasattr(client, "ensure_model_clean"):
                     _m_tag = (fl2va_models["diffusion"] if use_shot_fl2va else models["diffusion"])

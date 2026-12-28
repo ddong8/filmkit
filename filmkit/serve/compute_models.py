@@ -28,7 +28,7 @@ MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
         ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
         ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
     ],
-    # 高精旗舰档（A100 80G / H100 80G / G4 96G 推荐，内置实测验证的写实去油 + 动作连续性修复双 LoRA）
+    # 高精旗舰档（A100 80G / H100 80G / G4 96G 推荐，内置实测验证的写实去油 + 动作连续性修复 + v5.14.0 FL2VA Turbo 8步 v1.2 LoRA）
     "h3_bf16": [
         ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"),
         ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
@@ -36,6 +36,7 @@ MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
         ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
         ("fal/MiniMax-H3-Realism-People-LoRA", "h3-realism-people-t2v-i2v-r2v.safetensors", "loras/h3-realism-people-t2v-i2v-r2v.safetensors"),
         ("JOKER141/MiniMax-H3-General-Motion-Continuity-Repair", "Motion_Repair_V2.safetensors", "loras/Motion_Repair_V2.safetensors"),
+        ("lightx2v/Minimax-h3-Turbo", "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors", "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors"),
     ],
     "h3_ref2va_bf16": [
         ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"),
@@ -45,10 +46,17 @@ MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
         ("fal/MiniMax-H3-Realism-People-LoRA", "h3-realism-people-t2v-i2v-r2v.safetensors", "loras/h3-realism-people-t2v-i2v-r2v.safetensors"),
         ("JOKER141/MiniMax-H3-General-Motion-Continuity-Repair", "Motion_Repair_V2.safetensors", "loras/Motion_Repair_V2.safetensors"),
     ],
-    # 独立轻量写实增强包（可单独追加到 int8/fp8 H3 节点）与 2D 潜空间放大器可选包
+    # 独立轻量写实增强包与 LightX2V Turbo 蒸馏包 / 官方 3D 潜空间放大器可选包（默认高精超分仍锁死 SeedVR2 7B FP16）
     "h3_realism_loras": [
         ("fal/MiniMax-H3-Realism-People-LoRA", "h3-realism-people-t2v-i2v-r2v.safetensors", "loras/h3-realism-people-t2v-i2v-r2v.safetensors"),
         ("JOKER141/MiniMax-H3-General-Motion-Continuity-Repair", "Motion_Repair_V2.safetensors", "loras/Motion_Repair_V2.safetensors"),
+    ],
+    "h3_turbo_loras": [
+        ("lightx2v/Minimax-h3-Turbo", "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors", "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors"),
+        ("lightx2v/Minimax-h3-Turbo", "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors", "loras/minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors"),
+    ],
+    "h3_latent_3d": [
+        ("Comfy-Org/MiniMax-H3", "latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors"),
     ],
     "h3_latent_2d": [
         ("LBH-123-AI/Minimax_h3_latent_Upscaler", "minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors", "latent_upscale_models/minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors"),

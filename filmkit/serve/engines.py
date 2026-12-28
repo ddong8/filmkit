@@ -1695,6 +1695,16 @@ def _animate_via_comfy_h3(
         for _tg in _rl_trigs:
             if _tg and _tg not in added_trigs:
                 added_trigs.append(_tg)
+    # v5.14.0：FL2VA 路径且云端已装 LightX2V Turbo 8 步 v1.2 时自动启用（与 CLI production.py 保持 100% 一致；ultra 精拍档/Ref2VA 不介入）
+    _tier_raw = str(settings.get("h3_speed_tier") or "").strip().lower()
+    if (
+        (not use_ref2va)
+        and _tier_raw != "ultra"
+        and bool(settings.get("h3_fl2va_turbo8_enabled", True))
+    ):
+        _fl2va_t8 = graphs.resolve_h3_fl2va_turbo8_lora(client)
+        if _fl2va_t8:
+            cfg = graphs.apply_h3_fl2va_turbo8(cfg, _fl2va_t8)
     want_latent_upscale = str(settings.get("h3_upscale_engine") or "seedvr2").strip().lower() == "h3_latent"
     can_save_latent = bool(
         settings.get("h3_save_video_latent", True)

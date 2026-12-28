@@ -137,6 +137,18 @@ H3_TURBO_PRESET = {
     "lora_strength": 1.0,
 }
 
+# v5.14.0：G4 Blackwell 双场景（单人对白 + 双人高动作抢电话推镜）同镜盲测实证：
+# LightX2V FL2VA Turbo 8 步 v1.2 + Scheduled SolAttention 单镜 ~114s（单集 ~22min），锁脸 +0.0185、时序 0.9947、中文音画零损。
+H3_FL2VA_TURBO8_PRESET = {
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "shift_video": 12.0,
+    "shift_audio": 3.0,
+    "lora_strength": 1.0,
+    "dense_percent": 0.25,
+}
+
 # LBH-123-AI Minimax-H3 3D/2D Latent Upscaler 二段低噪精修时间表
 # v5.12.1：补充 0.22 极低重绘时间表供低显存/无 SeedVR2 环境锁脸锁口型调用；默认高精超分仍走双进程 SeedVR2 7B FP16
 H3_LATENT_REFINE_SIGMAS = "0.55, 0.32, 0.14, 0.0000"
@@ -377,8 +389,80 @@ def apply_h3_realism_loras(
     return out_cfg, out_prompt
 
 
+def resolve_h3_fl2va_turbo8_lora(client, *, enabled: bool = True) -> str | None:
+    """探测远端 ComfyUI 是否已安装 LightX2V FL2VA 8 步 Turbo LoRA（仅匹配 fl2v + 8step，严格排除 4step/ref2v）。"""
+    import os
+
+    if not enabled:
+        return None
+    env_flag = str(os.environ.get("FILMKIT_H3_FL2VA_TURBO8", "1") or "1").strip().lower()
+    if env_flag in ("0", "false", "off", "none", "no"):
+        return None
+    full_flag = str(os.environ.get("FILMKIT_H3_FULL_STEPS", "0") or "0").strip().lower()
+    if full_flag in ("1", "true", "on", "yes"):
+        return None
+    try:
+        if not (hasattr(client, "has_node") and client.has_node("LoraLoaderModelOnly")):
+            return None
+        loras = client.combo_options("LoraLoaderModelOnly", "lora_name") or []
+        if not loras:
+            return None
+        hits = [
+            str(o) for o in loras
+            if "fl2v" in str(o).lower() and "turbo" in str(o).lower() and "8step" in str(o).lower()
+        ]
+        if not hits:
+            return None
+
+        def _rank(name: str) -> tuple[int, int, int, str]:
+            lo = name.lower()
+            ver = 0 if "v1.2" in lo else (1 if "v1.1" in lo else (2 if "v1.0" in lo else 3))
+            comfy = 0 if "comfyui" in lo else 1
+            prec = 0 if "bf16" in lo else 1
+            return (ver, comfy, prec, name)
+
+        hits.sort(key=_rank)
+        return hits[0]
+    except Exception:
+        return None
+
+
+def apply_h3_fl2va_turbo8(cfg: dict, lora_name: str | None) -> dict:
+    """将 FL2VA 8 步 Turbo v1.2 加速安全合入 cfg（保留已有写实/动作 LoRA，关闭 LiteCa/Spectrum，并将 Scheduled SolAttention 稠密首段设为 >=0.25）。"""
+    out = dict(cfg)
+    lname = str(lora_name or "").strip()
+    if not lname:
+        return out
+    existing = list(out.get("loras") or [])
+    seen: set[str] = set()
+    for item in existing:
+        if isinstance(item, str) and item.strip():
+            seen.add(item.strip().lower())
+        elif isinstance(item, dict) and str(item.get("name") or "").strip():
+            seen.add(str(item["name"]).strip().lower())
+        elif isinstance(item, (tuple, list)) and item and str(item[0] or "").strip():
+            seen.add(str(item[0]).strip().lower())
+    if out.get("lora"):
+        seen.add(str(out["lora"]).strip().lower())
+    if lname.lower() not in seen:
+        existing.append({"name": lname, "strength": float(H3_FL2VA_TURBO8_PRESET["lora_strength"])})
+    out["loras"] = existing
+    out["steps"] = int(H3_FL2VA_TURBO8_PRESET["steps"])
+    out["sampler"] = str(H3_FL2VA_TURBO8_PRESET["sampler"])
+    out["scheduler"] = str(H3_FL2VA_TURBO8_PRESET["scheduler"])
+    out["h3_liteca"] = False
+    out["h3_spectrum"] = False
+    if out.get("h3_sched_sol_attn"):
+        ss = dict(H3_SCHED_SOL_ATTN_DEFAULTS)
+        if isinstance(out["h3_sched_sol_attn"], dict):
+            ss.update(out["h3_sched_sol_attn"])
+        ss["dense_percent"] = max(float(ss.get("dense_percent", 0.2)), float(H3_FL2VA_TURBO8_PRESET["dense_percent"]))
+        out["h3_sched_sol_attn"] = ss
+    return out
+
+
 def resolve_h3_latent_upscaler(client, wanted=""):
-    """探测服务端是否已安装 MiniMax-H3 原生潜在空间超分权重（如 3d_conv_v1_bf16，未装返回 None）。"""
+    """探测服务端是否已安装 MiniMax-H3 原生潜在空间超分权重（优先官方 3d_v1 / 3d_conv_v1 BF16，未装返回 None）。"""
     try:
         if not (client.has_node("LatentUpscaleModelLoader") and client.has_node("MiniMaxH3LatentUpscaleWithModel")):
             return None
@@ -390,7 +474,11 @@ def resolve_h3_latent_upscaler(client, wanted=""):
         hits = [o for o in opts if "minimax_h3" in o.lower() and "upscal" in o.lower()]
         if not hits:
             return None
-        hits.sort(key=lambda x: (0 if "3d" in x.lower() else 1, 0 if "bf16" in x.lower() else 1, x))
+        hits.sort(key=lambda x: (
+            0 if "3d_v1" in x.lower() else (1 if "3d" in x.lower() else 2),
+            0 if "bf16" in x.lower() else 1,
+            x,
+        ))
         return hits[0]
     except Exception:
         return None
@@ -1219,7 +1307,16 @@ def h3_latent_upscale_graph(
             "inputs": {"model": model_out, "lora_name": lname, "strength_model": float(lstr)},
         }
         model_out = [nid, 0]
-    if cfg.get("h3_sol_attn"):
+    if cfg.get("h3_sched_sol_attn"):
+        ss_cfg = dict(H3_SCHED_SOL_ATTN_DEFAULTS)
+        if isinstance(cfg.get("h3_sched_sol_attn"), dict):
+            ss_cfg.update(cfg["h3_sched_sol_attn"])
+        graph["16ssol"] = {
+            "class_type": "MiniMaxH3ScheduledSolAttentionPatch",
+            "inputs": {"model": model_out, **ss_cfg},
+        }
+        model_out = ["16ssol", 0]
+    elif cfg.get("h3_sol_attn"):
         sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
         graph["16sol"] = {
             "class_type": "SolAttentionPatch",
