@@ -394,7 +394,7 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 影视创作工作台", version="6.0.0")
+    app = FastAPI(title="filmkit AI 影视创作工作台", version="6.0.1")
     app.add_middleware(_SecurityAndGZipMiddleware, minimum_size=1024)
     login_limiter = LoginRateLimiter()
 
@@ -509,7 +509,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
             srv.store.count()
             return srv.root.is_dir()
 
-        ver = (os.getenv("FILMKIT_VERSION") or "6.0.0").strip()
+        ver = (os.getenv("FILMKIT_VERSION") or "6.0.1").strip()
         sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         try:
             ok = await asyncio.to_thread(_probe_db)
@@ -524,7 +524,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
         """精细化就绪探针（K8s readinessProbe）：校验优雅停机排空状态、双库健康与持久卷可写性，实现真零停机切换。"""
         from filmkit.serve.db_backend import probe_sqlite_connection, probe_storage_writable, resolve_database_config
 
-        ver = (os.getenv("FILMKIT_VERSION") or "6.0.0").strip()
+        ver = (os.getenv("FILMKIT_VERSION") or "6.0.1").strip()
         sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         if getattr(srv, "_draining", False) or getattr(srv, "_stopping", False):
             return JSONResponse(

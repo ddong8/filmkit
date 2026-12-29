@@ -3,16 +3,19 @@
 镜头级混合模型路由与 LTX-2.5 调度、单集制作成本/重拍率核算、
 多语种一键出海译制 API、公开站留存数据反哺编剧室、一键场景套餐、
 以及零停机 /readyz 优雅摘流、分发代理持久化与 SQLite/PG 备份迁移校验。
+（零第三方 TestClient 依赖，使用真实 FilmServer + 标准库 urllib.request）
 """
 from __future__ import annotations
 
 import json
 import sys
 import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
-
-from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -28,6 +31,53 @@ from filmkit.serve.analytics_feedback import (
 )
 from filmkit.serve.engine_adapters import hybrid_router, upscale as upscale_adapter
 from filmkit.serve.server import FilmServer
+
+
+class _Resp:
+    def __init__(self, status_code: int, raw: bytes):
+        self.status_code = status_code
+        self._raw = raw
+        self.text = raw.decode("utf-8", errors="replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class _LiveClient:
+    """轻量 HTTP 客户端：启动真实 FilmServer 并用标准库 urllib.request 发起请求。"""
+
+    def __init__(self, srv: FilmServer):
+        self.srv = srv
+        srv.start()
+        self._thread = threading.Thread(target=srv.run_forever, daemon=True)
+        self._thread.start()
+        self.base = f"http://127.0.0.1:{srv.port}"
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(f"{self.base}/health", timeout=1) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.05)
+
+    def _req(self, method: str, path: str, *, json_body=None, headers: dict | None = None) -> _Resp:
+        hdrs = dict(headers or {})
+        data = None
+        if json_body is not None:
+            data = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return _Resp(r.status, r.read())
+        except urllib.error.HTTPError as exc:
+            return _Resp(exc.code, exc.read())
+
+    def get(self, path: str, *, headers: dict | None = None) -> _Resp:
+        return self._req("GET", path, headers=headers)
+
+    def post(self, path: str, *, json=None, headers: dict | None = None) -> _Resp:
+        return self._req("POST", path, json_body=json, headers=headers)
 
 
 def test_unified_qc_catches_burned_subtitles_and_unplanned_cuts():
@@ -139,12 +189,10 @@ def test_hybrid_router_classification_policies_and_ltx25_dispatch():
     assert by_id["s4"]["engine"] == "comfy_wan22"
     assert plan["cost_saved_pct"] > 0
 
-    # quality_first 下主角镜优先云端 SOTA Seedance 2.5
     plan_q = hybrid_router.plan_episode_routes(shots, {**st, "hybrid_routing_policy": "quality_first"})
     by_id_q = {x["shot_id"]: x for x in plan_q["shots"]}
     assert by_id_q["s1"]["engine"] == "volc_ark"
 
-    # 验证 animate_shot_i2v 能正确分流到 comfy_ltx25
     with tempfile.TemporaryDirectory(prefix="fk_v6_ltx_") as td_s:
         out_mp4 = Path(td_s) / "broll.mp4"
         with patch("filmkit.serve.engines._animate_via_comfy_ltx25", return_value=(out_mp4, "comfy_ltx25:ok")) as m_ltx:
@@ -165,8 +213,8 @@ def test_data_driven_spec_roundtrip_and_cli_load():
     with tempfile.TemporaryDirectory(prefix="fk_v6_spec_") as td_s:
         td = Path(td_s)
         srv = FilmServer(td, port=0, auth_password="")
+        client = _LiveClient(srv)
         try:
-            client = TestClient(srv.app)
             p = client.post("/api/studio/projects", json={"name": "开窑十二时辰", "preset": "chinese_viral_skit"}).json()["project"]
             ep = client.post(f"/api/studio/projects/{p['id']}/episodes", json={"title": "第1集：裂纹"}).json()["episode"]
             client.post(f"/api/studio/projects/{p['id']}/characters", json={"name": "周砚", "role": "窑主", "look": "布衣"})
@@ -183,7 +231,6 @@ def test_data_driven_spec_roundtrip_and_cli_load():
             assert len(exp_data["spec"]["shots"]) == 1
             yaml_txt = exp_data["yaml"]
 
-            # CLI make_film.load_config 可直接加载同一份 filmkit.spec/v6 YAML
             spec_file = td / "ep01_spec.yaml"
             spec_file.write_text(yaml_txt, encoding="utf-8")
             cli_cfg = make_film.load_config(spec_file)
@@ -191,7 +238,6 @@ def test_data_driven_spec_roundtrip_and_cli_load():
             assert len(cli_cfg["shots"]) == 1
             assert cli_cfg["upscale"] is False
 
-            # 回导到另一个项目自动补建角色与场景
             p2 = client.post("/api/studio/projects", json={"name": "导入目标剧"}).json()["project"]
             imp_r = client.post(
                 f"/api/studio/projects/{p2['id']}/import-spec",
@@ -209,8 +255,8 @@ def test_data_driven_spec_roundtrip_and_cli_load():
 def test_overseas_dub_routes_and_srt_download():
     with tempfile.TemporaryDirectory(prefix="fk_v6_dub_") as td_s:
         srv = FilmServer(Path(td_s), port=0, auth_password="")
+        client = _LiveClient(srv)
         try:
-            client = TestClient(srv.app)
             langs = client.get("/api/studio/publish/overseas/languages")
             assert langs.status_code == 200
             codes = {x["code"] for x in langs.json()["languages"]}
@@ -246,9 +292,8 @@ def test_overseas_dub_routes_and_srt_download():
 def test_retention_feedback_and_production_metrics_and_presets():
     with tempfile.TemporaryDirectory(prefix="fk_v6_fb_") as td_s:
         srv = FilmServer(Path(td_s), port=0, auth_password="")
+        client = _LiveClient(srv)
         try:
-            client = TestClient(srv.app)
-            # 1) 一键场景套餐
             pr_list = client.get("/api/studio/settings/presets")
             assert pr_list.status_code == 200
             assert len(pr_list.json()["presets"]) >= 4
@@ -258,7 +303,6 @@ def test_retention_feedback_and_production_metrics_and_presets():
             assert ap.json()["settings"]["hybrid_routing_enabled"] is True
             assert ap.json()["settings"]["upscale_enabled"] is False
 
-            # 2) 单集实测制作指标 + 留存数据反哺
             p = client.post("/api/studio/projects", json={"name": "留存闭环剧"}).json()["project"]
             ep = client.post(f"/api/studio/projects/{p['id']}/episodes", json={"title": "第1集"}).json()["episode"]
             sh = client.post(f"/api/studio/episodes/{ep['id']}/shots", json={
@@ -279,7 +323,6 @@ def test_retention_feedback_and_production_metrics_and_presets():
             assert m_data["reroll_rate_pct"] == 100.0
             assert m_data["upscale_coverage_pct"] == 100.0
 
-            # 模拟 4 位观众：3 位在 2 秒离开，制造黄金 3 秒低留存瓶颈
             for idx in range(4):
                 vh = f"vis_{idx}"
                 srv.studio.record_watch_view(project_id=p["id"], episode_id=ep["id"], visitor_hash=vh)
@@ -305,9 +348,8 @@ def test_zero_downtime_readyz_drain_agent_persistence_and_db_migrate():
     with tempfile.TemporaryDirectory(prefix="fk_v6_ha_") as td_s:
         td = Path(td_s)
         srv = FilmServer(td, port=0, auth_password="")
+        client = _LiveClient(srv)
         try:
-            client = TestClient(srv.app)
-            # /readyz 正常返回 200 且 SQLite 处于 WAL 模式
             rz = client.get("/readyz")
             assert rz.status_code == 200
             rz_body = rz.json()
@@ -315,7 +357,6 @@ def test_zero_downtime_readyz_drain_agent_persistence_and_db_migrate():
             assert rz_body["db"]["journal_mode"] == "wal"
             assert rz_body["storage_writable"] is True
 
-            # 分发代理心跳持久化（即使新建实例/滚动发版也不丢在线状态）
             srv.studio.update_settings({"publish_agent_token": "tok_v6_test"})
             hb = client.post(
                 "/api/studio/publish/agent/heartbeat",
@@ -324,7 +365,6 @@ def test_zero_downtime_readyz_drain_agent_persistence_and_db_migrate():
             )
             assert hb.status_code == 200
 
-            # 优雅排空：/readyz 立即切 503 draining
             srv.begin_drain()
             rz_drain = client.get("/readyz")
             assert rz_drain.status_code == 503
@@ -332,15 +372,13 @@ def test_zero_downtime_readyz_drain_agent_persistence_and_db_migrate():
         finally:
             srv.stop()
 
-        # 重启新实例后验证代理在线态依然从数据库恢复
         srv2 = FilmServer(td, port=0, auth_password="")
+        client2 = _LiveClient(srv2)
         try:
-            client2 = TestClient(srv2.app)
             plat_r = client2.get("/api/studio/publish/platforms")
             assert plat_r.status_code == 200
             assert plat_r.json()["agent"]["online"] is True
 
-            # SQLite 在线热备 + 逐表行数完整性核验 + PG 建表迁移计划（含 mock PG 执行验证）
             db_file = td / ".filmkit_serve" / "studio.db"
             bak = db_migrate.backup_sqlite_verified(db_file, td / "bak")
             assert bak["integrity"] == "ok"
