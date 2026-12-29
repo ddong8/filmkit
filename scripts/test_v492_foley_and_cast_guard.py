@@ -77,7 +77,11 @@ def test_dialogue_shots_skip_neural_foley_by_default() -> None:
 
 
 def test_production_and_assemble_both_gate_neural_foley() -> None:
-    prod_src = (ROOT / "filmkit" / "production.py").read_text(encoding="utf-8")
+    prod_src = (
+        (ROOT / "filmkit" / "production.py").read_text(encoding="utf-8")
+        + "\n"
+        + (ROOT / "filmkit" / "production_preflight.py").read_text(encoding="utf-8")
+    )
     asm_src = (ROOT / "filmkit" / "pipeline" / "assemble.py").read_text(encoding="utf-8")
     assert "should_run_neural_foley_for_shot(" in prod_src
     assert "should_run_neural_foley_for_shot(" in asm_src

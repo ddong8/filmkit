@@ -691,7 +691,10 @@ def test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora() 
         sv_src = "\n".join(p.read_text(encoding="utf-8") for p in settings_files if p.is_file())
         for ui_k in ("h3_scene_mode", "h3_sol_vae_enabled", "h3_save_video_latent", "h3_auto_character_loras", "cinema_audio_polish", "neural_foley", "output_fps"):
             assert ui_k in sv_src, f"SettingsView/settings 子组件缺少 {ui_k}"
-        sb_src = (ROOT / "web" / "src" / "components" / "StoryboardStudio.tsx").read_text(encoding="utf-8")
+        sb_files = [ROOT / "web" / "src" / "components" / "StoryboardStudio.tsx"] + sorted(
+            (ROOT / "web" / "src" / "components" / "studio").glob("*.tsx")
+        )
+        sb_src = "\n".join(p.read_text(encoding="utf-8") for p in sb_files if p.is_file())
         assert "EYELINE_OPTIONS" in sb_src and "shot.eyeline" in sb_src
         qc_src = (ROOT / "web" / "src" / "components" / "studio" / "EpisodeQcPanel.tsx").read_text(encoding="utf-8")
         assert "sh.gnm_face" in qc_src and "lip_sync_score" in qc_src

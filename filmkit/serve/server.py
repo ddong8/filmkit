@@ -386,7 +386,7 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 影视创作工作台", version="6.2.0")
+    app = FastAPI(title="filmkit AI 影视创作工作台", version="6.2.1")
     app.add_middleware(_SecurityAndGZipMiddleware, minimum_size=1024, metrics=getattr(srv, "metrics", None))
     login_limiter = LoginRateLimiter()
 
@@ -501,7 +501,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
             srv.store.count()
             return srv.root.is_dir()
 
-        ver = (os.getenv("FILMKIT_VERSION") or "6.2.0").strip()
+        ver = (os.getenv("FILMKIT_VERSION") or "6.2.1").strip()
         sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         try:
             ok = await asyncio.to_thread(_probe_db)
@@ -516,7 +516,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
         """精细化就绪探针（K8s readinessProbe）：校验优雅停机排空状态、双库健康与持久卷可写性，实现真零停机切换。"""
         from filmkit.serve.db_backend import probe_sqlite_connection, probe_storage_writable, resolve_database_config
 
-        ver = (os.getenv("FILMKIT_VERSION") or "6.2.0").strip()
+        ver = (os.getenv("FILMKIT_VERSION") or "6.2.1").strip()
         sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         if getattr(srv, "_draining", False) or getattr(srv, "_stopping", False):
             return JSONResponse(
@@ -564,8 +564,8 @@ def create_app(srv: "FilmServer") -> FastAPI:
 
     @app.get("/metrics")
     async def prometheus_metrics():
-        """Prometheus / OpenMetrics 抓取端点（v6.2.0）。"""
-        ver = (os.getenv("FILMKIT_VERSION") or "6.2.0").strip()
+        """Prometheus / OpenMetrics 抓取端点（v6.2.1）。"""
+        ver = (os.getenv("FILMKIT_VERSION") or "6.2.1").strip()
         reg = getattr(srv, "metrics", None)
         if reg is None:
             reg = MetricsRegistry()
@@ -789,6 +789,10 @@ def create_app(srv: "FilmServer") -> FastAPI:
         if not out:
             raise HTTPException(status_code=404, detail="这个任务没有成片")
         p = (srv.root / out).resolve()
+        if not p.is_file() and is_path_under(p, srv.root):
+            pulled = srv.ensure_media_local(out)
+            if pulled is not None:
+                p = pulled
         if not is_path_under(p, srv.root) or not p.is_file():
             raise HTTPException(status_code=404, detail="成片不存在")
         return _stream_file_response(request, p, "video/mp4", download_name=p.name if download == 1 else None)
@@ -898,6 +902,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
         size = await save_upload_streaming(request, target, max_bytes=_MAX_UPLOAD_BYTES)
         rel_from_cfg = f"../assets/{safe_title}/{fname}"
         rel_from_root = f"assets/{safe_title}/{fname}"
+        srv.mirror_media_async(rel_from_root, target)
         return {
             "path": rel_from_cfg,
             "root_path": rel_from_root,
@@ -918,7 +923,14 @@ def create_app(srv: "FilmServer") -> FastAPI:
             (srv.root / "references").resolve(),
             (srv.root / "films").resolve(),
         )
-        if not is_path_under(p, *allowed) or not p.is_file():
+        if not is_path_under(p, *allowed):
+            raise HTTPException(status_code=404, detail="素材不存在")
+        if not p.is_file():
+            rel_norm = str(p.relative_to(srv.root.resolve())).replace("\\", "/")
+            pulled = srv.ensure_media_local(rel_norm)
+            if pulled is not None and is_path_under(pulled, *allowed):
+                p = pulled
+        if not p.is_file():
             raise HTTPException(status_code=404, detail="素材不存在")
         ctype = _CTYPES.get(p.suffix.lower()) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
         return _stream_file_response(request, p, ctype)
@@ -1077,6 +1089,59 @@ class FilmServer:
         self._httpd: Any = None
         self._draining: bool = False
         self._stopping: bool = False
+        self._media_storage_override: Any = None
+        self._media_storage_cache: tuple[float, Any] = (0.0, None)
+        self._media_storage_lock = threading.Lock()
+
+    def get_media_storage(self):
+        """获取当前生效的媒体存储后端（10s 缓存防高频查库；支持测试注入覆盖）。"""
+        if self._media_storage_override is not None:
+            return self._media_storage_override
+        now = time.monotonic()
+        with self._media_storage_lock:
+            ts, cached = self._media_storage_cache
+            if cached is not None and (now - ts) < 10.0:
+                return cached
+        from filmkit.serve.storage_backend import MediaStorageBackend
+
+        backend = MediaStorageBackend.from_settings(self.root, self.studio.get_settings())
+        with self._media_storage_lock:
+            self._media_storage_cache = (now, backend)
+        return backend
+
+    def mirror_media_async(self, rel_path: str, local_path: Path | None = None) -> bool:
+        """对象存储就绪时在后台异步镜像已落盘素材（零阻塞上传/生成响应）。"""
+        try:
+            backend = self.get_media_storage()
+            if not backend.multi_node_ready:
+                return False
+        except Exception:
+            return False
+
+        def _bg():
+            try:
+                backend.mirror_to_remote(rel_path, local_path)
+            except Exception as exc:
+                self.log(f"  [media-storage] 远端镜像跳过 {rel_path}: {exc}")
+
+        threading.Thread(target=_bg, daemon=True, name="filmkit-media-mirror").start()
+        return True
+
+    def ensure_media_local(self, rel_path: str) -> Path | None:
+        """冷节点本地缺失素材时透明从对象存储拉回本地热缓存（本地已存在或未启用 S3 时微秒级返回）。"""
+        clean = str(rel_path or "").strip().lstrip("/\\")
+        if not clean or ".." in Path(clean).parts:
+            return None
+        cand = (self.root / clean).resolve()
+        if cand.is_relative_to(self.root) and cand.is_file():
+            return cand
+        try:
+            backend = self.get_media_storage()
+            if not backend.multi_node_ready:
+                return None
+            return backend.ensure_local(clean)
+        except Exception:
+            return None
 
     def make_session_token(self, user: dict[str, Any] | None = None) -> str:
         exp = int(time.time()) + _SESSION_TTL

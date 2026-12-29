@@ -69,6 +69,8 @@ def run_episode_qc_autoheal(
     shot_ids: list[str] | None = None,
     reroll_fn: Callable[[dict[str, Any], int, dict[str, Any]], tuple[str, str]] | None = None,
     qc_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
+    on_shot_done: Callable[[dict[str, Any], int, int], None] | None = None,
+    is_canceled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """对单集全部瑕疵镜执行受控闭环自愈（重拍 -> 复检 -> 仅在更优时自动上位）。"""
     shots = studio.list_shots(eid)
@@ -100,7 +102,9 @@ def run_episode_qc_autoheal(
     total_attempts = 0
     results: list[dict[str, Any]] = []
 
-    for shot in targets:
+    for idx_s, shot in enumerate(targets, 1):
+        if is_canceled is not None and is_canceled():
+            break
         orig_active = shot.get("active_candidate") or {}
         orig_cid = str(orig_active.get("id") or "")
         orig_score, orig_failed = extract_qc_score(orig_active.get("source"))
@@ -155,7 +159,7 @@ def run_episode_qc_autoheal(
         if best_cid and best_cid != orig_cid:
             promoted_shots.append(shot["id"])
 
-        results.append({
+        shot_res = {
             "shot_id": shot["id"],
             "sort_order": shot.get("sort_order"),
             "healed": shot_healed,
@@ -163,7 +167,13 @@ def run_episode_qc_autoheal(
             "active_candidate_id": best_cid,
             "attempts": shot_attempts,
             "issues": last_issues,
-        })
+        }
+        results.append(shot_res)
+        if on_shot_done is not None:
+            try:
+                on_shot_done(shot_res, idx_s, len(targets))
+            except Exception:
+                pass
 
     return {
         "episode_id": eid,
@@ -174,3 +184,63 @@ def run_episode_qc_autoheal(
         "attempts_used": total_attempts,
         "results": results,
     }
+
+
+def build_live_autoheal_reroll_fn(srv: Any, studio: Any, ep: dict[str, Any], proj: dict[str, Any]):
+    """构造生产级自愈重拍回调：调用 engines.animate_shot_i2v，按尝试轮次变换随机种子并支持二轮回落引擎。"""
+    import uuid
+    from filmkit.serve import engines
+
+    def _reroll(shot: dict[str, Any], attempt: int, strategy: dict[str, Any]) -> tuple[str, str]:
+        st_cfg = dict(studio.get_settings())
+        if strategy.get("fallback_engine"):
+            st_cfg["hybrid_routing_enabled"] = True
+            st_cfg["hybrid_routing_policy"] = "quality_first"
+        chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        active = shot.get("active_candidate") or {}
+        src_img: Path | None = None
+        for cand in reversed(list(shot.get("candidates") or [])):
+            if cand.get("kind") == "image" and cand.get("path"):
+                p_cand = (srv.root / str(cand["path"]).lstrip("/")).resolve()
+                if p_cand.is_file():
+                    src_img = p_cand
+                    break
+        if src_img is None and active.get("path"):
+            p_act = (srv.root / str(active["path"]).lstrip("/")).resolve()
+            if p_act.is_file():
+                src_img = p_act
+
+        cast_refs: list[tuple[str, Path]] = []
+        for cname in (shot.get("cast") or []):
+            ci = chars.get(cname) or {}
+            rp = str(ci.get("reference_path") or "").strip()
+            if rp:
+                p_ref = (srv.root / rp.lstrip("/")).resolve()
+                if p_ref.is_file():
+                    cast_refs.append((cname, p_ref))
+
+        prompt = str(shot.get("prompt") or "").strip()
+        if strategy.get("strict_negative") and "no burned-in subtitles" not in prompt.lower():
+            prompt = f"{prompt}, clean natural cinema frame, no burned-in subtitles, no jump cut".strip(", ")
+
+        rel = f"assets/{proj['slug']}_{ep['slug']}/shot_{int(shot.get('sort_order') or 1):02d}_heal_t{attempt}_{uuid.uuid4().hex[:6]}.mp4"
+        out_abs = (srv.root / rel).resolve()
+        out_abs.parent.mkdir(parents=True, exist_ok=True)
+        seed = 1000 + int(shot.get("sort_order") or 1) * 31 + int(strategy.get("seed_offset") or 0)
+        _, src_tag = engines.animate_shot_i2v(
+            src_img,
+            prompt,
+            ep.get("aspect") or "vertical",
+            float(shot.get("duration") or 3.5),
+            st_cfg,
+            out_abs,
+            dialogue=str(shot.get("dialogue") or ""),
+            cast=list(shot.get("cast") or []),
+            cast_refs=cast_refs,
+            seed=seed,
+        )
+        if hasattr(srv, "mirror_media_async"):
+            srv.mirror_media_async(rel, out_abs)
+        return rel, str(src_tag or "autoheal")
+
+    return _reroll

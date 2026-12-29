@@ -44,16 +44,9 @@ import {
   type Shot,
 } from "../api/studio";
 import { AdaptiveVideo } from "./studio/AdaptiveVideo";
+import { StoryboardShotAdvancedEditor } from "./studio/StoryboardShotAdvancedEditor";
 import {
-  AUDIO_BRIDGE_OPTIONS,
-  CAMERA_ANGLE_OPTIONS,
-  EMOTION_OPTIONS,
-  EYELINE_OPTIONS,
   MOTION_OPTIONS,
-  SHOT_SCALE_OPTIONS,
-  SPEAKER_SIDE_OPTIONS,
-  TRANSITION_OPTIONS,
-  VOICE_SPACE_OPTIONS,
   parseQcBadge,
   qcBadgeTone,
 } from "./studio/studioConstants";
@@ -726,15 +719,19 @@ export function StoryboardStudio({
     if (!episode || qcFailedShots.length === 0) return;
     setNotice(null);
     try {
-      const res = await studioApi.rerollQcFailedShots(episode.id);
+      const res = await studioApi.rerollQcFailedShots(episode.id, {
+        auto_heal: true,
+        min_qc_score: 7.5,
+        max_attempts: 2,
+      });
       if (res.batch) setServerBatch(res.batch);
       setNotice({
-        text: `已启动批量定向重拍 ${res.failed_count} 个未过检瑕疵镜（镜号：${res.shot_orders.map((n) => `#${n}`).join("、")}），已合格镜头不受影响`,
+        text: `已启动瑕疵自动自愈闭环（重拍 -> 复检 -> 仅更优自动上位）：共 ${res.failed_count} 镜（${res.shot_orders.map((n) => `#${n}`).join("、")}），已合格镜头不受影响`,
         ok: true,
       });
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
-      setNotice({ text: err instanceof Error ? err.message : "启动瑕疵镜重拍失败", ok: false });
+      setNotice({ text: err instanceof Error ? err.message : "启动瑕疵镜自愈重拍失败", ok: false });
     }
   }
 
@@ -984,11 +981,14 @@ export function StoryboardStudio({
               <button
                 type="button"
                 disabled={Boolean(serverBatch?.running)}
+                title="自动自愈闭环：重拍 -> 复检 -> 仅更优自动上位，绝不降级已有高分镜头"
                 onClick={handleRerollQcFailed}
                 className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-amber-700/80 bg-amber-950/50 px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors duration-150 hover:border-amber-500 hover:text-white disabled:opacity-40"
               >
                 <Zap className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                {`重拍瑕疵镜 (${qcFailedShots.length})`}
+                {serverBatch?.running && serverBatch.mode === "autoheal"
+                  ? `自愈 ${serverBatch.done}/${serverBatch.total}`
+                  : `重拍瑕疵镜 (${qcFailedShots.length})`}
               </button>
             )}
 
@@ -2470,289 +2470,14 @@ export function StoryboardStudio({
                 </button>
 
                 {advOpen && (
-                  <div className="mt-2.5 space-y-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                    {/* 1) 常驻场景空景锁 + 尾帧锚定图 */}
-                    <div className="grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">
-                          绑定常驻场景空景板（Scene Bible &lt;Picture 1&gt;）
-                        </label>
-                        <select
-                          value={shot.scene_id || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { scene_id: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
-                        >
-                          <option value="">不绑定常驻场景</option>
-                          {scenes.map((sc) => (
-                            <option key={sc.id} value={sc.id}>
-                              {sc.name}
-                              {sc.reference_path ? "" : "（未配空景图）"}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">
-                          尾帧锚定图（首尾双帧锁，防止后半段人物出画）
-                        </label>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {shot.last_frame_path && (
-                            <img
-                              src={`/api/assets?path=${encodeURIComponent(shot.last_frame_path)}`}
-                              alt="尾帧"
-                              className="h-9 w-12 shrink-0 rounded border border-blue-700 object-cover"
-                            />
-                          )}
-                          <label className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:border-blue-500">
-                            <Upload className="h-3.5 w-3.5 shrink-0" />
-                            {busyShotId === `lf-${shot.id}`
-                              ? "上传中…"
-                              : shot.last_frame_path
-                              ? "更换尾帧"
-                              : "上传尾帧图"}
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(e) => {
-                                const f = e.target.files?.[0];
-                                e.target.value = "";
-                                handleUploadLastFrame(shot.id, f);
-                              }}
-                            />
-                          </label>
-                          {shot.last_frame_path && (
-                            <button
-                              type="button"
-                              onClick={() => handlePatchShot(shot.id, { last_frame_path: "" })}
-                              className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-400 hover:text-red-300"
-                            >
-                              清除
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* 2) 出场角色锁脸 */}
-                    {characters.length > 0 && (
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">
-                          本镜出场角色（勾选后生图自动传入对应定妆照锁脸）
-                        </label>
-                        <div className="flex flex-wrap gap-1.5">
-                          {characters.map((c) => {
-                            const selected = (shot.cast || []).includes(c.name);
-                            return (
-                              <button
-                                key={c.id}
-                                type="button"
-                                onClick={() => {
-                                  const next = selected
-                                    ? (shot.cast || []).filter((n) => n !== c.name)
-                                    : [...(shot.cast || []), c.name];
-                                  handlePatchShot(shot.id, { cast: next });
-                                }}
-                                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-                                  selected
-                                    ? "border-blue-500 bg-blue-600/25 text-blue-200"
-                                    : "border-slate-700 bg-slate-900 text-slate-400 hover:border-slate-500"
-                                }`}
-                              >
-                                {selected ? <Check className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0" />}
-                                {c.name}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* 3) 景别 / 机位 / 转场 / 声场 / 情绪弧线 / 声画桥接 */}
-                    <div className="grid grid-cols-2 gap-2 [&>*]:min-w-0 sm:grid-cols-3">
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">景别</label>
-                        <select
-                          value={shot.shot_scale || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { shot_scale: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
-                        >
-                          {SHOT_SCALE_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">机位角度</label>
-                        <select
-                          value={shot.camera_angle || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { camera_angle: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
-                        >
-                          {CAMERA_ANGLE_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">视线方向</label>
-                        <select
-                          value={shot.eyeline || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { eyeline: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
-                        >
-                          {EYELINE_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">切镜转场</label>
-                        <select
-                          value={shot.transition || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { transition: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
-                        >
-                          {TRANSITION_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">人声声场</label>
-                        <select
-                          value={shot.voice_space || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { voice_space: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
-                        >
-                          {VOICE_SPACE_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">情绪弧线 (BGM)</label>
-                        <select
-                          value={shot.emotion || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { emotion: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
-                        >
-                          {EMOTION_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">声画桥接 (J/L-Cut)</label>
-                        <select
-                          value={shot.audio_bridge || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { audio_bridge: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
-                        >
-                          {AUDIO_BRIDGE_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">双人同框说话方位</label>
-                        <select
-                          value={shot.speaker_side || ""}
-                          onChange={(e) => handlePatchShot(shot.id, { speaker_side: e.target.value })}
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
-                        >
-                          {SPEAKER_SIDE_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    {/* 4) 表演情绪 / 音效 / 画面花字 */}
-                    <div className="grid grid-cols-1 gap-2 [&>*]:min-w-0 sm:grid-cols-3">
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">表演情绪与动作指导</label>
-                        <input
-                          key={`act-${shot.id}-${shot.acting || ""}`}
-                          defaultValue={shot.acting || ""}
-                          onBlur={(e) => {
-                            if (e.target.value !== (shot.acting || "")) {
-                              handlePatchShot(shot.id, { acting: e.target.value });
-                            }
-                          }}
-                          placeholder="如：压低嗓音冷笑、挑眉停顿"
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">环境音效 SFX</label>
-                        <input
-                          key={`sfx-${shot.id}-${shot.sfx || ""}`}
-                          defaultValue={shot.sfx || ""}
-                          onBlur={(e) => {
-                            if (e.target.value !== (shot.sfx || "")) {
-                              handlePatchShot(shot.id, { sfx: e.target.value });
-                            }
-                          }}
-                          placeholder="如：筷子拍桌声、窗外雨声"
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-400">画面贴条/花字</label>
-                        <input
-                          key={`ov-${shot.id}-${shot.overlay_text || ""}`}
-                          defaultValue={shot.overlay_text || ""}
-                          onBlur={(e) => {
-                            if (e.target.value !== (shot.overlay_text || "")) {
-                              handlePatchShot(shot.id, { overlay_text: e.target.value });
-                            }
-                          }}
-                          placeholder="如：三分钟后…"
-                          className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
-                        />
-                      </div>
-                    </div>
-
-                    {/* 5) 连续性开关 */}
-                    <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
-                      <label className="inline-flex cursor-pointer items-center gap-1.5">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(shot.link_prev)}
-                          onChange={(e) => handlePatchShot(shot.id, { link_prev: e.target.checked })}
-                          className="h-3.5 w-3.5 shrink-0 rounded accent-blue-600"
-                        />
-                        <span>批量转动态自动承接上一镜尾帧 (link_prev)</span>
-                      </label>
-                      <label className="inline-flex cursor-pointer items-center gap-1.5">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(shot.lip_sync)}
-                          onChange={(e) => handlePatchShot(shot.id, { lip_sync: e.target.checked })}
-                          className="h-3.5 w-3.5 shrink-0 rounded accent-blue-600"
-                        />
-                        <span>渲染阶段启用对口型 (lip_sync)</span>
-                      </label>
-                    </div>
-                  </div>
+                  <StoryboardShotAdvancedEditor
+                    shot={shot}
+                    scenes={scenes}
+                    characters={characters}
+                    busyShotId={busyShotId}
+                    onPatchShot={handlePatchShot}
+                    onUploadLastFrame={handleUploadLastFrame}
+                  />
                 )}
               </div>
             </div>

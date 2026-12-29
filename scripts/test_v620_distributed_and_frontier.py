@@ -311,8 +311,118 @@ def test_unified_routing_draft_to_hero_autoheal_metrics_and_agent_sync():
             srv.stop()
 
 
+def test_live_http_autoheal_and_media_storage_hot_paths():
+    """端到端验证 v6.2.1 两大真热路径闭环：
+    1) POST /episodes/{eid}/reroll-qc-failed (auto_heal=True, sync_run=True) 真实执行 run_episode_qc_autoheal，
+       既验证达标候选自动上位，也验证低分重试自动回退不降级；
+    2) POST /api/assets/upload 自动异步镜像到远端对象存储，删除本地文件后 GET /api/assets 与 GET /api/film
+       透明从对象存储回源热缓存返回 HTTP 200 与完整字节。
+    """
+    with tempfile.TemporaryDirectory(prefix="fk_v621_hot_") as td_s:
+        td = Path(td_s)
+        srv = FilmServer(td, port=0, auth_password="")
+        bucket_store: dict[tuple[str, str], bytes] = {}
+        uploaded_ev = threading.Event()
+
+        class _FakeS3:
+            def upload_file(self, filename: str, bucket: str, key: str):
+                bucket_store[(bucket, key)] = Path(filename).read_bytes()
+                uploaded_ev.set()
+
+            def download_file(self, bucket: str, key: str, filename: str):
+                Path(filename).write_bytes(bucket_store[(bucket, key)])
+
+        s3_cfg = media_cdn.S3Config(
+            endpoint="https://r2.example.com",
+            bucket="filmkit-live",
+            access_key="ak",
+            secret_key="sk",
+            region="auto",
+            prefix="prod",
+            public_base_url="https://cdn.example.com",
+        )
+        srv._media_storage_override = storage_backend.MediaStorageBackend(td, s3_cfg=s3_cfg, s3_client=_FakeS3())
+        client = _LiveClient(srv)
+        try:
+            # 1) 测试 live HTTP auto_heal=True（含成功自愈上位 + 低分重试防降级回退）
+            p = client.post("/api/studio/projects", json={"name": "热路径自愈剧"}).json()["project"]
+            ep = client.post(f"/api/studio/projects/{p['id']}/episodes", json={"title": "第1集"}).json()["episode"]
+            s_ok = client.post(f"/api/studio/episodes/{ep['id']}/shots", json={"duration": 3.5, "prompt": "shot ok"}).json()["shot"]
+            s_bad = client.post(f"/api/studio/episodes/{ep['id']}/shots", json={"duration": 3.5, "prompt": "shot bad"}).json()["shot"]
+            s_low = client.post(f"/api/studio/episodes/{ep['id']}/shots", json={"duration": 3.5, "prompt": "shot low"}).json()["shot"]
+
+            srv.studio.add_shot_candidate(s_ok["id"], kind="clip", path="assets/ok.mp4", source="comfy_h3+qc8.8")
+            srv.studio.add_shot_candidate(s_bad["id"], kind="clip", path="assets/bad.mp4", source="comfy_h3+qc4.0!")
+            s_low_init = srv.studio.add_shot_candidate(s_low["id"], kind="clip", path="assets/low.mp4", source="comfy_h3+qc7.0")
+            orig_low_cid = s_low_init["active_candidate_id"]
+
+            heal_file = td / "assets" / "healed_http.mp4"
+            heal_file.parent.mkdir(parents=True, exist_ok=True)
+            heal_file.write_bytes(b"HEALED_VIDEO_BYTES" * 200)
+
+            def _srv_reroll(shot: dict, attempt: int, _strategy: dict):
+                return "assets/healed_http.mp4", f"comfy_h3_t{attempt}"
+
+            def _srv_qc(_p: Path, shot: dict):
+                if shot["id"] == s_bad["id"]:
+                    return {"passed": True, "score": 8.7, "issues": []}
+                # s_low 重试分数更低（5.2 失败） -> 必须保留原有 7.0 候选，绝不降级
+                return {"passed": False, "score": 5.2, "issues": ["retry worse"]}
+
+            srv._autoheal_reroll_fn = _srv_reroll
+            srv._autoheal_qc_fn = _srv_qc
+
+            r_ah = client.post(
+                f"/api/studio/episodes/{ep['id']}/reroll-qc-failed",
+                json={"auto_heal": True, "min_qc_score": 7.5, "max_attempts": 1, "sync_run": True},
+            )
+            assert r_ah.status_code == 200, r_ah.text
+            ah_body = r_ah.json()
+            assert ah_body["auto_heal"] is True
+            assert ah_body["report"]["healed_count"] == 1
+            assert s_bad["id"] in ah_body["report"]["promoted_shots"]
+            assert s_low["id"] in ah_body["report"]["still_failed"]
+            assert "qc8.7" in srv.studio.get_shot(s_bad["id"])["active_candidate"]["source"]
+            # 验证防降级保护：s_low 仍停留在原有更高分的 7.0 候选
+            assert srv.studio.get_shot(s_low["id"])["active_candidate_id"] == orig_low_cid
+
+            # 2) 测试上传自动镜像 + 冷节点本地删文件后 GET /api/assets 自动回源热缓存
+            raw_payload = b"COLD_NODE_ASSET_CONTENT_V621"
+            req_up = urllib.request.Request(
+                f"{client.base}/api/assets/upload?title=coldtest&filename=hero.png",
+                data=raw_payload,
+                headers={"Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_up, timeout=10) as r:
+                up_info = json.loads(r.read().decode("utf-8"))
+            assert uploaded_ev.wait(timeout=5.0), "后台对象存储异步镜像未触发"
+            local_asset = td / up_info["root_path"]
+            assert local_asset.is_file()
+            local_asset.unlink()
+            assert not local_asset.exists()
+
+            # 冷节点 GET /api/assets 自动拉回并返回 200 与完全一致字节
+            r_get = client.get(f"/api/assets?path={up_info['root_path']}")
+            assert r_get.status_code == 200 and r_get.raw == raw_payload
+            assert local_asset.is_file()
+
+            # 3) 测试冷节点 GET /api/film 自动回源拉回缺失成片
+            film_rel = "films/cold_ep/cold_ep_final.mp4"
+            film_bytes = b"MP4_COLD_FILM_BYTES" * 100
+            bucket_store[("filmkit-live", f"prod/media/{film_rel}")] = film_bytes
+            t = srv.store.add_task("冷节点成片", "title: cold", "local", "films/cold_ep")
+            srv.store.claim(t["id"], root=td)
+            srv.store.finish(t["id"], "succeeded", exit_code=0, final_output=film_rel)
+            r_film = client.get(f"/api/film?id={t['id']}")
+            assert r_film.status_code == 200 and r_film.raw == film_bytes
+        finally:
+            srv.stop()
+
+
 if __name__ == "__main__":
     test_cluster_coordinator_metrics_and_storage_abstraction()
     test_per_shot_overseas_lipsync_and_cloud_adapter()
     test_unified_routing_draft_to_hero_autoheal_metrics_and_agent_sync()
-    print("ALL v6.2.0 distributed & frontier tests PASSED!")
+    test_live_http_autoheal_and_media_storage_hot_paths()
+    print("ALL v6.2.1 distributed, hot-path & frontier tests PASSED!")

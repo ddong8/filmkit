@@ -159,6 +159,7 @@ class RerollQcFailedReq(BaseModel):
     auto_heal: bool = False
     min_qc_score: float = Field(7.5, ge=5.0, le=9.5)
     max_attempts: int = Field(2, ge=1, le=3)
+    sync_run: bool = False
 
 
 class UpgradeDraftToHeroReq(BaseModel):
@@ -174,6 +175,7 @@ def register_optimization_routes(
     studio: StudioStore,
     *,
     batch_animate_fn: Any = None,
+    batch_coord: Any = None,
 ) -> None:
     @router.get("/settings/presets")
     def list_settings_presets():
@@ -274,9 +276,16 @@ def register_optimization_routes(
     @router.post("/episodes/{eid}/reroll-qc-failed")
     def reroll_episode_qc_failed_shots(eid: str, body: RerollQcFailedReq | None = Body(default=None)):
         """一键筛出本集全部质检未通过（标红 !）或低于评分门槛的瑕疵镜并定向重拍；
-        支持 auto_heal=True 开启「重拍 -> 复检 -> 仅更优自动上位」受控自愈闭环。
+        当 auto_heal=True 时真实挂接 qc_autoheal.run_episode_qc_autoheal 执行
+        「受控重试 -> 统一质检复核 -> 仅更优自动上位、绝不降级已有候选」闭环（支持跨副本取消与进度追踪）。
         """
-        from filmkit.serve.qc_autoheal import needs_autoheal
+        import threading
+        import time as _time
+        from filmkit.serve.qc_autoheal import (
+            build_live_autoheal_reroll_fn,
+            needs_autoheal,
+            run_episode_qc_autoheal,
+        )
         from filmkit.serve.studio_schemas import BatchAnimateReq
 
         req_b = body or RerollQcFailedReq()
@@ -296,6 +305,114 @@ def register_optimization_routes(
             }
         failed_ids = [str(s["id"]) for s in failed]
         failed_orders = [int(s["sort_order"]) for s in failed]
+
+        if req_b.auto_heal:
+            proj = studio.get_project(ep["project_id"])
+            if not proj:
+                raise HTTPException(status_code=404, detail="项目不存在")
+            reroll_cb = getattr(srv, "_autoheal_reroll_fn", None) or build_live_autoheal_reroll_fn(srv, studio, ep, proj)
+            qc_cb = getattr(srv, "_autoheal_qc_fn", None)
+
+            state: dict[str, Any] = {
+                "running": True,
+                "mode": "autoheal",
+                "total": len(failed_ids),
+                "done": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "healed_count": 0,
+                "promoted_shots": [],
+                "still_failed": [],
+                "attempts_used": 0,
+                "current_shot": failed_orders[0] if failed_orders else 0,
+                "errors": [],
+                "updated_at": _time.time(),
+            }
+            if batch_coord is not None:
+                batch_coord.begin("episode", eid, state)
+            else:
+                studio.save_batch_job(f"episode:{eid}", "episode", state)
+
+            def _exec_autoheal() -> dict[str, Any]:
+                def _on_done(shot_res: dict[str, Any], done_n: int, _tot: int) -> None:
+                    state["done"] = done_n
+                    state["current_shot"] = int(shot_res.get("sort_order") or 0)
+                    if shot_res.get("healed"):
+                        state["succeeded"] = int(state.get("succeeded") or 0) + 1
+                        state["healed_count"] = int(state.get("healed_count") or 0) + 1
+                    else:
+                        state["failed"] = int(state.get("failed") or 0) + 1
+                        if shot_res.get("issues"):
+                            state["errors"].append(f"#{shot_res.get('sort_order')}: {'; '.join(shot_res['issues'][:2])}")
+                    state["updated_at"] = _time.time()
+                    if batch_coord is not None:
+                        batch_coord.persist("episode", eid, state)
+                    else:
+                        studio.save_batch_job(f"episode:{eid}", "episode", state)
+
+                try:
+                    report = run_episode_qc_autoheal(
+                        studio,
+                        srv.root,
+                        eid,
+                        min_score=float(req_b.min_qc_score),
+                        max_attempts=int(req_b.max_attempts),
+                        shot_ids=failed_ids,
+                        reroll_fn=reroll_cb,
+                        qc_fn=qc_cb,
+                        on_shot_done=_on_done,
+                        is_canceled=(lambda: batch_coord.is_canceled("episode", eid)) if batch_coord is not None else None,
+                    )
+                    state["healed_count"] = int(report.get("healed_count") or 0)
+                    state["promoted_shots"] = list(report.get("promoted_shots") or [])
+                    state["still_failed"] = list(report.get("still_failed") or [])
+                    state["attempts_used"] = int(report.get("attempts_used") or 0)
+                    return report
+                except Exception as exc:
+                    state["errors"].append(f"自愈异常: {str(exc)[:140]}")
+                    return {
+                        "episode_id": eid,
+                        "target_count": len(failed_ids),
+                        "healed_count": int(state.get("healed_count") or 0),
+                        "promoted_shots": list(state.get("promoted_shots") or []),
+                        "still_failed": failed_ids,
+                        "attempts_used": int(state.get("attempts_used") or 0),
+                        "results": [],
+                    }
+                finally:
+                    state["running"] = False
+                    state["updated_at"] = _time.time()
+                    if batch_coord is not None:
+                        batch_coord.persist("episode", eid, state)
+                    else:
+                        studio.save_batch_job(f"episode:{eid}", "episode", state)
+
+            if req_b.sync_run:
+                report = _exec_autoheal()
+                return {
+                    "episode_id": eid,
+                    "failed_count": len(failed_ids),
+                    "shot_ids": failed_ids,
+                    "shot_orders": failed_orders,
+                    "auto_heal": True,
+                    "min_qc_score": float(req_b.min_qc_score),
+                    "max_attempts": int(req_b.max_attempts),
+                    "report": report,
+                    "batch": dict(state),
+                }
+
+            threading.Thread(target=_exec_autoheal, daemon=True, name=f"autoheal-{eid[:8]}").start()
+            return {
+                "episode_id": eid,
+                "failed_count": len(failed_ids),
+                "shot_ids": failed_ids,
+                "shot_orders": failed_orders,
+                "auto_heal": True,
+                "min_qc_score": float(req_b.min_qc_score),
+                "max_attempts": int(req_b.max_attempts),
+                "batch": dict(state),
+            }
+
         if batch_animate_fn is None:
             raise HTTPException(status_code=500, detail="批量重拍引擎未注册")
         res = batch_animate_fn(eid, BatchAnimateReq(force=True, shot_ids=failed_ids, only_qc_failed=True))
@@ -304,7 +421,7 @@ def register_optimization_routes(
             "failed_count": len(failed_ids),
             "shot_ids": failed_ids,
             "shot_orders": failed_orders,
-            "auto_heal": bool(req_b.auto_heal),
+            "auto_heal": False,
             "min_qc_score": float(req_b.min_qc_score),
             "max_attempts": int(req_b.max_attempts),
             **res,

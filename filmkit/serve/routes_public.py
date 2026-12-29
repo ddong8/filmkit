@@ -365,6 +365,11 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
         proj, ep = _public_episode_meta(eid)
         last_task = srv.store.get(ep["last_task_id"]) if ep.get("last_task_id") else None
         src = resolve_episode_video(srv.root, proj, ep, last_task)
+        if (not src or not src.is_file()) and hasattr(srv, "ensure_media_local"):
+            slug_name = f"{proj['slug']}_{ep['slug']}"
+            pulled = srv.ensure_media_local(f"films/{slug_name}/{slug_name}_final.mp4")
+            if pulled is not None and pulled.is_file():
+                src = pulled
         if not src or not src.is_file():
             raise HTTPException(status_code=404, detail="该剧集尚未完成成片")
         return proj, ep, src
