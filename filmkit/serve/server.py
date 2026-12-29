@@ -25,8 +25,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from filmkit.serve.cluster_coord import ClusterCoordinator, ClusterSSEHub
 from filmkit.serve.compute import ColabComputeManager
 from filmkit.serve.gpu_pool import GpuPoolMonitor
+from filmkit.serve.metrics import MetricsRegistry
+from filmkit.serve.pg_compat import effective_database_url
 from filmkit.serve.scheduler import Scheduler
 from filmkit.serve.security import (
     LoginRateLimiter,
@@ -148,35 +151,8 @@ def _inspect_storyboard(root: Path, yaml_text: str) -> dict[str, Any]:
     return {"title": title, "engine": engine, "style": style, "shots": shots}
 
 
-class SSEHub:
-    """线程安全的日志广播中心。"""
-
-    def __init__(self):
-        self._subs: dict[str, set[queue.Queue[str]]] = {}
-        self._lock = threading.Lock()
-
-    def subscribe(self, task_id: str) -> queue.Queue[str]:
-        q: queue.Queue[str] = queue.Queue(maxsize=1000)
-        with self._lock:
-            self._subs.setdefault(task_id, set()).add(q)
-        return q
-
-    def unsubscribe(self, task_id: str, q: queue.Queue[str]):
-        with self._lock:
-            s = self._subs.get(task_id)
-            if s:
-                s.discard(q)
-                if not s:
-                    self._subs.pop(task_id, None)
-
-    def publish(self, task_id: str, text: str):
-        with self._lock:
-            subs = list(self._subs.get(task_id, ()))
-        for q in subs:
-            try:
-                q.put_nowait(text)
-            except queue.Full:
-                pass
+# 兼容导出：底层已升级为支持 PostgreSQL LISTEN/NOTIFY 跨副本中继的 ClusterSSEHub
+SSEHub = ClusterSSEHub
 
 
 class LoginReq(BaseModel):
@@ -227,24 +203,31 @@ _COMPRESSIBLE_CTYPES = (
 
 
 class _SecurityAndGZipMiddleware:
-    """统一注入安全响应头，并对非 SSE / 非二进制媒体的大体积文本响应做透明 GZip 压缩。"""
+    """统一注入安全响应头，记录 Prometheus 延迟与计数指标，并对大体积文本响应做透明 GZip 压缩。"""
 
-    def __init__(self, app, *, minimum_size: int = 1024):
+    def __init__(self, app, *, minimum_size: int = 1024, metrics: MetricsRegistry | None = None):
         self.app = app
         self.minimum_size = minimum_size
+        self.metrics = metrics
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        t0 = time.monotonic()
+        method = str(scope.get("method") or "GET")
+        path = str(scope.get("path") or "")
+        status_holder = [200]
+        if self.metrics is not None and path != "/metrics":
+            self.metrics.enter_request()
+
         req_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
         accepts_gzip = "gzip" in req_headers.get("accept-encoding", "").lower()
-        path = str(scope.get("path") or "")
         # SSE 长连接与媒体流不做整包缓存压缩，确保零延迟流式推送与 Range 拖动
         skip_gzip = (
             (not accepts_gzip)
-            or path == "/api/log"
+            or path in ("/api/log", "/metrics")
             or path.endswith(("/video", "/api/film", "/play", "/poster", "/backdrop", ".ts"))
         )
 
@@ -263,65 +246,74 @@ class _SecurityAndGZipMiddleware:
                 out.append((b"cache-control", b"public, max-age=31536000, immutable"))
             return out
 
-        if skip_gzip:
-            async def send_sec(message):
+        try:
+            if skip_gzip:
+                async def send_sec(message):
+                    if message["type"] == "http.response.start":
+                        status_holder[0] = int(message.get("status", 200))
+                        message = {**message, "headers": _inject_sec_headers(message.get("headers") or [])}
+                    await send(message)
+
+                await self.app(scope, receive, send_sec)
+                return
+
+            should_gzip = False
+            start_msg: dict[str, Any] = {}
+            body_chunks: list[bytes] = []
+
+            async def send_wrapper(message):
+                nonlocal should_gzip, start_msg
                 if message["type"] == "http.response.start":
-                    message = {**message, "headers": _inject_sec_headers(message.get("headers") or [])}
+                    hdrs = _inject_sec_headers(message.get("headers") or [])
+                    hdr_map = {k.lower(): v.decode("latin-1") for k, v in hdrs}
+                    ctype = hdr_map.get(b"content-type", "").split(";", 1)[0].strip().lower()
+                    has_enc = b"content-encoding" in hdr_map
+                    status_code = int(message.get("status", 200))
+                    status_holder[0] = status_code
+                    if (
+                        status_code == 200
+                        and not has_enc
+                        and ctype in _COMPRESSIBLE_CTYPES
+                    ):
+                        should_gzip = True
+                        start_msg = {**message, "headers": hdrs}
+                        return
+                    await send({**message, "headers": hdrs})
+                    return
+
+                if message["type"] == "http.response.body":
+                    if not should_gzip:
+                        await send(message)
+                        return
+                    chunk = message.get("body") or b""
+                    if chunk:
+                        body_chunks.append(chunk)
+                    if message.get("more_body", False):
+                        return
+                    raw = b"".join(body_chunks)
+                    hdrs = list(start_msg.get("headers") or [])
+                    if len(raw) >= self.minimum_size:
+                        gz = gzip.compress(raw, compresslevel=6)
+                        if len(gz) < len(raw):
+                            hdrs = [(k, v) for k, v in hdrs if k.lower() != b"content-length"]
+                            hdrs.append((b"content-encoding", b"gzip"))
+                            hdrs.append((b"content-length", str(len(gz)).encode("ascii")))
+                            if not any(k.lower() == b"vary" for k, _ in hdrs):
+                                hdrs.append((b"vary", b"Accept-Encoding"))
+                            raw = gz
+                    await send({**start_msg, "headers": hdrs})
+                    await send({"type": "http.response.body", "body": raw, "more_body": False})
+                    return
+
                 await send(message)
 
-            await self.app(scope, receive, send_sec)
-            return
-
-        should_gzip = False
-        start_msg: dict[str, Any] = {}
-        body_chunks: list[bytes] = []
-
-        async def send_wrapper(message):
-            nonlocal should_gzip, start_msg
-            if message["type"] == "http.response.start":
-                hdrs = _inject_sec_headers(message.get("headers") or [])
-                hdr_map = {k.lower(): v.decode("latin-1") for k, v in hdrs}
-                ctype = hdr_map.get(b"content-type", "").split(";", 1)[0].strip().lower()
-                has_enc = b"content-encoding" in hdr_map
-                status_code = int(message.get("status", 200))
-                if (
-                    status_code == 200
-                    and not has_enc
-                    and ctype in _COMPRESSIBLE_CTYPES
-                ):
-                    should_gzip = True
-                    start_msg = {**message, "headers": hdrs}
-                    return
-                await send({**message, "headers": hdrs})
-                return
-
-            if message["type"] == "http.response.body":
-                if not should_gzip:
-                    await send(message)
-                    return
-                chunk = message.get("body") or b""
-                if chunk:
-                    body_chunks.append(chunk)
-                if message.get("more_body", False):
-                    return
-                raw = b"".join(body_chunks)
-                hdrs = list(start_msg.get("headers") or [])
-                if len(raw) >= self.minimum_size:
-                    gz = gzip.compress(raw, compresslevel=6)
-                    if len(gz) < len(raw):
-                        hdrs = [(k, v) for k, v in hdrs if k.lower() != b"content-length"]
-                        hdrs.append((b"content-encoding", b"gzip"))
-                        hdrs.append((b"content-length", str(len(gz)).encode("ascii")))
-                        if not any(k.lower() == b"vary" for k, _ in hdrs):
-                            hdrs.append((b"vary", b"Accept-Encoding"))
-                        raw = gz
-                await send({**start_msg, "headers": hdrs})
-                await send({"type": "http.response.body", "body": raw, "more_body": False})
-                return
-
-            await send(message)
-
-        await self.app(scope, receive, send_wrapper)
+            await self.app(scope, receive, send_wrapper)
+        except BaseException:
+            status_holder[0] = 500
+            raise
+        finally:
+            if self.metrics is not None and path != "/metrics":
+                self.metrics.exit_request(method, path, status_holder[0], time.monotonic() - t0)
 
 
 def _stream_file_response(request: Request, p: Path, ctype: str, download_name: str | None = None):
@@ -394,8 +386,8 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 影视创作工作台", version="6.1.0")
-    app.add_middleware(_SecurityAndGZipMiddleware, minimum_size=1024)
+    app = FastAPI(title="filmkit AI 影视创作工作台", version="6.2.0")
+    app.add_middleware(_SecurityAndGZipMiddleware, minimum_size=1024, metrics=getattr(srv, "metrics", None))
     login_limiter = LoginRateLimiter()
 
     def resolve_request_user(request: Request) -> dict[str, Any] | None:
@@ -509,7 +501,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
             srv.store.count()
             return srv.root.is_dir()
 
-        ver = (os.getenv("FILMKIT_VERSION") or "6.1.0").strip()
+        ver = (os.getenv("FILMKIT_VERSION") or "6.2.0").strip()
         sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         try:
             ok = await asyncio.to_thread(_probe_db)
@@ -524,7 +516,7 @@ def create_app(srv: "FilmServer") -> FastAPI:
         """精细化就绪探针（K8s readinessProbe）：校验优雅停机排空状态、双库健康与持久卷可写性，实现真零停机切换。"""
         from filmkit.serve.db_backend import probe_sqlite_connection, probe_storage_writable, resolve_database_config
 
-        ver = (os.getenv("FILMKIT_VERSION") or "6.1.0").strip()
+        ver = (os.getenv("FILMKIT_VERSION") or "6.2.0").strip()
         sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         if getattr(srv, "_draining", False) or getattr(srv, "_stopping", False):
             return JSONResponse(
@@ -554,12 +546,14 @@ def create_app(srv: "FilmServer") -> FastAPI:
                     },
                     status_code=503,
                 )
+            coord = getattr(srv, "coordinator", None)
             return {
                 "status": "ready",
                 "ready": True,
                 "version": ver,
                 "git_sha": sha,
                 "db": {**db_cfg, **st_probe},
+                "cluster": coord.status() if coord is not None else {"mode": "local_single", "leader_roles": []},
                 "storage_writable": True,
             }
         except Exception as exc:
@@ -567,6 +561,16 @@ def create_app(srv: "FilmServer") -> FastAPI:
                 {"status": "error", "ready": False, "version": ver, "git_sha": sha, "error": str(exc)[:160]},
                 status_code=503,
             )
+
+    @app.get("/metrics")
+    async def prometheus_metrics():
+        """Prometheus / OpenMetrics 抓取端点（v6.2.0）。"""
+        ver = (os.getenv("FILMKIT_VERSION") or "6.2.0").strip()
+        reg = getattr(srv, "metrics", None)
+        if reg is None:
+            reg = MetricsRegistry()
+        body = await asyncio.to_thread(reg.render_prometheus, srv, version=ver)
+        return Response(content=body, media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/api/auth/status")
     def auth_status(request: Request):
@@ -1053,14 +1057,19 @@ class FilmServer:
         base = self.root / ".filmkit_serve"
         base.mkdir(parents=True, exist_ok=True)
         self._hmac_key = derive_session_hmac_key(self.root, self.auth_password)
+        pg_url = effective_database_url()
+        self.metrics = MetricsRegistry()
+        self.coordinator = ClusterCoordinator(pg_url=pg_url, log=self.log)
         self.store = TaskStore(base / db_name)
         self.studio = StudioStore(base / "studio.db")
-        self.hub = SSEHub()
+        self.hub = ClusterSSEHub(pg_url=pg_url, instance_id=self.coordinator.instance_id)
         self.scheduler = Scheduler(self.store, self.root, workers=workers,
                                    max_attempts=max_attempts, vram_check=vram_check,
                                    vram_margin_gb=vram_margin_gb, log=self.log)
         self.scheduler._sse = self.hub.publish
-        self.compute = ColabComputeManager(self.root, self.studio, self.scheduler, log=self.log)
+        self.compute = ColabComputeManager(
+            self.root, self.studio, self.scheduler, log=self.log, coordinator=self.coordinator
+        )
         self.gpu_monitor = GpuPoolMonitor(self.studio)
         self.app = create_app(self)
         self._sock: socket.socket | None = None
@@ -1118,6 +1127,7 @@ class FilmServer:
         return self.parse_session_token(token) is not None
 
     def start(self):
+        self.hub.start()
         self.scheduler.start()
         self.compute.start_watchdog()
         self.gpu_monitor.start()
@@ -1151,6 +1161,14 @@ class FilmServer:
         self.gpu_monitor.stop()
         self.compute.shutdown_local()
         self.scheduler.stop()
+        try:
+            self.hub.stop()
+        except Exception:
+            pass
+        try:
+            self.coordinator.close()
+        except Exception:
+            pass
         if self._server:
             self._server.should_exit = True
         else:

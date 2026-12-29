@@ -1823,53 +1823,24 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return FileResponse(path=str(ready), media_type="video/mp4", filename=ready.name)
 
     # ---------- Short-Drama Production Tools (首尾帧串联 / 单镜对口型 / 并发批量生图与批量 I2V) ----------
-    def _load_persisted_batches(kind: str) -> dict[str, dict[str, Any]]:
-        prefix = f"{kind}:"
-        raw = studio.list_batch_jobs(kind)
-        out: dict[str, dict[str, Any]] = {}
-        for sk, val in raw.items():
-            key = sk[len(prefix):] if sk.startswith(prefix) else sk
-            out[key] = val
-        return out
+    from filmkit.serve.batch_coordinator import BatchCoordinator
 
-    batch_guards = {}
+    batch_coord = BatchCoordinator(studio, getattr(srv, "log", lambda *a, **k: None))
+    batch_guards = batch_coord.guards
+    batch_lock = batch_coord.lock
+
+    def _load_persisted_batches(kind: str) -> dict[str, dict[str, Any]]:
+        return batch_coord.load_persisted(kind)
 
     def _begin_batch(kind, key, state):
-        scope = f"{kind}:{key}"
-        guard = studio.lock_batch(scope)
-        if guard is None:
-            raise HTTPException(status_code=409, detail="其他演播台实例正在处理该批次")
-        batch_guards[scope] = guard
-        try:
-            _persist_batch(kind, key, state)
-        except BaseException:
-            g = batch_guards.pop(scope, None)
-            if g:
-                g.close()
-            raise
+        batch_coord.begin(kind, key, state)
 
     def _persist_batch(kind: str, key: str, st_obj: dict[str, Any]) -> None:
-        scope = f"{kind}:{key}"
-        try:
-            studio.save_batch_job(scope, kind, st_obj)
-        except Exception as exc:
-            srv.log(f"批量进度保存失败 {scope}: {exc}")
-        finally:
-            if not st_obj.get("running"):
-                guard = batch_guards.pop(scope, None)
-                if guard:
-                    guard.close()
+        batch_coord.persist(kind, key, st_obj)
 
     def _fail_batch_startup(kind: str, key: str, state: dict[str, Any], exc: BaseException) -> None:
-        """拿锁后、后台线程启动前发生异常时，立刻回落 running=False 并释放文件锁，防止永久 409 死锁。"""
-        with batch_lock:
-            if state.get("running"):
-                state["running"] = False
-                state["updated_at"] = time.time()
-                errs = list(state.get("errors") or [])
-                errs.append(f"启动失败: {str(exc)[:120]}")
-                state["errors"] = errs[-50:]
-                _persist_batch(kind, key, state)
+        """拿锁后、后台线程启动前发生异常时，立刻回落 running=False 并释放锁，防止永久 409 死锁。"""
+        batch_coord.fail_startup(kind, key, state, exc)
 
     def _start_batch_thread(
         kind: str,
@@ -1888,7 +1859,6 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise
 
     batch_jobs: dict[str, dict[str, Any]] = _load_persisted_batches("episode")
-    batch_lock = threading.Lock()
     resume_file = srv.root / ".filmkit_serve" / "batch_resume.json"
 
     def _track_resume(state: dict[str, Any], fn_name: str, body: Any) -> None:
@@ -2012,6 +1982,22 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             st = dict(studio.get_batch_job(f"episode:{eid}") or {"running": False, "mode": "", "total": 0, "done": 0, "succeeded": 0, "failed": 0, "errors": []})
         return {"batch": st}
 
+    @router.post("/episodes/{eid}/batch-cancel")
+    def cancel_episode_batch(eid: str):
+        """跨副本安全取消当前剧集正在运行的批量任务。"""
+        updated = batch_coord.request_cancel("episode", eid)
+        if not updated:
+            return {"ok": True, "canceled": False, "batch": None}
+        return {"ok": True, "canceled": True, "batch": updated}
+
+    @router.post("/projects/{pid}/batch-cancel")
+    def cancel_project_batch(pid: str):
+        """跨副本安全取消当前项目正在运行的跨集连拍任务。"""
+        updated = batch_coord.request_cancel("project", pid)
+        if not updated:
+            return {"ok": True, "canceled": False, "batch": None}
+        return {"ok": True, "canceled": True, "batch": updated}
+
     def _enforce_script_approval_gate(eid: str) -> None:
         st_cfg = studio.get_settings()
         if not bool(st_cfg.get("require_script_approval_before_shoot", False)):
@@ -2069,6 +2055,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             raise
 
         def _gen_one(s: dict[str, Any]):
+            if batch_coord.is_canceled("episode", eid):
+                raise RuntimeError("已收到取消指令，跳过剩余分镜")
             scene_ref_abs, _ = _resolve_shot_scene_and_last_frame(s, proj)
             ref_paths: list[Path] = []
             if scene_ref_abs:
@@ -2424,13 +2412,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                                     state["updated_at"] = time.time()
                                     _persist_batch("episode", eid, state)
                 elif use_mixed_parallel:
-                    # 混排模式：云端镜头并发池与本地 ComfyUI (H3 / Wan 2.2) 队列同时并行，互不阻塞
-                    cloud_targets = [s for s in targets if resolved_engines.get(s["id"]) not in ("comfy_h3", "comfy_wan22")]
-                    comfy_targets = [s for s in targets if resolved_engines.get(s["id"]) in ("comfy_h3", "comfy_wan22")]
+                    # 混排模式：云端镜头并发池与本地 ComfyUI (H3 / LTX-2.5 / Wan 2.2) 队列同时并行，互不阻塞
+                    cloud_targets = [s for s in targets if resolved_engines.get(s["id"]) not in ("comfy_h3", "comfy_ltx25", "comfy_wan22")]
+                    comfy_targets = [s for s in targets if resolved_engines.get(s["id"]) in ("comfy_h3", "comfy_ltx25", "comfy_wan22")]
                     with batch_lock:
                         state["workers"] = min(len(cloud_targets), cloud_workers) + max(1, len(comfy_workers))
 
                     def _run_cloud_one(s: dict[str, Any]):
+                        if batch_coord.is_canceled("episode", eid):
+                            return
                         try:
                             _anim_one(s)
                             with batch_lock:
@@ -2448,6 +2438,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     def _run_comfy_seq():
                         host_use = comfy_workers[0] if comfy_workers else None
                         for s in comfy_targets:
+                            if batch_coord.is_canceled("episode", eid):
+                                break
                             with batch_lock:
                                 state["current_shot"] = s["sort_order"]
                                 state["updated_at"] = time.time()

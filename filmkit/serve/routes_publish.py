@@ -37,7 +37,28 @@ class OverseasDubReq(_OverseasBaseModel):
     use_llm: bool = True
     render_video: bool = False
     enable_lip_sync: bool = False
+    per_shot_lip_sync: bool = True
     burn_subtitles: bool = True
+
+
+class PublishAgentMetricEntry(_OverseasBaseModel):
+    project_id: str = ""
+    episode_id: str = ""
+    platform: str
+    views: int = 0
+    hook_3s_rate: float = 0.0
+    retention_30s_rate: float = 0.0
+    completion_rate: float = 0.0
+    avg_watch_sec: float = 0.0
+    likes: int = 0
+    shares: int = 0
+    comments: int = 0
+    note: str = ""
+
+
+class PublishAgentMetricsReportReq(_OverseasBaseModel):
+    agent_id: str = "local-agent"
+    items: list[PublishAgentMetricEntry] = []
 
 
 def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) -> None:
@@ -160,6 +181,60 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             _save_persisted_agent_state(agent_state)
             logins = merged_logins
         return {"ok": True, "logins": logins}
+
+    @router.post("/publish/agent/metrics-report")
+    def publish_agent_metrics_report(request: Request, body: PublishAgentMetricsReportReq):
+        """分发代理自动回采外部平台（视频号/抖音/小红书/B站/YouTube/TikTok）真实播放留存战报，实现零人工数据飞轮。"""
+        _require_publish_agent_or_admin(request)
+        if not body.items:
+            raise HTTPException(status_code=400, detail="战报条目不能为空")
+        saved: list[dict[str, Any]] = []
+        touched_projects: set[str] = set()
+        for it in body.items:
+            pid = str(it.project_id or "").strip()
+            eid = str(it.episode_id or "").strip()
+            if not pid and eid:
+                ep_row = studio.get_episode(eid)
+                if ep_row:
+                    pid = str(ep_row.get("project_id") or "")
+            if not pid or not studio.get_project(pid):
+                continue
+            rec = studio.record_external_platform_metric(
+                pid,
+                platform=it.platform,
+                episode_id=eid,
+                views=it.views,
+                hook_3s_rate=it.hook_3s_rate,
+                retention_30s_rate=it.retention_30s_rate,
+                completion_rate=it.completion_rate,
+                avg_watch_sec=it.avg_watch_sec,
+                likes=it.likes,
+                shares=it.shares,
+                comments=it.comments,
+                note=it.note or f"agent:{body.agent_id}",
+            )
+            saved.append(rec)
+            touched_projects.add(pid)
+        now_ts = time.time()
+        try:
+            studio.set_shared_runtime_kv(
+                "publish_agent_metrics_sync",
+                {
+                    "agent_id": body.agent_id,
+                    "synced_at": now_ts,
+                    "saved_count": len(saved),
+                    "projects": sorted(touched_projects),
+                },
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "agent_id": body.agent_id,
+            "saved_count": len(saved),
+            "projects_updated": sorted(touched_projects),
+            "synced_at": now_ts,
+        }
 
     @router.post("/publish/agent/claim")
     def publish_agent_claim(request: Request, body: PublishAgentClaimReq):
@@ -999,17 +1074,37 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
                 raise HTTPException(status_code=400, detail="当前剧集尚未合成正片，请先合成成片后再压制外语配音成片")
 
             lip_runner = None
-            if req_b.enable_lip_sync and str(st_cfg.get("comfy_host") or "").strip():
-                def _run_lip(src_v: Path, dub_wav: Path, _lc: str) -> Path:
-                    from filmkit.serve import engines as eng_mod
+            lip_sync_provider = ""
+            if req_b.enable_lip_sync:
+                from filmkit.serve.engine_adapters.lipsync_cloud import resolve_cloud_lipsync_config, run_cloud_lipsync
 
-                    lip_out = out_dir / f"lipsynced_{lang}.mp4"
-                    eng_mod.lipsync_shot_video(
-                        src_v, dub_wav, ep.get("aspect") or "vertical", st_cfg, lip_out, is_image=False,
-                    )
-                    return lip_out
-                lip_runner = _run_lip
+                if str(st_cfg.get("comfy_host") or "").strip():
+                    lip_sync_provider = "comfy_infinitetalk"
 
+                    def _run_lip_local(src_v: Path, dub_wav: Path, _lc: str) -> Path:
+                        from filmkit.serve import engines as eng_mod
+
+                        lip_out = out_dir / f"lipsynced_{lang}_{uuid.uuid4().hex[:6]}.mp4"
+                        eng_mod.lipsync_shot_video(
+                            src_v, dub_wav, ep.get("aspect") or "vertical", st_cfg, lip_out, is_image=False,
+                        )
+                        return lip_out
+
+                    lip_runner = _run_lip_local
+                elif resolve_cloud_lipsync_config(st_cfg) is not None:
+                    cloud_cfg = resolve_cloud_lipsync_config(st_cfg) or {}
+                    lip_sync_provider = str(cloud_cfg.get("provider") or "cloud_lipsync")
+
+                    def _run_lip_cloud(src_v: Path, dub_wav: Path, _lc: str) -> Path:
+                        lip_out = out_dir / f"lipsynced_{lang}_{uuid.uuid4().hex[:6]}.mp4"
+                        run_cloud_lipsync(src_v, dub_wav, lip_out, lang=_lc, settings=st_cfg)
+                        return lip_out
+
+                    lip_runner = _run_lip_cloud
+                else:
+                    video_note = "已勾选对口型但未检测到本地 GPU 或云端对口型配置，已自动降级为外语配音成片"
+
+            lip_synced_segments = 0
             try:
                 vid_pkg = synthesize_overseas_dub_video(
                     final_mp4,
@@ -1018,10 +1113,12 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
                     out_dir,
                     srt_path=srt_path,
                     lip_sync_runner=lip_runner,
+                    per_shot_lip_sync=bool(req_b.per_shot_lip_sync),
                     burn_subtitles=bool(req_b.burn_subtitles),
                 )
                 dubbed_video_url = f"/api/studio/episodes/{eid}/overseas-dub/{lang}/video"
                 lip_synced = bool(vid_pkg.get("lip_synced"))
+                lip_synced_segments = int(vid_pkg.get("lip_synced_segments") or 0)
             except Exception as exc:
                 video_note = f"外语配音成片压制失败（字幕已保存）: {str(exc)[:180]}"
 
@@ -1035,6 +1132,8 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             "srt_url": f"/api/studio/episodes/{eid}/overseas-dub/{lang}/srt",
             "dubbed_video_url": dubbed_video_url,
             "lip_synced": lip_synced,
+            "lip_sync_provider": lip_sync_provider if req_b.render_video else "",
+            "lip_synced_segments": lip_synced_segments if req_b.render_video else 0,
             "video_note": video_note,
             "srt_text": srt_text,
             "cues": cue_items,

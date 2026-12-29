@@ -549,74 +549,78 @@ def resolve_shot_video_engine(
     comfy_ready: bool = True,
     wan22_ready: bool = False,
 ) -> str:
-    """单镜级多引擎智能路由：支持单镜显式覆盖（comfy_h3 / comfy_wan22 / gemini_omni / openai_compat）与 auto 按题材/镜别混排。
-
-    混排原则：
-    1) 单镜显式指定了 engine_override（非空且非 auto）时，严格使用指定引擎；
-    2) auto 模式下：
-       - 强锁脸/对白特写/中景（有角色参考照或对白）且 ComfyUI 就绪 -> 优先 comfy_h3（Ref2VA 锁脸+原生普通话最强）；
-       - 动作科幻大片、纯画面空镜/大场面/无对白视觉镜/广告产品镜 -> 若已配商业云引擎优先云端，若本地已装 Wan 2.2 则路由 comfy_wan22，否则回落 comfy_h3；
-    3) 未指定时沿用系统全局 video_i2v_engine。
+    """单镜级多引擎智能路由（v6.2.0 统一单轨，底层委托 hybrid_router.select_shot_engine）：
+    1) 单镜显式指定 engine_override（非空且非 auto）时，严格使用指定引擎（volc_ark 映射到 openai_compat 通道）；
+    2) 启用 hybrid_routing_enabled 或 auto 模式时，统一交由 hybrid_router 按镜别/对白/题材与策略决策；
+    3) 未启用混合路由且未指定时沿用系统全局 video_i2v_engine。
     """
-    valid_engines = ("comfy_h3", "comfy_ltx25", "comfy_wan22", "gemini_omni", "openai_compat")
+    from filmkit.serve.engine_adapters.hybrid_router import select_shot_engine
+
+    valid_engines = ("comfy_h3", "comfy_ltx25", "comfy_wan22", "gemini_omni", "openai_compat", "volc_ark")
     global_eng = (settings.get("video_i2v_engine") or "comfy_h3").strip().lower()
     raw_ov = str((shot or {}).get("engine_override") or "").strip().lower()
     if raw_ov in valid_engines:
-        return raw_ov
+        return "openai_compat" if raw_ov == "volc_ark" else raw_ov
 
-    if bool(settings.get("hybrid_routing_enabled", False)):
-        from filmkit.serve.engine_adapters.hybrid_router import select_shot_engine
-
-        avail = []
-        if comfy_ready:
-            avail.extend(["comfy_h3", "comfy_ltx25"])
-            if wan22_ready:
-                avail.append("comfy_wan22")
-        has_ark_chk = bool((settings.get("video_api_base_url") or "").strip() and (settings.get("video_api_key") or "").strip())
-        if has_ark_chk:
-            avail.append("volc_ark" if is_volc_ark_video_settings(settings) else "openai_compat")
-        has_omni_chk = bool(
-            (settings.get("gemini_api_key") or "").strip()
-            or os.environ.get("GEMINI_API_KEY")
-            or (((settings.get("llm_provider") or "gemini").strip().lower() == "gemini") and (settings.get("llm_api_key") or "").strip())
-        )
-        if has_omni_chk:
-            avail.append("gemini_omni")
-        if avail:
-            picked = select_shot_engine(shot or {}, settings, available=avail)["engine"]
-            return "openai_compat" if picked == "volc_ark" else picked
-
-    preset = str((proj or {}).get("preset") or "chinese_viral_skit").strip().lower()
-    use_auto = raw_ov == "auto" or global_eng == "auto"
-    if not use_auto:
+    use_hybrid = bool(settings.get("hybrid_routing_enabled", False)) or raw_ov == "auto" or global_eng == "auto"
+    if not use_hybrid:
+        if global_eng == "volc_ark":
+            return "openai_compat"
         return global_eng if global_eng in valid_engines else "comfy_h3"
 
+    avail: list[str] = []
+    hybrid_flag = bool(settings.get("hybrid_routing_enabled", False))
+    if comfy_ready:
+        avail.append("comfy_h3")
+        if hybrid_flag:
+            avail.append("comfy_ltx25")
+        if wan22_ready:
+            avail.append("comfy_wan22")
     has_ark = bool((settings.get("video_api_base_url") or "").strip() and (settings.get("video_api_key") or "").strip())
+    if has_ark:
+        avail.append("volc_ark" if is_volc_ark_video_settings(settings) else "openai_compat")
     has_omni = bool(
         (settings.get("gemini_api_key") or "").strip()
         or ((not has_ark) and (settings.get("video_api_key") or "").strip())
         or (((settings.get("llm_provider") or "gemini").strip().lower() == "gemini") and (settings.get("llm_api_key") or "").strip())
         or os.environ.get("GEMINI_API_KEY")
     )
-    cloud_best = "openai_compat" if has_ark else ("gemini_omni" if has_omni else "")
+    if has_omni:
+        avail.append("gemini_omni")
+    if not avail:
+        return "comfy_h3"
 
-    scale = str((shot or {}).get("shot_scale") or "").strip().lower()
-    prompt_low = str((shot or {}).get("prompt") or "").lower()
+    shot_ctx = dict(shot or {})
+    if has_dialogue and not str(shot_ctx.get("dialogue") or "").strip():
+        shot_ctx["dialogue"] = "dialogue"
+    if has_cast_refs and not (shot_ctx.get("cast") or []):
+        shot_ctx["cast"] = ["hero"]
+
+    preset = str((proj or {}).get("preset") or "chinese_viral_skit").strip().lower()
+    scale = str(shot_ctx.get("shot_scale") or "").strip().lower()
+    prompt_low = str(shot_ctx.get("prompt") or "").lower()
     is_kinetic_or_wide = (
         preset in ("action_scifi_blockbuster", "product_commercial", "music_video_rhythm")
         or scale == "wide"
         or any(k in prompt_low for k in ("explosion", "chase", "fight", "battle", "crowd", "drone", "aerial", "爆炸", "追车", "打斗", "航拍", "群演"))
     )
-    if (has_dialogue or has_cast_refs) and scale in ("closeup", "medium", "ots", "") and not is_kinetic_or_wide:
-        if comfy_ready:
-            return "comfy_h3"
-        return cloud_best or "comfy_h3"
-    if is_kinetic_or_wide:
-        if cloud_best:
-            return cloud_best
-        if wan22_ready and comfy_ready:
-            return "comfy_wan22"
-    return "comfy_h3" if comfy_ready else (cloud_best or "comfy_h3")
+
+    eff_settings = dict(settings or {})
+    if not bool(settings.get("hybrid_routing_enabled", False)):
+        # 兼容未开启 hybrid_routing_enabled 的纯 auto 模式：动作大片/航拍优先云端或 Wan 2.2
+        if is_kinetic_or_wide:
+            if has_ark:
+                return "openai_compat"
+            if has_omni:
+                return "gemini_omni"
+            if wan22_ready and comfy_ready:
+                return "comfy_wan22"
+        eff_settings["hybrid_routing_policy"] = "balanced"
+        if not wan22_ready:
+            avail = [e for e in avail if e != "comfy_wan22"]
+
+    picked = select_shot_engine(shot_ctx, eff_settings, available=avail)["engine"]
+    return "openai_compat" if picked == "volc_ark" else picked
 
 _SCALE_PROMPT_MAP = {
     "wide": "wide establishing shot, full environment visible",

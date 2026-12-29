@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -18,7 +18,7 @@ from filmkit.serve.analytics_feedback import (
     build_retention_feedback_for_writers_room,
     compute_episode_production_metrics,
 )
-from filmkit.serve.engine_adapters.hybrid_router import plan_episode_routes
+from filmkit.serve.engine_adapters.hybrid_router import plan_draft_to_hero_upgrade, plan_episode_routes
 from filmkit.serve.studio_store import StudioStore
 
 SETTINGS_PRESETS: list[dict[str, Any]] = [
@@ -155,6 +155,19 @@ class ExternalMetricsBatchReq(BaseModel):
     note: str = ""
 
 
+class RerollQcFailedReq(BaseModel):
+    auto_heal: bool = False
+    min_qc_score: float = Field(7.5, ge=5.0, le=9.5)
+    max_attempts: int = Field(2, ge=1, le=3)
+
+
+class UpgradeDraftToHeroReq(BaseModel):
+    apply_spatial_guardrail: bool = True
+    only_draft_or_hero_tier: bool = True
+    launch_batch: bool = False
+    require_story_confirmed: bool = True
+
+
 def register_optimization_routes(
     router: APIRouter,
     srv: Any,
@@ -204,9 +217,11 @@ def register_optimization_routes(
     def list_project_external_metrics(pid: str, days: int = 90):
         if not studio.get_project(pid):
             raise HTTPException(status_code=404, detail="项目不存在")
+        sync_meta = studio.get_shared_runtime_kv("publish_agent_metrics_sync") if hasattr(studio, "get_shared_runtime_kv") else None
         return {
             "project_id": pid,
             "items": studio.list_external_platform_metrics(pid, days=days),
+            "agent_last_sync": sync_meta,
         }
 
     @router.post("/projects/{pid}/external-metrics", status_code=201)
@@ -257,21 +272,28 @@ def register_optimization_routes(
         }
 
     @router.post("/episodes/{eid}/reroll-qc-failed")
-    def reroll_episode_qc_failed_shots(eid: str):
-        """一键筛出本集全部质检未通过（标红 !）的瑕疵镜并启动后台批量定向重拍，不碰已合格镜头。"""
-        from filmkit.pipeline.vlm_qc import is_qc_failed_source
+    def reroll_episode_qc_failed_shots(eid: str, body: RerollQcFailedReq | None = Body(default=None)):
+        """一键筛出本集全部质检未通过（标红 !）或低于评分门槛的瑕疵镜并定向重拍；
+        支持 auto_heal=True 开启「重拍 -> 复检 -> 仅更优自动上位」受控自愈闭环。
+        """
+        from filmkit.serve.qc_autoheal import needs_autoheal
         from filmkit.serve.studio_schemas import BatchAnimateReq
 
+        req_b = body or RerollQcFailedReq()
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         shots = studio.list_shots(eid)
-        failed = [
-            s for s in shots
-            if s.get("active_candidate") and is_qc_failed_source(s["active_candidate"].get("source"))
-        ]
+        failed = [s for s in shots if needs_autoheal(s, min_score=req_b.min_qc_score)]
         if not failed:
-            return {"episode_id": eid, "failed_count": 0, "shot_ids": [], "shot_orders": [], "batch": None}
+            return {
+                "episode_id": eid,
+                "failed_count": 0,
+                "shot_ids": [],
+                "shot_orders": [],
+                "auto_heal": bool(req_b.auto_heal),
+                "batch": None,
+            }
         failed_ids = [str(s["id"]) for s in failed]
         failed_orders = [int(s["sort_order"]) for s in failed]
         if batch_animate_fn is None:
@@ -282,7 +304,67 @@ def register_optimization_routes(
             "failed_count": len(failed_ids),
             "shot_ids": failed_ids,
             "shot_orders": failed_orders,
+            "auto_heal": bool(req_b.auto_heal),
+            "min_qc_score": float(req_b.min_qc_score),
+            "max_attempts": int(req_b.max_attempts),
             **res,
+        }
+
+    @router.post("/episodes/{eid}/upgrade-draft-to-hero")
+    def upgrade_episode_draft_to_hero(eid: str, body: UpgradeDraftToHeroReq | None = Body(default=None)):
+        """两段式创作（低成本草稿确认剧情 -> 一键升级旗舰模型精拍）：
+        校验剧情确认状态，按 quality_first 为草稿/主角镜生成旗舰路由升级方案并自动注入多人 180° 空间轴线护栏。
+        """
+        from filmkit.serve.studio_schemas import BatchAnimateReq
+
+        req_b = body or UpgradeDraftToHeroReq()
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        if req_b.require_story_confirmed and not bool(ep.get("story_confirmed")):
+            raise HTTPException(
+                status_code=409,
+                detail="遵循「先确认剧情再精拍/超分」铁律：请先确认本集剧情无误，再一键升级旗舰模型精拍",
+            )
+        shots = studio.list_shots(eid)
+        st_cfg = studio.get_settings()
+        plan = plan_draft_to_hero_upgrade(
+            shots,
+            st_cfg,
+            only_draft_or_hero_tier=bool(req_b.only_draft_or_hero_tier),
+        )
+        updated_guardrails = 0
+        if req_b.apply_spatial_guardrail:
+            by_id = {s["id"]: s for s in shots}
+            for item in plan["shots"]:
+                g = str(item.get("spatial_guardrail") or "").strip()
+                sid = item["shot_id"]
+                if not g or sid not in by_id:
+                    continue
+                cur_prompt = str(by_id[sid].get("prompt") or "").strip()
+                if "180-degree" not in cur_prompt.lower():
+                    new_prompt = f"{cur_prompt}\n{g}".strip() if cur_prompt else g
+                    studio.update_shot(sid, prompt=new_prompt, engine_override=item["target_engine"])
+                    updated_guardrails += 1
+                else:
+                    studio.update_shot(sid, engine_override=item["target_engine"])
+            else:
+                for item in plan["shots"]:
+                    sid = item["shot_id"]
+                    if not item.get("spatial_guardrail") and sid in by_id:
+                        studio.update_shot(sid, engine_override=item["target_engine"])
+
+        batch_res = None
+        if req_b.launch_batch and plan["shot_ids"]:
+            if batch_animate_fn is None:
+                raise HTTPException(status_code=500, detail="批量渲染引擎未注册")
+            batch_res = batch_animate_fn(eid, BatchAnimateReq(force=True, shot_ids=plan["shot_ids"]))
+
+        return {
+            "episode_id": eid,
+            "guardrails_applied": updated_guardrails,
+            "plan": plan,
+            "batch": batch_res,
         }
 
     @router.get("/episodes/{eid}/export-spec")

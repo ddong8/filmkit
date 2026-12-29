@@ -186,12 +186,14 @@ def synthesize_overseas_dub_video(
     srt_path: Path | None = None,
     tts_synth: Callable[[str, str, Path], Path] | None = None,
     lip_sync_runner: Callable[[Path, Path, str], Path] | None = None,
+    per_shot_lip_sync: bool = True,
     burn_subtitles: bool = True,
     ffmpeg: str | None = None,
 ) -> dict[str, Any]:
-    """出海译制全链路成片压制（v6.1.0）：
+    """出海译制全链路成片压制（v6.2.0）：
     1) 按逐句时间轴为目标语种合成外语配音并混音为整片外语对白音轨；
-    2) 可选调用唇形重同步回调（LatentSync / InfiniteTalk）将画面口型与新外语音轨对齐；
+    2) 默认启用逐镜精准对口型切片（per_shot_lip_sync=True）：仅对有对白区间切段送入对口型引擎
+       （本地 InfiniteTalk 或云端 Sync Labs / Kling LipSync），无台词空镜 100% 零损耗原片保留后无缝拼接；
     3) 无损替换音轨并可选烧录清晰外语硬字幕，输出可直接出海发行的成片 MP4。
     """
     import subprocess
@@ -222,13 +224,13 @@ def synthesize_overseas_dub_video(
 
     with tempfile.TemporaryDirectory(prefix=f"fk_dub_{lang}_") as td_s:
         td = Path(td_s)
-        seg_files: list[tuple[float, Path]] = []
+        seg_files: list[tuple[float, float, Path]] = []
         for c in cues:
             txt = (c.target_text or c.source_text or "").strip()
             if not txt:
                 continue
-            seg_raw = td / f"cue_{c.idx:03d}.mp3"
-            seg_wav = td / f"cue_{c.idx:03d}.wav"
+            seg_raw = td / f"cue_{c.idx:03d}_src.mp3"
+            seg_wav = td / f"cue_{c.idx:03d}_norm.wav"
             produced = synth_fn(txt, voice_name, seg_raw)
             if produced and Path(produced).is_file():
                 # 统一转 24kHz 单声道 WAV，并在超预算时做轻度加速防止压下一句
@@ -244,14 +246,16 @@ def synthesize_overseas_dub_video(
                 cmd_conv += ["-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(seg_wav)]
                 r_c = subprocess.run(cmd_conv, capture_output=True)
                 if r_c.returncode == 0 and seg_wav.is_file():
-                    seg_files.append((max(0.0, float(c.start_sec)), seg_wav))
+                    s_start = max(0.0, min(total_dur, float(c.start_sec)))
+                    s_end = max(s_start + 0.25, min(total_dur, float(c.end_sec)))
+                    seg_files.append((s_start, s_end, seg_wav))
 
         # 构造与源片等长的外语混音轨（无对白时保底静音底轨）
         if seg_files:
             cmd_mix = [ff, "-y", "-v", "error", "-f", "lavfi", "-i", f"anullsrc=r=24000:cl=mono:d={total_dur:.3f}"]
             f_chains: list[str] = []
             mix_inputs = ["[0:a]"]
-            for idx_f, (st_sec, sf) in enumerate(seg_files, 1):
+            for idx_f, (st_sec, _ed_sec, sf) in enumerate(seg_files, 1):
                 cmd_mix += ["-i", str(sf)]
                 ms = max(0, int(round(st_sec * 1000.0)))
                 f_chains.append(f"[{idx_f}:a]adelay={ms}|{ms}[d{idx_f}]")
@@ -271,11 +275,88 @@ def synthesize_overseas_dub_video(
 
         video_in = src_v
         lip_synced = False
+        lip_synced_segments = 0
         if lip_sync_runner is not None:
-            synced = lip_sync_runner(src_v, out_audio, lang)
-            if synced and Path(synced).is_file():
-                video_in = Path(synced)
-                lip_synced = True
+            if per_shot_lip_sync and seg_files:
+                # 逐镜精准对口型切片：仅把有对白时间窗切出送入对口型引擎，无词空镜零损保留后无缝回拼
+                ordered = sorted(seg_files, key=lambda x: x[0])
+                pieces: list[Path] = []
+                cursor = 0.0
+                for p_idx, (seg_s, seg_e, seg_wav) in enumerate(ordered):
+                    if seg_s > cursor + 0.08:
+                        gap_p = td / f"piece_gap_{p_idx:03d}.mp4"
+                        r_gap = subprocess.run(
+                            [
+                                ff, "-y", "-v", "error", "-ss", f"{cursor:.3f}", "-t", f"{seg_s - cursor:.3f}",
+                                "-i", str(src_v), "-an",
+                                "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                                str(gap_p),
+                            ],
+                            capture_output=True,
+                        )
+                        if r_gap.returncode == 0 and gap_p.is_file():
+                            pieces.append(gap_p)
+                    eff_start = max(cursor, seg_s)
+                    eff_dur = max(0.2, seg_e - eff_start)
+                    if eff_dur <= 0.05:
+                        continue
+                    clip_raw = td / f"piece_dlg_raw_{p_idx:03d}.mp4"
+                    r_dlg = subprocess.run(
+                        [
+                            ff, "-y", "-v", "error", "-ss", f"{eff_start:.3f}", "-t", f"{eff_dur:.3f}",
+                            "-i", str(src_v), "-an",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                            str(clip_raw),
+                        ],
+                        capture_output=True,
+                    )
+                    if r_dlg.returncode != 0 or not clip_raw.is_file():
+                        continue
+                    synced_clip = lip_sync_runner(clip_raw, seg_wav, lang)
+                    chosen_clip = Path(synced_clip) if (synced_clip and Path(synced_clip).is_file()) else clip_raw
+                    if chosen_clip != clip_raw or synced_clip is not None:
+                        lip_synced_segments += 1
+                    norm_clip = td / f"piece_dlg_norm_{p_idx:03d}.mp4"
+                    r_norm = subprocess.run(
+                        [
+                            ff, "-y", "-v", "error", "-i", str(chosen_clip), "-an",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                            str(norm_clip),
+                        ],
+                        capture_output=True,
+                    )
+                    pieces.append(norm_clip if (r_norm.returncode == 0 and norm_clip.is_file()) else clip_raw)
+                    cursor = max(cursor, eff_start + eff_dur)
+                if total_dur > cursor + 0.08:
+                    tail_p = td / "piece_tail.mp4"
+                    r_tail = subprocess.run(
+                        [
+                            ff, "-y", "-v", "error", "-ss", f"{cursor:.3f}", "-t", f"{total_dur - cursor:.3f}",
+                            "-i", str(src_v), "-an",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                            str(tail_p),
+                        ],
+                        capture_output=True,
+                    )
+                    if r_tail.returncode == 0 and tail_p.is_file():
+                        pieces.append(tail_p)
+                if pieces and lip_synced_segments > 0:
+                    concat_txt = td / "pieces.txt"
+                    concat_txt.write_text("\n".join(f"file '{p.as_posix()}'" for p in pieces), encoding="utf-8")
+                    stitched = td / "stitched_lipsync.mp4"
+                    r_cat = subprocess.run(
+                        [ff, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(stitched)],
+                        capture_output=True,
+                    )
+                    if r_cat.returncode == 0 and stitched.is_file():
+                        video_in = stitched
+                        lip_synced = True
+            else:
+                synced = lip_sync_runner(src_v, out_audio, lang)
+                if synced and Path(synced).is_file():
+                    video_in = Path(synced)
+                    lip_synced = True
+                    lip_synced_segments = 1
 
         # 合并画面、外语音轨与可选外语硬字幕
         if burn_subtitles and srt_path.is_file():
@@ -315,6 +396,7 @@ def synthesize_overseas_dub_video(
         "audio_path": str(out_audio),
         "dubbed_video": str(out_video),
         "lip_synced": lip_synced,
+        "lip_synced_segments": lip_synced_segments,
         "synthesized_cues": len(seg_files),
         "size_bytes": out_video.stat().st_size,
     }

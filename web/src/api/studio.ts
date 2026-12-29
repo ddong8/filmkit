@@ -838,9 +838,24 @@ export interface OverseasDubResult {
   srt_url: string;
   dubbed_video_url?: string;
   lip_synced?: boolean;
+  lip_sync_provider?: string;
+  lip_synced_segments?: number;
   video_note?: string;
   srt_text: string;
   cues: OverseasDubCueItem[];
+}
+
+export interface DraftToHeroUpgradeResult {
+  episode_id: string;
+  guardrails_applied: number;
+  plan: {
+    stage: string;
+    upgrade_count: number;
+    skipped_count: number;
+    shot_ids: string[];
+    total_est_cost_usd: number;
+    total_est_wall_sec: number;
+  };
 }
 
 export interface ExternalPlatformMetric {
@@ -2330,13 +2345,18 @@ export const studioApi = {
       use_llm?: boolean;
       render_video?: boolean;
       enable_lip_sync?: boolean;
+      per_shot_lip_sync?: boolean;
       burn_subtitles?: boolean;
     }
   ) =>
     req<OverseasDubResult>(`/api/studio/episodes/${eid}/overseas-dub`, jsonInit("POST", payload)),
 
   listExternalMetrics: (pid: string, days = 90) =>
-    req<{ project_id: string; items: ExternalPlatformMetric[] }>(
+    req<{
+      project_id: string;
+      items: ExternalPlatformMetric[];
+      agent_last_sync?: { agent_id?: string; synced_at?: number; saved_count?: number } | null;
+    }>(
       `/api/studio/projects/${pid}/external-metrics?days=${days}`
     ),
 
@@ -2361,9 +2381,27 @@ export const studioApi = {
       jsonInit("POST", payload)
     ),
 
-  rerollQcFailedShots: (eid: string) =>
+  rerollQcFailedShots: (
+    eid: string,
+    opts?: { auto_heal?: boolean; min_qc_score?: number; max_attempts?: number }
+  ) =>
     req<{ episode_id: string; failed_count: number; shot_ids: string[]; shot_orders: number[]; batch: EpisodeBatchStatus | null }>(
       `/api/studio/episodes/${eid}/reroll-qc-failed`,
+      opts ? jsonInit("POST", opts) : { method: "POST" }
+    ),
+
+  upgradeDraftToHero: (
+    eid: string,
+    opts?: { apply_spatial_guardrail?: boolean; only_draft_or_hero_tier?: boolean; launch_batch?: boolean; require_story_confirmed?: boolean }
+  ) =>
+    req<DraftToHeroUpgradeResult>(
+      `/api/studio/episodes/${eid}/upgrade-draft-to-hero`,
+      jsonInit("POST", opts || {})
+    ),
+
+  cancelEpisodeBatch: (eid: string) =>
+    req<{ ok: boolean; canceled: boolean; batch: EpisodeBatchStatus | null }>(
+      `/api/studio/episodes/${eid}/batch-cancel`,
       { method: "POST" }
     ),
 };

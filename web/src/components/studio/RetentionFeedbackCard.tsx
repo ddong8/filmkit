@@ -27,6 +27,7 @@ export function RetentionFeedbackCard({ onUnauthorized }: Props) {
   const [selectedPid, setSelectedPid] = useState<string>("");
   const [report, setReport] = useState<RetentionFeedbackReport | null>(null);
   const [extItems, setExtItems] = useState<ExternalPlatformMetric[]>([]);
+  const [agentSync, setAgentSync] = useState<{ agent_id?: string; synced_at?: number; saved_count?: number } | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [platform, setPlatform] = useState("weixin_channels");
   const [views, setViews] = useState("1000");
@@ -58,6 +59,7 @@ export function RetentionFeedbackCard({ onUnauthorized }: Props) {
       .then(([fb, ex]) => {
         setReport(fb);
         setExtItems(ex.items || []);
+        setAgentSync(ex.agent_last_sync || null);
       })
       .catch((err) => {
         if (err instanceof UnauthorizedError) onUnauthorized();
@@ -100,6 +102,11 @@ export function RetentionFeedbackCard({ onUnauthorized }: Props) {
           </h3>
           <p className="mt-0.5 text-[11px] text-slate-400">
             按真实播放量加权融合多平台 3 秒留存与完播率，自动注入下一集编剧室钩子与节奏约束
+            {agentSync?.synced_at ? (
+              <span className="ml-2 rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                代理自动回采已同步（{agentSync.saved_count ?? 0} 条）
+              </span>
+            ) : null}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

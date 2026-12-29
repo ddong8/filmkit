@@ -53,7 +53,24 @@ ENGINE_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
-VALID_ROUTING_POLICIES = ("quality_first", "balanced", "speed_economy")
+VALID_ROUTING_POLICIES = ("quality_first", "balanced", "speed_economy", "draft_fast")
+
+
+def build_180_spatial_guardrail(shot: dict[str, Any]) -> str:
+    """为多人同框/正反打对白镜头生成 180 度轴线与左右站位空间护栏，防止身份互换与穿帮。"""
+    cast = [str(x).strip() for x in (shot.get("cast") or []) if str(x).strip()]
+    if len(cast) < 2:
+        return ""
+    scale = str(shot.get("shot_scale") or "medium").strip().lower()
+    if scale in ("two_shot", "ots", "medium", "wide"):
+        return (
+            f"180-degree camera axis locked: keep {cast[0]} consistently on screen-left facing right, "
+            f"{cast[1]} consistently on screen-right facing left, stable eyeline match and wardrobe identity."
+        )
+    return (
+        f"180-degree spatial continuity locked between {cast[0]} and {cast[1]}; "
+        "preserve consistent facing direction, wardrobe and facial identity."
+    )
 
 
 def _is_volc_ark_configured(st: dict[str, Any]) -> bool:
@@ -159,20 +176,24 @@ def select_shot_engine(
     pref_broll = str(st.get("preferred_broll_engine") or "auto").strip().lower()
 
     if tier in ("hero_dialogue", "multi_character"):
-        if policy == "quality_first":
+        if policy == "draft_fast":
+            order = ["comfy_ltx25", "comfy_wan22", "volc_ark", "comfy_h3", "gemini_omni", "openai_compat"]
+        elif policy == "quality_first":
             order = ["volc_ark", "openai_compat", "comfy_h3", "gemini_omni", "comfy_ltx25", "comfy_wan22"]
         elif policy == "speed_economy":
             order = ["comfy_ltx25", "comfy_h3", "volc_ark", "gemini_omni", "openai_compat", "comfy_wan22"]
         else:  # balanced
             order = ["comfy_h3", "volc_ark", "openai_compat", "gemini_omni", "comfy_ltx25", "comfy_wan22"]
-        if pref_hero and pref_hero != "auto" and pref_hero in avail:
+        if pref_hero and pref_hero != "auto" and pref_hero in avail and policy != "draft_fast":
             order = [pref_hero] + [x for x in order if x != pref_hero]
     else:  # broll_atmosphere
-        if policy == "quality_first":
+        if policy == "draft_fast":
+            order = ["comfy_ltx25", "comfy_wan22", "comfy_h3", "volc_ark", "gemini_omni", "openai_compat"]
+        elif policy == "quality_first":
             order = ["comfy_h3", "volc_ark", "comfy_ltx25", "comfy_wan22", "openai_compat", "gemini_omni"]
         else:  # balanced or speed_economy: 空镜/反应镜优先高速低成本引擎
             order = ["comfy_ltx25", "comfy_wan22", "comfy_h3", "volc_ark", "gemini_omni", "openai_compat"]
-        if pref_broll and pref_broll != "auto" and pref_broll in avail:
+        if pref_broll and pref_broll != "auto" and pref_broll in avail and policy != "draft_fast":
             order = [pref_broll] + [x for x in order if x != pref_broll]
 
     picked = next((e for e in order if e in avail), avail[0] if avail else "comfy_h3")
@@ -258,4 +279,57 @@ def plan_episode_routes(
         "cost_saved_pct": cost_saved_pct,
         "time_saved_pct": time_saved_pct,
         "shots": items,
+    }
+
+
+def plan_draft_to_hero_upgrade(
+    shots: list[dict[str, Any]],
+    settings: dict[str, Any],
+    *,
+    only_draft_or_hero_tier: bool = True,
+) -> dict[str, Any]:
+    """两段式创作（低成本草稿验证剧情 -> 锁定剧情后一键升级旗舰模型精拍）的升级计划与 180° 空间护栏生成。"""
+    hero_settings = {**(settings or {}), "hybrid_routing_enabled": True, "hybrid_routing_policy": "quality_first"}
+    avail = detect_available_engines(hero_settings)
+    draft_sources = ("ltx25", "wan22", "draft", "kenburns")
+    upgrade_shots: list[dict[str, Any]] = []
+    skipped_ids: list[str] = []
+    total_cost = 0.0
+    total_wall = 0
+
+    for idx, s in enumerate(shots, 1):
+        sid = str(s.get("id") or f"s{idx:02d}")
+        tier, _ = classify_shot_tier(s)
+        active = s.get("active_candidate") or {}
+        src_low = str(active.get("source") or "").lower()
+        is_draft = (not active) or active.get("kind") != "clip" or any(tok in src_low for tok in draft_sources)
+        should_upgrade = (not only_draft_or_hero_tier) or is_draft or tier in ("hero_dialogue", "multi_character")
+        if not should_upgrade:
+            skipped_ids.append(sid)
+            continue
+        dec = select_shot_engine(s, hero_settings, available=avail)
+        guardrail = build_180_spatial_guardrail(s)
+        total_cost += float(dec["est_cost_usd"])
+        total_wall += int(dec["est_wall_sec"])
+        upgrade_shots.append({
+            "shot_id": sid,
+            "sort_order": int(s.get("sort_order") or idx),
+            "tier": tier,
+            "was_draft": is_draft,
+            "target_engine": dec["engine"],
+            "target_label": dec["label"],
+            "est_cost_usd": dec["est_cost_usd"],
+            "est_wall_sec": dec["est_wall_sec"],
+            "spatial_guardrail": guardrail,
+        })
+
+    return {
+        "stage": "hero_flagship",
+        "upgrade_count": len(upgrade_shots),
+        "skipped_count": len(skipped_ids),
+        "shot_ids": [x["shot_id"] for x in upgrade_shots],
+        "total_est_cost_usd": round(total_cost, 4),
+        "total_est_wall_sec": total_wall,
+        "available_engines": avail,
+        "shots": upgrade_shots,
     }

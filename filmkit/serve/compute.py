@@ -262,13 +262,15 @@ def _build_setup_code(
 class ColabComputeManager:
     """管理按需云算力全生命周期：一键启动、GPU 检测、自动回填 comfy_host、实时监控、一键关闭与闲置自动停表。"""
 
-    def __init__(self, root: Path, studio: Any, scheduler: Any = None, log=None, driver=None):
+    def __init__(self, root: Path, studio: Any, scheduler: Any = None, log=None, driver=None, coordinator: Any = None):
         self.root = Path(root)
         self.studio = studio
         self.scheduler = scheduler
+        self.coordinator = coordinator
         self.log = log or (lambda *a, **k: None)
         self._driver = driver  # 测试可注入假驱动
         self._state_file = self.root / ".filmkit_serve" / "compute_state.json"
+        self._local_updated_at: float = 0.0
 
         self._lock = threading.RLock()
         self._stop_watchdog = threading.Event()
@@ -380,6 +382,23 @@ class ColabComputeManager:
                         self._state_file.unlink()
                 except OSError:
                     pass
+            # 多副本同步：将当前算力状态与最新日志写入共享数据库，确保任意副本查询 /compute/status 完全一致
+            self._local_updated_at = time.time()
+            if self.studio is not None and hasattr(self.studio, "set_shared_runtime_kv"):
+                try:
+                    from filmkit.serve.cluster_coord import INSTANCE_ID
+
+                    self.studio.set_shared_runtime_kv(
+                        "compute_live_state",
+                        {
+                            "owner_instance": INSTANCE_ID,
+                            "updated_at": self._local_updated_at,
+                            "state": dict(st),
+                            "logs": list(self._logs[-40:]),
+                        },
+                    )
+                except Exception:
+                    pass
 
     def _restore_persisted(self):
         if not self._state_file.is_file():
@@ -449,6 +468,32 @@ class ColabComputeManager:
         with self._lock:
             s = dict(self._state)
             logs = list(self._logs[-80:])
+            local_ts = self._local_updated_at
+
+        # 多副本 PostgreSQL 下若另一副本持有最新活跃算力状态，透明合并展示，消除双副本算力状态割裂
+        if (
+            self.studio is not None
+            and getattr(self.studio, "is_postgres", False)
+            and hasattr(self.studio, "get_shared_runtime_kv")
+        ):
+            try:
+                from filmkit.serve.cluster_coord import INSTANCE_ID
+
+                shared = self.studio.get_shared_runtime_kv("compute_live_state")
+                if isinstance(shared, dict):
+                    rem_owner = str(shared.get("owner_instance") or "")
+                    rem_ts = float(shared.get("updated_at") or 0.0)
+                    rem_state = shared.get("state")
+                    if (
+                        isinstance(rem_state, dict)
+                        and rem_owner != INSTANCE_ID
+                        and (s["status"] == "offline" or rem_ts > local_ts)
+                    ):
+                        s = {**s, **rem_state}
+                        if isinstance(shared.get("logs"), list) and shared["logs"]:
+                            logs = list(shared["logs"])[-80:]
+            except Exception:
+                pass
 
         uptime_sec = max(0.0, now - s["started_at"]) if s["started_at"] > 0 and s["status"] != "offline" else 0.0
         est_cu = round((uptime_sec / 3600.0) * hourly_cu, 2) if uptime_sec > 0 else 0.0
@@ -769,6 +814,29 @@ class ColabComputeManager:
         with self._lock:
             prev_status = self._state["status"]
             if prev_status == "offline":
+                # 多副本场景：本副本无本地算力会话但另一副本处于活跃状态时，写入跨副本关机指令供归属副本立刻执行
+                if (
+                    self.studio is not None
+                    and getattr(self.studio, "is_postgres", False)
+                    and hasattr(self.studio, "get_shared_runtime_kv")
+                ):
+                    try:
+                        from filmkit.serve.cluster_coord import INSTANCE_ID
+
+                        shared = self.studio.get_shared_runtime_kv("compute_live_state")
+                        rem_st = (shared or {}).get("state") if isinstance(shared, dict) else None
+                        if isinstance(rem_st, dict) and rem_st.get("status") not in (None, "", "offline"):
+                            self.studio.set_shared_runtime_kv(
+                                "compute_stop_cmd",
+                                {
+                                    "requested_by": INSTANCE_ID,
+                                    "reason": reason,
+                                    "ts": time.time(),
+                                },
+                            )
+                            self._append_log(f"已向归属副本投递跨节点关机指令 ({reason})")
+                    except Exception:
+                        pass
                 return self.get_status()
             self._cancel_boot.set()
             self._check_gpu_now.set()
@@ -1452,10 +1520,33 @@ class ColabComputeManager:
             self._stop_watchdog.wait(15.0)
 
     def _watchdog_tick(self):
+        # 1) 响应跨副本投递的远程关机指令
+        if (
+            self.studio is not None
+            and getattr(self.studio, "is_postgres", False)
+            and hasattr(self.studio, "get_shared_runtime_kv")
+        ):
+            try:
+                cmd = self.studio.get_shared_runtime_kv("compute_stop_cmd")
+                if isinstance(cmd, dict) and float(cmd.get("ts") or 0.0) > 0:
+                    with self._lock:
+                        local_active = self._state["status"] not in ("offline", "stopping")
+                    if local_active:
+                        self.studio.set_shared_runtime_kv("compute_stop_cmd", {"ts": 0.0})
+                        self.stop(reason=str(cmd.get("reason") or "remote_manual"))
+                        return
+            except Exception:
+                pass
+
         with self._lock:
             status = self._state["status"]
         if status != "ready":
             return
+
+        # 2) 多副本选主保护：仅主看门狗或算力归属副本执行健康巡检与自动停表，杜绝重复保活或误关机
+        if self.coordinator is not None and hasattr(self.coordinator, "try_acquire_leader"):
+            if not self.coordinator.try_acquire_leader("compute_watchdog"):
+                return
 
         now = time.time()
         health = self._probe_health()

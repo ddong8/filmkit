@@ -595,6 +595,15 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
         time.sleep(1.5)
         if getattr(srv, "_stopping", False):
             return
+        # 多副本单活选主：仅由夺得 PostgreSQL Advisory Lock 的主副本执行重量级海报预热与 R2 HLS 转码同步
+        coord = getattr(srv, "coordinator", None)
+        if coord is not None and hasattr(coord, "try_acquire_leader"):
+            if not coord.try_acquire_leader("prewarm_cdn"):
+                try:
+                    _refresh_catalog_locked(_db_signature())
+                except Exception:
+                    pass
+                return
         try:
             payload = _refresh_catalog_locked(_db_signature())
             for d in (payload.get("dramas") or [])[:40]:

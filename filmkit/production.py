@@ -434,20 +434,10 @@ def resolve_production_shot_engine(
     shot: dict[str, Any],
     comfy_url: str | None = None,
 ) -> dict[str, Any]:
-    """为 production.py 单镜决定执行引擎：默认 comfy_h3，开启混合路由或单镜指定覆盖时走 hybrid_router 统一分流。"""
-    ov = str(shot.get("engine_override") or "").strip().lower()
-    if not spec.hybrid_routing_enabled and not ov:
-        return {"engine": "comfy_h3", "reason": "production_default_h3"}
-    from filmkit.serve.engine_adapters.hybrid_router import select_shot_engine
+    """为 production.py 单镜决定执行引擎（底层委托 filmkit.production_routing 统一实现）。"""
+    from filmkit.production_routing import resolve_production_shot_engine as _resolve_engine
 
-    st = {
-        "comfy_host": (comfy_url or "").strip(),
-        "video_i2v_engine": "auto",
-        "hybrid_routing_enabled": True,
-        "hybrid_routing_policy": str(spec.hybrid_routing_policy or "balanced"),
-        **(spec.hybrid_settings or {}),
-    }
-    return select_shot_engine(shot, st)
+    return _resolve_engine(spec, shot, comfy_url=comfy_url)
 
 
 # ---------------------------------------------------------------- 质检选片（纯函数，便于测试）

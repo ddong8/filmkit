@@ -17,6 +17,7 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
   const [targetLang, setTargetLang] = useState<string>("en");
   const [renderVideo, setRenderVideo] = useState<boolean>(false);
   const [enableLipSync, setEnableLipSync] = useState<boolean>(false);
+  const [perShotLipSync, setPerShotLipSync] = useState<boolean>(true);
   const [burnSubtitles, setBurnSubtitles] = useState<boolean>(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>("");
@@ -44,6 +45,7 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
         use_llm: true,
         render_video: renderVideo,
         enable_lip_sync: renderVideo && enableLipSync,
+        per_shot_lip_sync: perShotLipSync,
         burn_subtitles: burnSubtitles,
       });
       setResult(res);
@@ -148,8 +150,19 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
                 onChange={(e) => setEnableLipSync(e.target.checked)}
                 className="h-4 w-4 rounded accent-blue-600"
               />
-              启用 GPU 唇形重同步（LatentSync / InfiniteTalk）
+              启用唇形重同步（本地 InfiniteTalk / 云端 Sync Labs 自动回落）
             </label>
+            {enableLipSync && (
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={perShotLipSync}
+                  onChange={(e) => setPerShotLipSync(e.target.checked)}
+                  className="h-4 w-4 rounded accent-blue-600"
+                />
+                逐镜切片精准对口型（空镜零损耗）
+              </label>
+            )}
           </>
         )}
       </div>
@@ -177,7 +190,10 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
             </span>
             {result.dubbed_video_url && (
               <span className="rounded-full bg-cyan-950 px-2.5 py-0.5 text-cyan-200">
-                外语成片已就绪{result.lip_synced ? "（已重同步唇形）" : "（已混入外语配音）"}
+                外语成片已就绪
+                {result.lip_synced
+                  ? `（已重同步 ${result.lip_synced_segments ?? 1} 段 · ${result.lip_sync_provider || "lip-sync"}）`
+                  : "（已混入外语配音）"}
               </span>
             )}
             <span

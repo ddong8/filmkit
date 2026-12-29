@@ -97,6 +97,28 @@ export function StudioRouteAndSpecModal({
     }
   }
 
+  async function handleUpgradeDraftToHero() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await studioApi.upgradeDraftToHero(episodeId, {
+        apply_spatial_guardrail: true,
+        only_draft_or_hero_tier: true,
+        launch_batch: false,
+      });
+      setMsg({
+        text: `已规划 ${res.plan.upgrade_count} 镜升级旗舰精拍（注入 180° 空间轴线护栏 ${res.guardrails_applied} 镜，预计 $${res.plan.total_est_cost_usd.toFixed(3)}）`,
+        ok: true,
+      });
+      await loadRoute("quality_first", true);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setMsg({ text: err instanceof Error ? err.message : "草稿升精拍失败", ok: false });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-5">
       <div className="flex max-h-[90dvh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
@@ -176,17 +198,28 @@ export function StudioRouteAndSpecModal({
                     <option value="balanced">商业平衡</option>
                     <option value="quality_first">画质优先</option>
                     <option value="speed_economy">极速省钱</option>
+                    <option value="draft_fast">极速草稿（先定剧情）</option>
                   </select>
                 </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => loadRoute(policy, hybridOn)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:border-blue-500"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-                  重算预算
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleUpgradeDraftToHero}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-700/80 bg-amber-950/40 px-2.5 py-1 text-xs text-amber-200 hover:border-amber-500 disabled:opacity-50"
+                  >
+                    草稿升旗舰精拍
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => loadRoute(policy, hybridOn)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:border-blue-500"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+                    重算预算
+                  </button>
+                </div>
               </div>
 
               {routeData && (

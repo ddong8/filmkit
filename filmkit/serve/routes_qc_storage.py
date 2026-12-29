@@ -745,3 +745,18 @@ def register_qc_storage_routes(
                     prune_prefix="queue_",
                 )
         return {"ok": True, "timestamp": ts, "studio": studio_bak, "queue": queue_bak}
+
+    @router.get("/storage/status")
+    def get_storage_status():
+        """返回媒体存储后端模式（本地卷 / S3 镜像热缓存）、磁盘水位、独立 PG 备份数及集群选主状态。"""
+        from filmkit.serve.db_backend import resolve_database_config
+        from filmkit.serve.storage_backend import MediaStorageBackend
+
+        st_cfg = studio.get_settings()
+        backend = MediaStorageBackend.from_settings(srv.root, st_cfg)
+        coord = getattr(srv, "coordinator", None)
+        return {
+            "media_storage": backend.describe(),
+            "database": resolve_database_config(srv.root / ".filmkit_serve" / "studio.db"),
+            "cluster": coord.status() if coord is not None else {"mode": "local_single", "leader_roles": []},
+        }

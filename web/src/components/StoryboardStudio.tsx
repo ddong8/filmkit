@@ -992,6 +992,18 @@ export function StoryboardStudio({
               </button>
             )}
 
+            {serverBatch?.running && episode && (
+              <button
+                type="button"
+                onClick={() => {
+                  studioApi.cancelEpisodeBatch(episode.id).catch(() => {});
+                }}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-red-800/80 bg-red-950/40 px-2.5 py-1 text-xs font-medium text-red-200 transition-colors duration-150 hover:border-red-500 hover:text-white"
+              >
+                取消批量
+              </button>
+            )}
+
             <button
               type="button"
               disabled={Boolean(serverBatch?.running) || confirmUpBusy || !episode || !allClipsReady}
