@@ -150,6 +150,10 @@ export function StoryboardStudio({
     && ["clip", "video"].includes(s.active_candidate.kind) && s.active_candidate.revision !== "missing").length;
   const allClipsReady = shots.length > 0 && clipCount === shots.length;
   const missingShots = shots.filter((s) => s.shot_type !== "comfy" && !s.active_candidate);
+  const qcFailedShots = shots.filter((s) => {
+    const b = parseQcBadge(s.active_candidate?.source);
+    return Boolean(b && b.failed);
+  });
   const totalDur = shots.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
 
   useEffect(() => {
@@ -718,6 +722,22 @@ export function StoryboardStudio({
     }
   }
 
+  async function handleRerollQcFailed() {
+    if (!episode || qcFailedShots.length === 0) return;
+    setNotice(null);
+    try {
+      const res = await studioApi.rerollQcFailedShots(episode.id);
+      if (res.batch) setServerBatch(res.batch);
+      setNotice({
+        text: `已启动批量定向重拍 ${res.failed_count} 个未过检瑕疵镜（镜号：${res.shot_orders.map((n) => `#${n}`).join("、")}），已合格镜头不受影响`,
+        ok: true,
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setNotice({ text: err instanceof Error ? err.message : "启动瑕疵镜重拍失败", ok: false });
+    }
+  }
+
   async function handleBatchAnimate() {
     if (!episode) return;
     setNotice(null);
@@ -959,6 +979,18 @@ export function StoryboardStudio({
                 ? "批量锁脸转动态"
                 : "批量转动态"}
             </button>
+
+            {qcFailedShots.length > 0 && (
+              <button
+                type="button"
+                disabled={Boolean(serverBatch?.running)}
+                onClick={handleRerollQcFailed}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-amber-700/80 bg-amber-950/50 px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors duration-150 hover:border-amber-500 hover:text-white disabled:opacity-40"
+              >
+                <Zap className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                {`重拍瑕疵镜 (${qcFailedShots.length})`}
+              </button>
+            )}
 
             <button
               type="button"

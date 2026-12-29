@@ -2129,10 +2129,21 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             if cur and cur.get("running"):
                 raise HTTPException(status_code=409, detail="该剧集已有批量任务正在运行，请等待完成")
             shots = studio.list_shots(eid)
-            targets = [
-                s for s in shots
-                if body.force or not (s.get("active_candidate") and s["active_candidate"].get("kind") == "clip")
-            ]
+            from filmkit.pipeline.vlm_qc import is_qc_failed_source
+
+            wanted_ids = {str(x).strip() for x in (body.shot_ids or []) if str(x).strip()}
+            if body.only_qc_failed:
+                targets = [
+                    s for s in shots
+                    if (s.get("active_candidate") and is_qc_failed_source(s["active_candidate"].get("source")))
+                ]
+            elif wanted_ids:
+                targets = [s for s in shots if str(s["id"]) in wanted_ids]
+            else:
+                targets = [
+                    s for s in shots
+                    if body.force or not (s.get("active_candidate") and s["active_candidate"].get("kind") == "clip")
+                ]
             state = {
                 "running": True,
                 "mode": "animate",
@@ -2176,7 +2187,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 )
             all_cloud = bool(targets) and all(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
             any_cloud = any(e in ("openai_compat", "gemini_omni") for e in resolved_engines.values())
-            any_comfy = any(e in ("comfy_h3", "comfy_wan22") for e in resolved_engines.values())
+            any_comfy = any(e in ("comfy_h3", "comfy_ltx25", "comfy_wan22") for e in resolved_engines.values())
             is_cloud_api = all_cloud
             # Gemini Omni / 火山方舟等云端 API 仅在存在显式 link_prev 时才串行衔接上一镜尾帧，否则启用并发提速
             has_explicit_link = any(bool(s.get("link_prev")) for s in targets)
@@ -3129,7 +3140,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     register_qc_storage_routes(router, srv, studio, _guard_qc_failed_shots)
     register_timeline_routes(router, srv, studio)
     register_admin_routes(router, srv, studio)
-    register_optimization_routes(router, srv, studio)
+    register_optimization_routes(router, srv, studio, batch_animate_fn=batch_animate_episode)
     register_v3_frontier_routes(router, srv, studio, _read_upload, _safe_suffix)
     register_series_workflow_routes(router, srv, studio, batch_upscale_episode, _read_upload, _safe_suffix)
 

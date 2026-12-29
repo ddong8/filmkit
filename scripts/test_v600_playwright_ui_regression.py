@@ -26,6 +26,8 @@ from filmkit.serve.server import FilmServer
 
 
 def _launch_browser(pw):
+    if os.environ.get("CI"):
+        return pw.chromium.launch(headless=True)
     chrome_paths = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/usr/bin/google-chrome",
@@ -61,7 +63,7 @@ def test_v600_playwright_desktop_and_mobile_ui_regression():
         proj = srv.studio.create_project("开窑十二时辰", preset="chinese_viral_skit", style="古装电影写实")
         ep = srv.studio.create_episode(proj["id"], title="第1集：青釉裂纹", story_text="夜半窑变，账本现裂纹。")
         srv.studio.create_character(proj["id"], name="周砚", role="窑主", look="粗布长衫")
-        srv.studio.replace_episode_shots(ep["id"], [
+        shots = srv.studio.replace_episode_shots(ep["id"], [
             {
                 "duration": 3.5, "shot_scale": "closeup", "cast": ["周砚"],
                 "dialogue": "这炉釉色被人动过手脚。", "subtitle": "这炉釉色被人动过手脚。",
@@ -72,6 +74,7 @@ def test_v600_playwright_desktop_and_mobile_ui_regression():
                 "dialogue": "", "subtitle": "", "prompt": "wide rainy kiln courtyard at night",
             },
         ])
+        srv.studio.add_shot_candidate(shots[0]["id"], kind="clip", path="assets/mock_fail.mp4", source="comfy_h3+qc4.8!")
         for i in range(3):
             srv.studio.record_watch_view(project_id=proj["id"], episode_id=ep["id"], visitor_hash=f"v{i}")
             srv.studio.record_watch_progress(
@@ -116,9 +119,10 @@ def test_v600_playwright_desktop_and_mobile_ui_regression():
                         page.goto(f"{base}/", wait_until="networkidle", timeout=20000)
                         _assert_no_horizontal_overflow(page, f"{vp_name}:home")
 
-                        # 2) 演播台分镜台 + 路由与规格弹窗
+                        # 2) 演播台分镜台 + 瑕疵镜重拍按钮 + 路由与规格弹窗
                         page.goto(f"{base}/studio", wait_until="networkidle", timeout=20000)
                         page.wait_for_selector("text=路由与规格", timeout=15000)
+                        page.wait_for_selector("text=重拍瑕疵镜 (1)", timeout=10000)
                         _assert_no_horizontal_overflow(page, f"{vp_name}:studio_storyboard")
 
                         page.get_by_role("button", name="路由与规格").click()
@@ -137,10 +141,12 @@ def test_v600_playwright_desktop_and_mobile_ui_regression():
                         page.wait_for_selector("text=下载 SRT", timeout=15000)
                         _assert_no_horizontal_overflow(page, f"{vp_name}:overseas_dub_result")
 
-                        # 4) 数据与成本看板 + 观众留存反哺编剧室
+                        # 4) 数据与成本看板 + 观众留存反哺编剧室 + 外部平台战报录入
                         ana_btn = "数据与成本" if vp_name == "desktop" else "数据"
                         page.get_by_role("button", name=ana_btn, exact=True).click()
                         page.wait_for_selector("text=观众留存数据反哺编剧室", timeout=10000)
+                        page.get_by_role("button", name="录入外部平台战报").click()
+                        page.wait_for_selector("text=保存并反哺", timeout=10000)
                         _assert_no_horizontal_overflow(page, f"{vp_name}:analytics")
 
                         # 5) 引擎设置 + 一键场景套餐 + 高级折叠展开

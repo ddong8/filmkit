@@ -209,6 +209,9 @@ class FilmSpec:
     acoustic_space_match: bool = False
     audio_jcut_sec: float = 0.0
     audio_lcut_sec: float = 0.0
+    hybrid_routing_enabled: bool = False
+    hybrid_routing_policy: str = "balanced"
+    hybrid_settings: dict[str, Any] = field(default_factory=dict)
 
     @property
     def raw_dir(self) -> Path:
@@ -410,11 +413,41 @@ def load_spec(script_path: str | Path) -> tuple[FilmSpec, ModuleType]:
     path = Path(script_path).resolve()
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
+    # v6.1.0：原生支持直接加载标准 filmkit.spec/v6 YAML/JSON 规格，彻底摆脱手工单集 Python 脚本
+    if path.suffix.lower() in (".yaml", ".yml", ".json"):
+        from filmkit import production_spec
+
+        raw_spec = production_spec.load_spec_file(path)
+        fspec = production_spec.spec_to_film_spec(raw_spec, root_dir=ROOT)
+        stub_mod = ModuleType(f"filmkit_spec_{path.stem}")
+        stub_mod.SPEC = raw_spec
+        return fspec, stub_mod
     spec_obj = importlib.util.spec_from_file_location(f"filmkit_prod_{path.stem}", path)
     mod = importlib.util.module_from_spec(spec_obj)
     assert spec_obj and spec_obj.loader
     spec_obj.loader.exec_module(mod)
     return FilmSpec.from_module(mod), mod
+
+
+def resolve_production_shot_engine(
+    spec: FilmSpec,
+    shot: dict[str, Any],
+    comfy_url: str | None = None,
+) -> dict[str, Any]:
+    """为 production.py 单镜决定执行引擎：默认 comfy_h3，开启混合路由或单镜指定覆盖时走 hybrid_router 统一分流。"""
+    ov = str(shot.get("engine_override") or "").strip().lower()
+    if not spec.hybrid_routing_enabled and not ov:
+        return {"engine": "comfy_h3", "reason": "production_default_h3"}
+    from filmkit.serve.engine_adapters.hybrid_router import select_shot_engine
+
+    st = {
+        "comfy_host": (comfy_url or "").strip(),
+        "video_i2v_engine": "auto",
+        "hybrid_routing_enabled": True,
+        "hybrid_routing_policy": str(spec.hybrid_routing_policy or "balanced"),
+        **(spec.hybrid_settings or {}),
+    }
+    return select_shot_engine(shot, st)
 
 
 # ---------------------------------------------------------------- 质检选片（纯函数，便于测试）
@@ -2416,31 +2449,67 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
                 else prompt
             )
             if not cache.check(cand, digest((key, seed, eff_prompt))):
-                shot_eff_refs = ([ff_remote] if (ff_remote and not ref_names and "<Picture 1>" in eff_prompt) else ref_names)
-                if hasattr(client, "ensure_model_clean"):
-                    _m_tag = (fl2va_models["diffusion"] if use_shot_fl2va else models["diffusion"])
-                    _l_sig = json.dumps(shot_cfg_single.get("loras") or shot_cfg_single.get("lora") or "", sort_keys=True, ensure_ascii=False)
-                    client.ensure_model_clean(f"h3:{_m_tag}:shot:loras={_l_sig}")
-                if use_shot_fl2va:
-                    g = graphs.h3_graph(
-                        shot_cfg_single, _resolve_run_models(fl2va_models, shot_cfg_single, sol_vae_name), _normalize_fl2va_prompt(eff_prompt), seed, int(s.get("length", 141)), f"{spec.slug}_s{idx:02d}_t{attempt}",
-                        first_frame=ff_remote, last_frame=lf_remote,
+                route_dec = resolve_production_shot_engine(spec, s, comfy_url=getattr(client, "host", ""))
+                routed_engine = str(route_dec.get("engine") or "comfy_h3").strip().lower()
+                if routed_engine != "comfy_h3":
+                    from filmkit.serve import engines as srv_engines
+
+                    t0 = time.time()
+                    hyb_st = {
+                        "comfy_host": getattr(client, "host", ""),
+                        "video_i2v_engine": routed_engine,
+                        "hybrid_routing_enabled": False,
+                        "vlm_qc_enabled": False,
+                        "asr_qc_enabled": False,
+                        **(spec.hybrid_settings or {}),
+                    }
+                    log(f"[s{idx:02d}] HYBRID ROUTE try{attempt} -> {routed_engine} ({route_dec.get('reason', '')})")
+                    srv_engines.animate_shot_i2v(
+                        (ff_local if (ff_local and ff_local.is_file()) else None),
+                        str(s.get("prompt") or s.get("action") or eff_prompt),
+                        spec.aspect,
+                        round(int(s.get("length", 141)) / 24.0, 2),
+                        hyb_st,
+                        cand,
+                        dialogue=str(s.get("dialogue") or s.get("line") or ""),
+                        acting=str(s.get("acting") or ""),
+                        sfx=str(s.get("sfx") or ""),
+                        preset=str(spec.preset or "live_action_drama"),
+                        ref_image_paths=(face_paths or None),
+                        last_frame_path=(lf_local if (lf_local and lf_local.is_file()) else None),
+                        vlm_qc=False,
+                        comfy_host=getattr(client, "host", ""),
+                        shot_scale=str(s.get("shot_scale") or ""),
                     )
+                    assert vid.mp4_valid(cand, ff, fp), f"混合路由引擎 {routed_engine} 产出的 mp4 无效"
+                    cache.commit(cand)
+                    log(f"[s{idx:02d}] DONE hybrid({routed_engine}) try{attempt} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
                 else:
-                    g = graphs.h3_reference_graph(
-                        shot_cfg_single, _resolve_run_models(models, shot_cfg_single, sol_vae_name), eff_prompt, seed, int(s.get("length", 141)), shot_eff_refs, f"{spec.slug}_s{idx:02d}_t{attempt}",
-                        ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote, last_frame=lf_remote,
-                    )
-                t0 = time.time()
-                pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
-                log(f"[s{idx:02d}] SUBMIT try{attempt} spk={s.get('speaker','')} eng={'fl2va' if use_shot_fl2va else 'ref2va'} refs={shot_ref_keys} anchor={bool(anc_name)} ff={bool(ff_remote)} lf={bool(lf_remote)} seed={seed} pid={pid}")
-                entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=1800)
-                outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
-                assert outs, "ComfyUI 没有产出"
-                client.download(outs[-1], cand)
-                assert vid.mp4_valid(cand, ff, fp), "下载的 mp4 无效"
-                cache.commit(cand)
-                log(f"[s{idx:02d}] DONE try{attempt} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
+                    shot_eff_refs = ([ff_remote] if (ff_remote and not ref_names and "<Picture 1>" in eff_prompt) else ref_names)
+                    if hasattr(client, "ensure_model_clean"):
+                        _m_tag = (fl2va_models["diffusion"] if use_shot_fl2va else models["diffusion"])
+                        _l_sig = json.dumps(shot_cfg_single.get("loras") or shot_cfg_single.get("lora") or "", sort_keys=True, ensure_ascii=False)
+                        client.ensure_model_clean(f"h3:{_m_tag}:shot:loras={_l_sig}")
+                    if use_shot_fl2va:
+                        g = graphs.h3_graph(
+                            shot_cfg_single, _resolve_run_models(fl2va_models, shot_cfg_single, sol_vae_name), _normalize_fl2va_prompt(eff_prompt), seed, int(s.get("length", 141)), f"{spec.slug}_s{idx:02d}_t{attempt}",
+                            first_frame=ff_remote, last_frame=lf_remote,
+                        )
+                    else:
+                        g = graphs.h3_reference_graph(
+                            shot_cfg_single, _resolve_run_models(models, shot_cfg_single, sol_vae_name), eff_prompt, seed, int(s.get("length", 141)), shot_eff_refs, f"{spec.slug}_s{idx:02d}_t{attempt}",
+                            ref_audio_names=([anc_name] if anc_name else None), first_frame=ff_remote, last_frame=lf_remote,
+                        )
+                    t0 = time.time()
+                    pid = _submit_with_retry(spec, client, g, f"[s{idx:02d}]")
+                    log(f"[s{idx:02d}] SUBMIT try{attempt} spk={s.get('speaker','')} eng={'fl2va' if use_shot_fl2va else 'ref2va'} refs={shot_ref_keys} anchor={bool(anc_name)} ff={bool(ff_remote)} lf={bool(lf_remote)} seed={seed} pid={pid}")
+                    entry = _wait_with_heal(spec, client, pid, f"[s{idx:02d}]", timeout=1800)
+                    outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
+                    assert outs, "ComfyUI 没有产出"
+                    client.download(outs[-1], cand)
+                    assert vid.mp4_valid(cand, ff, fp), "下载的 mp4 无效"
+                    cache.commit(cand)
+                    log(f"[s{idx:02d}] DONE try{attempt} {vid.probe_resolution(cand, ff, fp)} in {time.time() - t0:.0f}s")
 
             if face_paths:
                 ident = vlm_qc.score_clip_identity_multi(face_paths, cand, frames=5, ffmpeg=ff, ffprobe=fp)

@@ -72,17 +72,17 @@ def backup_before_schema(conn, db_path, table):
 class TaskStore:
     LEASE_SECONDS = 90
 
-    def __init__(self, db_path):
+    def __init__(self, db_path, *, db_url: str | None = None):
         self.owner = uuid.uuid4().hex
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
-        self._conn.row_factory = sqlite3.Row
-        backup_before_schema(self._conn, db_path, "render_leases")
-        from filmkit.serve.db_backend import tune_sqlite_connection
-        tune_sqlite_connection(self._conn)
+        from filmkit.serve.pg_compat import open_filmkit_db
+        self._conn = open_filmkit_db(db_path, db_url=db_url, timeout=15.0)
+        self.is_postgres = bool(getattr(self._conn, "is_postgres", False))
+        if not self.is_postgres:
+            backup_before_schema(self._conn, db_path, "render_leases")
         with self._lock:
             self._conn.executescript(_SCHEMA)
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
@@ -92,6 +92,9 @@ class TaskStore:
             self._conn.commit()
 
     def backup_to(self, dst_path: Path, *, keep_latest: int = 7, prune_prefix: str = "") -> dict:
+        if self.is_postgres:
+            from filmkit.serve.db_backend import export_pg_snapshot_to_sqlite
+            return export_pg_snapshot_to_sqlite(self._conn, Path(dst_path), lock=self._lock)
         from filmkit.serve.security import sqlite_online_backup
         return sqlite_online_backup(
             self._conn, Path(dst_path), lock=self._lock, keep_latest=keep_latest, prune_prefix=prune_prefix,
@@ -102,7 +105,7 @@ class TaskStore:
             try:
                 self._conn.commit()
                 self._conn.close()
-            except sqlite3.Error:
+            except Exception:
                 pass
 
     # ---------- 建 / 查 ----------
@@ -231,9 +234,16 @@ class TaskStore:
     def _complete(self, tid, attempt, **values):
         with self._lock, self._conn:
             now = time.time()
-            released = self._conn.execute(
-                "DELETE FROM render_leases WHERE task_id=? AND owner=? AND expires>? "
-                "AND (? IS NULL OR attempt=?)", (tid, self.owner, now, attempt, attempt))
+            if attempt is None:
+                released = self._conn.execute(
+                    "DELETE FROM render_leases WHERE task_id=? AND owner=? AND expires>?",
+                    (tid, self.owner, now),
+                )
+            else:
+                released = self._conn.execute(
+                    "DELETE FROM render_leases WHERE task_id=? AND owner=? AND expires>? AND attempt=?",
+                    (tid, self.owner, now, attempt),
+                )
             if not released.rowcount:
                 return False
             keys = ", ".join(f"{key}=?" for key in values)

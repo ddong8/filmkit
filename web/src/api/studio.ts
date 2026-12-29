@@ -792,8 +792,10 @@ export interface EpisodeProductionMetrics {
 
 export interface RetentionFeedbackReport {
   project_id: string;
-  scope: "project" | "global" | "cold_start" | string;
+  scope: "project" | "project_blended" | "global" | "global_blended" | "cold_start" | string;
   sample_views: number;
+  external_views?: number;
+  external_platforms?: string[];
   bottleneck: string;
   metrics: {
     hook_3s_rate: number;
@@ -834,8 +836,28 @@ export interface OverseasDubResult {
   cue_count: number;
   over_budget_count: number;
   srt_url: string;
+  dubbed_video_url?: string;
+  lip_synced?: boolean;
+  video_note?: string;
   srt_text: string;
   cues: OverseasDubCueItem[];
+}
+
+export interface ExternalPlatformMetric {
+  id: string;
+  project_id: string;
+  episode_id: string;
+  platform: string;
+  views: number;
+  hook_3s_rate: number;
+  retention_30s_rate: number;
+  completion_rate: number;
+  avg_watch_sec: number;
+  likes: number;
+  shares: number;
+  comments: number;
+  note: string;
+  recorded_at: number;
 }
 
 export interface PublishPlatformMeta {
@@ -2300,6 +2322,48 @@ export const studioApi = {
   getOverseasLanguages: () =>
     req<{ languages: OverseasDubLanguage[] }>("/api/studio/publish/overseas/languages"),
 
-  generateOverseasDub: (eid: string, payload: { target_lang: string; srt_text?: string; use_llm?: boolean }) =>
+  generateOverseasDub: (
+    eid: string,
+    payload: {
+      target_lang: string;
+      srt_text?: string;
+      use_llm?: boolean;
+      render_video?: boolean;
+      enable_lip_sync?: boolean;
+      burn_subtitles?: boolean;
+    }
+  ) =>
     req<OverseasDubResult>(`/api/studio/episodes/${eid}/overseas-dub`, jsonInit("POST", payload)),
+
+  listExternalMetrics: (pid: string, days = 90) =>
+    req<{ project_id: string; items: ExternalPlatformMetric[] }>(
+      `/api/studio/projects/${pid}/external-metrics?days=${days}`
+    ),
+
+  addExternalMetric: (
+    pid: string,
+    payload: {
+      platform: string;
+      views: number;
+      hook_3s_rate?: number;
+      retention_30s_rate?: number;
+      completion_rate?: number;
+      avg_watch_sec?: number;
+      likes?: number;
+      shares?: number;
+      comments?: number;
+      episode_id?: string;
+      note?: string;
+    }
+  ) =>
+    req<{ project_id: string; saved_count: number; items: ExternalPlatformMetric[]; feedback: RetentionFeedbackReport }>(
+      `/api/studio/projects/${pid}/external-metrics`,
+      jsonInit("POST", payload)
+    ),
+
+  rerollQcFailedShots: (eid: string) =>
+    req<{ episode_id: string; failed_count: number; shot_ids: string[]; shot_orders: number[]; batch: EpisodeBatchStatus | null }>(
+      `/api/studio/episodes/${eid}/reroll-qc-failed`,
+      { method: "POST" }
+    ),
 };

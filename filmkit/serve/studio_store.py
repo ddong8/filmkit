@@ -309,6 +309,24 @@ CREATE TABLE IF NOT EXISTS watch_progress (
 );
 CREATE INDEX IF NOT EXISTS idx_watch_progress_proj ON watch_progress(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_watch_progress_ep ON watch_progress(episode_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS external_platform_metrics (
+    id                 TEXT PRIMARY KEY,
+    project_id         TEXT NOT NULL,
+    episode_id         TEXT NOT NULL DEFAULT '',
+    platform           TEXT NOT NULL,
+    views              INTEGER NOT NULL DEFAULT 0,
+    hook_3s_rate       REAL NOT NULL DEFAULT 0.0,
+    retention_30s_rate REAL NOT NULL DEFAULT 0.0,
+    completion_rate    REAL NOT NULL DEFAULT 0.0,
+    avg_watch_sec      REAL NOT NULL DEFAULT 0.0,
+    likes              INTEGER NOT NULL DEFAULT 0,
+    shares             INTEGER NOT NULL DEFAULT 0,
+    comments           INTEGER NOT NULL DEFAULT 0,
+    note               TEXT NOT NULL DEFAULT '',
+    recorded_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ext_metrics_proj ON external_platform_metrics(project_id, recorded_at DESC);
 """
 
 
@@ -554,28 +572,25 @@ def make_slug(text: str, prefix: str = "item") -> str:
 
 
 class StudioStore:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, db_url: str | None = None):
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
         self._asset_root = self._data_root().resolve()
         self._lock = threading.RLock()
         self._editing = False
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
-        self._conn.row_factory = sqlite3.Row
-        from filmkit.serve.store import backup_before_schema
-        shot_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(shots)")}
-        if shot_columns and "direction_json" not in shot_columns:
-            backup_before_schema(self._conn, db_path, "shots_direction")
-        elif self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='episode_reviews'").fetchone():
-            backup_before_schema(self._conn, db_path, "script_revision_previews")
-        else:
-            backup_before_schema(self._conn, db_path, "episode_reviews")
-        from filmkit.serve.db_backend import tune_sqlite_connection
-        tune_sqlite_connection(self._conn)
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA busy_timeout=15000")
-        self._conn.execute("PRAGMA cache_size=-16000")
+        from filmkit.serve.pg_compat import open_filmkit_db
+        self._conn = open_filmkit_db(db_path, db_url=db_url, timeout=15.0)
+        self.is_postgres = bool(getattr(self._conn, "is_postgres", False))
+        if not self.is_postgres:
+            from filmkit.serve.store import backup_before_schema
+            shot_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(shots)")}
+            if shot_columns and "direction_json" not in shot_columns:
+                backup_before_schema(self._conn, db_path, "shots_direction")
+            elif self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='episode_reviews'").fetchone():
+                backup_before_schema(self._conn, db_path, "script_revision_previews")
+            else:
+                backup_before_schema(self._conn, db_path, "episode_reviews")
         with self._lock:
             self._conn.executescript(_SCHEMA)
             self._migrate()
@@ -749,16 +764,95 @@ class StudioStore:
             try:
                 self._conn.commit()
                 self._conn.close()
-            except sqlite3.Error:
+            except Exception:
                 pass
 
     def backup_to(self, dst_path: Path, *, keep_latest: int = 7, prune_prefix: str = "") -> Path:
-        """基于 SQLite Online Backup API 做零停机一致性热备份（含 quick_check 完整性校验与 0600 权限）。"""
+        """零停机一致性热备份：SQLite 走 Online Backup API，PostgreSQL 导出带完整性校验的 SQLite 快照。"""
+        if self.is_postgres:
+            from filmkit.serve.db_backend import export_pg_snapshot_to_sqlite
+            export_pg_snapshot_to_sqlite(self._conn, Path(dst_path), lock=self._lock)
+            return Path(dst_path)
         from filmkit.serve.security import sqlite_online_backup
         sqlite_online_backup(
             self._conn, Path(dst_path), lock=self._lock, keep_latest=keep_latest, prune_prefix=prune_prefix,
         )
         return Path(dst_path)
+
+    def record_external_platform_metric(
+        self,
+        project_id: str,
+        *,
+        platform: str,
+        views: int,
+        hook_3s_rate: float = 0.0,
+        retention_30s_rate: float = 0.0,
+        completion_rate: float = 0.0,
+        avg_watch_sec: float = 0.0,
+        likes: int = 0,
+        shares: int = 0,
+        comments: int = 0,
+        episode_id: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        mid = f"extm_{uuid.uuid4().hex[:10]}"
+        now = time.time()
+        plat = str(platform or "weixin_channels").strip().lower()
+        row = {
+            "id": mid,
+            "project_id": str(project_id),
+            "episode_id": str(episode_id or ""),
+            "platform": plat,
+            "views": max(0, int(views or 0)),
+            "hook_3s_rate": round(max(0.0, min(100.0, float(hook_3s_rate or 0.0))), 2),
+            "retention_30s_rate": round(max(0.0, min(100.0, float(retention_30s_rate or 0.0))), 2),
+            "completion_rate": round(max(0.0, min(100.0, float(completion_rate or 0.0))), 2),
+            "avg_watch_sec": round(max(0.0, float(avg_watch_sec or 0.0)), 1),
+            "likes": max(0, int(likes or 0)),
+            "shares": max(0, int(shares or 0)),
+            "comments": max(0, int(comments or 0)),
+            "note": str(note or "")[:240],
+            "recorded_at": now,
+        }
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO external_platform_metrics "
+                "(id, project_id, episode_id, platform, views, hook_3s_rate, retention_30s_rate, "
+                "completion_rate, avg_watch_sec, likes, shares, comments, note, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["id"], row["project_id"], row["episode_id"], row["platform"],
+                    row["views"], row["hook_3s_rate"], row["retention_30s_rate"],
+                    row["completion_rate"], row["avg_watch_sec"],
+                    row["likes"], row["shares"], row["comments"], row["note"], row["recorded_at"],
+                ),
+            )
+            self._conn.commit()
+        return row
+
+    def list_external_platform_metrics(
+        self,
+        project_id: str | None = None,
+        *,
+        days: int = 90,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        since = time.time() - max(1, int(days or 90)) * 86400.0
+        lim = max(1, min(1000, int(limit or 200)))
+        with self._lock:
+            if project_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM external_platform_metrics "
+                    "WHERE project_id = ? AND recorded_at >= ? ORDER BY recorded_at DESC LIMIT ?",
+                    (str(project_id), since, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM external_platform_metrics "
+                    "WHERE recorded_at >= ? ORDER BY recorded_at DESC LIMIT ?",
+                    (since, lim),
+                ).fetchall()
+        return [dict(r) for r in rows]
 
     def _ensure_default_project(self):
         if self.list_projects():
@@ -2845,8 +2939,8 @@ class StudioStore:
             by_episode = [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT u.episode_id, COALESCE(e.title, u.episode_id) AS episode_title, "
-                    "COALESCE(p.name, '') AS project_name, "
+                    "SELECT u.episode_id, COALESCE(MAX(e.title), u.episode_id) AS episode_title, "
+                    "COALESCE(MAX(p.name), '') AS project_name, "
                     "COUNT(*) AS calls, "
                     "SUM(CASE WHEN u.status='ok' THEN 1 ELSE 0 END) AS ok_calls, "
                     "ROUND(SUM(u.est_cost_usd), 4) AS total_cost_usd, "

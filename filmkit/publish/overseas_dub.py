@@ -11,11 +11,11 @@ from typing import Any, Callable
 
 # 各语种商业短剧自然语速上限（按字符/词每计），防翻译过长导致口型与画面爆时
 LANG_SPEAKING_BUDGET: dict[str, dict[str, Any]] = {
-    "en": {"label": "English", "unit": "words", "max_per_sec": 2.9},
-    "es": {"label": "Español", "unit": "words", "max_per_sec": 3.1},
-    "id": {"label": "Bahasa Indonesia", "unit": "words", "max_per_sec": 2.8},
-    "ja": {"label": "日本語", "unit": "chars", "max_per_sec": 5.2},
-    "ko": {"label": "한국어", "unit": "chars", "max_per_sec": 4.8},
+    "en": {"label": "English", "unit": "words", "max_per_sec": 2.9, "default_voice": "en-US-JennyNeural"},
+    "es": {"label": "Español", "unit": "words", "max_per_sec": 3.1, "default_voice": "es-ES-ElviraNeural"},
+    "id": {"label": "Bahasa Indonesia", "unit": "words", "max_per_sec": 2.8, "default_voice": "id-ID-GadisNeural"},
+    "ja": {"label": "日本語", "unit": "chars", "max_per_sec": 5.2, "default_voice": "ja-JP-NanamiNeural"},
+    "ko": {"label": "한국어", "unit": "chars", "max_per_sec": 4.8, "default_voice": "ko-KR-SunHiNeural"},
 }
 
 _SRT_TIME_RE = re.compile(
@@ -160,3 +160,161 @@ def export_localized_package(
             dub_out = lip_sync_runner(src_v, srt_path, res["target_lang"])
             out["dubbed_video"] = str(dub_out)
     return out
+
+
+def _default_edge_tts_synth(text: str, voice: str, out_audio: Path) -> Path:
+    """用内置 edge-tts 合成目标语种神经网络配音。"""
+    import asyncio
+    import edge_tts
+
+    out_audio.parent.mkdir(parents=True, exist_ok=True)
+
+    async def _run() -> None:
+        comm = edge_tts.Communicate(text, voice)
+        await comm.save(str(out_audio))
+
+    asyncio.run(_run())
+    return out_audio
+
+
+def synthesize_overseas_dub_video(
+    source_video: str | Path,
+    cues: list[DubCue],
+    target_lang: str,
+    out_dir: str | Path,
+    *,
+    srt_path: Path | None = None,
+    tts_synth: Callable[[str, str, Path], Path] | None = None,
+    lip_sync_runner: Callable[[Path, Path, str], Path] | None = None,
+    burn_subtitles: bool = True,
+    ffmpeg: str | None = None,
+) -> dict[str, Any]:
+    """出海译制全链路成片压制（v6.1.0）：
+    1) 按逐句时间轴为目标语种合成外语配音并混音为整片外语对白音轨；
+    2) 可选调用唇形重同步回调（LatentSync / InfiniteTalk）将画面口型与新外语音轨对齐；
+    3) 无损替换音轨并可选烧录清晰外语硬字幕，输出可直接出海发行的成片 MP4。
+    """
+    import subprocess
+    import tempfile
+    from filmkit import video as vid
+
+    src_v = Path(source_video).resolve()
+    if not src_v.is_file():
+        raise FileNotFoundError(f"源成片不存在: {src_v}")
+    lang = str(target_lang or "en").strip().lower()
+    spec = LANG_SPEAKING_BUDGET.get(lang)
+    if not spec:
+        raise ValueError(f"不支持的目标语种: {target_lang}")
+    ff = ffmpeg or vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    total_dur = max(1.0, float(vid.probe_duration(src_v, ff, fp) or 5.0))
+
+    dst_dir = Path(out_dir).resolve()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    if srt_path is None:
+        srt_path = dst_dir / f"subtitles_{lang}.srt"
+        srt_path.write_text(format_srt(cues, use_target=True), encoding="utf-8")
+
+    voice_name = str(spec.get("default_voice") or "en-US-JennyNeural")
+    synth_fn = tts_synth or _default_edge_tts_synth
+    out_audio = dst_dir / f"dub_track_{lang}.wav"
+    out_video = dst_dir / f"dubbed_{lang}.mp4"
+
+    with tempfile.TemporaryDirectory(prefix=f"fk_dub_{lang}_") as td_s:
+        td = Path(td_s)
+        seg_files: list[tuple[float, Path]] = []
+        for c in cues:
+            txt = (c.target_text or c.source_text or "").strip()
+            if not txt:
+                continue
+            seg_raw = td / f"cue_{c.idx:03d}.mp3"
+            seg_wav = td / f"cue_{c.idx:03d}.wav"
+            produced = synth_fn(txt, voice_name, seg_raw)
+            if produced and Path(produced).is_file():
+                # 统一转 24kHz 单声道 WAV，并在超预算时做轻度加速防止压下一句
+                slot_dur = max(0.4, float(c.end_sec - c.start_sec))
+                raw_dur = float(vid.probe_duration(Path(produced), ff, fp) or slot_dur)
+                af_parts = []
+                if raw_dur > slot_dur * 1.08:
+                    ratio = min(1.35, raw_dur / max(0.35, slot_dur))
+                    af_parts.append(f"atempo={ratio:.3f}")
+                cmd_conv = [ff, "-y", "-v", "error", "-i", str(produced)]
+                if af_parts:
+                    cmd_conv += ["-af", ",".join(af_parts)]
+                cmd_conv += ["-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(seg_wav)]
+                r_c = subprocess.run(cmd_conv, capture_output=True)
+                if r_c.returncode == 0 and seg_wav.is_file():
+                    seg_files.append((max(0.0, float(c.start_sec)), seg_wav))
+
+        # 构造与源片等长的外语混音轨（无对白时保底静音底轨）
+        if seg_files:
+            cmd_mix = [ff, "-y", "-v", "error", "-f", "lavfi", "-i", f"anullsrc=r=24000:cl=mono:d={total_dur:.3f}"]
+            f_chains: list[str] = []
+            mix_inputs = ["[0:a]"]
+            for idx_f, (st_sec, sf) in enumerate(seg_files, 1):
+                cmd_mix += ["-i", str(sf)]
+                ms = max(0, int(round(st_sec * 1000.0)))
+                f_chains.append(f"[{idx_f}:a]adelay={ms}|{ms}[d{idx_f}]")
+                mix_inputs.append(f"[d{idx_f}]")
+            f_chains.append(
+                f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0,volume=1.0[aout]"
+            )
+            cmd_mix += ["-filter_complex", ";".join(f_chains), "-map", "[aout]", "-t", f"{total_dur:.3f}", str(out_audio)]
+            r_mix = subprocess.run(cmd_mix, capture_output=True)
+            if r_mix.returncode != 0 or not out_audio.is_file():
+                raise RuntimeError(f"外语配音轨合成失败: {r_mix.stderr.decode('utf-8', 'replace')[:240]}")
+        else:
+            subprocess.run(
+                [ff, "-y", "-v", "error", "-f", "lavfi", "-i", f"anullsrc=r=24000:cl=mono:d={total_dur:.3f}", str(out_audio)],
+                check=True, capture_output=True,
+            )
+
+        video_in = src_v
+        lip_synced = False
+        if lip_sync_runner is not None:
+            synced = lip_sync_runner(src_v, out_audio, lang)
+            if synced and Path(synced).is_file():
+                video_in = Path(synced)
+                lip_synced = True
+
+        # 合并画面、外语音轨与可选外语硬字幕
+        if burn_subtitles and srt_path.is_file():
+            srt_esc = str(srt_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+            vf_sub = f"subtitles='{srt_esc}':force_style='FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&HDD000000,Outline=2,MarginV=36'"
+            cmd_mux = [
+                ff, "-y", "-v", "error", "-i", str(video_in), "-i", str(out_audio),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-vf", vf_sub,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
+                str(out_video),
+            ]
+        else:
+            cmd_mux = [
+                ff, "-y", "-v", "error", "-i", str(video_in), "-i", str(out_audio),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
+                str(out_video),
+            ]
+        r_mux = subprocess.run(cmd_mux, capture_output=True)
+        if r_mux.returncode != 0 or not out_video.is_file():
+            # 某些容器缺少 libass/字体导致烧录失败时自动降级为无损换音轨成片
+            cmd_fb = [
+                ff, "-y", "-v", "error", "-i", str(video_in), "-i", str(out_audio),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
+                str(out_video),
+            ]
+            r_fb = subprocess.run(cmd_fb, check=False, capture_output=True)
+            if r_fb.returncode != 0 or not out_video.is_file():
+                raise RuntimeError(f"外语成片封装失败: {r_mux.stderr.decode('utf-8', 'replace')[:240]}")
+
+    return {
+        "target_lang": lang,
+        "srt_path": str(srt_path),
+        "audio_path": str(out_audio),
+        "dubbed_video": str(out_video),
+        "lip_synced": lip_synced,
+        "synthesized_cues": len(seg_files),
+        "size_bytes": out_video.stat().st_size,
+    }

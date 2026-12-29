@@ -207,3 +207,184 @@ def dump_spec_yaml(spec: dict[str, Any]) -> str:
     """将标准规格序列化为可读 UTF-8 YAML。"""
     import yaml
     return yaml.safe_dump(spec, allow_unicode=True, sort_keys=False, width=120)
+
+
+def _snap_h3_frames(duration_sec: float, fps: int = 24) -> int:
+    raw = max(39, min(362, int(round(max(1.8, float(duration_sec or 4.0)) * fps))))
+    k = max(2, round((raw - 5) / 17.0))
+    return 17 * k + 5
+
+
+def spec_to_film_spec(
+    spec: dict[str, Any],
+    *,
+    root_dir: str | Path | None = None,
+    hybrid_routing: bool = False,
+    hybrid_policy: str = "",
+    hybrid_settings: dict[str, Any] | None = None,
+) -> Any:
+    """将标准 filmkit.spec/v6 规格直接编译为 filmkit.production.FilmSpec，彻底消除手工单集 Python 脚本。"""
+    from filmkit import production as prod
+
+    norm = normalize_spec_dict(spec)
+    base_root = Path(root_dir).resolve() if root_dir else prod.ROOT
+    proj_slug = str(norm.get("project_slug") or norm["project_name"]).strip().replace(" ", "_")
+    ep_slug = str(norm.get("episode_slug") or "ep01").strip().replace(" ", "_")
+    slug = f"{proj_slug}_{ep_slug}"
+
+    ref_files: dict[str, Path] = {}
+    person_of: dict[str, str] = {}
+    initial_anchors: dict[str, Path] = {}
+    char_by_name: dict[str, str] = {}
+    for idx_c, c in enumerate(norm["characters"], 1):
+        cname = c["name"]
+        ckey = f"c{idx_c}"
+        char_by_name[cname] = ckey
+        person_of[ckey] = cname
+        rp = str(c.get("reference_path") or "").strip()
+        if rp:
+            p_abs = Path(rp) if Path(rp).is_absolute() else (base_root / rp.lstrip("/"))
+            if p_abs.is_file():
+                ref_files[ckey] = p_abs.resolve()
+        vp = str(c.get("voice_ref_path") or "").strip()
+        if vp:
+            v_abs = Path(vp) if Path(vp).is_absolute() else (base_root / vp.lstrip("/"))
+            if v_abs.is_file():
+                initial_anchors[ckey] = v_abs.resolve()
+
+    scene_bible: dict[str, dict[str, Any]] = {}
+    for idx_sc, sc in enumerate(norm["scenes"], 1):
+        s_id = f"sc{idx_sc}"
+        sp = str(sc.get("reference_path") or "").strip()
+        s_abs = (Path(sp) if Path(sp).is_absolute() else (base_root / sp.lstrip("/"))) if sp else None
+        scene_bible[sc["name"]] = {
+            "id": s_id,
+            "name": sc["name"],
+            "description": sc.get("description", ""),
+            "path": s_abs.resolve() if (s_abs and s_abs.is_file()) else None,
+        }
+
+    prod_shots: list[dict[str, Any]] = []
+    for idx_s, s in enumerate(norm["shots"], 1):
+        cast_keys = [char_by_name[nm] for nm in (s.get("cast") or []) if nm in char_by_name]
+        spk = cast_keys[0] if cast_keys else ""
+        dial = str(s.get("dialogue") or "").strip()
+        prod_shots.append({
+            "idx": idx_s,
+            "seed": 4200 + idx_s * 131,
+            "length": _snap_h3_frames(float(s.get("duration") or 4.0)),
+            "duration": float(s.get("duration") or 4.0),
+            "refs": cast_keys,
+            "cast": list(s.get("cast") or []),
+            "speaker": spk,
+            "line": dial,
+            "dialogue": dial,
+            "subtitle": str(s.get("subtitle") or dial).strip(),
+            "prompt": str(s.get("prompt") or "").strip(),
+            "action": str(s.get("prompt") or "").strip(),
+            "shot_scale": str(s.get("shot_scale") or "medium"),
+            "camera_angle": str(s.get("camera_angle") or "eye_level"),
+            "eyeline": str(s.get("eyeline") or ""),
+            "acting": str(s.get("acting") or ""),
+            "emotion": str(s.get("emotion") or ""),
+            "audio_bridge": str(s.get("audio_bridge") or ""),
+            "sfx": str(s.get("sfx") or ""),
+            "engine_override": str(s.get("engine_override") or ""),
+            "must_show_events": list(s.get("must_show_events") or []),
+            "continuity_id": str(s.get("continuity_id") or ""),
+        })
+
+    def _build_h3_prompt(shot: dict[str, Any], *, has_voice_anchor: bool = False) -> str:
+        from filmkit.serve import engines as eng_mod
+
+        spk_key = str(shot.get("speaker") or "")
+        spk_name = person_of.get(spk_key, spk_key)
+        return eng_mod.build_h3_multimodal_prompt(
+            str(shot.get("prompt") or shot.get("action") or ""),
+            dialogue=str(shot.get("dialogue") or shot.get("line") or ""),
+            acting=str(shot.get("acting") or ""),
+            speaker_info=({"name": spk_name} if spk_name else None),
+            sfx=str(shot.get("sfx") or ""),
+            preset=str(norm.get("preset") or "chinese_viral_skit"),
+            shot_scale=str(shot.get("shot_scale") or "medium"),
+            eyeline=str(shot.get("eyeline") or ""),
+            has_voice_ref=has_voice_anchor,
+        )
+
+    eff_policy = str(hybrid_policy or norm.get("routing_policy") or "balanced").strip().lower()
+    eff_hybrid = bool(hybrid_routing or any(s.get("engine_override") for s in prod_shots))
+    film_dir = base_root / "films" / slug
+    return prod.FilmSpec(
+        slug=slug,
+        title=norm["title"],
+        shots=prod_shots,
+        ref_files=ref_files,
+        h3_prompt=_build_h3_prompt,
+        project_slug=proj_slug,
+        project_name=norm["project_name"],
+        episode_slug=ep_slug,
+        aspect=norm["aspect"],
+        preset=norm["preset"],
+        film_dir=film_dir,
+        session_file=film_dir / "session.json",
+        artifact_dir=film_dir / "artifacts",
+        initial_anchors=initial_anchors,
+        person_of=person_of,
+        scene_bible=scene_bible,
+        characters_meta=norm["characters"],
+        hybrid_routing_enabled=eff_hybrid,
+        hybrid_routing_policy=eff_policy,
+        hybrid_settings=dict(hybrid_settings or {}),
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI 入口：一条命令直接运行标准 YAML/JSON 剧集规格（支持混合路由），告别手工单集 Python 脚本。"""
+    import argparse
+    from filmkit import production as prod
+
+    ap = argparse.ArgumentParser(description="FilmKit 数据驱动剧集规格执行器（filmkit.spec/v6）")
+    ap.add_argument("spec_path", help="YAML/JSON 剧集规格文件路径")
+    ap.add_argument("action", nargs="?", default="preflight", choices=["preflight", "render", "master", "confirm", "upscale", "all", "route-preview"])
+    ap.add_argument("--host", default="", help="ComfyUI 地址")
+    ap.add_argument("--hybrid", action="store_true", help="开启镜头级混合模型路由")
+    ap.add_argument("--hybrid-policy", default="balanced", choices=["quality_first", "balanced", "speed_economy"])
+    args = ap.parse_args(argv)
+
+    raw_spec = load_spec_file(args.spec_path)
+    if args.action == "route-preview":
+        from filmkit.serve.engine_adapters.hybrid_router import plan_episode_routes
+
+        st = {
+            "comfy_host": args.host or "http://127.0.0.1:8188",
+            "video_i2v_engine": "auto" if args.hybrid else "comfy_h3",
+            "hybrid_routing_enabled": bool(args.hybrid),
+            "hybrid_routing_policy": args.hybrid_policy,
+        }
+        plan = plan_episode_routes(raw_spec["shots"], st)
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return
+
+    fspec = spec_to_film_spec(
+        raw_spec,
+        hybrid_routing=bool(args.hybrid),
+        hybrid_policy=args.hybrid_policy,
+        hybrid_settings=({"comfy_host": args.host} if args.host else {}),
+    )
+    if args.action == "preflight":
+        prod.preflight(fspec)
+    elif args.action == "render":
+        prod.render(fspec, comfy_url=(args.host or None))
+    elif args.action == "master":
+        prod.master(fspec)
+    elif args.action == "confirm":
+        prod.confirm_story(fspec)
+    elif args.action == "upscale":
+        prod.upscale(fspec, comfy_url=(args.host or None))
+    elif args.action == "all":
+        prod.render(fspec, comfy_url=(args.host or None))
+        prod.master(fspec)
+
+
+if __name__ == "__main__":
+    main()

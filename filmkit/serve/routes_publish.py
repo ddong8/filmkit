@@ -28,6 +28,16 @@ from filmkit.serve.studio_schemas import (
     PublishSeriesScheduleReq,
 )
 from filmkit.serve.studio_store import StudioStore
+from pydantic import BaseModel as _OverseasBaseModel
+
+
+class OverseasDubReq(_OverseasBaseModel):
+    target_lang: str = "en"
+    srt_text: str = ""
+    use_llm: bool = True
+    render_video: bool = False
+    enable_lip_sync: bool = False
+    burn_subtitles: bool = True
 
 
 def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) -> None:
@@ -853,14 +863,7 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             raise HTTPException(status_code=404, detail="尚未生成多平台发布包，请先点击「生成差异化发布包」")
         return FileResponse(path=str(zip_path), media_type="application/zip", filename=zip_path.name)
 
-    # ---------- v6.0.0 多语种一键出海译制（接入 filmkit/publish/overseas_dub.py）----------
-    from pydantic import BaseModel as _BaseModel
-
-    class _OverseasDubReq(_BaseModel):
-        target_lang: str = "en"
-        srt_text: str = ""
-        use_llm: bool = True
-
+    # ---------- v6.0.0/v6.1.0 多语种一键出海译制（接入 filmkit/publish/overseas_dub.py）----------
     @router.get("/publish/overseas/languages")
     def list_overseas_dub_languages():
         from filmkit.publish.overseas_dub import LANG_SPEAKING_BUDGET
@@ -873,15 +876,17 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
         }
 
     @router.post("/episodes/{eid}/overseas-dub")
-    def generate_episode_overseas_dub(eid: str, body: _OverseasDubReq | None = None):
+    def generate_episode_overseas_dub(eid: str, body: OverseasDubReq | None = None):
         from filmkit.publish.overseas_dub import (
             LANG_SPEAKING_BUDGET,
             DubCue,
             export_localized_package,
+            measure_cue_pace,
             parse_srt,
+            synthesize_overseas_dub_video,
         )
 
-        req_b = body or _OverseasDubReq()
+        req_b = body or OverseasDubReq()
         lang = str(req_b.target_lang or "en").strip().lower()
         if lang not in LANG_SPEAKING_BUDGET:
             raise HTTPException(
@@ -956,13 +961,24 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
         pkg = export_localized_package(cues, lang, out_dir, translator=_translator)
         srt_path = Path(pkg["srt_path"])
         srt_text = srt_path.read_text(encoding="utf-8") if srt_path.is_file() else ""
-        # 返回逐句预览与语速校验清单
         parsed_out = parse_srt(srt_text)
-        from filmkit.publish.overseas_dub import measure_cue_pace
 
+        localized_cues: list[DubCue] = []
         cue_items = []
         for orig_c, loc_c in zip(cues, parsed_out):
             rate, over = measure_cue_pace(loc_c.source_text, max(0.35, orig_c.end_sec - orig_c.start_sec), lang)
+            localized_cues.append(
+                DubCue(
+                    idx=orig_c.idx,
+                    start_sec=orig_c.start_sec,
+                    end_sec=orig_c.end_sec,
+                    source_text=orig_c.source_text,
+                    target_text=loc_c.source_text,
+                    speaker=orig_c.speaker,
+                    pace_ratio=rate,
+                    over_budget=over,
+                )
+            )
             cue_items.append({
                 "idx": orig_c.idx,
                 "start_sec": orig_c.start_sec,
@@ -973,6 +989,42 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
                 "pace_ratio": rate,
                 "over_budget": over,
             })
+
+        dubbed_video_url = ""
+        lip_synced = False
+        video_note = ""
+        if req_b.render_video:
+            final_mp4 = (srv.root / "films" / slug_name / f"{slug_name}_final.mp4").resolve()
+            if not final_mp4.is_file():
+                raise HTTPException(status_code=400, detail="当前剧集尚未合成正片，请先合成成片后再压制外语配音成片")
+
+            lip_runner = None
+            if req_b.enable_lip_sync and str(st_cfg.get("comfy_host") or "").strip():
+                def _run_lip(src_v: Path, dub_wav: Path, _lc: str) -> Path:
+                    from filmkit.serve import engines as eng_mod
+
+                    lip_out = out_dir / f"lipsynced_{lang}.mp4"
+                    eng_mod.lipsync_shot_video(
+                        src_v, dub_wav, ep.get("aspect") or "vertical", st_cfg, lip_out, is_image=False,
+                    )
+                    return lip_out
+                lip_runner = _run_lip
+
+            try:
+                vid_pkg = synthesize_overseas_dub_video(
+                    final_mp4,
+                    localized_cues,
+                    lang,
+                    out_dir,
+                    srt_path=srt_path,
+                    lip_sync_runner=lip_runner,
+                    burn_subtitles=bool(req_b.burn_subtitles),
+                )
+                dubbed_video_url = f"/api/studio/episodes/{eid}/overseas-dub/{lang}/video"
+                lip_synced = bool(vid_pkg.get("lip_synced"))
+            except Exception as exc:
+                video_note = f"外语配音成片压制失败（字幕已保存）: {str(exc)[:180]}"
+
         return {
             "episode_id": eid,
             "target_lang": lang,
@@ -981,6 +1033,9 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             "cue_count": pkg["cue_count"],
             "over_budget_count": pkg["over_budget_count"],
             "srt_url": f"/api/studio/episodes/{eid}/overseas-dub/{lang}/srt",
+            "dubbed_video_url": dubbed_video_url,
+            "lip_synced": lip_synced,
+            "video_note": video_note,
             "srt_text": srt_text,
             "cues": cue_items,
         }
@@ -1006,4 +1061,27 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             path=str(srt_p),
             media_type="text/plain; charset=utf-8",
             filename=f"{slug_name}_{code}.srt",
+        )
+
+    @router.get("/episodes/{eid}/overseas-dub/{lang}/video")
+    def download_episode_overseas_video(eid: str, lang: str):
+        from filmkit.publish.overseas_dub import LANG_SPEAKING_BUDGET
+
+        code = str(lang or "").strip().lower()
+        if code not in LANG_SPEAKING_BUDGET:
+            raise HTTPException(status_code=400, detail="非法语种代码")
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        slug_name = f"{proj['slug']}_{ep['slug']}"
+        vid_p = (srv.root / "films" / slug_name / "publish" / "overseas" / code / f"dubbed_{code}.mp4").resolve()
+        if not is_path_under(vid_p, srv.root) or not vid_p.is_file():
+            raise HTTPException(status_code=404, detail="尚未压制该语种配音成片")
+        return FileResponse(
+            path=str(vid_p),
+            media_type="video/mp4",
+            filename=f"{slug_name}_{code}_dubbed.mp4",
         )

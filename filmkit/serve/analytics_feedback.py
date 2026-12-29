@@ -113,21 +113,64 @@ def build_retention_feedback_for_writers_room(
     """基于公开站真实观众观看与留存漏斗，生成面向下一集编剧室的数据驱动优化简报。"""
     overview = studio.get_watch_analytics_overview(days=days)
     proj_overview = studio.get_watch_analytics_overview(days=days, allowed_project_ids={project_id})
+    ext_proj = studio.list_external_platform_metrics(project_id, days=days) if hasattr(studio, "list_external_platform_metrics") else []
+    ext_all = studio.list_external_platform_metrics(None, days=days) if hasattr(studio, "list_external_platform_metrics") else []
 
     g_sum = overview.get("summary") or {}
     p_sum = proj_overview.get("summary") or {}
-    p_views = int(p_sum.get("total_views") or 0)
-    g_views = int(g_sum.get("total_views") or 0)
-    use_proj = p_views >= 3
-    src = p_sum if use_proj else g_sum
-    scope = "project" if use_proj else ("global" if g_views > 0 else "cold_start")
+    p_site_views = int(p_sum.get("total_views") or 0)
+    g_site_views = int(g_sum.get("total_views") or 0)
+    p_ext_views = sum(int(m.get("views") or 0) for m in ext_proj)
+    g_ext_views = sum(int(m.get("views") or 0) for m in ext_all)
 
-    hook_3s = float(src.get("hook_3s_rate") or 0.0)
-    stay_30s = float(src.get("retention_30s_rate") or 0.0)
-    mid_50 = float(src.get("retention_50pct_rate") or 0.0)
-    comp = float(src.get("avg_completion_rate") or 0.0)
-    ep1_to_ep2 = float(src.get("ep1_to_ep2_rate") or 0.0)
-    avg_sec = float(src.get("avg_watch_sec") or 0.0)
+    def _blend_metrics(site_sum: dict[str, Any], ext_rows: list[dict[str, Any]]) -> tuple[dict[str, float], int, list[str]]:
+        s_v = max(0, int(site_sum.get("total_views") or 0))
+        e_v = sum(max(0, int(m.get("views") or 0)) for m in ext_rows)
+        tot = s_v + e_v
+        if tot <= 0:
+            return {
+                "hook_3s_rate": 0.0, "retention_30s_rate": 0.0, "retention_50pct_rate": 0.0,
+                "avg_completion_rate": 0.0, "ep1_to_ep2_rate": 0.0, "avg_watch_sec": 0.0,
+            }, 0, []
+
+        def _wavg(site_key: str, ext_key: str) -> float:
+            num = s_v * float(site_sum.get(site_key) or 0.0)
+            den = s_v
+            for m in ext_rows:
+                w = max(0, int(m.get("views") or 0))
+                val = float(m.get(ext_key) or 0.0)
+                if w > 0 and val > 0:
+                    num += w * val
+                    den += w
+            return round(num / den, 1) if den > 0 else 0.0
+
+        plats = sorted({str(m.get("platform") or "") for m in ext_rows if m.get("platform")})
+        return {
+            "hook_3s_rate": _wavg("hook_3s_rate", "hook_3s_rate"),
+            "retention_30s_rate": _wavg("retention_30s_rate", "retention_30s_rate"),
+            "retention_50pct_rate": round(float(site_sum.get("retention_50pct_rate") or 0.0), 1),
+            "avg_completion_rate": _wavg("avg_completion_rate", "completion_rate"),
+            "ep1_to_ep2_rate": round(float(site_sum.get("ep1_to_ep2_rate") or 0.0), 1),
+            "avg_watch_sec": _wavg("avg_watch_sec", "avg_watch_sec"),
+        }, tot, plats
+
+    use_proj = (p_site_views + p_ext_views) >= 3
+    if use_proj:
+        blended, sample_views, ext_platforms = _blend_metrics(p_sum, ext_proj)
+        scope = "project_blended" if p_ext_views > 0 else "project"
+    elif (g_site_views + g_ext_views) > 0:
+        blended, sample_views, ext_platforms = _blend_metrics(g_sum, ext_all)
+        scope = "global_blended" if g_ext_views > 0 else "global"
+    else:
+        blended, sample_views, ext_platforms = _blend_metrics({}, [])
+        scope = "cold_start"
+
+    hook_3s = float(blended["hook_3s_rate"])
+    stay_30s = float(blended["retention_30s_rate"])
+    mid_50 = float(blended["retention_50pct_rate"])
+    comp = float(blended["avg_completion_rate"])
+    ep1_to_ep2 = float(blended["ep1_to_ep2_rate"])
+    avg_sec = float(blended["avg_watch_sec"])
 
     directives: list[str] = []
     bottleneck = "none"
@@ -140,11 +183,11 @@ def build_retention_feedback_for_writers_room(
             directives.append(
                 f"前 3 秒留存仅 {hook_3s:.1f}%（偏低）：下一集第 1 镜必须在 2.5 秒内直接抛出强冲突动作或核心物证特写，禁止铺垫空镜与寒暄对白。"
             )
-        if stay_30s < 42.0 or mid_50 < 38.0:
+        if stay_30s < 42.0 or (mid_50 > 0 and mid_50 < 38.0):
             if bottleneck == "none":
                 bottleneck = "mid_pacing_drop"
             directives.append(
-                f"中段留存偏弱（30s={stay_30s:.1f}%、50%={mid_50:.1f}%）：缩短单场对话至 2~3 个回合，每 20 秒必须插入一次信息反转或空间场景切换。"
+                f"中段留存偏弱（30s={stay_30s:.1f}%）：缩短单场对话至 2~3 个回合，每 20 秒必须插入一次信息反转或空间场景切换。"
             )
         if comp < 28.0:
             if bottleneck == "none":
@@ -173,9 +216,14 @@ def build_retention_feedback_for_writers_room(
 
     prompt_block = ""
     if scope != "cold_start" and directives:
+        src_label = (
+            f"本项目多渠道融合实测（含外部平台: {','.join(ext_platforms)}）"
+            if ext_platforms and use_proj
+            else ("全站多渠道融合实测" if ext_platforms else ("本项目实测" if use_proj else "全站实测"))
+        )
         lines = ["[真实观众留存数据反哺指令 — 必须在本集结构与前 3 秒钩子中落地]"]
         lines.append(
-            f"- 数据口径：{'本项目实测' if use_proj else '全站同平台实测'}（播放={int(src.get('total_views') or 0)}，3s留存={hook_3s:.1f}%，30s留存={stay_30s:.1f}%，完播率={comp:.1f}%）"
+            f"- 数据口径：{src_label}（播放={sample_views}，3s留存={hook_3s:.1f}%，30s留存={stay_30s:.1f}%，完播率={comp:.1f}%）"
         )
         for idx, d_txt in enumerate(directives, 1):
             lines.append(f"{idx}) {d_txt}")
@@ -184,7 +232,9 @@ def build_retention_feedback_for_writers_room(
     return {
         "project_id": project_id,
         "scope": scope,
-        "sample_views": int(src.get("total_views") or 0),
+        "sample_views": sample_views,
+        "external_views": p_ext_views if use_proj else g_ext_views,
+        "external_platforms": ext_platforms,
         "bottleneck": bottleneck,
         "metrics": {
             "hook_3s_rate": hook_3s,

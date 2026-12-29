@@ -50,13 +50,80 @@ def tune_sqlite_connection(conn: sqlite3.Connection) -> None:
             pass
 
 
-def probe_sqlite_connection(conn: sqlite3.Connection) -> dict[str, Any]:
-    """轻量可读探活（供 /readyz 高频调用，毫秒级返回）。"""
+def probe_sqlite_connection(conn: Any) -> dict[str, Any]:
+    """轻量可读探活（供 /readyz 高频调用，毫秒级返回；同时兼容 SQLite 与 PostgreSQL 连接）。"""
+    if getattr(conn, "is_postgres", False):
+        row = conn.execute("SELECT 1").fetchone()
+        ver_row = conn.execute("SHOW server_version").fetchone()
+        return {
+            "ok": bool(row and row[0] == 1),
+            "journal_mode": "postgresql",
+            "server_version": str(ver_row[0]) if ver_row else "postgresql",
+        }
     row = conn.execute("SELECT 1").fetchone()
     jm_row = conn.execute("PRAGMA journal_mode").fetchone()
     return {
         "ok": bool(row and row[0] == 1),
         "journal_mode": str(jm_row[0]).lower() if jm_row else "unknown",
+    }
+
+
+def export_pg_snapshot_to_sqlite(pg_conn: Any, dst_path: Path, *, lock: Any = None) -> dict[str, Any]:
+    """将 PostgreSQL 运行时数据库一致性导出为可随时离线还原的 SQLite 快照文件。"""
+    import contextlib
+
+    dst = Path(dst_path).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    tmp.unlink(missing_ok=True)
+
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    total_rows = 0
+    table_counts: dict[str, int] = {}
+    with ctx:
+        tbl_rows = pg_conn.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name"
+        ).fetchall()
+        tables = [str(r[0]) for r in tbl_rows]
+        with contextlib.closing(sqlite3.connect(str(tmp))) as sconn:
+            for tbl in tables:
+                cols_r = pg_conn.execute(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = ? ORDER BY ordinal_position",
+                    (tbl,),
+                ).fetchall()
+                cols = [str(r[0]) for r in cols_r]
+                if not cols:
+                    continue
+                col_defs = ", ".join(f'"{c}" TEXT' for c in cols)
+                sconn.execute(f'CREATE TABLE IF NOT EXISTS "{tbl}" ({col_defs})')
+                col_sql = ", ".join(f'"{c}"' for c in cols)
+                data_rows = pg_conn.execute(f'SELECT {col_sql} FROM "{tbl}"').fetchall()
+                if data_rows:
+                    qs = ", ".join(["?"] * len(cols))
+                    sconn.executemany(
+                        f'INSERT INTO "{tbl}" ({col_sql}) VALUES ({qs})',
+                        [tuple(r) for r in data_rows],
+                    )
+                table_counts[tbl] = len(data_rows)
+                total_rows += len(data_rows)
+            sconn.commit()
+            ic = sconn.execute("PRAGMA quick_check").fetchone()
+            if not ic or str(ic[0]).lower() != "ok":
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError(f"PostgreSQL 快照完整性校验失败: {ic}")
+    os.replace(tmp, dst)
+    try:
+        os.chmod(dst, 0o600)
+    except OSError:
+        pass
+    return {
+        "path": str(dst),
+        "size_bytes": dst.stat().st_size,
+        "backend": "postgresql_snapshot",
+        "tables": len(table_counts),
+        "total_rows": total_rows,
     }
 
 

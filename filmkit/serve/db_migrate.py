@@ -117,6 +117,8 @@ def build_pg_migration_plan(source_db: str | Path) -> list[dict[str, Any]]:
                 clause = f'"{cname}" {pg_t}'
                 if notnull:
                     clause += " NOT NULL"
+                if dflt is not None:
+                    clause += f" DEFAULT {dflt}"
                 col_defs.append(clause)
                 if pk:
                     pk_cols.append((int(pk), cname))

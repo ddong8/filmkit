@@ -84,9 +84,44 @@ jobs:
           npm test
           npm run build
 
+  ui-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Build frontend bundle for browser E2E
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install runtime deps & Playwright Chromium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk fontconfig libglib2.0-0
+          pip install -r requirements.txt "pytest>=8.3.0,<10.0" "playwright>=1.49.0,<2.0"
+          python -m playwright install --with-deps chromium
+
+      - name: Run Desktop (1440x900) + Mobile (390x844) real browser E2E regression
+        run: |
+          pytest -v scripts/test_v600_playwright_ui_regression.py
+
   build-and-push:
     if: github.event_name != 'pull_request'
-    needs: [test, web-check]
+    needs: [test, web-check, ui-e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -114,7 +149,7 @@ jobs:
             echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "extra_tag=ghcr.io/ddong8/filmkit:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=6.0.1-${sha}" >> "$GITHUB_OUTPUT"
+            echo "version=6.1.0-${sha}" >> "$GITHUB_OUTPUT"
             echo "extra_tag=" >> "$GITHUB_OUTPUT"
           fi
 
@@ -131,9 +166,9 @@ jobs:
             FILMKIT_GIT_SHA=${{ steps.meta.outputs.sha }}
           cache-from: type=gha
 
-      - name: Container smoke test (/health version + headers, colab-cli, cv2/numpy)
+      - name: Container smoke test (/health version + headers, colab-cli, psycopg, cv2/numpy)
         run: |
-          docker run --rm --entrypoint python filmkit:smoke -c "import cv2, numpy, fastapi, yaml, filmkit.serve.colab_keyring; print('deps ok')"
+          docker run --rm --entrypoint python filmkit:smoke -c "import cv2, numpy, fastapi, yaml, psycopg, filmkit.serve.colab_keyring; print('deps ok')"
           docker run --rm --entrypoint colab filmkit:smoke --help >/dev/null
           cid=$(docker run -d -p 18765:8765 filmkit:smoke)
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT

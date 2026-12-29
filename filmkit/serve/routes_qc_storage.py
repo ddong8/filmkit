@@ -714,21 +714,34 @@ def register_qc_storage_routes(
         ts = time.strftime("%Y%m%d_%H%M%S")
         bak_dir = srv.root / ".filmkit_serve" / "backups"
         bak_dir.mkdir(parents=True, exist_ok=True)
-        from filmkit.serve.security import sqlite_online_backup
-        studio_bak = sqlite_online_backup(
-            studio._conn,
-            bak_dir / f"studio_{ts}.db",
-            lock=studio._lock,
-            keep_latest=keep,
-            prune_prefix="studio_",
-        )
+        studio_dst = bak_dir / f"studio_{ts}.db"
+        if getattr(studio, "is_postgres", False):
+            from filmkit.serve.db_backend import export_pg_snapshot_to_sqlite
+            studio_bak = export_pg_snapshot_to_sqlite(studio._conn, studio_dst, lock=studio._lock)
+        else:
+            from filmkit.serve.security import sqlite_online_backup
+            studio_bak = sqlite_online_backup(
+                studio._conn,
+                studio_dst,
+                lock=studio._lock,
+                keep_latest=keep,
+                prune_prefix="studio_",
+            )
         queue_bak = None
         if hasattr(srv, "store") and srv.store is not None and hasattr(srv.store, "_conn"):
-            queue_bak = sqlite_online_backup(
-                srv.store._conn,
-                bak_dir / f"queue_{ts}.db",
-                lock=getattr(srv.store, "_lock", None),
-                keep_latest=keep,
-                prune_prefix="queue_",
-            )
+            queue_dst = bak_dir / f"queue_{ts}.db"
+            if getattr(srv.store, "is_postgres", False):
+                from filmkit.serve.db_backend import export_pg_snapshot_to_sqlite
+                queue_bak = export_pg_snapshot_to_sqlite(
+                    srv.store._conn, queue_dst, lock=getattr(srv.store, "_lock", None),
+                )
+            else:
+                from filmkit.serve.security import sqlite_online_backup
+                queue_bak = sqlite_online_backup(
+                    srv.store._conn,
+                    queue_dst,
+                    lock=getattr(srv.store, "_lock", None),
+                    keep_latest=keep,
+                    prune_prefix="queue_",
+                )
         return {"ok": True, "timestamp": ts, "studio": studio_bak, "queue": queue_bak}

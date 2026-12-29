@@ -265,6 +265,8 @@ class BatchAnimateReq(BaseModel):
     force: bool = False
     chain_frames: bool = True
     max_workers: int = 3
+    shot_ids: list[str] | None = None
+    only_qc_failed: bool = False
 
 
 class BgmGenerateReq(BaseModel):

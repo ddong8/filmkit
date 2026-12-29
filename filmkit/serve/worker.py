@@ -131,10 +131,10 @@ class Worker:
         import yaml
         cfg = yaml.safe_load(task["config_text"])
         if isinstance(cfg, dict) and cfg.get("upscale") and cfg.get("studio_episode"):
+            from filmkit.serve.pg_compat import open_filmkit_db
             db = self.root / ".filmkit_serve" / "studio.db"
-            conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0)
+            conn = open_filmkit_db(db, timeout=15.0, readonly=True)
             try:
-                conn.execute("PRAGMA busy_timeout=15000")
                 current = conn.execute(
                     "SELECT 1 FROM episodes WHERE id=? AND story_confirmed=1 AND story_confirmed_at=?",
                     (cfg["studio_episode"], cfg.get("studio_confirmed_at"))).fetchone()
@@ -167,11 +167,11 @@ class Worker:
                     continue
                 self._comfy_hosts.add(h if "://" in h else f"http://{h}")
         try:
+            from filmkit.serve.pg_compat import effective_database_url, open_filmkit_db
             db = self.root / ".filmkit_serve" / "studio.db"
-            if db.is_file():
-                sconn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+            if effective_database_url() or db.is_file():
+                sconn = open_filmkit_db(db, timeout=5.0, readonly=True)
                 try:
-                    sconn.execute("PRAGMA busy_timeout=5000")
                     key_map = {
                         "tts_api_key": "FILMKIT_TTS_API_KEY",
                         "video_api_key": "FILMKIT_VIDEO_API_KEY",

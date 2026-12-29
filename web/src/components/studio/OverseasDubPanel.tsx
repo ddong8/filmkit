@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Download, Globe, Languages, RefreshCw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Download, Film, Globe, Languages, RefreshCw } from "lucide-react";
 import { UnauthorizedError } from "../../api/client";
 import {
   studioApi,
@@ -15,6 +15,9 @@ interface Props {
 export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
   const [languages, setLanguages] = useState<OverseasDubLanguage[]>([]);
   const [targetLang, setTargetLang] = useState<string>("en");
+  const [renderVideo, setRenderVideo] = useState<boolean>(false);
+  const [enableLipSync, setEnableLipSync] = useState<boolean>(false);
+  const [burnSubtitles, setBurnSubtitles] = useState<boolean>(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>("");
   const [result, setResult] = useState<OverseasDubResult | null>(null);
@@ -39,6 +42,9 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
       const res = await studioApi.generateOverseasDub(episodeId, {
         target_lang: targetLang,
         use_llm: true,
+        render_video: renderVideo,
+        enable_lip_sync: renderVideo && enableLipSync,
+        burn_subtitles: burnSubtitles,
       });
       setResult(res);
     } catch (err) {
@@ -55,10 +61,10 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
         <div className="min-w-0">
           <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
             <Languages className="h-4 w-4 shrink-0 text-cyan-400" />
-            多语种一键出海译制（口型语速校验 + SRT 发行包）
+            多语种一键出海译制（口型语速校验 + 外语配音成片压制）
           </h3>
           <p className="mt-0.5 text-xs text-slate-400">
-            自动抽取本集分镜对白生成英/西/日/印尼/韩语短剧译制字幕，并逐句核算语速防止口型爆时
+            自动生成英/西/日/印尼/韩语短剧译制字幕，并可一键合成外语配音、可选唇形重同步与压制出海成片 MP4
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -89,7 +95,7 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-500 disabled:opacity-40"
           >
             {busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Globe className="h-3.5 w-3.5" />}
-            {busy ? "译制核算中…" : "生成海外译制包"}
+            {busy ? (renderVideo ? "配音压制中…" : "译制核算中…") : renderVideo ? "生成外语配音成片" : "生成海外译制包"}
           </button>
           {result && (
             <a
@@ -101,12 +107,62 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
               下载 SRT
             </a>
           )}
+          {result?.dubbed_video_url && (
+            <a
+              href={result.dubbed_video_url}
+              download
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-cyan-700 bg-cyan-950/40 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:border-cyan-500"
+            >
+              <Film className="h-3.5 w-3.5" />
+              下载外语成片 MP4
+            </a>
+          )}
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-4 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+        <label className="inline-flex items-center gap-1.5">
+          <input
+            type="checkbox"
+            checked={renderVideo}
+            onChange={(e) => setRenderVideo(e.target.checked)}
+            className="h-4 w-4 rounded accent-blue-600"
+          />
+          同步合成外语配音并压制成片 MP4
+        </label>
+        {renderVideo && (
+          <>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={burnSubtitles}
+                onChange={(e) => setBurnSubtitles(e.target.checked)}
+                className="h-4 w-4 rounded accent-blue-600"
+              />
+              烧录外语硬字幕
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={enableLipSync}
+                onChange={(e) => setEnableLipSync(e.target.checked)}
+                className="h-4 w-4 rounded accent-blue-600"
+              />
+              启用 GPU 唇形重同步（LatentSync / InfiniteTalk）
+            </label>
+          </>
+        )}
       </div>
 
       {error && (
         <div className="rounded-lg border border-red-800 bg-red-950/40 px-3 py-2 text-xs text-red-300">
           {error}
+        </div>
+      )}
+
+      {result?.video_note && (
+        <div className="rounded-lg border border-amber-800 bg-amber-950/30 px-3 py-2 text-xs text-amber-300">
+          {result.video_note}
         </div>
       )}
 
@@ -119,6 +175,11 @@ export function OverseasDubPanel({ episodeId, onUnauthorized }: Props) {
             <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-slate-200">
               字幕条目: {result.cue_count} 句
             </span>
+            {result.dubbed_video_url && (
+              <span className="rounded-full bg-cyan-950 px-2.5 py-0.5 text-cyan-200">
+                外语成片已就绪{result.lip_synced ? "（已重同步唇形）" : "（已混入外语配音）"}
+              </span>
+            )}
             <span
               className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 ${
                 result.over_budget_count === 0

@@ -126,7 +126,42 @@ class ApplyPresetReq(BaseModel):
     preset_id: str = Field(..., min_length=1, max_length=64)
 
 
-def register_optimization_routes(router: APIRouter, srv: Any, studio: StudioStore) -> None:
+class ExternalMetricItemReq(BaseModel):
+    platform: str = Field(..., min_length=1, max_length=40)
+    episode_id: str = ""
+    views: int = Field(0, ge=0)
+    hook_3s_rate: float = Field(0.0, ge=0.0, le=100.0)
+    retention_30s_rate: float = Field(0.0, ge=0.0, le=100.0)
+    completion_rate: float = Field(0.0, ge=0.0, le=100.0)
+    avg_watch_sec: float = Field(0.0, ge=0.0)
+    likes: int = Field(0, ge=0)
+    shares: int = Field(0, ge=0)
+    comments: int = Field(0, ge=0)
+    note: str = ""
+
+
+class ExternalMetricsBatchReq(BaseModel):
+    items: list[ExternalMetricItemReq] | None = None
+    platform: str = ""
+    episode_id: str = ""
+    views: int = 0
+    hook_3s_rate: float = 0.0
+    retention_30s_rate: float = 0.0
+    completion_rate: float = 0.0
+    avg_watch_sec: float = 0.0
+    likes: int = 0
+    shares: int = 0
+    comments: int = 0
+    note: str = ""
+
+
+def register_optimization_routes(
+    router: APIRouter,
+    srv: Any,
+    studio: StudioStore,
+    *,
+    batch_animate_fn: Any = None,
+) -> None:
     @router.get("/settings/presets")
     def list_settings_presets():
         return {"presets": SETTINGS_PRESETS}
@@ -164,6 +199,91 @@ def register_optimization_routes(router: APIRouter, srv: Any, studio: StudioStor
         if not studio.get_project(pid):
             raise HTTPException(status_code=404, detail="项目不存在")
         return build_retention_feedback_for_writers_room(studio, pid, days=days)
+
+    @router.get("/projects/{pid}/external-metrics")
+    def list_project_external_metrics(pid: str, days: int = 90):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        return {
+            "project_id": pid,
+            "items": studio.list_external_platform_metrics(pid, days=days),
+        }
+
+    @router.post("/projects/{pid}/external-metrics", status_code=201)
+    def add_project_external_metrics(pid: str, body: ExternalMetricsBatchReq):
+        if not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        raw_items = list(body.items or [])
+        if not raw_items and body.platform.strip():
+            raw_items = [
+                ExternalMetricItemReq(
+                    platform=body.platform.strip(),
+                    episode_id=body.episode_id,
+                    views=body.views,
+                    hook_3s_rate=body.hook_3s_rate,
+                    retention_30s_rate=body.retention_30s_rate,
+                    completion_rate=body.completion_rate,
+                    avg_watch_sec=body.avg_watch_sec,
+                    likes=body.likes,
+                    shares=body.shares,
+                    comments=body.comments,
+                    note=body.note,
+                )
+            ]
+        if not raw_items:
+            raise HTTPException(status_code=400, detail="请填写至少一条外部平台播放留存战报")
+        saved = [
+            studio.record_external_platform_metric(
+                pid,
+                platform=it.platform,
+                episode_id=it.episode_id,
+                views=it.views,
+                hook_3s_rate=it.hook_3s_rate,
+                retention_30s_rate=it.retention_30s_rate,
+                completion_rate=it.completion_rate,
+                avg_watch_sec=it.avg_watch_sec,
+                likes=it.likes,
+                shares=it.shares,
+                comments=it.comments,
+                note=it.note,
+            )
+            for it in raw_items
+        ]
+        return {
+            "project_id": pid,
+            "saved_count": len(saved),
+            "items": saved,
+            "feedback": build_retention_feedback_for_writers_room(studio, pid, days=90),
+        }
+
+    @router.post("/episodes/{eid}/reroll-qc-failed")
+    def reroll_episode_qc_failed_shots(eid: str):
+        """一键筛出本集全部质检未通过（标红 !）的瑕疵镜并启动后台批量定向重拍，不碰已合格镜头。"""
+        from filmkit.pipeline.vlm_qc import is_qc_failed_source
+        from filmkit.serve.studio_schemas import BatchAnimateReq
+
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        shots = studio.list_shots(eid)
+        failed = [
+            s for s in shots
+            if s.get("active_candidate") and is_qc_failed_source(s["active_candidate"].get("source"))
+        ]
+        if not failed:
+            return {"episode_id": eid, "failed_count": 0, "shot_ids": [], "shot_orders": [], "batch": None}
+        failed_ids = [str(s["id"]) for s in failed]
+        failed_orders = [int(s["sort_order"]) for s in failed]
+        if batch_animate_fn is None:
+            raise HTTPException(status_code=500, detail="批量重拍引擎未注册")
+        res = batch_animate_fn(eid, BatchAnimateReq(force=True, shot_ids=failed_ids, only_qc_failed=True))
+        return {
+            "episode_id": eid,
+            "failed_count": len(failed_ids),
+            "shot_ids": failed_ids,
+            "shot_orders": failed_orders,
+            **res,
+        }
 
     @router.get("/episodes/{eid}/export-spec")
     def export_episode_spec(eid: str, fmt: str = "json"):
