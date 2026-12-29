@@ -370,7 +370,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "upscale_color_correction": "wavelet",   # SeedVR2 色彩校正：wavelet（柔和防油光，推荐）| lab | adain | none
     "upscale_matte_blend": False,            # 超分后可选哑光高光融合（默认关闭，避免 SeedVR2/FlashVSR 后二次有损压制）
     "auto_voice_anchor": True,               # H3 首次出声自动提取 3~4.5s 干净声纹锚点，后续同角色自动启用 ref2va (<Audio 1>) 锁声线
-    "video_i2v_engine": "comfy_h3",          # comfy_h3 | gemini_omni | openai_compat
+    "video_i2v_engine": "comfy_h3",          # auto（镜头级智能混拍）| comfy_h3 | comfy_ltx25 | comfy_wan22 | gemini_omni | openai_compat
+    "hybrid_routing_enabled": False,         # 镜头级智能混合路由开关：按特写/多人/空镜自动调度最优模型与成本档
+    "hybrid_routing_policy": "balanced",     # quality_first（画质优先）| balanced（商业平衡）| speed_economy（极速省钱）
+    "preferred_hero_engine": "auto",         # 主角特写/对白镜首选引擎：auto | comfy_h3 | volc_ark | openai_compat | gemini_omni
+    "preferred_broll_engine": "auto",        # 空镜/过渡/反应镜首选引擎：auto | comfy_ltx25 | comfy_wan22 | comfy_h3
     "gemini_omni_model": "gemini-omni-1.2-flash",  # 官方 Google Gemini Omni 模型 ID（可随官方更新配置，不硬编码）
     "gemini_omni_task": "auto",              # auto（有角色/场景原照走 reference_to_video，否则 image_to_video）| reference_to_video | image_to_video
     "gemini_omni_face_crop": True,           # 自动对角色原照做纯像素人脸特写裁切（零 AI 重绘，大幅提升真人相似度）
@@ -567,7 +571,8 @@ class StudioStore:
             backup_before_schema(self._conn, db_path, "script_revision_previews")
         else:
             backup_before_schema(self._conn, db_path, "episode_reviews")
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        from filmkit.serve.db_backend import tune_sqlite_connection
+        tune_sqlite_connection(self._conn)
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=15000")
         self._conn.execute("PRAGMA cache_size=-16000")

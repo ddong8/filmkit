@@ -73,6 +73,24 @@ def load_config(path):
     except ImportError:
         sys.exit("需要 pyyaml:pip install pyyaml")
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    if isinstance(raw, dict) and str(raw.get("schema_version") or "").startswith("filmkit.spec/"):
+        from filmkit.production_spec import normalize_spec_dict
+        spec_norm = normalize_spec_dict(raw)
+        raw = {
+            **raw,
+            "title": spec_norm["title"],
+            "aspect": spec_norm["aspect"],
+            "engine": spec_norm["engine"],
+            "shots": spec_norm["shots"],
+        }
+        if spec_norm.get("characters") and not raw.get("reference_images"):
+            refs = [
+                {"path": c["reference_path"], "label": c["name"]}
+                for c in spec_norm["characters"]
+                if c.get("reference_path")
+            ]
+            if refs:
+                raw["reference_images"] = refs
     cfg = dict(DEFAULTS)
     cfg.update(raw)
     if not cfg.get("title") or not cfg.get("shots"):

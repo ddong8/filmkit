@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { UnauthorizedError } from "../api/client";
 import { studioApi, type AnalyticsSummary } from "../api/studio";
+import { RetentionFeedbackCard } from "./studio/RetentionFeedbackCard";
 
 interface Props {
   onUnauthorized: () => void;
@@ -119,6 +120,8 @@ export function AnalyticsView({ onUnauthorized }: Props) {
           </button>
         </div>
       </div>
+
+      <RetentionFeedbackCard onUnauthorized={onUnauthorized} />
 
       {/* 观众观看与完播数据看板（公开站 https://film.ihasy.com 实时聚合） */}
       {data.watch_analytics && (

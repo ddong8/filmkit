@@ -89,7 +89,7 @@ export function App() {
   const [fallbackScenes, setFallbackScenes] = useState<SceneAsset[]>([]);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [presets, setPresets] = useState<Record<string, PresetInfo>>({});
-  const [videoI2vEngine, setVideoI2vEngine] = useState<"auto" | "comfy_h3" | "comfy_wan22" | "gemini_omni" | "openai_compat">("comfy_h3");
+  const [videoI2vEngine, setVideoI2vEngine] = useState<"auto" | "comfy_h3" | "comfy_ltx25" | "comfy_wan22" | "gemini_omni" | "openai_compat">("comfy_h3");
   const [isVolcArkVideo, setIsVolcArkVideo] = useState(false);
 
   const [creatingProj, setCreatingProj] = useState(false);

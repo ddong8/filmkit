@@ -60,12 +60,45 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             raise RuntimeError(f"无法连接本机分发代理 ({base}): {e}") from e
 
     # 拉模式：本机 Mac 分发代理经 memento 主动来心跳、认领任务、回报进度（不需要集群能连到 Mac）。
-    # filmkit 只有一个副本，代理在线状态放进程内即可（丢了下一次心跳 20 秒内补回）。
+    # v6.0.0：心跳与登录指令同步持久化到 DB 内部状态键，确保零停机滚动更新及多副本切换期间零丢失。
+    _AGENT_STATE_KEY = "_internal_publish_agent_state"
     agent_state: dict[str, Any] = {"heartbeat": None, "pending_logins": []}
     agent_lock = threading.Lock()
     AGENT_ONLINE_SEC = 60.0
     PUBLISH_ACTIVE = ("dispatched", "downloading", "uploading", "awaiting_user")
     from filmkit.publish.packager import PLATFORMS as PLATFORMS_META
+
+    def _load_persisted_agent_state() -> dict[str, Any]:
+        try:
+            with studio._lock:
+                row = studio._conn.execute(
+                    "SELECT value_json FROM settings WHERE key = ?", (_AGENT_STATE_KEY,)
+                ).fetchone()
+            if row and row["value_json"]:
+                data = _json.loads(row["value_json"])
+                if isinstance(data, dict):
+                    return {
+                        "heartbeat": data.get("heartbeat"),
+                        "pending_logins": list(data.get("pending_logins") or []),
+                    }
+        except Exception:
+            pass
+        return {"heartbeat": None, "pending_logins": []}
+
+    def _save_persisted_agent_state(st_obj: dict[str, Any]) -> None:
+        try:
+            raw = _json.dumps(st_obj, ensure_ascii=False)
+            with studio._lock:
+                studio._conn.execute(
+                    "INSERT INTO settings (key, value_json) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                    (_AGENT_STATE_KEY, raw),
+                )
+                studio._conn.commit()
+        except Exception:
+            pass
+
+    agent_state.update(_load_persisted_agent_state())
 
     def _agent_platform_logged_in(hb: dict[str, Any] | None, platform: str) -> bool:
         for p in (hb or {}).get("platforms") or []:
@@ -75,8 +108,12 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
 
     def _pull_agent_online() -> dict[str, Any] | None:
         with agent_lock:
-            hb = agent_state["heartbeat"]
-        if hb and time.time() - hb["ts"] < AGENT_ONLINE_SEC:
+            persisted = _load_persisted_agent_state()
+            hb_mem = agent_state.get("heartbeat")
+            hb_db = persisted.get("heartbeat")
+            hb = hb_db if (hb_db and (not hb_mem or float(hb_db.get("ts") or 0) >= float(hb_mem.get("ts") or 0))) else hb_mem
+            agent_state["heartbeat"] = hb
+        if hb and time.time() - float(hb.get("ts") or 0) < AGENT_ONLINE_SEC:
             return hb
         return None
 
@@ -106,9 +143,12 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
                     logs=(j.get("logs") or []) + [f"[{time.strftime('%H:%M:%S')}] 本机分发代理重启，任务中断"],
                 )
         with agent_lock:
+            cur_db = _load_persisted_agent_state()
+            merged_logins = list(dict.fromkeys(list(agent_state.get("pending_logins") or []) + list(cur_db.get("pending_logins") or [])))
             agent_state["heartbeat"] = {**body.model_dump(), "ts": now}
-            logins = list(agent_state["pending_logins"])
             agent_state["pending_logins"] = []
+            _save_persisted_agent_state(agent_state)
+            logins = merged_logins
         return {"ok": True, "logins": logins}
 
     @router.post("/publish/agent/claim")
@@ -254,6 +294,7 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
             with agent_lock:
                 if body.platform not in agent_state["pending_logins"]:
                     agent_state["pending_logins"].append(body.platform)
+                _save_persisted_agent_state(agent_state)
             return {
                 "ok": True,
                 "platform": body.platform,
@@ -811,3 +852,158 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
         if not zip_path.is_file():
             raise HTTPException(status_code=404, detail="尚未生成多平台发布包，请先点击「生成差异化发布包」")
         return FileResponse(path=str(zip_path), media_type="application/zip", filename=zip_path.name)
+
+    # ---------- v6.0.0 多语种一键出海译制（接入 filmkit/publish/overseas_dub.py）----------
+    from pydantic import BaseModel as _BaseModel
+
+    class _OverseasDubReq(_BaseModel):
+        target_lang: str = "en"
+        srt_text: str = ""
+        use_llm: bool = True
+
+    @router.get("/publish/overseas/languages")
+    def list_overseas_dub_languages():
+        from filmkit.publish.overseas_dub import LANG_SPEAKING_BUDGET
+
+        return {
+            "languages": [
+                {"code": code, **meta}
+                for code, meta in LANG_SPEAKING_BUDGET.items()
+            ]
+        }
+
+    @router.post("/episodes/{eid}/overseas-dub")
+    def generate_episode_overseas_dub(eid: str, body: _OverseasDubReq | None = None):
+        from filmkit.publish.overseas_dub import (
+            LANG_SPEAKING_BUDGET,
+            DubCue,
+            export_localized_package,
+            parse_srt,
+        )
+
+        req_b = body or _OverseasDubReq()
+        lang = str(req_b.target_lang or "en").strip().lower()
+        if lang not in LANG_SPEAKING_BUDGET:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的目标语种: {lang}（可选: {', '.join(sorted(LANG_SPEAKING_BUDGET))}）",
+            )
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+
+        cues: list[DubCue] = []
+        if req_b.srt_text.strip():
+            cues = parse_srt(req_b.srt_text)
+        else:
+            shots = studio.list_shots(eid)
+            cursor = 0.0
+            for idx, s in enumerate(shots, 1):
+                dur = max(0.8, float(s.get("duration") or 3.5))
+                txt = str(s.get("subtitle") or s.get("dialogue") or "").strip()
+                if txt:
+                    cast_list = list(s.get("cast") or [])
+                    cues.append(
+                        DubCue(
+                            idx=len(cues) + 1,
+                            start_sec=round(cursor, 3),
+                            end_sec=round(cursor + dur, 3),
+                            source_text=txt,
+                            speaker=str(cast_list[0]) if cast_list else "",
+                        )
+                    )
+                cursor += dur
+        if not cues:
+            raise HTTPException(status_code=400, detail="当前剧集没有可译制的对白或字幕条目")
+
+        st_cfg = studio.get_settings()
+        lang_label = LANG_SPEAKING_BUDGET[lang]["label"]
+        translation_mode = "template_passthrough"
+
+        def _translator(lines: list[str], target_code: str) -> list[str]:
+            nonlocal translation_mode
+            if req_b.use_llm:
+                try:
+                    from filmkit.serve import engines as eng_mod
+
+                    prompt_lines = "\n".join(f"{i + 1}. {ln}" for i, ln in enumerate(lines))
+                    sys_prompt = (
+                        f"You are a senior short-drama localization director. Translate each numbered Chinese subtitle "
+                        f"into natural, punchy spoken {lang_label} ({target_code}) that fits lip-sync speaking duration. "
+                        f"Return ONLY a JSON array of strings with exact length {len(lines)}, no explanations."
+                    )
+                    raw_out = eng_mod.call_llm_text(
+                        f"{sys_prompt}\n\nSubtitles:\n{prompt_lines}",
+                        st_cfg,
+                        max_tokens=2048,
+                    )
+                    m_start = raw_out.find("[")
+                    m_end = raw_out.rfind("]")
+                    if m_start >= 0 and m_end > m_start:
+                        parsed = _json.loads(raw_out[m_start : m_end + 1])
+                        if isinstance(parsed, list) and len(parsed) == len(lines):
+                            translation_mode = "llm"
+                            return [str(x or "").strip() or orig for x, orig in zip(parsed, lines)]
+                except Exception:
+                    pass
+            return [f"[{target_code.upper()}] {ln}" for ln in lines]
+
+        slug_name = f"{proj['slug']}_{ep['slug']}"
+        out_dir = (srv.root / "films" / slug_name / "publish" / "overseas" / lang).resolve()
+        pkg = export_localized_package(cues, lang, out_dir, translator=_translator)
+        srt_path = Path(pkg["srt_path"])
+        srt_text = srt_path.read_text(encoding="utf-8") if srt_path.is_file() else ""
+        # 返回逐句预览与语速校验清单
+        parsed_out = parse_srt(srt_text)
+        from filmkit.publish.overseas_dub import measure_cue_pace
+
+        cue_items = []
+        for orig_c, loc_c in zip(cues, parsed_out):
+            rate, over = measure_cue_pace(loc_c.source_text, max(0.35, orig_c.end_sec - orig_c.start_sec), lang)
+            cue_items.append({
+                "idx": orig_c.idx,
+                "start_sec": orig_c.start_sec,
+                "end_sec": orig_c.end_sec,
+                "speaker": orig_c.speaker,
+                "source_text": orig_c.source_text,
+                "target_text": loc_c.source_text,
+                "pace_ratio": rate,
+                "over_budget": over,
+            })
+        return {
+            "episode_id": eid,
+            "target_lang": lang,
+            "language_label": lang_label,
+            "translation_mode": translation_mode,
+            "cue_count": pkg["cue_count"],
+            "over_budget_count": pkg["over_budget_count"],
+            "srt_url": f"/api/studio/episodes/{eid}/overseas-dub/{lang}/srt",
+            "srt_text": srt_text,
+            "cues": cue_items,
+        }
+
+    @router.get("/episodes/{eid}/overseas-dub/{lang}/srt")
+    def download_episode_overseas_srt(eid: str, lang: str):
+        from filmkit.publish.overseas_dub import LANG_SPEAKING_BUDGET
+
+        code = str(lang or "").strip().lower()
+        if code not in LANG_SPEAKING_BUDGET:
+            raise HTTPException(status_code=400, detail="非法语种代码")
+        ep = studio.get_episode(eid)
+        if not ep:
+            raise HTTPException(status_code=404, detail="剧集不存在")
+        proj = studio.get_project(ep["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        slug_name = f"{proj['slug']}_{ep['slug']}"
+        srt_p = (srv.root / "films" / slug_name / "publish" / "overseas" / code / f"subtitles_{code}.srt").resolve()
+        if not is_path_under(srt_p, srv.root) or not srt_p.is_file():
+            raise HTTPException(status_code=404, detail="尚未生成该语种译制字幕，请先执行一键出海译制")
+        return FileResponse(
+            path=str(srt_p),
+            media_type="text/plain; charset=utf-8",
+            filename=f"{slug_name}_{code}.srt",
+        )

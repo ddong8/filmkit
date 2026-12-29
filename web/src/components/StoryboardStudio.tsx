@@ -66,13 +66,14 @@ const MultiTrackTimeline = lazy(() => import("./studio/MultiTrackTimeline").then
 const SeriesCompileModal = lazy(() => import("./studio/SeriesCompileModal").then(m => ({ default: m.SeriesCompileModal })));
 const PropBibleModal = lazy(() => import("./studio/PropBibleModal").then(m => ({ default: m.PropBibleModal })));
 const WritersRoomPanel = lazy(() => import("./studio/WritersRoomPanel").then(m => ({ default: m.WritersRoomPanel })));
+const StudioRouteAndSpecModal = lazy(() => import("./studio/StudioRouteAndSpecModal").then(m => ({ default: m.StudioRouteAndSpecModal })));
 
 interface Props {
   project: Project;
   episodes: Episode[];
   activeEpisodeId: string | null;
   detail: EpisodeDetail | null;
-  videoI2vEngine?: "auto" | "comfy_h3" | "comfy_wan22" | "gemini_omni" | "openai_compat";
+  videoI2vEngine?: "auto" | "comfy_h3" | "comfy_ltx25" | "comfy_wan22" | "gemini_omni" | "openai_compat";
   isVolcArkVideo?: boolean;
   onSelectEpisode: (eid: string) => void;
   onRefreshAll: () => Promise<void>;
@@ -96,6 +97,7 @@ export function StoryboardStudio({
   const [showPackaging, setShowPackaging] = useState(false);
   const [showContinuityDrawer, setShowContinuityDrawer] = useState(false);
   const [showWritersArchive, setShowWritersArchive] = useState(false);
+  const [showRouteSpecModal, setShowRouteSpecModal] = useState(false);
   const [storyText, setStoryText] = useState("");
   const [shotCount, setShotCount] = useState(6);
   const [aiBusy, setAiBusy] = useState(false);
@@ -1039,7 +1041,17 @@ export function StoryboardStudio({
             </button>
           </div>
 
-          <div className="grid w-full grid-cols-3 gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+          <div className="grid w-full grid-cols-2 gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+            <button
+              type="button"
+              onClick={() => setShowRouteSpecModal(true)}
+              disabled={!episode}
+              className="inline-flex min-h-8 items-center justify-center gap-1 rounded-md border border-[#242430] bg-[#14141C] px-2 py-1 text-xs text-[#A8A8B6] transition-colors duration-150 hover:border-[#444458] hover:text-[#F6F4EF] disabled:opacity-40 sm:px-2.5"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">路由与规格</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setShowPackaging((v) => !v)}
@@ -2749,6 +2761,19 @@ export function StoryboardStudio({
             project={project}
             open={showPropModal}
             onClose={() => setShowPropModal(false)}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
+      )}
+
+      {showRouteSpecModal && episode && (
+        <Suspense fallback={null}>
+          <StudioRouteAndSpecModal
+            projectId={project.id}
+            episodeId={episode.id}
+            episodeTitle={episode.title}
+            onClose={() => setShowRouteSpecModal(false)}
+            onImported={onRefreshAll}
             onUnauthorized={onUnauthorized}
           />
         </Suspense>

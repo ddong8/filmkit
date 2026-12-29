@@ -30,6 +30,94 @@ def _run_seedvr2_single(
     client.download(outs[0], dst_path)
 
 
+def _try_run_h3_latent_upscale(
+    client: Any,
+    clip_path: Path,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    ffmpeg: str,
+    ffprobe: str | None,
+    upscale_res: int,
+) -> tuple[Path, str] | None:
+    """尝试使用 MiniMax-H3 原生潜在空间 3D 超分（与 production.py 共享同一图与无损原音轨透传，无权重时返回 None 自动回退 SeedVR2）。"""
+    from filmkit import graphs, video as vid
+
+    lat_up = graphs.resolve_h3_latent_upscaler(client)
+    if not lat_up:
+        return None
+    ref2va_up = graphs.resolve_ref2va_model(client, wanted="ref2va_bf16") or graphs.resolve_ref2va_model(client)
+    if not ref2va_up:
+        return None
+    m_h3, _ = graphs.resolve_all(
+        client,
+        {"engine": "h3", "use_ref2va": True, "diffusion": ref2va_up, "encoder": "int8"},
+        with_upscale=False,
+    )
+    m_h3["h3_latent_upscaler"] = lat_up
+    src_w, src_h = vid.probe_resolution(clip_path, ffmpeg, ffprobe)
+    if src_w > 0 and src_h > 0:
+        if src_w <= src_h:
+            w_tgt = upscale_res
+            h_tgt = int(round(upscale_res * src_h / src_w / 2.0)) * 2
+        else:
+            h_tgt = upscale_res
+            w_tgt = int(round(upscale_res * src_w / src_h / 2.0)) * 2
+    else:
+        w_tgt, h_tgt = upscale_res, int(round(upscale_res * 16 / 9 / 2.0)) * 2
+
+    fps = int(round(float(settings.get("upscale_fps") or 24)))
+    dur = float(vid.probe_duration(clip_path, ffmpeg, ffprobe) or 5.0)
+    length = max(39, int(round(dur * fps)))
+
+    if hasattr(client, "ensure_model_clean"):
+        client.ensure_model_clean(f"upscale:h3_latent:{lat_up}")
+
+    up_vid = client.upload(clip_path)
+    v_remote = up_vid["name"] if isinstance(up_vid, dict) else str(up_vid)
+    lat_remote: str | None = None
+    lat_local = clip_path.with_suffix(".latent")
+    if lat_local.is_file() and lat_local.stat().st_size > 1024 and hasattr(client, "has_node") and client.has_node("LoadLatent"):
+        up_lat = client.upload(lat_local)
+        lat_remote = up_lat["name"] if isinstance(up_lat, dict) else str(up_lat)
+
+    turbo_up = graphs.resolve_lora_model(client, wanted="turbo_fusion")
+    l_cfg: dict[str, Any] = {
+        "fps": fps,
+        "sampler": "euler",
+        "ref_image_size": "max",
+        "upscale_crf": int(settings.get("upscale_crf") or 14),
+        "shift_video": 12.0,
+        "shift_audio": 3.0,
+        "h3_safe_sage_attention": bool(hasattr(client, "has_node") and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")),
+    }
+    if turbo_up:
+        l_cfg["loras"] = [{"name": turbo_up, "strength": 1.0}]
+
+    prompt_txt = str(settings.get("_upscale_prompt") or "High fidelity natural live-action cinema refinement.").strip()
+    prefix = f"filmkit_h3lat_{uuid.uuid4().hex[:8]}"
+    graph = graphs.h3_latent_upscale_graph(
+        l_cfg,
+        m_h3,
+        prompt_txt,
+        int(settings.get("_upscale_seed") or 42),
+        v_remote,
+        prefix,
+        length=length,
+        target_w=w_tgt,
+        target_h=h_tgt,
+        source_latent_name=lat_remote,
+    )
+    pid = client.submit(graph)
+    entry = client.wait(pid, timeout=2400)
+    outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
+    if not outs:
+        raise RuntimeError("ComfyUI H3 3D Latent 超分已完成但未产出视频文件。")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    client.download(outs[-1], out_path)
+    return out_path, f"h3_latent:{lat_up}"
+
+
 def upscale_clip_via_seedvr2_impl(
     clip_path: Path,
     settings: dict[str, Any],
@@ -39,7 +127,7 @@ def upscale_clip_via_seedvr2_impl(
     client: Any = None,
     models: dict[str, Any] | None = None,
 ) -> tuple[Path, str]:
-    """用 ComfyUI SeedVR2（或在 upscale_model='flashvsr_*' 时自动路由 FlashVSR）做原生音轨保真 1080P 超分。
+    """用 ComfyUI SeedVR2（或按配置自动路由 MiniMax-H3 3D Latent Upscaler / FlashVSR）做原生音轨保真 1080P 超分。
 
     自动对超过 `upscale_segment_frames`（默认 121 帧，约 5 秒）的长镜头做按帧切段超分再无损回挂原音轨，
     防止 Seedance 10–15 秒长镜或 24GB 显卡在 Studio 侧单次超分触发 CPU/VRAM 内存墙。
@@ -66,8 +154,19 @@ def upscale_clip_via_seedvr2_impl(
     if client is None:
         host = (settings.get("comfy_host") or "").strip()
         if not host:
-            raise RuntimeError("尚未配置 ComfyUI 地址，无法执行 SeedVR2 超分")
+            raise RuntimeError("尚未配置 ComfyUI 地址，无法执行超分")
         client = ComfyClient(host, timeout=60)
+
+    # 三轨统一：Studio 设置 h3_upscale_engine="h3_latent" 时直接复用 production.py 同款 3D Latent Upscaler，
+    # 未安装 3D 权重时优雅回退 SeedVR2 7B
+    req_up_engine = str(settings.get("h3_upscale_engine") or "seedvr2").strip().lower()
+    if req_up_engine in ("h3_latent", "latent_3d", "h3_3d"):
+        h3_res = _try_run_h3_latent_upscale(
+            client, clip_path, settings, out_path,
+            ffmpeg=ffmpeg, ffprobe=ffprobe, upscale_res=upscale_res,
+        )
+        if h3_res is not None:
+            return h3_res
 
     up_model = (settings.get("upscale_model") or "7b_fp16").strip()
     if models is None or "upscale" not in models:

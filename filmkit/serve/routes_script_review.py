@@ -582,10 +582,18 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         context, latest_episode = studio.writing_context(ep)
         out_fmt = "h3_scenes" if req_b.output_format == "h3_scenes" else "studio_shots"
 
+        # 观众留存数据反哺编剧室（v6.0.0）：有真实播放漏斗数据时自动注入前 3 秒钩子与中段节奏指令
+        from filmkit.serve.analytics_feedback import build_retention_feedback_for_writers_room
+
+        retention_fb = build_retention_feedback_for_writers_room(studio, proj["id"])
+        story_for_room = story_in
+        if retention_fb.get("prompt_block"):
+            story_for_room = f"{story_in}\n\n{retention_fb['prompt_block']}"
+
         t0 = time.time()
         try:
             res = wr_mod.run_writers_room(
-                story_in,
+                story_for_room,
                 title=(req_b.title or ep.get("title") or "").strip(),
                 **context,
                 genre=str(proj.get("preset") or proj.get("style") or ""),

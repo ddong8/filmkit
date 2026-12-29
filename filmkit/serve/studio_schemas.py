@@ -317,6 +317,10 @@ class SettingsPatchReq(BaseModel):
     upscale_matte_blend: bool | None = None
     auto_voice_anchor: bool | None = None
     video_i2v_engine: str | None = None
+    hybrid_routing_enabled: bool | None = None
+    hybrid_routing_policy: str | None = None
+    preferred_hero_engine: str | None = None
+    preferred_broll_engine: str | None = None
     gemini_omni_model: str | None = None
     gemini_omni_task: str | None = None
     gemini_omni_face_crop: bool | None = None

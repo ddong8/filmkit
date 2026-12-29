@@ -431,7 +431,11 @@ export interface StudioSettings {
   upscale_color_correction?: "wavelet" | "lab" | "adain" | "none" | string;
   upscale_matte_blend?: boolean;
   auto_voice_anchor?: boolean;
-  video_i2v_engine?: "auto" | "comfy_h3" | "comfy_wan22" | "gemini_omni" | "openai_compat";
+  video_i2v_engine?: "auto" | "comfy_h3" | "comfy_ltx25" | "comfy_wan22" | "gemini_omni" | "openai_compat";
+  hybrid_routing_enabled?: boolean;
+  hybrid_routing_policy?: "quality_first" | "balanced" | "speed_economy" | string;
+  preferred_hero_engine?: string;
+  preferred_broll_engine?: string;
   wan_steps?: number;
   wan_cfg?: number;
   wan_shift?: number;
@@ -728,6 +732,110 @@ export interface PublishPlatformAgentStatus {
   cookie_health?: "healthy" | "expiring" | "expired" | "missing" | string;
   expires_in_hours?: number | null;
   engine?: string;
+}
+
+export interface SettingsPresetItem {
+  id: string;
+  name: string;
+  summary: string;
+  badge: string;
+  patch: Partial<StudioSettings>;
+}
+
+export interface EpisodeRouteShotPlan {
+  shot_id: string;
+  sort_order: number;
+  duration: number;
+  shot_scale: string;
+  has_dialogue: boolean;
+  engine: string;
+  label: string;
+  tier: string;
+  reason: string;
+  policy: string;
+  est_cost_usd: number;
+  est_wall_sec: number;
+}
+
+export interface EpisodeRoutePreview {
+  hybrid_enabled: boolean;
+  policy: string;
+  available_engines: string[];
+  shot_count: number;
+  engine_breakdown: Record<string, number>;
+  total_est_cost_usd: number;
+  total_est_wall_sec: number;
+  baseline_engine: string;
+  cost_saved_pct: number;
+  time_saved_pct: number;
+  shots: EpisodeRouteShotPlan[];
+}
+
+export interface EpisodeProductionMetrics {
+  episode_id: string;
+  episode_title: string;
+  shot_count: number;
+  video_ready_shots: number;
+  upscaled_shots: number;
+  upscale_coverage_pct: number;
+  qc_failed_shots: number;
+  avg_takes_per_shot: number;
+  reroll_rate_pct: number;
+  first_pass_rate_pct: number;
+  total_cost_usd: number;
+  total_duration_sec: number;
+  log_calls: number;
+  error_calls: number;
+  by_engine: Record<string, { calls: number; cost_usd: number; duration_sec: number }>;
+  by_action: Record<string, { calls: number; cost_usd: number; duration_sec: number }>;
+}
+
+export interface RetentionFeedbackReport {
+  project_id: string;
+  scope: "project" | "global" | "cold_start" | string;
+  sample_views: number;
+  bottleneck: string;
+  metrics: {
+    hook_3s_rate: number;
+    retention_30s_rate: number;
+    retention_50pct_rate: number;
+    avg_completion_rate: number;
+    ep1_to_ep2_rate: number;
+    avg_watch_sec: number;
+  };
+  directives: string[];
+  top_dramas: Array<{ name: string; views: number; completion_rate: number }>;
+  prompt_block: string;
+}
+
+export interface OverseasDubLanguage {
+  code: string;
+  label: string;
+  unit: string;
+  max_per_sec: number;
+}
+
+export interface OverseasDubCueItem {
+  idx: number;
+  start_sec: number;
+  end_sec: number;
+  speaker: string;
+  source_text: string;
+  target_text: string;
+  pace_ratio: number;
+  over_budget: boolean;
+}
+
+export interface OverseasDubResult {
+  episode_id: string;
+  target_lang: string;
+  language_label: string;
+  translation_mode: string;
+  cue_count: number;
+  over_budget_count: number;
+  srt_url: string;
+  srt_text: string;
+  cues: OverseasDubCueItem[];
 }
 
 export interface PublishPlatformMeta {
@@ -2153,4 +2261,45 @@ export const studioApi = {
       `/api/studio/episodes/${eid}/script-review/animatic`,
       jsonInit("POST", payload || { synth_tts: true, with_bgm: true })
     ),
+
+  getSettingsPresets: () =>
+    req<{ presets: SettingsPresetItem[] }>("/api/studio/settings/presets"),
+
+  applySettingsPreset: (presetId: string) =>
+    req<{ preset: SettingsPresetItem; settings: StudioSettings }>(
+      "/api/studio/settings/presets/apply",
+      jsonInit("POST", { preset_id: presetId })
+    ),
+
+  previewEpisodeRoutes: (eid: string, opts?: { policy?: string; hybrid_enabled?: boolean }) => {
+    const q = new URLSearchParams();
+    if (opts?.policy) q.set("policy", opts.policy);
+    if (opts?.hybrid_enabled !== undefined) q.set("hybrid_enabled", String(opts.hybrid_enabled));
+    const qs = q.toString();
+    return req<EpisodeRoutePreview>(`/api/studio/episodes/${eid}/route-preview${qs ? `?${qs}` : ""}`);
+  },
+
+  getEpisodeProductionMetrics: (eid: string) =>
+    req<EpisodeProductionMetrics>(`/api/studio/episodes/${eid}/production-metrics`),
+
+  getRetentionFeedback: (pid: string, days = 30) =>
+    req<RetentionFeedbackReport>(`/api/studio/projects/${pid}/retention-feedback?days=${days}`),
+
+  exportEpisodeSpec: (eid: string) =>
+    req<{ spec: Record<string, unknown>; yaml: string }>(`/api/studio/episodes/${eid}/export-spec`),
+
+  importProjectSpec: (
+    pid: string,
+    payload: { yaml_text?: string; spec?: Record<string, unknown>; episode_id?: string; create_missing_assets?: boolean }
+  ) =>
+    req<{ episode: Episode; shots: Shot[]; created_characters: number; created_scenes: number; schema_version: string }>(
+      `/api/studio/projects/${pid}/import-spec`,
+      jsonInit("POST", payload)
+    ),
+
+  getOverseasLanguages: () =>
+    req<{ languages: OverseasDubLanguage[] }>("/api/studio/publish/overseas/languages"),
+
+  generateOverseasDub: (eid: string, payload: { target_lang: string; srt_text?: string; use_llm?: boolean }) =>
+    req<OverseasDubResult>(`/api/studio/episodes/${eid}/overseas-dub`, jsonInit("POST", payload)),
 };

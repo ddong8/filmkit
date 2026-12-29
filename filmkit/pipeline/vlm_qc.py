@@ -92,7 +92,16 @@ def review_candidate(
     framing = framing_fault(shot or {}, dyn)
     face_failed = face_failed or bool(framing)
     pending = review_pending(qc) or review_pending(asr)
-    passed = review_passed(qc) and review_passed(asr) and not face_failed and not dyn.get("stiff_flag")
+    burned_sub_failed = (not dyn.get("skipped")) and bool(dyn.get("burned_subtitle_flag"))
+    unplanned_cut_failed = (not dyn.get("skipped")) and bool(dyn.get("unplanned_cut_flag")) and not (shot or {}).get("beats")
+    passed = (
+        review_passed(qc)
+        and review_passed(asr)
+        and not face_failed
+        and not dyn.get("stiff_flag")
+        and not burned_sub_failed
+        and not unplanned_cut_failed
+    )
     missing = unverified_events(shot or {}, qc)
     if missing:
         passed = False
@@ -119,8 +128,17 @@ def review_candidate(
             # 动态分正向加权封顶在 0.75，避免狂推镜/乱切镜靠高全局光流压过稳健三脚架镜头
             capped_dyn = min(0.75, float(dyn["dynamics_score"]))
             score += (capped_dyn - 0.72) * 2.0
-        score -= 1.2 * (int(bool(dyn.get("stiff_flag"))) + int(face_failed))
+        score -= 1.2 * (
+            int(bool(dyn.get("stiff_flag")))
+            + int(face_failed)
+            + int(burned_sub_failed)
+            + int(unplanned_cut_failed)
+        )
     issues = [str(msg) for report in (qc, asr, dyn) for msg in report.get("issues") or []]
+    if burned_sub_failed and not any("字幕" in x or "subtitle" in x.lower() for x in issues):
+        issues.append("画面内烧出 AI 假字幕/乱码文字")
+    if unplanned_cut_failed and not any("跳切" in x or "jump_cut" in x.lower() or "cut" in x.lower() for x in issues):
+        issues.append("单拍镜头发生未规划中段跳切")
     if missing and qc.get("events_ok") is not False:
         issues.append("缺少必达动作核验记录：" + "、".join(missing))
     if framing:
@@ -1497,6 +1515,10 @@ def motion_reroll_hint(dyn: dict[str, Any], *, has_speech: bool, shot: dict | No
         hints.append("Preserve the intended eyeline with relaxed eyelids, subtle refocusing and natural blinking.")
     if has_speech and face.get("lip_frozen_flag") and not lip_frozen_exempt(shot):
         hints.append("Only the current speaker articulates the written line with a relaxed jaw and natural timing.")
+    if dyn.get("burned_subtitle_flag"):
+        hints.append("Strictly forbid any burned-in subtitles, captions, Chinese/English text overlays, or watermarks at the bottom of the frame.")
+    if dyn.get("unplanned_cut_flag") and not (shot or {}).get("beats"):
+        hints.append("Maintain one continuous unbroken camera take from start to finish with zero mid-shot jump cuts.")
     if dyn.get("stiff_flag"):
         hints.append("Let the scripted action unfold with a clear onset and a natural settling pause.")
     return " ".join(hints)

@@ -558,11 +558,33 @@ def resolve_shot_video_engine(
        - 动作科幻大片、纯画面空镜/大场面/无对白视觉镜/广告产品镜 -> 若已配商业云引擎优先云端，若本地已装 Wan 2.2 则路由 comfy_wan22，否则回落 comfy_h3；
     3) 未指定时沿用系统全局 video_i2v_engine。
     """
-    valid_engines = ("comfy_h3", "comfy_wan22", "gemini_omni", "openai_compat")
+    valid_engines = ("comfy_h3", "comfy_ltx25", "comfy_wan22", "gemini_omni", "openai_compat")
     global_eng = (settings.get("video_i2v_engine") or "comfy_h3").strip().lower()
     raw_ov = str((shot or {}).get("engine_override") or "").strip().lower()
     if raw_ov in valid_engines:
         return raw_ov
+
+    if bool(settings.get("hybrid_routing_enabled", False)):
+        from filmkit.serve.engine_adapters.hybrid_router import select_shot_engine
+
+        avail = []
+        if comfy_ready:
+            avail.extend(["comfy_h3", "comfy_ltx25"])
+            if wan22_ready:
+                avail.append("comfy_wan22")
+        has_ark_chk = bool((settings.get("video_api_base_url") or "").strip() and (settings.get("video_api_key") or "").strip())
+        if has_ark_chk:
+            avail.append("volc_ark" if is_volc_ark_video_settings(settings) else "openai_compat")
+        has_omni_chk = bool(
+            (settings.get("gemini_api_key") or "").strip()
+            or os.environ.get("GEMINI_API_KEY")
+            or (((settings.get("llm_provider") or "gemini").strip().lower() == "gemini") and (settings.get("llm_api_key") or "").strip())
+        )
+        if has_omni_chk:
+            avail.append("gemini_omni")
+        if avail:
+            picked = select_shot_engine(shot or {}, settings, available=avail)["engine"]
+            return "openai_compat" if picked == "volc_ark" else picked
 
     preset = str((proj or {}).get("preset") or "chinese_viral_skit").strip().lower()
     use_auto = raw_ov == "auto" or global_eng == "auto"
@@ -1885,7 +1907,12 @@ def _animate_via_comfy_h3(
                 next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, str(qc.get("fix_hint") or ""))
             if not asr.get("passed") and not asr.get("skipped"):
                 next_prompt = audio_sync_mod.build_audio_reroll_prompt(next_prompt, asr)
-            if decision.face_failed or bool(dyn.get("stiff_flag")):
+            if (
+                decision.face_failed
+                or bool(dyn.get("stiff_flag"))
+                or bool(dyn.get("burned_subtitle_flag"))
+                or bool(dyn.get("unplanned_cut_flag"))
+            ):
                 gnm_hint = vlm_qc_mod.motion_reroll_hint(dyn, has_speech=bool(_spoken_chk), shot=framing)
                 next_prompt = vlm_qc_mod.build_reroll_prompt(next_prompt, gnm_hint)
             cur_prompt = next_prompt
@@ -2344,6 +2371,60 @@ def _animate_via_comfy_wan22(
     return out_path, tag
 
 
+def _animate_via_comfy_ltx25(
+    image_path: Path | None,
+    prompt: str,
+    aspect: str,
+    duration: float,
+    settings: dict[str, Any],
+    out_path: Path,
+    *,
+    dialogue: str = "",
+    sfx: str = "",
+    comfy_host: str | None = None,
+) -> tuple[Path, str]:
+    """本地开源 Lightricks LTX-2.5 高速原生多镜/音画通道（适合空镜、过渡镜、快速剧情试拍与高吞吐混拍）。"""
+    from filmkit import graphs
+    from filmkit.comfy import ComfyClient
+
+    host = (comfy_host or settings.get("comfy_host") or "").strip()
+    if not host:
+        raise RuntimeError("尚未配置 ComfyUI 地址，无法运行 LTX-2.5")
+    client = ComfyClient(host, timeout=180)
+    dims = {"vertical": (576, 1024), "square": (768, 768), "landscape": (1024, 576)}.get(aspect, (576, 1024))
+    fps = 24
+    raw_len = max(41, min(481, int(round(max(2.0, float(duration or 4.0)) * fps))))
+    # LTX 帧长需满足 8k + 1 网格
+    length = ((raw_len - 1 + 4) // 8) * 8 + 1
+    cfg = {
+        "engine": "ltx25",
+        "width": dims[0],
+        "height": dims[1],
+        "fps": fps,
+        "length": length,
+        "steps": int(settings.get("ltx_steps") or 20),
+    }
+    models, _ = graphs.resolve_all(client, cfg, with_upscale=False)
+    ltx_prompt = (prompt or "").strip()
+    if dialogue:
+        ltx_prompt = f"{ltx_prompt} Spoken dialogue in standard Mandarin: \"{dialogue.strip()}\"".strip()
+    if sfx:
+        ltx_prompt = f"{ltx_prompt} Ambient sound: {sfx.strip()}.".strip()
+    seed = int(time.time() * 1000) % 2147483647
+    prefix = f"filmkit_ltx25_{uuid.uuid4().hex[:8]}"
+    graph = graphs.ltx25_graph(cfg, models, ltx_prompt, seed, length, prefix)
+    if hasattr(client, "ensure_model_clean"):
+        client.ensure_model_clean(f"gen:ltx25:{models.get('diffusion', 'ltx25')}")
+    pid = client.submit(graph)
+    entry = client.wait(pid, timeout=1800)
+    outs = client.outputs(entry, kinds=("videos", "gifs", "images"))
+    if not outs:
+        raise RuntimeError("ComfyUI LTX-2.5 生成已完成但未产出视频文件。")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    client.download(outs[-1], out_path)
+    return out_path, f"comfy_ltx25:{models.get('diffusion', 'ltx25')}"
+
+
 def verify_required_actions(
     clip: Path, source: str, settings: dict[str, Any], *, prompt: str, preset: str = "",
 ) -> tuple[Path, str]:
@@ -2401,7 +2482,22 @@ def animate_shot_i2v(
     - `gemini_omni`: 官方 Google Gemini Omni 多图原照锁脸 (`reference_to_video` 自动像素人脸裁切 + 空景板，免抢卡/自带原生中文对白)
     - `openai_compat`: 商业视频网关（Kling / Seedance / Veo）
     """
-    engine = (settings.get("video_i2v_engine") or "comfy_h3").strip()
+    engine = (settings.get("video_i2v_engine") or "comfy_h3").strip().lower()
+    if engine == "auto" or bool(settings.get("hybrid_routing_enabled", False)):
+        from filmkit.serve.engine_adapters.hybrid_router import select_shot_engine
+
+        routed = select_shot_engine(
+            {
+                "prompt": prompt,
+                "dialogue": dialogue,
+                "shot_scale": shot_scale,
+                "cast": list(other_cast or []) + ([speaker_info["name"]] if isinstance(speaker_info, dict) and speaker_info.get("name") else []),
+                "duration": duration,
+                "must_show_events": settings.get("must_show_events") or [],
+            },
+            settings,
+        )
+        engine = routed["engine"]
     if settings.get("must_show_events"):
         prompt = directed_action({"prompt": prompt, "must_show_events": settings["must_show_events"]})
 
@@ -2409,6 +2505,13 @@ def animate_shot_i2v(
         qc_settings = settings if vlm_qc is None else {**settings, "vlm_qc_enabled": vlm_qc}
         return verify_required_actions(*result, qc_settings, prompt=prompt, preset=preset)
 
+    if engine == "comfy_ltx25":
+        return reviewed(_animate_via_comfy_ltx25(
+            image_path, prompt, aspect, duration, settings, out_path,
+            dialogue=dialogue,
+            sfx=sfx,
+            comfy_host=comfy_host,
+        ))
     if engine == "comfy_wan22":
         return reviewed(_animate_via_comfy_wan22(
             image_path, prompt, aspect, duration, settings, out_path,
@@ -2438,7 +2541,7 @@ def animate_shot_i2v(
             vlm_qc=vlm_qc,
             shot_scale=shot_scale,
         )
-    if engine == "openai_compat" and is_volc_ark_video_settings(settings):
+    if engine == "volc_ark" or (engine == "openai_compat" and is_volc_ark_video_settings(settings)):
         return reviewed(_animate_via_volc_ark(
             image_path, prompt, aspect, duration, settings, out_path,
             dialogue=dialogue,

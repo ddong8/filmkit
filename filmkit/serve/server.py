@@ -394,7 +394,7 @@ def _stream_file_response(request: Request, p: Path, ctype: str, download_name: 
 
 
 def create_app(srv: "FilmServer") -> FastAPI:
-    app = FastAPI(title="filmkit AI 影视创作工作台", version="3.8.0")
+    app = FastAPI(title="filmkit AI 影视创作工作台", version="6.0.0")
     app.add_middleware(_SecurityAndGZipMiddleware, minimum_size=1024)
     login_limiter = LoginRateLimiter()
 
@@ -504,12 +504,12 @@ def create_app(srv: "FilmServer") -> FastAPI:
 
     @app.get("/health")
     async def health():
-        """异步真探活：避免同步线程池打满饿死 K8s livenessProbe，同时探测数据卷与队列库并返回构建版本。"""
+        """异步真探活（K8s livenessProbe）：探测数据卷与队列库并返回构建版本。"""
         def _probe_db():
             srv.store.count()
             return srv.root.is_dir()
 
-        ver = (os.getenv("FILMKIT_VERSION") or "3.8.0").strip()
+        ver = (os.getenv("FILMKIT_VERSION") or "6.0.0").strip()
         sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
         try:
             ok = await asyncio.to_thread(_probe_db)
@@ -518,6 +518,55 @@ def create_app(srv: "FilmServer") -> FastAPI:
             return {"status": "ok", "version": ver, "git_sha": sha}
         except Exception as exc:
             return JSONResponse({"status": "error", "version": ver, "git_sha": sha, "error": str(exc)[:160]}, status_code=503)
+
+    @app.get("/readyz")
+    async def readyz():
+        """精细化就绪探针（K8s readinessProbe）：校验优雅停机排空状态、双库健康与持久卷可写性，实现真零停机切换。"""
+        from filmkit.serve.db_backend import probe_sqlite_connection, probe_storage_writable, resolve_database_config
+
+        ver = (os.getenv("FILMKIT_VERSION") or "6.0.0").strip()
+        sha = (os.getenv("FILMKIT_GIT_SHA") or "").strip()
+        if getattr(srv, "_draining", False) or getattr(srv, "_stopping", False):
+            return JSONResponse(
+                {"status": "draining", "ready": False, "version": ver, "git_sha": sha},
+                status_code=503,
+            )
+
+        def _probe_ready():
+            srv.store.count()
+            with srv.studio._lock:
+                st_probe = probe_sqlite_connection(srv.studio._conn)
+            writable = probe_storage_writable(srv.root)
+            db_cfg = resolve_database_config(srv.root / ".filmkit_serve" / "studio.db")
+            return st_probe, writable, db_cfg
+
+        try:
+            st_probe, writable, db_cfg = await asyncio.to_thread(_probe_ready)
+            if not (st_probe.get("ok") and writable):
+                return JSONResponse(
+                    {
+                        "status": "not_ready",
+                        "ready": False,
+                        "version": ver,
+                        "git_sha": sha,
+                        "db": st_probe,
+                        "storage_writable": writable,
+                    },
+                    status_code=503,
+                )
+            return {
+                "status": "ready",
+                "ready": True,
+                "version": ver,
+                "git_sha": sha,
+                "db": {**db_cfg, **st_probe},
+                "storage_writable": True,
+            }
+        except Exception as exc:
+            return JSONResponse(
+                {"status": "error", "ready": False, "version": ver, "git_sha": sha, "error": str(exc)[:160]},
+                status_code=503,
+            )
 
     @app.get("/api/auth/status")
     def auth_status(request: Request):
@@ -1017,6 +1066,8 @@ class FilmServer:
         self._sock: socket.socket | None = None
         self._server: uvicorn.Server | None = None
         self._httpd: Any = None
+        self._draining: bool = False
+        self._stopping: bool = False
 
     def make_session_token(self, user: dict[str, Any] | None = None) -> str:
         exp = int(time.time()) + _SESSION_TTL
@@ -1090,7 +1141,12 @@ class FilmServer:
             self._server.install_signal_handlers = lambda: None
         asyncio.run(self._server.serve(sockets=[self._sock]))
 
+    def begin_drain(self):
+        """标记服务进入优雅排空状态：/readyz 立即返回 503 让上游摘流，保障零停机滚动更新。"""
+        self._draining = True
+
     def stop(self):
+        self._draining = True
         self._stopping = True
         self.gpu_monitor.stop()
         self.compute.shutdown_local()
@@ -1103,6 +1159,14 @@ class FilmServer:
                     self._sock.close()
                 except OSError:
                     pass
+        try:
+            from filmkit.serve.db_backend import checkpoint_sqlite_wal
+            with self.studio._lock:
+                checkpoint_sqlite_wal(self.studio._conn, mode="PASSIVE")
+            with self.store._lock:
+                checkpoint_sqlite_wal(self.store._conn, mode="PASSIVE")
+        except Exception:
+            pass
         self.store.close()
         self.studio.close()
 

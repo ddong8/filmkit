@@ -23,6 +23,7 @@ import {
   type PublishJob,
   type PublishPlatformMeta,
 } from "../api/studio";
+import { OverseasDubPanel } from "./studio/OverseasDubPanel";
 
 interface Props {
   projectId: string;
@@ -945,6 +946,10 @@ export function PublishCenter({
             );
           })}
         </div>
+      )}
+
+      {activeEpisodeId && (
+        <OverseasDubPanel episodeId={activeEpisodeId} onUnauthorized={onUnauthorized} />
       )}
     </div>
   );

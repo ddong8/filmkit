@@ -685,9 +685,12 @@ def test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora() 
         p_h3 = srv_eng.build_h3_multimodal_prompt("Shen Gui", shot_scale="closeup", eyeline="to_camera")
         assert "deliberate direct eye contact into the camera lens" in p_h3.lower()
         assert "not a stiff blank" not in p_h3.lower() and "no stiff blank" not in p_h3.lower()
-        sv_src = (ROOT / "web" / "src" / "components" / "SettingsView.tsx").read_text(encoding="utf-8")
+        settings_files = [ROOT / "web" / "src" / "components" / "SettingsView.tsx"] + sorted(
+            (ROOT / "web" / "src" / "components" / "settings").glob("*.tsx")
+        )
+        sv_src = "\n".join(p.read_text(encoding="utf-8") for p in settings_files if p.is_file())
         for ui_k in ("h3_scene_mode", "h3_sol_vae_enabled", "h3_save_video_latent", "h3_auto_character_loras", "cinema_audio_polish", "neural_foley", "output_fps"):
-            assert ui_k in sv_src, f"SettingsView 缺少 {ui_k}"
+            assert ui_k in sv_src, f"SettingsView/settings 子组件缺少 {ui_k}"
         sb_src = (ROOT / "web" / "src" / "components" / "StoryboardStudio.tsx").read_text(encoding="utf-8")
         assert "EYELINE_OPTIONS" in sb_src and "shot.eyeline" in sb_src
         qc_src = (ROOT / "web" / "src" / "components" / "studio" / "EpisodeQcPanel.tsx").read_text(encoding="utf-8")
