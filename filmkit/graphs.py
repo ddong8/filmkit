@@ -2385,3 +2385,39 @@ def wan_vace_inpaint_graph(
         "15": _save_video(["14", 0], filename_prefix, cfg.get("gen_crf")),
     })
     return graph
+
+
+def zimage_t2i_graph(
+    prompt_text: str,
+    seed: int,
+    filename_prefix: str,
+    *,
+    width: int = 768,
+    height: int = 1344,
+    steps: int = 8,
+    shift: float = 3.0,
+    unet_name: str = "z_image_turbo_bf16.safetensors",
+    clip_name: str = "qwen_3_4b.safetensors",
+    vae_name: str = "zimage_ae.safetensors",
+) -> dict:
+    """Z-Image Turbo 文生图（自有 GPU 生成定妆照/场景母图，不依赖在线生图额度）。
+
+    参数对齐 ComfyUI 官方 Z-Image Turbo 模板：Qwen3-4B 文本编码（lumina2）、AuraFlow 采样位移、8 步 res_multistep、cfg=1。
+    """
+    w = max(256, int(width) // 16 * 16)
+    h = max(256, int(height) // 16 * 16)
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "lumina2", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": float(shift)}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt_text}},
+        "6": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["5", 0]}},
+        "7": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "8": {"class_type": "KSampler",
+              "inputs": {"model": ["4", 0], "seed": int(seed), "steps": int(steps), "cfg": 1.0,
+                         "sampler_name": "res_multistep", "scheduler": "simple",
+                         "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0], "denoise": 1.0}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": filename_prefix}},
+    }

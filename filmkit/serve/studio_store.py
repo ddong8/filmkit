@@ -138,6 +138,19 @@ CREATE TABLE IF NOT EXISTS shots (
 );
 CREATE INDEX IF NOT EXISTS idx_shots_ep ON shots(episode_id, sort_order);
 
+CREATE TABLE IF NOT EXISTS screenings (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, episode_id TEXT NOT NULL,
+    source_version TEXT NOT NULL, recipe TEXT NOT NULL, state TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_screenings_project ON screenings(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS screening_plays (
+    screening_id TEXT NOT NULL, viewer TEXT NOT NULL, arm TEXT NOT NULL,
+    started_at REAL NOT NULL, watched REAL NOT NULL DEFAULT 0, finished_at REAL NOT NULL DEFAULT 0,
+    followed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (screening_id, viewer)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
@@ -305,6 +318,7 @@ CREATE TABLE IF NOT EXISTS watch_progress (
     continued_next INTEGER NOT NULL DEFAULT 0,
     device_type    TEXT NOT NULL DEFAULT 'desktop',
     updated_at     REAL NOT NULL,
+    finished_at    REAL NOT NULL DEFAULT 0.0,
     PRIMARY KEY (visitor_hash, episode_id)
 );
 CREATE INDEX IF NOT EXISTS idx_watch_progress_proj ON watch_progress(project_id, updated_at DESC);
@@ -382,7 +396,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tts_api_key": "",
     "tts_model": "gemini-3.8-flash-tts",
     "upscale_enabled": False,                # 默认遵循「先完成剧情，确认无误后再超分」(R-STORY-BEFORE-UPSCALE)，避免剧情返工浪费超分算力
-    "require_script_approval_before_shoot": False,  # 可选开拍前硬门禁：开启后未通过「前期剧情审定 approved」的剧集拦截批量生图/转动态，防止未审先烧算力
+    "require_script_approval_before_shoot": False,
+    "review_story_risks_before_shoot": True,
     "upscale_model": "7b_fp16",              # 7b_fp16 | 7b_sharp_fp16 | 7b_int8 | 3b_int8
     "upscale_segment_frames": 121,           # Studio/CLI 长镜 SeedVR2 超分自动切段帧数阈值（防长镜/24G卡 OOM）
     "upscale_color_correction": "wavelet",   # SeedVR2 色彩校正：wavelet（柔和防油光，推荐）| lab | adain | none
@@ -457,6 +472,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
     "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
     "film_mastering": "none",                # 整片电影母带封装：none（默认原生直出零色偏锐化）| auto | luminous_porcelain | luminous_portrait | natural_2383 | cinema_35mm | natural_doc | clean_digital
+    "ai_label": True,                        # 成片画面右上角常驻 AI 生成提示标识（《微短剧发展管理办法》2026-09-01 施行，默认开启，自检缺失即拦截）
+    "ai_label_text": "AI生成",                 # AI 标识文案（最多 16 字）
     "portrait_look": "auto",                 # 人物肤质与面光审美档位：auto（现代默认白皙通透，边塞/战损自动保留电影粗粝）| luminous_fair | natural_balanced | gritty_cinema
     "room_tone": "none",                     # 同场景连续底噪：none（保留 H3 原生现场底噪，不二次叠加合成粉噪）| auto | warm_indoor | office_ac | street_distant | night_quiet | rain_window | hall_air
     "room_tone_volume": 0.04,                # 连续底噪音量（0.0~0.25，开启时极轻黏合切镜）
@@ -736,6 +753,7 @@ class StudioStore(StudioAnalyticsMixin):
             ("usage_logs", "compute_units", "REAL NOT NULL DEFAULT 0.0"),
             ("publish_jobs", "collection_name", "TEXT NOT NULL DEFAULT ''"),
             ("publish_jobs", "auto_submit", "INTEGER NOT NULL DEFAULT 0"),
+            ("watch_progress", "finished_at", "REAL NOT NULL DEFAULT 0.0"),
         ]
         for table, col, spec in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -3228,6 +3246,8 @@ class StudioStore(StudioAnalyticsMixin):
             "neural_foley": bool(st.get("neural_foley", True)),
             "comfy_url": str(st.get("comfy_host") or "").strip(),
             "film_mastering": raw_mastering,
+            "ai_label": bool(st.get("ai_label", True)),
+            "ai_label_text": str(st.get("ai_label_text") or "AI生成").strip(),
             "room_tone": str(st.get("room_tone") or "none").strip(),
             "room_tone_volume": float(st.get("room_tone_volume", 0.04) or 0.04),
             "subtitle_karaoke": (True if is_viral_skit else (False if is_clean_film else bool(st.get("subtitle_karaoke", False)))),

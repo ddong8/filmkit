@@ -87,7 +87,9 @@ def test_tail_only_for_continuing_actions_same_axis():
     continued = {**beat, "continue_action": True, "action": "笔尖停住"}
     first, second = _export([beat, continued])
     assert first["chain_tail_frames"] == 0 and second["chain_tail_frames"] == 5
-    assert "Locked-off eye level" in cine.build_multishot_scene_prompt(first)
+    # v6.3：有脸对白镜的锁机位改写成有动机运镜，机位其余描述保留
+    first_prompt = cine.build_multishot_scene_prompt(first)
+    assert "Eye level" in first_prompt and "Locked-off" not in first_prompt
     for override in ({"speaker": "陆景川"}, {"scale": "ots"}, {"scale": "closeup"},
                      {"chain_tail": False}, {"continue_action": False}, {"chain_tail_frames": 0},
                      {"break_continuity": True}, {"no_face": True}):

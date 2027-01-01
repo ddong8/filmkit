@@ -186,6 +186,25 @@ def s3_head_bucket(cfg: S3Config, timeout: float = 6.0) -> tuple[bool, str]:
         return False, str(e)[:160]
 
 
+def s3_delete_object(cfg: S3Config, object_key: str, *, timeout: float = 15.0) -> bool:
+    """删除 S3/R2 临时分发对象（同样严守备份目录红线，失败静默返回 False）。"""
+    validate_outbound_url(cfg.endpoint)
+    clean_key = posixpath.normpath(object_key.replace("\\", "/")).lstrip("/")
+    if clean_key.startswith("..") or any(p.lower() in _FORBIDDEN_PREFIXES for p in clean_key.split("/")):
+        raise ValueError("安全红线：禁止删除 filmkit-backups/ 目录")
+    canonical_uri = f"/{urllib.parse.quote(cfg.bucket, safe='')}/{urllib.parse.quote(clean_key, safe='/')}"
+    empty_hash = hashlib.sha256(b"").hexdigest()
+    headers = _sigv4_headers(cfg, "DELETE", canonical_uri, empty_hash)
+    req = urllib.request.Request(f"{cfg.endpoint}{canonical_uri}", headers=headers, method="DELETE")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(resp.status) < 300
+    except urllib.error.HTTPError as e:
+        return int(e.code) == 404
+    except Exception:
+        return False
+
+
 def _sha256_file_streaming(local_path: Path) -> str:
     h = hashlib.sha256()
     with open(local_path, "rb") as fh:
@@ -333,6 +352,12 @@ def ensure_hls_stream(
             w_out = max_short_side - (max_short_side % 2)
             h_out = max(2, int(round(w_out * 16 / 9)) // 2 * 2)
             scale_expr = f"scale={w_out}:-2:flags=lanczos"
+        # 历史成片缺 AI 生成标识时，把标识并进本次 HLS 转码（源片已有标识则原样转码，不叠第二个）
+        label_vf, label_meta = vid.ai_label_vf_for_reencode(
+            src, w_out, h_out, base_vf=scale_expr or None, ffmpeg=ffmpeg, ffprobe=fp,
+        )
+        if label_meta is not None:
+            scale_expr = label_vf or scale_expr
 
         gop = max(24, seg_sec * 24)
         tmp_index = hls_dir / f".index.{sig[:8]}.tmp.m3u8"
@@ -374,9 +399,12 @@ def ensure_hls_stream(
             tmp_v720 = hls_dir / f".v720.{sig[:8]}.tmp.m3u8"
             seg720_pat = str(hls_dir / f"{seg_720_prefix}%03d.{seg_ext}")
             fmp4_720_args = (["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", init_720] if use_fmp4 else [])
+            v720_vf = f"scale={w720}:{h720}:flags=lanczos"
+            if label_meta is not None:
+                v720_vf, _ = vid.ai_label_filter(w720, h720, label=label_meta, pre=v720_vf, ffmpeg=ffmpeg)
             cmd720 = [
                 str(ffmpeg), "-y", "-v", "error", "-i", str(src),
-                "-vf", f"scale={w720}:{h720}:flags=lanczos",
+                "-vf", v720_vf,
                 "-c:v", "libx264", "-preset", "fast", "-profile:v", "high",
                 "-crf", "22", "-maxrate", "1350k", "-bufsize", "2700k", "-pix_fmt", "yuv420p",
                 *vid._bt709_color_args(),

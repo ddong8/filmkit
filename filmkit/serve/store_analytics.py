@@ -1,89 +1,77 @@
 """StudioStore 数据分析、观看留存与外部平台战报仓储混入模块（v6.2.0 从 studio_store.py 拆分独立）。"""
 from __future__ import annotations
 
-import re
+import json
 import time
 import uuid
+from collections import Counter
 from typing import Any
+
+from filmkit.serve.audience_signal import (
+    RATE_KEYS,
+    ExternalMetricItemReq,
+    ordered_sequels,
+    sequel_metrics,
+    snapshot_id,
+    unpack_snapshot,
+)
 
 
 class StudioAnalyticsMixin:
     """负责 usage_logs 成本审计、公开放映厅观看留存漏斗及外部平台战报存取。"""
 
-    def record_external_platform_metric(
-        self,
-        project_id: str,
-        *,
-        platform: str,
-        views: int,
-        hook_3s_rate: float = 0.0,
-        retention_30s_rate: float = 0.0,
-        completion_rate: float = 0.0,
-        avg_watch_sec: float = 0.0,
-        likes: int = 0,
-        shares: int = 0,
-        comments: int = 0,
-        episode_id: str = "",
-        note: str = "",
-    ) -> dict[str, Any]:
-        mid = f"extm_{uuid.uuid4().hex[:10]}"
-        now = time.time()
-        plat = str(platform or "weixin_channels").strip().lower()
-        row = {
-            "id": mid,
-            "project_id": str(project_id),
-            "episode_id": str(episode_id or ""),
-            "platform": plat,
-            "views": max(0, int(views or 0)),
-            "hook_3s_rate": round(max(0.0, min(100.0, float(hook_3s_rate or 0.0))), 2),
-            "retention_30s_rate": round(max(0.0, min(100.0, float(retention_30s_rate or 0.0))), 2),
-            "completion_rate": round(max(0.0, min(100.0, float(completion_rate or 0.0))), 2),
-            "avg_watch_sec": round(max(0.0, float(avg_watch_sec or 0.0)), 1),
-            "likes": max(0, int(likes or 0)),
-            "shares": max(0, int(shares or 0)),
-            "comments": max(0, int(comments or 0)),
-            "note": str(note or "")[:240],
-            "recorded_at": now,
-        }
-        with self._lock:
-            self._conn.execute(
+    def record_external_platform_metric(self, project_id: str, **fields: Any) -> dict[str, Any]:
+        item = ExternalMetricItemReq(**fields)
+        if item.episode_id and (self.get_episode(item.episode_id) or {}).get("project_id") != project_id:
+            raise ValueError("剧集不属于当前项目")
+        row = item.model_dump()
+        row.update(
+            project_id=project_id, recorded_at=time.time(), note=item.note[:240],
+            window=item.window or "cumulative", available_metrics=[k for k in RATE_KEYS if row[k] is not None],
+        )
+        for key in RATE_KEYS:
+            row[key] = round(float(row[key] or 0.0), 1 if key == "avg_watch_sec" else 2)
+        row["id"] = snapshot_id(row)
+        meta = {k: row[k] for k in ("version", "window", "available_metrics", "note")}
+        with self._lock, self._conn:
+            cur = self._conn.execute(
                 "INSERT INTO external_platform_metrics "
                 "(id, project_id, episode_id, platform, views, hook_3s_rate, retention_30s_rate, "
                 "completion_rate, avg_watch_sec, likes, shares, comments, note, recorded_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
                 (
-                    row["id"], row["project_id"], row["episode_id"], row["platform"],
-                    row["views"], row["hook_3s_rate"], row["retention_30s_rate"],
-                    row["completion_rate"], row["avg_watch_sec"],
-                    row["likes"], row["shares"], row["comments"], row["note"], row["recorded_at"],
+                    row["id"], project_id, row["episode_id"], row["platform"], row["views"],
+                    *(row[key] for key in RATE_KEYS), row["likes"], row["shares"], row["comments"],
+                    json.dumps(meta, ensure_ascii=False), row["recorded_at"],
                 ),
             )
-            self._conn.commit()
-        return row
+            if cur.rowcount == 0:
+                previous = self._conn.execute(
+                    "SELECT * FROM external_platform_metrics WHERE id=?", (row["id"],)
+                ).fetchone()
+                return {**unpack_snapshot(dict(previous)), "duplicate": True}
+        return {**row, "duplicate": False}
 
     def list_external_platform_metrics(
         self,
         project_id: str | None = None,
         *,
         days: int = 90,
-        limit: int = 200,
+        limit: int | None = 200,
     ) -> list[dict[str, Any]]:
-        since = time.time() - max(1, int(days or 90)) * 86400.0
-        lim = max(1, min(1000, int(limit or 200)))
+        since = time.time() - max(1, min(90, int(days or 90))) * 86400.0
+        params: list[Any] = [since]
+        sql = "SELECT * FROM external_platform_metrics WHERE recorded_at >= ?"
+        if project_id is not None:
+            sql += " AND project_id = ?"
+            params.append(project_id)
+        sql += " ORDER BY recorded_at DESC, id DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, min(1000, int(limit))))
         with self._lock:
-            if project_id:
-                rows = self._conn.execute(
-                    "SELECT * FROM external_platform_metrics "
-                    "WHERE project_id = ? AND recorded_at >= ? ORDER BY recorded_at DESC LIMIT ?",
-                    (str(project_id), since, lim),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM external_platform_metrics "
-                    "WHERE recorded_at >= ? ORDER BY recorded_at DESC LIMIT ?",
-                    (since, lim),
-                ).fetchall()
-        return [dict(r) for r in rows]
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [unpack_snapshot(dict(r)) for r in rows]
 
     # ---------- Usage & Cost Audit ----------
     def record_usage(
@@ -277,11 +265,12 @@ class StudioAnalyticsMixin:
             eff_pct = 0.0
         comp = 1 if eff_pct >= 85.0 else 0
         cont = 1 if continued_next else 0
+        fin_at = now if eff_pct >= 100.0 else 0.0
         with self._lock:
             self._conn.execute(
                 "INSERT INTO watch_progress("
-                "visitor_hash,episode_id,project_id,max_pct,watched_sec,duration_sec,completed,continued_next,device_type,updated_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "visitor_hash,episode_id,project_id,max_pct,watched_sec,duration_sec,completed,continued_next,device_type,updated_at,finished_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(visitor_hash, episode_id) DO UPDATE SET "
                 "max_pct=MAX(watch_progress.max_pct, excluded.max_pct), "
                 "watched_sec=MAX(watch_progress.watched_sec, excluded.watched_sec), "
@@ -289,8 +278,9 @@ class StudioAnalyticsMixin:
                 "completed=MAX(watch_progress.completed, excluded.completed), "
                 "continued_next=MAX(watch_progress.continued_next, excluded.continued_next), "
                 "device_type=excluded.device_type, "
-                "updated_at=excluded.updated_at",
-                (vis, episode_id, project_id, round(eff_pct, 2), round(w_sec, 2), round(d_sec, 2), comp, cont, dev, now),
+                "updated_at=excluded.updated_at, "
+                "finished_at=CASE WHEN watch_progress.finished_at > 0 THEN watch_progress.finished_at ELSE excluded.finished_at END",
+                (vis, episode_id, project_id, round(eff_pct, 2), round(w_sec, 2), round(d_sec, 2), comp, cont, dev, now, fin_at),
             )
             self._conn.commit()
         return {"ok": True, "max_pct": round(eff_pct, 2), "completed": bool(comp), "continued_next": bool(cont)}
@@ -354,23 +344,35 @@ class StudioAnalyticsMixin:
         win_days = max(1, min(90, int(days or 30)))
         now = time.time()
         since = now - win_days * 86400.0
+        scope = ""
+        params: list[Any] = [since, now]
+        if allowed_project_ids is not None:
+            if not allowed_project_ids:
+                scope = " AND 1=0"
+            else:
+                scope = " AND project_id IN (" + ",".join("?" for _ in allowed_project_ids) + ")"
+                params.extend(sorted(allowed_project_ids))
         with self._lock:
             ev_rows = [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT project_id, episode_id, visitor_hash, device_type, created_at FROM watch_events"
+                    "SELECT project_id, episode_id, visitor_hash, device_type, created_at FROM watch_events "
+                    "WHERE created_at BETWEEN ? AND ?" + scope, tuple(params),
                 ).fetchall()
             ]
             pr_rows = [
                 dict(r)
                 for r in self._conn.execute(
                     "SELECT project_id, episode_id, visitor_hash, max_pct, watched_sec, duration_sec, "
-                    "completed, continued_next, device_type, updated_at FROM watch_progress"
+                    "completed, continued_next, device_type, updated_at, finished_at FROM watch_progress "
+                    "WHERE updated_at BETWEEN ? AND ?" + scope, tuple(params),
                 ).fetchall()
             ]
             proj_map = {
                 str(r["id"]): {"name": str(r["name"] or ""), "slug": str(r["slug"] or "")}
-                for r in self._conn.execute("SELECT id, name, slug FROM projects").fetchall()
+                for r in self._conn.execute(
+                    "SELECT id, name, slug FROM projects WHERE 1=1" + scope.replace("project_id", "id"), tuple(params[2:])
+                ).fetchall()
             }
             ep_map = {
                 str(r["id"]): {
@@ -379,18 +381,24 @@ class StudioAnalyticsMixin:
                     "project_id": str(r["project_id"] or ""),
                     "created_at": float(r["created_at"] or 0.0),
                 }
-                for r in self._conn.execute("SELECT id, title, slug, project_id, created_at FROM episodes").fetchall()
+                for r in self._conn.execute(
+                    "SELECT id, title, slug, project_id, created_at FROM episodes WHERE 1=1" + scope, tuple(params[2:])
+                ).fetchall()
             }
-
-        if allowed_project_ids is not None:
-            ev_rows = [r for r in ev_rows if r["project_id"] in allowed_project_ids]
-            pr_rows = [r for r in pr_rows if r["project_id"] in allowed_project_ids]
 
         total_views = len(ev_rows)
         all_uv = {r["visitor_hash"] for r in ev_rows}
-        period_evs = [r for r in ev_rows if float(r["created_at"] or 0.0) >= since]
-        period_views = len(period_evs)
-        period_uv = len({r["visitor_hash"] for r in period_evs})
+        # 进度按访客与剧集去重。旧进度不能拿来证明本窗口内又看完了一次。
+        starts = {(r["visitor_hash"], r["episode_id"]): r for r in ev_rows}
+        active = {(r["visitor_hash"], r["episode_id"]): r for r in pr_rows}
+        pr_rows = [
+            active.get(key) or dict(event, max_pct=0.0, watched_sec=0.0, duration_sec=0.0,
+                                    completed=0, continued_next=0, updated_at=event["created_at"], finished_at=0.0)
+            for key, event in starts.items()
+        ]
+        period_evs = ev_rows
+        period_views = total_views
+        period_uv = len(all_uv)
 
         mobile_views = sum(1 for r in ev_rows if r["device_type"] == "mobile")
         desktop_views = total_views - mobile_views
@@ -406,54 +414,24 @@ class StudioAnalyticsMixin:
         sequel_conversion_rate = (
             round(sum(int(r["continued_next"] or 0) for r in pr_rows) / pr_total * 100.0, 1) if pr_total > 0 else 0.0
         )
-        hook_3s_n = sum(
-            1 for r in pr_rows if float(r["watched_sec"] or 0.0) >= 3.0 or float(r["max_pct"] or 0.0) >= 5.0
-        )
-        stay_30s_n = sum(
-            1 for r in pr_rows if float(r["watched_sec"] or 0.0) >= 30.0 or float(r["max_pct"] or 0.0) >= 50.0
-        )
-        mid_50pct_n = sum(1 for r in pr_rows if float(r["max_pct"] or 0.0) >= 50.0)
-        comp_total_n = sum(1 for r in pr_rows if int(r["completed"] or 0) > 0)
-        cont_total_n = sum(1 for r in pr_rows if int(r["continued_next"] or 0) > 0)
-        funnel_base = max(total_views, pr_total)
-        hook_3s_rate = round((hook_3s_n / pr_total) * 100.0, 1) if pr_total > 0 else 0.0
-        retention_30s_rate = round((stay_30s_n / pr_total) * 100.0, 1) if pr_total > 0 else 0.0
-        retention_50pct_rate = round((mid_50pct_n / pr_total) * 100.0, 1) if pr_total > 0 else 0.0
-
-        proj_eps_sorted: dict[str, list[tuple[int, float, str, str]]] = {}
-        for eid_k, em_v in ep_map.items():
-            pid_k = em_v["project_id"]
-            if not pid_k:
-                continue
-            slug_l = em_v["slug"].lower()
-            if "full" in slug_l or "compilation" in slug_l or "heji" in slug_l:
-                continue
-            m_ep = re.search(r"(?:ep|e)0*(\d+)", slug_l) or re.search(r"第\s*0*(\d+)\s*集", em_v["title"])
-            ep_num = int(m_ep.group(1)) if m_ep else 9999
-            proj_eps_sorted.setdefault(pid_k, []).append((ep_num, float(em_v.get("created_at") or 0.0), slug_l, eid_k))
-        proj_ep1_id: dict[str, str] = {}
-        proj_ep2_plus_ids: dict[str, set[str]] = {}
-        for pid_k, items in proj_eps_sorted.items():
-            items.sort(key=lambda x: (x[0], x[1], x[2]))
-            if len(items) >= 2:
-                proj_ep1_id[pid_k] = items[0][3]
-                proj_ep2_plus_ids[pid_k] = {x[3] for x in items[1:]}
-
-        proj_ep1_uv: dict[str, set[str]] = {}
-        proj_ep2_uv: dict[str, set[str]] = {}
-        for r in ev_rows:
-            pid_k = str(r["project_id"])
-            eid_k = str(r["episode_id"])
-            vh = str(r["visitor_hash"])
-            if proj_ep1_id.get(pid_k) == eid_k:
-                proj_ep1_uv.setdefault(pid_k, set()).add(vh)
-            elif eid_k in proj_ep2_plus_ids.get(pid_k, set()):
-                proj_ep2_uv.setdefault(pid_k, set()).add(vh)
-        ep1_uv_total = sum(len(s) for s in proj_ep1_uv.values())
-        ep1_to_ep2_uv_total = sum(
-            len(uv1 & proj_ep2_uv.get(pid_k, set())) for pid_k, uv1 in proj_ep1_uv.items()
-        )
-        ep1_to_ep2_rate = round((ep1_to_ep2_uv_total / ep1_uv_total) * 100.0, 1) if ep1_uv_total > 0 else 0.0
+        # 缺片长的开播也包括早退访客。用同集、同窗口的片长或实际播放下界
+        # 判断能否达到对应秒数，不能根据百分比猜测片长。
+        observed_length: dict[str, float] = {}
+        for r in pr_rows:
+            eid = r["episode_id"]
+            observed_length[eid] = max(observed_length.get(eid, 0.0), r["duration_sec"], r["watched_sec"])
+        hook_visitors: set[str] = set()
+        stay_visitors: set[str] = set()
+        mid_50pct_n = sum(r["max_pct"] >= 50.0 for r in pr_rows)
+        full_n = sum(r["max_pct"] >= 100.0 for r in pr_rows)
+        full_watch_rate = round(full_n * 100 / max(1, pr_total), 1)
+        funnel_base = pr_total
+        retention_50pct_rate = round(mid_50pct_n * 100 / max(1, pr_total), 1)
+        sequels = ordered_sequels(ep_map, ev_rows, pr_rows)
+        totals = Counter()
+        for counts in sequels.values():
+            totals.update(counts)
+        sequence = sequel_metrics(totals)
 
         drama_agg: dict[str, dict[str, Any]] = {}
         ep_agg: dict[str, dict[str, Any]] = {}
@@ -474,37 +452,39 @@ class StudioAnalyticsMixin:
         for r in pr_rows:
             pid = str(r["project_id"])
             eid = str(r["episode_id"])
-            is_h3 = 1 if (float(r["watched_sec"] or 0.0) >= 3.0 or float(r["max_pct"] or 0.0) >= 5.0) else 0
-            is_s30 = 1 if (float(r["watched_sec"] or 0.0) >= 30.0 or float(r["max_pct"] or 0.0) >= 50.0) else 0
-            d_ent = drama_agg.setdefault(
-                pid, {"views": 0, "uv": set(), "pr_n": 0, "h3": 0, "s30": 0, "comp": 0, "cont": 0, "w_sum": 0.0}
-            )
-            d_ent["pr_n"] += 1
-            d_ent["h3"] += is_h3
-            d_ent["s30"] += is_s30
-            d_ent["comp"] += int(r["completed"] or 0)
-            d_ent["cont"] += int(r["continued_next"] or 0)
-            d_ent["w_sum"] += float(r["watched_sec"] or 0.0)
-            e_ent = ep_agg.setdefault(
-                eid, {"project_id": pid, "views": 0, "uv": set(), "pr_n": 0, "h3": 0, "s30": 0, "comp": 0, "cont": 0, "w_sum": 0.0}
-            )
-            e_ent["pr_n"] += 1
-            e_ent["h3"] += is_h3
-            e_ent["s30"] += is_s30
-            e_ent["comp"] += int(r["completed"] or 0)
-            e_ent["cont"] += int(r["continued_next"] or 0)
-            e_ent["w_sum"] += float(r["watched_sec"] or 0.0)
+            length = r["duration_sec"] or observed_length[eid]
+            if length >= 3:
+                hook_visitors.add(r["visitor_hash"])
+            if length >= 30:
+                stay_visitors.add(r["visitor_hash"])
+            for ent in (drama_agg[pid], ep_agg[eid]):
+                ent["pr_n"] += 1
+                ent["h3_base"] = ent.get("h3_base", 0) + int(length >= 3)
+                ent["s30_base"] = ent.get("s30_base", 0) + int(length >= 30)
+                ent["h3"] += int(length >= 3 and r["watched_sec"] >= 3)
+                ent["s30"] += int(length >= 30 and r["watched_sec"] >= 30)
+                ent["comp"] += int(r["completed"])
+                ent["full"] = ent.get("full", 0) + int(r["max_pct"] >= 100.0)
+                ent["cont"] += int(r["continued_next"])
+                ent["w_sum"] += float(r["watched_sec"])
+
+        hook_3s_n = sum(agg["h3"] for agg in drama_agg.values())
+        stay_30s_n = sum(agg["s30"] for agg in drama_agg.values())
+        hook_3s_base = sum(agg["h3_base"] for agg in drama_agg.values())
+        stay_30s_base = sum(agg["s30_base"] for agg in drama_agg.values())
+        hook_3s_rate = round(hook_3s_n * 100 / max(1, hook_3s_base), 1)
+        retention_30s_rate = round(stay_30s_n * 100 / max(1, stay_30s_base), 1)
 
         by_drama: list[dict[str, Any]] = []
         for pid, agg in drama_agg.items():
             pm = proj_map.get(pid) or {"name": pid, "slug": pid}
             n_pr = agg["pr_n"]
-            h3_r = round(agg["h3"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0
-            s30_r = round(agg["s30"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0
+            h3_r = round(agg["h3"] * 100 / max(1, agg["h3_base"]), 1)
+            s30_r = round(agg["s30"] * 100 / max(1, agg["s30_base"]), 1)
             comp_r = round(agg["comp"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0
             seq_r = round(agg["cont"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0
-            uv1 = proj_ep1_uv.get(pid, set())
-            d_ep12_r = round(len(uv1 & proj_ep2_uv.get(pid, set())) / len(uv1) * 100.0, 1) if uv1 else seq_r
+            progression = sequel_metrics(sequels.get(pid, {}))
+            d_ep12_r = progression["ep1_to_ep2_rate"]
             hit_score = round(0.25 * h3_r + 0.25 * s30_r + 0.30 * comp_r + 0.20 * d_ep12_r, 1) if n_pr > 0 else 0.0
             by_drama.append({
                 "project_id": pid,
@@ -514,10 +494,13 @@ class StudioAnalyticsMixin:
                 "unique_viewers": len(agg["uv"]),
                 "hook_3s_rate": h3_r,
                 "retention_30s_rate": s30_r,
+                "hook_3s_samples": agg["h3_base"],
+                "retention_30s_samples": agg["s30_base"],
                 "completion_rate": comp_r,
                 "avg_watch_sec": round(agg["w_sum"] / n_pr, 1) if n_pr > 0 else 0.0,
                 "sequel_rate": seq_r,
-                "ep1_to_ep2_rate": d_ep12_r,
+                "full_watch_rate": round(agg.get("full", 0) * 100 / max(1, n_pr), 1),
+                **progression,
                 "hit_score": hit_score,
             })
         by_drama.sort(key=lambda x: (x["views_count"], x["hit_score"], x["unique_viewers"]), reverse=True)
@@ -535,10 +518,13 @@ class StudioAnalyticsMixin:
                 "episode_title": em["title"] or eid,
                 "views_count": agg["views"],
                 "unique_viewers": len(agg["uv"]),
-                "hook_3s_rate": round(agg["h3"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
-                "retention_30s_rate": round(agg["s30"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
+                "hook_3s_rate": round(agg["h3"] * 100 / max(1, agg["h3_base"]), 1),
+                "retention_30s_rate": round(agg["s30"] * 100 / max(1, agg["s30_base"]), 1),
+                "hook_3s_samples": agg["h3_base"],
+                "retention_30s_samples": agg["s30_base"],
                 "completion_rate": round(agg["comp"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
                 "avg_watch_sec": round(agg["w_sum"] / n_pr, 1) if n_pr > 0 else 0.0,
+                "full_watch_rate": round(agg.get("full", 0) * 100 / max(1, n_pr), 1),
                 "continued_next_count": agg["cont"],
                 "sequel_rate": round(agg["cont"] / n_pr * 100.0, 1) if n_pr > 0 else 0.0,
             })
@@ -559,10 +545,12 @@ class StudioAnalyticsMixin:
         ]
         retention_funnel = [
             {"stage": "play", "label": "开始播放", "count": funnel_base, "rate": 100.0 if funnel_base > 0 else 0.0},
-            {"stage": "hook_3s", "label": "3秒钩子留存", "count": hook_3s_n, "rate": hook_3s_rate},
-            {"stage": "stay_30s", "label": "30秒剧情留存", "count": stay_30s_n, "rate": retention_30s_rate},
-            {"stage": "complete", "label": "单集完播(≥85%)", "count": comp_total_n, "rate": avg_completion_rate},
-            {"stage": "sequel", "label": "追更连播下集", "count": cont_total_n, "rate": sequel_conversion_rate},
+            {"stage": "hook_3s", "label": "3秒钩子留存", "count": hook_3s_n, "rate": hook_3s_rate, "base": hook_3s_base},
+            {"stage": "stay_30s", "label": "30秒剧情留存", "count": stay_30s_n, "rate": retention_30s_rate, "base": stay_30s_base},
+            {"stage": "complete", "label": "观看至片尾", "count": full_n, "rate": full_watch_rate},
+            {"stage": "sequel", "label": "首集看完后 24 小时内进入次集并观看至少 3 秒",
+             "count": sequence["ep2_after_finish_24h_uv"], "rate": sequence["ep2_after_finish_24h_rate"],
+             "base": sequence["ep1_finished_uv"]},
         ]
 
         return {
@@ -574,11 +562,17 @@ class StudioAnalyticsMixin:
                 "period_uv": period_uv,
                 "hook_3s_rate": hook_3s_rate,
                 "retention_30s_rate": retention_30s_rate,
+                "hook_3s_samples": hook_3s_base,
+                "retention_30s_samples": stay_30s_base,
+                "hook_3s_uv": len(hook_visitors),
+                "retention_30s_uv": len(stay_visitors),
                 "retention_50pct_rate": retention_50pct_rate,
                 "avg_completion_rate": avg_completion_rate,
                 "avg_watch_sec": avg_watch_sec,
                 "sequel_conversion_rate": sequel_conversion_rate,
-                "ep1_to_ep2_rate": ep1_to_ep2_rate,
+                "full_watch_rate": full_watch_rate,
+                "progress_samples": pr_total,
+                **sequence,
                 "mobile_ratio": mobile_ratio,
                 "mobile_views": mobile_views,
                 "desktop_views": desktop_views,

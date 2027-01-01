@@ -254,7 +254,14 @@ export function SettingsComputeVideoSection({
               onChange={(e) => setForm({ ...form, require_script_approval_before_shoot: e.target.checked })}
               className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            <span className="min-w-0">开启开拍前剧本审定硬门禁：未在「前期剧情审定」通过并锁版的剧集，拦截批量生图与批量转动态，避免未审先烧 GPU 算力。</span>
+            <span className="min-w-0">每次开拍前必须人工审定当前剧本，改稿后再次确认。开启时优先于下方的风险复核。</span>
+          </label>
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
+            <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+              disabled={Boolean(form.require_script_approval_before_shoot)}
+              checked={form.review_story_risks_before_shoot !== false}
+              onChange={e => setForm({ ...form, review_story_risks_before_shoot: e.target.checked })} />
+            <span>自动检查剧本风险。遇到台词念不完，或开场不清晰且有多处节奏问题时暂停拍摄，先请导演复核。</span>
           </label>
           <div>
             <label className="mb-1 block text-xs text-slate-400">超分色彩校正（防面部出油）</label>

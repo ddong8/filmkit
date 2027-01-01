@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from filmkit import comfy, graphs, video as vid
 from filmkit.pipeline import direction
-from filmkit.pipeline.render_cache import file_digest, lock_output, read_record, write_record
+from filmkit.pipeline.render_cache import digest, file_digest, lock_output, read_record, write_record
 from filmkit.production_qc import judge_candidate, judge_scene_candidate
 
 if TYPE_CHECKING:
@@ -143,6 +143,7 @@ def preflight(spec: FilmSpec) -> None:
     from filmkit.pipeline import face_lock
 
     _p().log(f"=== [{spec.slug} PREFLIGHT 0-GPU] ===")
+    ensure_script_reviewed(spec)
     api_base, proxy_secret, api_key = _p().load_gemini_credentials()
     assert api_key, "缺少 GEMINI_API_KEY"
 
@@ -394,7 +395,7 @@ def preflight(spec: FilmSpec) -> None:
     _p().log(
         f"  [VIRAL PACING] 商业短剧节奏评分 {viral['score']}/100 | 独立场景={vm.get('distinct_scene_spaces', 0)} "
         f"(切场{vm.get('scene_switches', 0)}次) | 镜数={vm.get('shot_count', 0)} | 均镜={vm.get('avg_shot_duration_sec', 0)}s | "
-        f"黄金3秒钩子={'OK' if vm.get('opening_hook_ok') else '偏慢'}({vm.get('opening_hook_sec', 0)}s) | "
+        f"首镜节奏估计={vm.get('opening_hook_sec', 0)}s，冲突以审稿及成片为准 | "
         f"J/L-Cut桥接={vm.get('jcut_lcut_bridges', 0)} | 尾帧锚定={vm.get('last_frame_pins', 0)}"
     )
     for iss in div["issues"]:
@@ -501,6 +502,17 @@ def rescore(spec: FilmSpec) -> list[dict[str, Any]]:
     return out
 
 
+def reaction_hold_sec(shot: dict[str, Any], duration: float) -> float:
+    """预检、审稿和合成共用同一无词插镜剪辑规则，实际成片仍按剪后切点复核。"""
+    beats = shot.get("beats") or []
+    if (not shot.get("reaction_cut") or len(beats) != 1 or direction.protected_timing(shot)
+            or str(shot.get("line") or shot.get("dialogue") or beats[0].get("line") or "").strip()):
+        return 0.0
+    default = "2.6" if beats[0].get("no_face") else "2.2"
+    requested = float(shot.get("reaction_duration", os.environ.get("FILMKIT_REACTION_HOLD_SEC", default)))
+    return requested if 1.2 <= requested < duration - 0.1 else 0.0
+
+
 def expand_scene_beats_for_review(shots: list[dict[str, Any]], cn_names: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """审稿时把整场戏按 beats 展开成虚拟分镜（画面描述 = 运镜 + 动作，时长 = 镜头时间窗），让五维审稿按真实镜头节奏打分。"""
     from filmkit import cinematography as cine
@@ -514,7 +526,9 @@ def expand_scene_beats_for_review(shots: list[dict[str, Any]], cn_names: dict[st
             continue
         names = dict(s.get("cast_names") or {})
         cn = dict(cn_names or {})
-        for b, (st, en) in zip(s.get("beats") or [], cine.scene_beat_windows(s)):
+        source_duration = float(s["length"]) / 24.0 if s.get("length") else cine.infer_duration_sec(s)
+        projected = reaction_hold_sec(s, source_duration) or source_duration
+        for b, (st, en) in zip(s.get("beats") or [], cine.scene_beat_windows(s, projected)):
             n += 1
             raw_cam = str(b.get("camera") or "")
             raw_act = str(b.get("action") or "")
@@ -541,16 +555,20 @@ def expand_scene_beats_for_review(shots: list[dict[str, Any]], cn_names: dict[st
                 "eyeline": str(b.get("eyeline") or "") or ("at_prop" if b.get("no_face") else ("each_other" if len(cast_list) >= 2 else "off_right")),
                 "cast": cast_list, "refs": ([] if b.get("no_face") else in_beat_keys),
                 "scene_id": s.get("scene_id"), "location": s.get("location"), "no_face": bool(b.get("no_face")),
-                "emotion": s.get("emotion"),
+                "emotion": b.get("emotion") or s.get("emotion"),
+                "camera_angle": b.get("camera_angle") or s.get("camera_angle") or "",
+                "speech_start": b.get("speech_start", s.get("speech_start", 0) if len(s["beats"]) == 1 else 0),
+                "hook_type": b.get("hook_type") or (s.get("hook_type") if st == 0 else ""),
+                "payoff_type": b.get("payoff_type") or (s.get("payoff_type") if b is s["beats"][-1] else ""),
             })
     return out
 
 
-def review_script(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
-    """开拍前 0-GPU 剧情与分镜审定：5 维结构化打分、语速/动作因果/设定一致性检查并写出审定报告。"""
+def _script_report(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
+    """按实际剧本与预计剪辑节奏做六维审定。"""
     from filmkit import script_review as sr_mod
 
-    ep_meta = {"title": spec.title, "story_text": f"{spec.project_name} 第{spec.episode_num}集《{spec.title}》"}
+    ep_meta = {"title": spec.title, "story_text": spec.story_text or f"{spec.project_name} 第{spec.episode_num}集《{spec.title}》"}
     props_meta = [
         {"name": str(v.get("name") or k), "category": str(v.get("category") or "weapon"), "description": str(v.get("description") or "")}
         for k, v in (spec.prop_bible or {}).items()
@@ -570,15 +588,88 @@ def review_script(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
         props=props_meta or None,
         use_llm=use_llm,
     )
+    report["review_risks"] = sr_mod.review_risks(report)
+    # 版本同时绑定多拍动作、台词、出场角色、剧集身份和预计剪辑。生成素材不会变更剧本批准记录。
+    report["review_id"] = digest({
+        "slug": spec.slug, "title": spec.title, "story": ep_meta["story_text"],
+        "shots": [_p()._shot_cache_spec(s) for s in spec.shots], "characters": spec.characters_meta,
+        "props": props_meta, "scenes": scenes_meta, "script_hash": report["script_hash"],
+    })
+    return report
+
+
+def review_script(spec: FilmSpec, *, use_llm: bool = False) -> dict[str, Any]:
+    report = _script_report(spec, use_llm=use_llm)
     spec.film_dir.mkdir(parents=True, exist_ok=True)
     out_p = spec.film_dir / "script_review_report.json"
-    out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_record(out_p, report)
     _p().log(f"=== [SCRIPT REVIEW ({report['method']})] {spec.slug} 综合评分 {report['overall_score']}/100 | verdict={report['verdict']} ===")
     _p().log(f"  {report['summary']}")
     for f in report.get("findings") or []:
         tag = f"镜#{f['shot_idx']}" if f.get("shot_idx") else "全集"
         _p().log(f"  [{f['severity'].upper()}][{f['category']}][{tag}] {f['title']} -> {f['suggestion']}")
-    _p().log(f"  报告已保存 -> {out_p}")
+    _p().log(f"  审稿版本 {report['review_id']}，报告已保存 -> {out_p}")
+    return report
+
+
+SCRIPT_REVIEW_POLICIES = ("risk", "required", "warn")
+
+
+def approve_script(spec: FilmSpec, *, review_id: str, note: str) -> None:
+    """剧本批准独立于成片确认，仅匹配显式审阅的版本。"""
+    report = _script_report(spec)
+    if not note.strip():
+        raise SystemExit("请填写人工审阅意见 --note")
+    if review_id != report["review_id"] or not spec.shots:
+        raise SystemExit("审稿版本缺失或剧本已变化，先运行 review 复核当前版本")
+    saved = read_record(spec.film_dir / "script_review_report.json")
+    if saved.get("review_id") != review_id:
+        raise SystemExit("没有对应版本的审稿报告，先运行 review")
+    decision = {
+        "review_id": review_id, "note": note.strip(), "approved_at": time.time(),
+        "risks": _combined_risks(report, saved), "review": saved,
+    }
+    history = spec.film_dir / ".versions" / "script_approvals"
+    history.mkdir(parents=True, exist_ok=True)
+    write_record(history / f"{digest(decision)}.json", decision)
+    write_record(spec.film_dir / ".script_approved.json", decision)
+    _p().log(f"已记录剧本审阅意见，版本 {review_id}")
+
+
+def _combined_risks(report, saved):
+    """同版深度审稿新增的阻断项需要一并复核；旧报告不能抵消本次规则结果。"""
+    from filmkit.script_review import review_risks
+
+    risks = list(report["review_risks"])
+    if saved.get("review_id") == report["review_id"] and saved.get("method") == "llm+rules":
+        risks.extend(review_risks(saved))
+    return list(dict.fromkeys(risks))
+
+
+def ensure_script_reviewed(spec: FilmSpec) -> dict[str, Any]:
+    """统一脚本、规格与直接调用。始终从输入重算，历史高分报告不能替代人工批准。"""
+    policy = (spec.script_review_policy or os.environ.get("FILMKIT_SCRIPT_REVIEW_POLICY") or "risk").strip().lower()
+    if policy not in SCRIPT_REVIEW_POLICIES:
+        raise ValueError(f"不支持的审稿设置 {policy}，请选择 risk、required 或 warn")
+    if not spec.shots:
+        raise SystemExit("没有可拍分镜")
+    report = _script_report(spec)
+    saved = read_record(spec.film_dir / "script_review_report.json")
+    risks = report["review_risks"] = _combined_risks(report, saved)
+    approval = read_record(spec.film_dir / ".script_approved.json")
+    approved = (
+        approval.get("review_id") == report["review_id"] and approval.get("risks") == risks
+        and isinstance(approval.get("note"), str) and bool(approval["note"].strip())
+        and isinstance(approval.get("review"), dict) and approval["review"].get("review_id") == report["review_id"]
+    )
+    spec.film_dir.mkdir(parents=True, exist_ok=True)
+    # 不覆盖手工触发的深度审稿，单独保存本次开拍判断及逐镜建议。
+    write_record(spec.film_dir / "pre_shoot_review.json", {**report, "approved": approved, "policy": policy})
+    _p().log(f"[开拍审稿] {report['summary']} 复核事项 {len(risks)} 项，已批准={approved}")
+    if not approved and (policy == "required" or (policy == "risk" and risks)):
+        reasons = "\n".join(risks[:6]) or "当前要求人工审阅剧本"
+        raise SystemExit(f"开拍前请复核剧本\n{reasons}\n运行 review 查看修改建议。"
+                         "改稿重审或经人工复核后运行 approve-script 并填写 --review-id 和 --note。")
     return report
 
 
@@ -588,15 +679,16 @@ def polish_script(spec: FilmSpec, *, max_rounds: int = 2, target_score: int = 85
 
     _p().load_gemini_credentials()
     report = review_script(spec, use_llm=bool(os.environ.get("GEMINI_API_KEY")))
-    total_sec = round(sum(float(s.get("duration") or (int(s.get("length") or 243) / 24.0)) for s in spec.shots), 1)
+    total_sec = report["metrics"]["total_duration_sec"]
 
     # 把现有分场脚本规整为编剧室 initial_draft，直入 Stage 3 真多轮审稿-改稿闭环
     init_scenes = []
     for s in spec.shots:
+        names = {**spec.person_of, **(s.get("cast_names") or {})}
         init_scenes.append({
             "scene_idx": int(s.get("idx") or len(init_scenes) + 1),
             "location": str(s.get("location") or ""),
-            "cast": [str((s.get("cast_names") or {}).get(k) or k) for k in (s.get("refs") or [])],
+            "cast": [str(names.get(k) or k) for k in (s.get("cast") or s.get("refs") or [])],
             "emotion": str(s.get("emotion") or "tension"),
             "conflict": str(s.get("conflict") or ""),
             "twist": str(s.get("twist") or ""),
@@ -604,20 +696,25 @@ def polish_script(spec: FilmSpec, *, max_rounds: int = 2, target_score: int = 85
             "beats": [
                 {
                     "at": float(b.get("at") or 0.0),
-                    "speaker": str((s.get("cast_names") or {}).get(b.get("speaker") or "") or b.get("speaker") or ""),
+                    "speaker": str(names.get(b.get("speaker") or "") or b.get("speaker") or ""),
                     "objective": str(b.get("objective") or ""),
                     "subtext": str(b.get("subtext") or ""),
-                    "physical_tell": str(b.get("micro_acting") or b.get("action") or ""),
-                    "line": str(b.get("line") or ""),
+                    "physical_tell": str(b.get("micro_acting") or b.get("action") or b.get("prompt") or ""),
+                    "line": str(b.get("line") or b.get("dialogue") or ""),
                     "tone": str(b.get("tone") or ""),
                     "eyeline_hint": str(b.get("eyeline") or "near_axis"),
                 }
-                for b in (s.get("beats") or [])
+                for b in (s.get("beats") or [s])
             ],
         })
     initial_draft = {
         "episode_title": spec.title,
-        "logline": f"{spec.project_name} 第{spec.episode_num}集《{spec.title}》",
+        "logline": spec.story_text or f"{spec.project_name} 第{spec.episode_num}集《{spec.title}》",
+        "revision_notes": [
+            {"shot_idx": f["shot_idx"], "issue": f["title"], "rewrite_directive": f["suggestion"]}
+            for f in report["findings"] if f["severity"] in ("error", "warn")
+        ],
+        "opening_candidates": report["metrics"]["viral"].get("opening_candidates", []),
         "hook_3s": str((init_scenes[0]["beats"][0].get("physical_tell") or init_scenes[0]["beats"][0].get("line")) if init_scenes and init_scenes[0].get("beats") else ""),
         "cliffhanger": str((init_scenes[-1]["beats"][-1].get("line") or init_scenes[-1]["beats"][-1].get("physical_tell")) if init_scenes and init_scenes[-1].get("beats") else ""),
         "scenes": init_scenes,
@@ -670,8 +767,10 @@ def polish_script(spec: FilmSpec, *, max_rounds: int = 2, target_score: int = 85
         h3_out.write_text(json.dumps(wr_result.get("director_spec") or {}, ensure_ascii=False, indent=2), encoding="utf-8")
         _p().log(f"[POLISH DONE] 多智能体编剧室终审 {wr_result['overall_score']}/100 ({len(wr_result['rounds'])} 轮) -> {out_md} | {h3_out}")
     else:
+        notes = [f"- {f['issue']}。{f['rewrite_directive']}" for f in initial_draft["revision_notes"]]
         out_md.write_text(
-            f"# 剧本打磨报告：{spec.title} ({spec.slug})\n- 初审评分：{report['overall_score']}/100 ({report['verdict']})\n- 说明：未配置在线 LLM 凭据，仅输出规则审定报告。\n",
+            f"# 剧本打磨报告 · {spec.title}\n\n初审评分 {report['overall_score']}/100。未生成新稿，保留原稿与修改建议。\n\n"
+            + "\n".join(notes) + "\n",
             encoding="utf-8",
         )
         _p().log(f"[POLISH DONE] 剧本打磨报告 -> {out_md} | {out_json}")
@@ -681,7 +780,9 @@ def polish_script(spec: FilmSpec, *, max_rounds: int = 2, target_score: int = 85
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="python -m filmkit.production", description="单片制片公共流水线")
     ap.add_argument("script", help="制片脚本路径（只声明分镜/参考照/风格）")
-    ap.add_argument("cmd", choices=["review", "polish", "preflight", "render", "rescore", "master", "confirm", "upscale", "all"])
+    ap.add_argument("cmd", choices=["review", "approve-script", "polish", "preflight", "render", "rescore", "face-lock", "master", "confirm", "upscale", "all"])
+    ap.add_argument("--script-review-policy", choices=SCRIPT_REVIEW_POLICIES, help="风险复核、逐稿批准或仅警告")
+    ap.add_argument("--review-id", default="", help="已审阅的剧本版本")
     ap.add_argument("--shots", default="", help="只重拍这些镜号，逗号分隔（render 用）")
     ap.add_argument("--allow-qc-fail", action="store_true", help="仅封装本地审片版，含异常时禁止自动发布")
     ap.add_argument("--no-publish", action="store_true", help="不上传 MinIO、不同步演播台")
@@ -690,17 +791,21 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--rounds", type=int, default=2, help="polish 多轮打磨轮数")
     ap.add_argument("--llm", action="store_true", help="review 时启用 LLM 深度编剧语义审稿")
     ap.add_argument("--fast", action="store_true", help="启用快速版 8 步 Turbo+SolAttn 单遍直拍（台词错读自动快补 1 遍）")
-    ap.add_argument("--note", default="", help="confirm 时记录的备注")
+    ap.add_argument("--note", default="", help="剧本批准或成片确认时记录的意见")
     args = ap.parse_args(argv)
     if args.fast:
         os.environ["FILMKIT_FAST_TURBO"] = "1"
     spec, _ = _p().load_spec(args.script)
+    if args.script_review_policy:
+        spec.script_review_policy = args.script_review_policy
     if args.cmd not in ("preflight", "review", "polish"):
         spec.film_dir.mkdir(parents=True, exist_ok=True)
         _output_guard = lock_output(spec.film_dir)
     only = {int(x) for x in args.shots.split(",") if x.strip()} or None
     if args.cmd == "review":
         review_script(spec, use_llm=bool(args.llm))
+    elif args.cmd == "approve-script":
+        approve_script(spec, review_id=args.review_id, note=args.note)
     elif args.cmd == "polish":
         polish_script(spec, max_rounds=int(args.rounds))
     elif args.cmd == "preflight":
@@ -709,6 +814,8 @@ def main(argv: list[str] | None = None) -> None:
         _p().render(spec, only=only)
     elif args.cmd == "rescore":
         rescore(spec)
+    elif args.cmd == "face-lock":
+        _p().face_lock_raw(spec, only=only)
     elif args.cmd == "master":
         _p().master(spec, allow_qc_fail=args.allow_qc_fail, publish=not args.no_publish)
     elif args.cmd == "confirm":

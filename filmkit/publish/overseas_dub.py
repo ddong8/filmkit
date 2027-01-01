@@ -18,6 +18,32 @@ LANG_SPEAKING_BUDGET: dict[str, dict[str, Any]] = {
     "ko": {"label": "한국어", "unit": "chars", "max_per_sec": 4.8, "default_voice": "ko-KR-SunHiNeural"},
 }
 
+# 出海译制按目标语种自动映射合规 AI 生成提示文案，避免把中文「AI生成」硬烧到外语海外成片
+LANG_AI_LABEL_TEXT: dict[str, str] = {
+    "en": "AI Generated",
+    "es": "Generado por IA",
+    "id": "Dibuat AI",
+    "ja": "AI生成",
+    "ko": "AI 생성",
+    "zh": "AI生成",
+}
+
+
+def resolve_overseas_ai_label(
+    target_lang: str,
+    *,
+    ai_label: bool | None = None,
+    ai_label_text: str = "",
+) -> dict[str, Any]:
+    """解析出海译制片的 AI 生成标识配置：默认按目标语种本地化文案，显式 ai_label=False 时关闭硬烧（适配海外平台原生声明）。"""
+    from filmkit import video as vid
+
+    if ai_label is False:
+        return vid.resolve_ai_label_config(False)
+    lang = str(target_lang or "en").strip().lower()
+    text = str(ai_label_text or "").strip() or LANG_AI_LABEL_TEXT.get(lang, "AI Generated")
+    return vid.resolve_ai_label_config(True if ai_label is True else None, text=text)
+
 _SRT_TIME_RE = re.compile(
     r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
 )
@@ -188,6 +214,8 @@ def synthesize_overseas_dub_video(
     lip_sync_runner: Callable[[Path, Path, str], Path] | None = None,
     per_shot_lip_sync: bool = True,
     burn_subtitles: bool = True,
+    ai_label: bool | None = None,
+    ai_label_text: str = "",
     ffmpeg: str | None = None,
 ) -> dict[str, Any]:
     """出海译制全链路成片压制（v6.2.0）：
@@ -358,14 +386,37 @@ def synthesize_overseas_dub_video(
                     lip_synced = True
                     lip_synced_segments = 1
 
-        # 合并画面、外语音轨与可选外语硬字幕
+        # 出海译制按目标语种决定 AI 生成标识（默认本地化文案；显式 ai_label=False 时适配海外平台原生 AI 标签声明、不硬烧）
+        src_label = vid.read_ai_label_sidecar(src_v)
+        vw, vh = vid.probe_resolution(video_in, ff, fp)
+        localized_label = resolve_overseas_ai_label(lang, ai_label=ai_label, ai_label_text=ai_label_text)
+        if not localized_label["enabled"]:
+            label_cfg = None
+            label_meta = dict(localized_label)
+        else:
+            # 仅在源画面尚未自带标识（或对口型覆盖了标识）时，用目标语种本地化文案补标，避免叠加第二个标识或烧中文字
+            needed = vid.ai_label_needed(video_in, ff, fp, label=localized_label, meta=src_label) if (vw > 0 and vh > 0) else None
+            label_cfg = dict(localized_label) if needed is not None else None
+            label_meta = None
         if burn_subtitles and srt_path.is_file():
             srt_esc = str(srt_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
             vf_sub = f"subtitles='{srt_esc}':force_style='FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&HDD000000,Outline=2,MarginV=36'"
+            if label_cfg is not None:
+                vf_sub, label_meta = vid.ai_label_filter(vw, vh, label=label_cfg, pre=vf_sub, ffmpeg=ff)
             cmd_mux = [
                 ff, "-y", "-v", "error", "-i", str(video_in), "-i", str(out_audio),
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-vf", vf_sub,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
+                str(out_video),
+            ]
+        elif label_cfg is not None:
+            vf_lbl, label_meta = vid.ai_label_filter(vw, vh, label=label_cfg, ffmpeg=ff)
+            cmd_mux = [
+                ff, "-y", "-v", "error", "-i", str(video_in), "-i", str(out_audio),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-vf", vf_lbl,
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
                 str(out_video),
@@ -379,16 +430,29 @@ def synthesize_overseas_dub_video(
             ]
         r_mux = subprocess.run(cmd_mux, capture_output=True)
         if r_mux.returncode != 0 or not out_video.is_file():
-            # 某些容器缺少 libass/字体导致烧录失败时自动降级为无损换音轨成片
-            cmd_fb = [
-                ff, "-y", "-v", "error", "-i", str(video_in), "-i", str(out_audio),
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
-                str(out_video),
-            ]
+            # 某些容器缺少 libass/字体导致烧录失败时自动降级为换音轨成片（缺标识的画面仍要补标识，不能降级成无标识）
+            if label_cfg is not None:
+                vf_lbl, label_meta = vid.ai_label_filter(vw, vh, label=label_cfg, ffmpeg=ff)
+                cmd_fb = [
+                    ff, "-y", "-v", "error", "-i", str(video_in), "-i", str(out_audio),
+                    "-map", "0:v:0", "-map", "1:a:0", "-vf", vf_lbl,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
+                    str(out_video),
+                ]
+            else:
+                cmd_fb = [
+                    ff, "-y", "-v", "error", "-i", str(video_in), "-i", str(out_audio),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
+                    str(out_video),
+                ]
             r_fb = subprocess.run(cmd_fb, check=False, capture_output=True)
             if r_fb.returncode != 0 or not out_video.is_file():
                 raise RuntimeError(f"外语成片封装失败: {r_mux.stderr.decode('utf-8', 'replace')[:240]}")
+        out_label = label_meta or src_label
+        if out_label:
+            vid.write_ai_label_sidecar(out_video, out_label)
 
     return {
         "target_lang": lang,
@@ -398,5 +462,6 @@ def synthesize_overseas_dub_video(
         "lip_synced": lip_synced,
         "lip_synced_segments": lip_synced_segments,
         "synthesized_cues": len(seg_files),
+        "ai_label": vid.ai_label_summary(out_label),
         "size_bytes": out_video.stat().st_size,
     }

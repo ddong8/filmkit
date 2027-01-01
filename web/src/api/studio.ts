@@ -67,6 +67,12 @@ export interface StoryLedger {
 }
 
 export interface WritersRoomPitch {
+  opening_action?: string;
+  choice?: string;
+  payoff?: string;
+  audience_fit?: string;
+  risks?: string[];
+  excluded?: string[];
   id: string;
   angle?: string;
   episode_title?: string;
@@ -174,6 +180,7 @@ export interface WritersRoomRound {
 }
 
 export interface WritersRoomReport {
+  review_passed?: boolean;
   director_spec?: {
     direction_audit?: {
       restored_scenes: number[];
@@ -426,6 +433,7 @@ export interface StudioSettings {
   tts_model: string;
   upscale_enabled?: boolean;
   require_script_approval_before_shoot?: boolean;
+  review_story_risks_before_shoot?: boolean;
   upscale_model?: "7b_fp16" | "7b_sharp_fp16" | "7b_int8" | "3b_int8" | string;
   upscale_segment_frames?: number;
   upscale_color_correction?: "wavelet" | "lab" | "adain" | "none" | string;
@@ -573,12 +581,35 @@ export interface StudioSettings {
 export interface ScriptReviewFinding {
   id: string;
   severity: "error" | "warn" | "info" | string;
-  category: "narrative" | "dialogue" | "continuity" | "causality" | "cinematography" | string;
+  category: "narrative" | "dialogue" | "continuity" | "causality" | "cinematography" | "viral" | string;
   shot_idx: number | null;
   title: string;
   detail: string;
   suggestion: string;
   source?: string;
+}
+
+/** v6.3 爆款情绪维度的确定性指标（钩子/情绪曲线/反转/爽点/台词/题材合规） */
+export interface ScriptReviewViralMetrics {
+  applicable?: boolean;
+  total_duration_sec?: number;
+  open_info_points?: number;
+  hook_types?: string[];
+  goal_line_at_sec?: number | null;
+  intensity_curve?: number[];
+  flat_pairs?: number;
+  first_twist_sec?: number | null;
+  end_hook?: boolean;
+  payoff_beats?: Array<{ type: string; label: string; shot_idx: number; at: number }>;
+  payoff_counts?: Record<string, number>;
+  payoffs_per_min?: number;
+  exclaim_line_ratio?: number;
+  long_sentence_count?: number;
+  jargon_stacked_lines?: number;
+  dialogue_ratio?: number;
+  genre_guess?: string;
+  compliance_risks?: Record<string, string[]>;
+  llm?: Record<string, unknown>;
 }
 
 export interface ScriptReviewReport {
@@ -592,11 +623,12 @@ export interface ScriptReviewReport {
     continuity: number;
     causality: number;
     cinematography: number;
+    viral?: number;
   };
   verdict: "pass" | "needs_revision" | "fail" | string;
   summary: string;
   findings: ScriptReviewFinding[];
-  metrics?: Record<string, number>;
+  metrics?: Record<string, unknown> & { viral?: ScriptReviewViralMetrics };
   script_hash?: string;
   created_at?: number;
 }
@@ -791,6 +823,12 @@ export interface EpisodeProductionMetrics {
 }
 
 export interface RetentionFeedbackReport {
+  sample_sufficient?: boolean;
+  minimum_sample?: number;
+  metric_samples?: Record<string, number>;
+  metric_sufficient?: Record<string, boolean>;
+  segments?: Array<{platform: string; episode_id: string; version: string; window: string; views: number;
+    hook_3s_rate: number | null; retention_30s_rate: number | null; completion_rate: number | null}>;
   project_id: string;
   scope: "project" | "project_blended" | "global" | "global_blended" | "cold_start" | string;
   sample_views: number;
@@ -1306,7 +1344,14 @@ export interface UsageLogItem {
   created_at: number;
 }
 
-export interface WatchAnalyticsDramaStat {
+interface WatchTimedSamples {
+  hook_3s_samples?: number;
+  retention_30s_samples?: number;
+}
+
+export interface WatchAnalyticsDramaStat extends WatchTimedSamples {
+  ep1_uv?: number;
+  full_watch_rate?: number;
   project_id: string;
   project_name: string;
   slug: string;
@@ -1321,7 +1366,8 @@ export interface WatchAnalyticsDramaStat {
   hit_score?: number;
 }
 
-export interface WatchAnalyticsEpisodeStat {
+export interface WatchAnalyticsEpisodeStat extends WatchTimedSamples {
+  full_watch_rate?: number;
   episode_id: string;
   project_id: string;
   project_name: string;
@@ -1341,13 +1387,21 @@ export interface WatchRetentionStage {
   label: string;
   count: number;
   rate: number;
+  base?: number;
 }
 
 export interface WatchAnalyticsOverview {
   days: number;
-  summary: {
+  summary: WatchTimedSamples & {
+    hook_3s_uv?: number;
+    retention_30s_uv?: number;
     total_views: number;
     unique_viewers: number;
+    ep1_uv?: number;
+    ep1_finished_uv?: number;
+    ep2_after_finish_24h_uv?: number;
+    ep2_after_finish_24h_rate?: number;
+    full_watch_rate?: number;
     period_views: number;
     period_uv: number;
     hook_3s_rate?: number;
@@ -1406,7 +1460,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: "same-origin", ...init });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) throw new UnauthorizedError(data.error || "请先登录");
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw new Error(data.error || (typeof data.detail === "string" ? data.detail : `HTTP ${res.status}`));
   return data as T;
 }
 
@@ -1416,7 +1470,28 @@ const jsonInit = (method: string, body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 });
 
+export interface Screening {
+  id: string;
+  episode_id: string;
+  next_id: string;
+  start: number;
+  end: number;
+  duration: number;
+  minimum: number;
+  state: "preparing" | "draft" | "open" | "closed" | "failed";
+  arms: { arm: "A" | "B"; n: number; hook: number; stay: number; finishes: number; follows: number; avg_watch_sec?: number }[];
+  note: string;
+}
+
 export const studioApi = {
+  listScreenings: (pid: string) => req<{items: Screening[]}>(`/api/studio/projects/${pid}/screenings`),
+  prepareScreening: (
+    pid: string,
+    body: Pick<Screening, "episode_id" | "next_id" | "start" | "end" | "minimum"> & { async_render?: boolean },
+  ) =>
+    req<Screening>(`/api/studio/projects/${pid}/screenings`, jsonInit("POST", body)),
+  toggleScreening: (id: string, action: "open" | "closed") =>
+    req<Screening>(`/api/studio/screenings/${id}/${action}`, { method: "POST" }),
   listVoices: () => req<{ voices: VoiceOption[] }>("/api/studio/voices"),
   previewVoice: (text: string, voice: string, rate = "+0%", pitch = "+0Hz") =>
     req<{ url: string; engine?: string }>(
@@ -1618,7 +1693,7 @@ export const studioApi = {
   checkEpisodeStreamVideo: (eid: string) =>
     req<{ ready: boolean; variant: string }>(`/api/studio/episodes/${eid}/stream-video?check=true`),
 
-  aiBreakdown: (eid: string, story_text: string, shots: number, opts?: { use_writers_room?: boolean; max_rounds?: number; target_score?: number }) =>
+  aiBreakdown: (eid: string, story_text: string, shots: number, opts?: { audience?: string; comparables?: string[]; use_writers_room?: boolean; max_rounds?: number; target_score?: number }) =>
     req<{ model: string; project: Project; characters: Character[]; shots: Shot[]; writers_room?: WritersRoomReport; story_ledger?: StoryLedger }>(
       `/api/studio/episodes/${eid}/ai-breakdown`,
       jsonInit("POST", { story_text, shots, ...(opts || {}) })
@@ -1632,6 +1707,8 @@ export const studioApi = {
       num_scenes?: number;
       shots?: number;
       pitch_count?: number;
+      audience?: string;
+      comparables?: string[];
       max_rounds?: number;
       target_score?: number;
       output_format?: "studio_shots" | "h3_scenes";
@@ -2364,6 +2441,8 @@ export const studioApi = {
     pid: string,
     payload: {
       platform: string;
+      version?: string;
+      window?: string;
       views: number;
       hook_3s_rate?: number;
       retention_30s_rate?: number;

@@ -625,8 +625,11 @@ def register_qc_storage_routes(
             crf=16, preset="fast", threads=4, loudnorm=True, target_lufs=-15.0,
             film_finish=False, film_mastering=eff_mastering,
             output_fps=target_fps, strip_metadata=True,
+            ai_label=vid.resolve_ai_label_config(st.get("ai_label", True), text=st.get("ai_label_text")),
         )
-        ok, errs, warns = verify_film(out_mp4, ff, fp)
+        ok, errs, warns = verify_film(
+            out_mp4, ff, fp, require_ai_label=bool(vid.resolve_ai_label_config(st.get("ai_label", True))["enabled"]) or None,
+        )
         if not ok:
             raise HTTPException(status_code=500, detail=f"快封成片自检失败: {errs}")
 

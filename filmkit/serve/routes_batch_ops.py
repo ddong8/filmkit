@@ -218,14 +218,9 @@ def register_batch_ops_routes(
         return {"ok": True, "canceled": True, "batch": updated}
 
     def _enforce_script_approval_gate(eid: str) -> None:
-        st_cfg = studio.get_settings()
-        if not bool(st_cfg.get("require_script_approval_before_shoot", False)):
-            return
-        if not studio.is_script_approved_fresh(eid):
-            raise HTTPException(
-                status_code=409,
-                detail="已启用开拍前剧本审定门禁：请先在「前期剧情审定」面板完成审稿并点击「审定通过」解锁开拍（若刚改过剧本/分镜需重新审定）",
-            )
+        from filmkit.serve.routes_script_review import check_shoot_review
+
+        check_shoot_review(studio, eid)
 
     @router.post("/episodes/{eid}/batch-generate")
     def batch_generate_episode(eid: str, body: BatchGenerateReq):

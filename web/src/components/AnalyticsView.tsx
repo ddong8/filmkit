@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -22,6 +22,10 @@ import { RetentionFeedbackCard } from "./studio/RetentionFeedbackCard";
 
 interface Props {
   onUnauthorized: () => void;
+}
+
+function percent(value?: number): string {
+  return value == null ? "—" : value.toFixed(1) + "%";
 }
 
 const ACTION_LABELS: Record<string, string> = {
@@ -51,26 +55,42 @@ export function AnalyticsView({ onUnauthorized }: Props) {
   const [watchDays, setWatchDays] = useState<number>(30);
   const [watchTab, setWatchTab] = useState<"drama" | "episode">("drama");
   const [loading, setLoading] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [loadError, setLoadError] = useState(false);
+  const requestId = useRef(0);
 
   const load = useCallback(async (daysArg?: number) => {
     const targetDays = daysArg ?? watchDays;
+    const id = ++requestId.current;
     setLoading(true);
+    setLoadError(false);
     try {
-      setData(await studioApi.getAnalytics(50, targetDays));
+      const next = await studioApi.getAnalytics(50, targetDays);
+      if (id === requestId.current) setData(next);
     } catch (err) {
+      if (id !== requestId.current) return;
       if (err instanceof UnauthorizedError) onUnauthorized();
+      else setLoadError(true);
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }, [onUnauthorized, watchDays]);
 
   useEffect(() => {
-    load(watchDays);
+    void load(watchDays);
+    return () => { requestId.current += 1; };
   }, [load, watchDays]);
 
   if (!data) {
+    if (loadError) return (
+      <button type="button" onClick={() => void load()} className="p-6 text-xs text-cyan-300">
+        未能读取看板，点击重试
+      </button>
+    );
     return <div className="p-6 text-xs text-slate-400">正在加载数据看板…</div>;
   }
+
+  const watch = data.watch_analytics?.summary;
 
   const kpis = [
     { label: "影视项目", value: data.inventory.projects, icon: Layers, accent: "text-blue-400" },
@@ -92,7 +112,7 @@ export function AnalyticsView({ onUnauthorized }: Props) {
   ];
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-base font-semibold text-slate-100">数据统计与成本审计看板</h2>
@@ -112,7 +132,7 @@ export function AnalyticsView({ onUnauthorized }: Props) {
           <button
             type="button"
             disabled={loading}
-            onClick={() => load(watchDays)}
+            onClick={() => { setRevision((n) => n + 1); void load(watchDays); }}
             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-blue-500 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -121,19 +141,20 @@ export function AnalyticsView({ onUnauthorized }: Props) {
         </div>
       </div>
 
-      <RetentionFeedbackCard onUnauthorized={onUnauthorized} />
+      {loadError && <p role="alert" className="text-xs text-rose-300">更新失败，当前仍展示上一次读取的数据。</p>}
+      <RetentionFeedbackCard onUnauthorized={onUnauthorized} revision={revision} />
 
       {/* 观众观看与完播数据看板（公开站 https://film.ihasy.com 实时聚合） */}
-      {data.watch_analytics && (
-        <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+      {data.watch_analytics && watch && (
+        <div className="min-w-0 space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-3 sm:p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
                 <BarChart3 className="h-4 w-4 text-rose-400" />
-                观众观看与完播数据看板
+                公开站观看表现 · 近 {data.watch_analytics.days} 天
               </h3>
               <p className="mt-0.5 text-[11px] text-slate-400">
-                公开站 30 分钟去重防刷播放量、独立访客 UV、完播率与连播追更转化率（隐私哈希匿名统计）
+                同一访客同一集在 30 分钟内只计一次播放。留存按访客与剧集去重，观看至片尾按 100% 进度统计。
               </p>
             </div>
             <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
@@ -157,30 +178,30 @@ export function AnalyticsView({ onUnauthorized }: Props) {
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
             {[
               {
-                label: "总播放量",
-                value: data.watch_analytics.summary.total_views.toLocaleString(),
-                sub: `近${watchDays}天 ${data.watch_analytics.summary.period_views}`,
+                label: "播放量",
+                value: watch.total_views.toLocaleString(),
+                sub: "站内播放事件",
                 icon: Eye,
                 accent: "text-rose-400",
               },
               {
-                label: "独立访客 UV",
-                value: data.watch_analytics.summary.unique_viewers.toLocaleString(),
-                sub: `近${watchDays}天 ${data.watch_analytics.summary.period_uv}`,
+                label: "独立访客",
+                value: watch.unique_viewers.toLocaleString(),
+                sub: "匿名标识去重",
                 icon: Users,
                 accent: "text-blue-400",
               },
               {
-                label: "平均完播率",
-                value: `${data.watch_analytics.summary.avg_completion_rate.toFixed(1)}%`,
-                sub: "观看进度 ≥ 85%",
+                label: "观看至片尾",
+                value: watch.total_views ? percent(watch.full_watch_rate) : "—",
+                sub: "达到 85% 进度 " + (watch.total_views ? percent(watch.avg_completion_rate) : "—"),
                 icon: PlayCircle,
                 accent: "text-emerald-400",
               },
               {
-                label: "追更转化率",
-                value: `${data.watch_analytics.summary.sequel_conversion_rate.toFixed(1)}%`,
-                sub: "自动/点击连播下集",
+                label: "24 小时追看",
+                value: watch.ep1_finished_uv ? percent(watch.ep2_after_finish_24h_rate) : "—",
+                sub: watch.ep1_finished_uv ? (watch.ep2_after_finish_24h_uv ?? 0) + " / " + watch.ep1_finished_uv + " 个访客" : "暂无首集完播样本",
                 icon: TrendingUp,
                 accent: "text-amber-400",
               },
@@ -205,7 +226,7 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                   <Icon className={`h-3.5 w-3.5 shrink-0 ${accent}`} />
                 </div>
                 <div className="mt-1.5 text-lg font-bold tabular-nums text-slate-100">{value}</div>
-                <div className="mt-0.5 truncate text-[10px] text-slate-500">{sub}</div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-slate-400">{sub}</div>
               </div>
             ))}
           </div>
@@ -214,20 +235,22 @@ export function AnalyticsView({ onUnauthorized }: Props) {
           {data.watch_analytics.retention_funnel && data.watch_analytics.retention_funnel.length > 0 && (
             <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                <span>观众留存漏斗（选题与前 3 秒钩子效果诊断）</span>
+                <span>观看留存</span>
                 <span className="tabular-nums text-amber-300">
-                  首集→次集跨集转化 {(data.watch_analytics.summary.ep1_to_ep2_rate ?? 0).toFixed(1)}%
+                  开播首集后进入次集 {watch.ep1_uv ? percent(watch.ep1_to_ep2_rate) : "—"}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              <div className="grid grid-cols-2 gap-2 lg:grid-cols-5">
                 {data.watch_analytics.retention_funnel.map((st, idx) => (
                   <div key={st.stage} className="rounded-md border border-slate-800/80 bg-slate-900/70 p-2">
-                    <div className="flex items-center justify-between gap-1 text-[10px] text-slate-400">
-                      <span className="truncate">{st.label}</span>
-                      <span className="font-mono text-slate-300">{st.count}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400">
+                      <span>{st.stage === "sequel" ? "24 小时追看" : st.label}</span>
+                      <span className="break-all font-mono text-slate-300">
+                        {st.base === 0 ? "暂无样本" : st.base ? st.count + " / " + st.base : st.count}
+                      </span>
                     </div>
                     <div className="mt-1 text-sm font-bold tabular-nums text-slate-100">
-                      {st.rate.toFixed(1)}%
+                      {(st.base ?? (st.stage === "sequel" ? watch.ep1_finished_uv : watch.total_views)) ? percent(st.rate) : "—"}
                     </div>
                     <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                       <div
@@ -242,12 +265,16 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                                   ? "bg-emerald-400"
                                   : "bg-indigo-400"
                         }`}
-                        style={{ width: `${Math.max(4, Math.min(100, st.rate))}%` }}
+                        style={{ width: `${Math.max(0, Math.min(100, st.rate))}%` }}
                       />
                     </div>
                   </div>
                 ))}
               </div>
+              <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
+                3 秒和 30 秒留存只统计能确认片长达到对应时长的播放。横线表示暂无适用样本。
+                24 小时追看以有第二集且看完首集的访客为分母，统计随后 24 小时内进入第二集并观看至少 3 秒的访客，包含自动连播。
+              </p>
             </div>
           )}
 
@@ -258,12 +285,12 @@ export function AnalyticsView({ onUnauthorized }: Props) {
             return (
               <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
                 <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
-                  <span>近 14 日播放趋势</span>
+                  <span>近 {trend.length} 日播放趋势</span>
                   <span className="tabular-nums">峰值 {Math.max(...trend.map((t) => t.views))} 次/日</span>
                 </div>
                 <div className="flex h-24 items-end gap-1.5">
                   {trend.map((day) => {
-                    const hPct = Math.max(6, Math.round((day.views / maxViews) * 100));
+                    const hPct = (day.views / maxViews) * 100;
                     return (
                       <div key={day.date} className="flex min-w-0 flex-1 flex-col items-center gap-1">
                         <div className="flex h-16 w-full items-end">
@@ -312,7 +339,7 @@ export function AnalyticsView({ onUnauthorized }: Props) {
             {watchTab === "drama" ? (
               data.watch_analytics.by_drama.length === 0 ? (
                 <p className="py-4 text-center text-xs text-slate-500">
-                  暂无观众播放记录；访客在公开站观看短剧后将自动统计播放量、完播率与追更转化率。
+                  当前时间范围内暂无播放记录。
                 </p>
               ) : (
                 <>
@@ -325,10 +352,10 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                         </div>
                         <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                           <span>UV {d.unique_viewers}</span>
-                          <span>3s {(d.hook_3s_rate ?? 0).toFixed(0)}%</span>
-                          <span>完播 {d.completion_rate.toFixed(1)}%</span>
-                          <span>追更 {(d.ep1_to_ep2_rate ?? d.sequel_rate).toFixed(1)}%</span>
-                          <span className="text-amber-300">热度 {(d.hit_score ?? 0).toFixed(0)}</span>
+                          <span>3 秒留存 {d.hook_3s_samples === 0 ? "—" : percent(d.hook_3s_rate)}</span>
+                          <span>看至片尾 {percent(d.full_watch_rate)}</span>
+                          <span>首集到次集 {d.ep1_uv ? percent(d.ep1_to_ep2_rate) : "—"}</span>
+                          <span>达到 85% {percent(d.completion_rate)}</span>
                         </div>
                       </div>
                     ))}
@@ -341,9 +368,9 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                           <th className="py-2 pr-3 font-medium">播放量</th>
                           <th className="py-2 pr-3 font-medium">独立访客</th>
                           <th className="py-2 pr-3 font-medium">3s留存</th>
-                          <th className="py-2 pr-3 font-medium">平均完播率</th>
-                          <th className="py-2 pr-3 font-medium">首集追更</th>
-                          <th className="py-2 text-right font-medium">爆款留存分</th>
+                          <th className="py-2 pr-3 font-medium">看至片尾</th>
+                          <th className="py-2 pr-3 font-medium">首集到次集</th>
+                          <th className="py-2 text-right font-medium">达到 85%</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/70 text-slate-200">
@@ -352,10 +379,10 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                             <td className="max-w-64 truncate py-2 pr-3 font-medium text-slate-100">{d.project_name}</td>
                             <td className="py-2 pr-3 font-mono text-rose-300">{d.views_count}</td>
                             <td className="py-2 pr-3 font-mono text-slate-300">{d.unique_viewers}</td>
-                            <td className="py-2 pr-3 font-mono text-cyan-300">{(d.hook_3s_rate ?? 0).toFixed(1)}%</td>
-                            <td className="py-2 pr-3 font-mono text-emerald-400">{d.completion_rate.toFixed(1)}%</td>
-                            <td className="py-2 pr-3 font-mono text-amber-300">{(d.ep1_to_ep2_rate ?? d.sequel_rate).toFixed(1)}%</td>
-                            <td className="py-2 text-right font-mono font-semibold text-amber-200">{(d.hit_score ?? 0).toFixed(1)}</td>
+                            <td className="py-2 pr-3 font-mono text-cyan-300">{d.hook_3s_samples === 0 ? "—" : percent(d.hook_3s_rate)}</td>
+                            <td className="py-2 pr-3 font-mono text-emerald-400">{percent(d.full_watch_rate)}</td>
+                            <td className="py-2 pr-3 font-mono text-amber-300">{d.ep1_uv ? percent(d.ep1_to_ep2_rate) : "—"}</td>
+                            <td className="py-2 text-right font-mono text-slate-300">{percent(d.completion_rate)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -378,8 +405,8 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                       </div>
                       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                         <span>UV {ep.unique_viewers}</span>
-                        <span>完播 {ep.completion_rate.toFixed(1)}%</span>
-                        <span>追更 {ep.sequel_rate.toFixed(1)}%</span>
+                        <span>看至片尾 {percent(ep.full_watch_rate)}</span>
+                        <span>下集切换 {percent(ep.sequel_rate)}</span>
                         <span>均时 {Math.round(ep.avg_watch_sec)}s</span>
                       </div>
                     </div>
@@ -392,8 +419,8 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                         <th className="py-2 pr-3 font-medium">剧目 / 分集</th>
                         <th className="py-2 pr-3 font-medium">播放量</th>
                         <th className="py-2 pr-3 font-medium">独立访客</th>
-                        <th className="py-2 pr-3 font-medium">完播率</th>
-                        <th className="py-2 pr-3 font-medium">下集追更率</th>
+                        <th className="py-2 pr-3 font-medium">看至片尾</th>
+                        <th className="py-2 pr-3 font-medium">下集切换率</th>
                         <th className="py-2 text-right font-medium">平均停留</th>
                       </tr>
                     </thead>
@@ -406,7 +433,7 @@ export function AnalyticsView({ onUnauthorized }: Props) {
                           </td>
                           <td className="py-2 pr-3 font-mono text-rose-300">{ep.views_count}</td>
                           <td className="py-2 pr-3 font-mono text-slate-300">{ep.unique_viewers}</td>
-                          <td className="py-2 pr-3 font-mono text-emerald-400">{ep.completion_rate.toFixed(1)}%</td>
+                          <td className="py-2 pr-3 font-mono text-emerald-400">{percent(ep.full_watch_rate)}</td>
                           <td className="py-2 pr-3 font-mono text-amber-300">{ep.sequel_rate.toFixed(1)}%</td>
                           <td className="py-2 text-right font-mono text-slate-400">{Math.round(ep.avg_watch_sec)}s</td>
                         </tr>

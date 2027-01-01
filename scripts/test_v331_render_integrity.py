@@ -406,7 +406,16 @@ def test_batch_startup_exception_releases_lock_and_non_retryable_scheduler(root)
         app = FastAPI()
         app.include_router(router)
         endpoints = {r.path: r.endpoint for r in router.routes if hasattr(r, "endpoint")}
-        with patch.object(studio, "get_project", side_effect=RuntimeError("boom-during-setup")):
+        # 开拍审查也要读取项目，让它正常完成，精确模拟拿锁后的启动失败。
+        get_project = studio.get_project
+
+        def fail_after_lock(pid):
+            job = studio.get_batch_job(f"episode:{ep['id']}")
+            if job and job["running"]:
+                raise RuntimeError("boom-during-setup")
+            return get_project(pid)
+
+        with patch.object(studio, "get_project", side_effect=fail_after_lock):
             with TestCase().assertRaisesRegex(RuntimeError, "boom-during-setup"):
                 endpoints["/api/studio/episodes/{eid}/batch-generate"](ep["id"], BatchGenerateReq())
         job = studio.get_batch_job(f"episode:{ep['id']}")

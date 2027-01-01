@@ -239,8 +239,10 @@ def _compile_episodes_mp4(
             has_aud = vid.has_audio(src, ff, fp)
             if not has_aud:
                 cmd += ["-f", "lavfi", "-t", f"{aligned_dur:.4f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+            # 单集已带 AI 生成标识就原样缩放拼接；历史单集缺标识时在这次规整转码里补上（不额外多转一次）
+            ep_vf, _ep_label = vid.ai_label_vf_for_reencode(src, w, h, base_vf=",".join(vf_parts), ffmpeg=ff, ffprobe=fp)
             cmd += [
-                "-vf", ",".join(vf_parts),
+                "-vf", ep_vf or ",".join(vf_parts),
                 "-af" if has_aud else "-filter_complex",
                 ",".join(af_parts) if has_aud else f"[1:a]{','.join(af_parts)}[aout]",
             ]

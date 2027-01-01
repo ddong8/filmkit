@@ -9,15 +9,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from filmkit.production_spec import dump_spec_yaml, export_episode_to_spec, normalize_spec_dict
 from filmkit.serve.analytics_feedback import (
     build_retention_feedback_for_writers_room,
     compute_episode_production_metrics,
 )
+from filmkit.serve.audience_signal import ExternalMetricItemReq
 from filmkit.serve.engine_adapters.hybrid_router import plan_draft_to_hero_upgrade, plan_episode_routes
 from filmkit.serve.studio_store import StudioStore
 
@@ -126,33 +127,14 @@ class ApplyPresetReq(BaseModel):
     preset_id: str = Field(..., min_length=1, max_length=64)
 
 
-class ExternalMetricItemReq(BaseModel):
-    platform: str = Field(..., min_length=1, max_length=40)
-    episode_id: str = ""
-    views: int = Field(0, ge=0)
-    hook_3s_rate: float = Field(0.0, ge=0.0, le=100.0)
-    retention_30s_rate: float = Field(0.0, ge=0.0, le=100.0)
-    completion_rate: float = Field(0.0, ge=0.0, le=100.0)
-    avg_watch_sec: float = Field(0.0, ge=0.0)
-    likes: int = Field(0, ge=0)
-    shares: int = Field(0, ge=0)
-    comments: int = Field(0, ge=0)
-    note: str = ""
+class ExternalMetricsBatchReq(ExternalMetricItemReq):
+    items: list[ExternalMetricItemReq] | None = Field(None, max_length=500)
+    platform: str = Field("", max_length=40)
 
-
-class ExternalMetricsBatchReq(BaseModel):
-    items: list[ExternalMetricItemReq] | None = None
-    platform: str = ""
-    episode_id: str = ""
-    views: int = 0
-    hook_3s_rate: float = 0.0
-    retention_30s_rate: float = 0.0
-    completion_rate: float = 0.0
-    avg_watch_sec: float = 0.0
-    likes: int = 0
-    shares: int = 0
-    comments: int = 0
-    note: str = ""
+    @field_validator("platform")
+    @classmethod
+    def normalize_platform(cls, value: str) -> str:
+        return value.strip().lower()
 
 
 class RerollQcFailedReq(BaseModel):
@@ -176,7 +158,13 @@ def register_optimization_routes(
     *,
     batch_animate_fn: Any = None,
     batch_coord: Any = None,
+    ensure_project_access: Any = None,
 ) -> None:
+    def check_access(request: Request, pid: str) -> None:
+        if ensure_project_access is not None:
+            ensure_project_access(request, pid)
+        elif not studio.get_project(pid):
+            raise HTTPException(status_code=404, detail="项目不存在")
     @router.get("/settings/presets")
     def list_settings_presets():
         return {"presets": SETTINGS_PRESETS}
@@ -210,16 +198,14 @@ def register_optimization_routes(
         return metrics
 
     @router.get("/projects/{pid}/retention-feedback")
-    def get_project_retention_feedback(pid: str, days: int = 30):
-        if not studio.get_project(pid):
-            raise HTTPException(status_code=404, detail="项目不存在")
+    def get_project_retention_feedback(request: Request, pid: str, days: int = 30):
+        check_access(request, pid)
         return build_retention_feedback_for_writers_room(studio, pid, days=days)
 
     @router.get("/projects/{pid}/external-metrics")
-    def list_project_external_metrics(pid: str, days: int = 90):
-        if not studio.get_project(pid):
-            raise HTTPException(status_code=404, detail="项目不存在")
-        sync_meta = studio.get_shared_runtime_kv("publish_agent_metrics_sync") if hasattr(studio, "get_shared_runtime_kv") else None
+    def list_project_external_metrics(request: Request, pid: str, days: int = 90):
+        check_access(request, pid)
+        sync_meta = studio.get_shared_runtime_kv(f"publish_agent_metrics_sync:{pid}")
         return {
             "project_id": pid,
             "items": studio.list_external_platform_metrics(pid, days=days),
@@ -227,48 +213,20 @@ def register_optimization_routes(
         }
 
     @router.post("/projects/{pid}/external-metrics", status_code=201)
-    def add_project_external_metrics(pid: str, body: ExternalMetricsBatchReq):
-        if not studio.get_project(pid):
-            raise HTTPException(status_code=404, detail="项目不存在")
+    def add_project_external_metrics(request: Request, pid: str, body: ExternalMetricsBatchReq):
+        check_access(request, pid)
         raw_items = list(body.items or [])
-        if not raw_items and body.platform.strip():
-            raw_items = [
-                ExternalMetricItemReq(
-                    platform=body.platform.strip(),
-                    episode_id=body.episode_id,
-                    views=body.views,
-                    hook_3s_rate=body.hook_3s_rate,
-                    retention_30s_rate=body.retention_30s_rate,
-                    completion_rate=body.completion_rate,
-                    avg_watch_sec=body.avg_watch_sec,
-                    likes=body.likes,
-                    shares=body.shares,
-                    comments=body.comments,
-                    note=body.note,
-                )
-            ]
+        if not raw_items and body.platform:
+            raw_items = [ExternalMetricItemReq(**body.model_dump(exclude={"items"}))]
         if not raw_items:
             raise HTTPException(status_code=400, detail="请填写至少一条外部平台播放留存战报")
-        saved = [
-            studio.record_external_platform_metric(
-                pid,
-                platform=it.platform,
-                episode_id=it.episode_id,
-                views=it.views,
-                hook_3s_rate=it.hook_3s_rate,
-                retention_30s_rate=it.retention_30s_rate,
-                completion_rate=it.completion_rate,
-                avg_watch_sec=it.avg_watch_sec,
-                likes=it.likes,
-                shares=it.shares,
-                comments=it.comments,
-                note=it.note,
-            )
-            for it in raw_items
-        ]
+        for item in raw_items:
+            if item.episode_id and (studio.get_episode(item.episode_id) or {}).get("project_id") != pid:
+                raise HTTPException(status_code=400, detail="请核对战报的剧集和项目归属")
+        saved = [studio.record_external_platform_metric(pid, **item.model_dump()) for item in raw_items]
         return {
             "project_id": pid,
-            "saved_count": len(saved),
+            "saved_count": sum(not item["duplicate"] for item in saved),
             "items": saved,
             "feedback": build_retention_feedback_for_writers_room(studio, pid, days=90),
         }

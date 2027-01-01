@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from filmkit import script_review, video, writers_room
 from filmkit.serve import engines
@@ -145,9 +145,10 @@ def test_rewriting_uses_only_previous_episodes(episode, tmp_path, monkeypatch):
     report["director_spec"]["shots"] = [{"prompt": "敲门", "duration": 10}]
     model = Mock(return_value=report)
     monkeypatch.setattr(writers_room, "run_writers_room", model)
-    routes["writers-room"](second, WritersRoomReq(story_text="敲门", apply_to_episode=False))
+    request = Request({"type": "http", "state": {"user": {"id": "director", "role": "editor"}}})
+    routes["writers-room"](request, second, WritersRoomReq(story_text="敲门", apply_to_episode=False))
     ai = _endpoint(tmp_path, store, "ai-breakdown")
-    result = ai(second, BreakdownReq(story_text="敲门", use_writers_room=True))
+    result = ai(request, second, BreakdownReq(story_text="敲门", use_writers_room=True))
     assert result["shots"][0]["duration"] == 10
     assert routes["export-script"](second, ExportScriptReq())["episode_num"] == 2
     for call in model.call_args_list:

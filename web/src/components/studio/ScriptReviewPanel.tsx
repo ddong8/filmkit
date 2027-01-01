@@ -20,6 +20,7 @@ import {
   studioApi,
   type ScriptReviewDiff,
   type ScriptReviewState,
+  type ScriptReviewViralMetrics,
   type Shot,
 } from "../../api/studio";
 
@@ -37,12 +38,13 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   approved: { label: "已审定通过", cls: "border-emerald-700/70 bg-emerald-950/60 text-emerald-300" },
 };
 
-const DIM_LABELS: Array<{ key: "narrative" | "dialogue" | "continuity" | "causality" | "cinematography"; label: string }> = [
+const DIM_LABELS: Array<{ key: "narrative" | "dialogue" | "continuity" | "causality" | "cinematography" | "viral"; label: string }> = [
   { key: "narrative", label: "叙事钩子" },
   { key: "dialogue", label: "台词语速" },
   { key: "continuity", label: "设定连戏" },
   { key: "causality", label: "动作因果" },
   { key: "cinematography", label: "分镜语言" },
+  { key: "viral", label: "爆款情绪" },
 ];
 
 const CAT_LABELS: Record<string, string> = {
@@ -51,7 +53,93 @@ const CAT_LABELS: Record<string, string> = {
   continuity: "连戏",
   causality: "因果",
   cinematography: "分镜",
+  viral: "爆款",
 };
+
+const GENRE_LABELS: Record<string, string> = {
+  xuanhuan: "玄幻",
+  zhiguai: "志怪",
+  yineng: "异能",
+  history_intrigue: "历史权谋",
+  urban_corporate: "都市职场",
+  unknown: "未识别",
+};
+
+const INTENSITY_CLS = ["bg-slate-600", "bg-sky-600", "bg-blue-500", "bg-amber-500", "bg-rose-500"];
+
+function ViralInsight({ viral }: { viral: ScriptReviewViralMetrics }) {
+  const curve = viral.intensity_curve ?? [];
+  const risks = Object.entries(viral.compliance_risks ?? {});
+  const excl = Math.round((viral.exclaim_line_ratio ?? 0) * 100);
+  const stat = (label: string, value: string, bad: boolean) => (
+    <div className="flex items-center justify-between gap-2 rounded bg-slate-900/70 px-2 py-1">
+      <span className="text-slate-400">{label}</span>
+      <span className={`font-mono ${bad ? "text-amber-300" : "text-emerald-300"}`}>{value}</span>
+    </div>
+  );
+  return (
+    <div className="mt-2.5 rounded border border-slate-800 bg-slate-950/80 p-2.5 text-[11px]">
+      <div className="mb-2 flex flex-wrap items-center gap-1.5">
+        <span className="font-medium text-slate-300">爆款情绪体检</span>
+        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+          题材 {GENRE_LABELS[viral.genre_guess ?? "unknown"] ?? viral.genre_guess}
+        </span>
+        {(viral.hook_types ?? []).length > 0 ? (
+          (viral.hook_types ?? []).map((h) => (
+            <span key={h} className="rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] text-emerald-300">
+              钩子·{h}
+            </span>
+          ))
+        ) : (
+          <span className="rounded bg-amber-950/70 px-1.5 py-0.5 text-[10px] text-amber-300">开场未命中钩子四型</span>
+        )}
+      </div>
+      {curve.length > 0 && (
+        <div className="mb-2">
+          <div className="mb-1 text-[10px] text-slate-500">每 15 秒情绪强度（1-5）· 相邻持平 {viral.flat_pairs ?? 0} 次</div>
+          <div className="flex h-10 items-end gap-1">
+            {curve.map((v, i) => (
+              <div key={i} className="flex min-w-0 flex-1 flex-col items-center gap-0.5">
+                <div
+                  className={`w-full rounded-sm ${INTENSITY_CLS[Math.max(0, Math.min(4, v - 1))]}`}
+                  style={{ height: `${Math.max(12, v * 20)}%` }}
+                  title={`${i * 15}-${(i + 1) * 15}s 强度 ${v}`}
+                />
+                <span className="font-mono text-[9px] text-slate-500">{i * 15}s</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+        {stat("前 3 秒信息点", `${viral.open_info_points ?? 0} / ≥3`, (viral.open_info_points ?? 0) < 3)}
+        {stat(
+          "首个反转",
+          viral.first_twist_sec === null || viral.first_twist_sec === undefined ? "无" : `${viral.first_twist_sec}s / ≤30s`,
+          viral.first_twist_sec === null || viral.first_twist_sec === undefined || viral.first_twist_sec > 30,
+        )}
+        {stat("爽点密度", `${(viral.payoffs_per_min ?? 0).toFixed(1)} 个/分`, (viral.payoffs_per_min ?? 0) < 3)}
+        {stat("结尾 5 秒钩子", viral.end_hook ? "有" : "弱", !viral.end_hook)}
+        {stat("感叹号句占比", `${excl}%`, excl >= 50)}
+        {stat("术语堆叠句", `${viral.jargon_stacked_lines ?? 0}`, (viral.jargon_stacked_lines ?? 0) >= 3)}
+      </div>
+      {(viral.payoff_beats ?? []).length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1">
+          {(viral.payoff_beats ?? []).map((p) => (
+            <span key={`${p.shot_idx}-${p.type}`} className="rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300">
+              <span className="font-mono text-blue-300">#{p.shot_idx}</span> {p.label}
+            </span>
+          ))}
+        </div>
+      )}
+      {risks.length > 0 && (
+        <div className="mt-2 rounded border border-rose-900/60 bg-rose-950/30 px-2 py-1 text-[10px] text-rose-200">
+          题材合规风险：{risks.map(([cat, words]) => `${cat}（${words.slice(0, 3).join("、")}）`).join("；")}
+        </div>
+      )}
+    </div>
+  );
+}
 
 const CHANGE_LABELS: Record<string, string> = {
   added: "新增", removed: "删除", modified: "修改",
@@ -336,8 +424,8 @@ export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauth
             {review ? (
               <>
                 <p className="mb-2.5 leading-relaxed text-slate-300">{review.summary}</p>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-                  {DIM_LABELS.map((d) => {
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
+                  {DIM_LABELS.filter((d) => d.key !== "viral" || typeof review.scores?.viral === "number").map((d) => {
                     const val = review.scores?.[d.key] ?? 0;
                     const barCls = val >= 85 ? "bg-emerald-500" : val >= 70 ? "bg-blue-500" : "bg-amber-500";
                     return (
@@ -353,6 +441,7 @@ export function ScriptReviewPanel({ episodeId, shots, onRefreshEpisode, onUnauth
                     );
                   })}
                 </div>
+                {review.metrics?.viral?.applicable && <ViralInsight viral={review.metrics.viral} />}
 
                 {/* 发现列表 */}
                 <div className="mt-3">

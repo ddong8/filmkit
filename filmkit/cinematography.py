@@ -8,7 +8,10 @@
 3) compile_shot_cinematography(shot): 把结构化字段（shot_scale / camera_angle / camera_move / eyeline /
    lens_mm / location / outfit / lighting）编译成精确的电影摄影指令，杜绝所有镜头退化成 85mm 站桩报幕；
 4) enforce_storyboard_diversity(shots): 对 AI 拆镜输出做确定性反站桩纠偏（若连续 3 镜相同景别或全员等长 5s，
-   自动插入 wide 建立 / ots 过肩 / closeup 反应 / extreme_closeup 道具特写与长短镜节奏）。
+   自动插入 wide 建立 / ots 过肩 / closeup 反应 / extreme_closeup 道具特写与长短镜节奏）；
+5) v6.3 有动机运镜与视线规则：运镜按 MiniMax-H3 官方「类型 + 幅度 + 速度」写成自然句；有脸镜头禁止默认锁机位
+   （enforce_motivated_camera / audit_static_camera_ratio），锁机位只留给无脸插入镜与空镜；对话戏一律看向对手，
+   仅登场亮相（intro: True）与单人特写可对镜头（apply_eyeline_policy / enforce_dialogue_eyelines），首帧生图带上 3/4 侧脸朝向。
 """
 from __future__ import annotations
 
@@ -56,26 +59,43 @@ CAMERA_ANGLE_DIRECTIVES: dict[str, str] = {
     "over_shoulder": "angled 45-degree Over-The-Shoulder conversational camera placement",
 }
 
+# MiniMax-H3 官方运镜写法：运动类型 + 幅度（with small/large amplitude）+ 速度（at slow/fast speed），
+# 写成镜头内的自然英文句子（见 VIDEO_PROMPT_WRITING_GUIDE_base_en.md §4.3）。
+# 锁机位（locked_static/static）只作为无脸道具插入镜与空镜的默认，不再是对白镜首选。
 CAMERA_MOVE_DIRECTIVES: dict[str, str] = {
-    "locked_static": "steady locked-off tripod framing holding consistent camera distance",
-    "static": "steady tripod framing holding consistent camera distance",
-    "rack_focus": "stationary camera executing a crisp shallow-depth rack focus from foreground element onto the character",
-    "truck_left": "smooth lateral dolly left at steady speed parallel to the subject, revealing depth",
-    "truck_right": "smooth lateral dolly right at steady speed parallel to the subject, revealing depth",
-    "dolly_out": "steady backward dolly pull widening from the character to reveal the surrounding space",
-    "pull_out": "steady backward dolly pull widening from the character to reveal the surrounding space",
-    "zoom_out": "steady backward dolly pull widening the composition to reveal environmental context",
-    "pan_left": "smooth pan left on a fluid tripod head following the action across the space",
-    "pan_right": "smooth pan right on a fluid tripod head sweeping across the room onto the reaction",
-    "pan": "smooth horizontal pan on a fluid head connecting characters across the space",
-    "pedestal_up": "smooth upward pedestal rise from lower detail to eye-level framing",
-    "pedestal_down": "smooth downward pedestal tilt from the space onto decisive hand action or props",
-    "arc_orbit": "subtle constant-distance arc around the subject shifting background parallax",
-    "tracking": "fluid Steadicam lateral tracking shot matching the character's stride",
-    "handheld": "grounded eye-level handheld camera with subtle organic breathing",
-    "whip_pan": "crisp motivated horizontal whip-pan snapping cleanly onto the decisive reaction",
-    "dolly_in": "deliberate slow push-in toward the character for peak dramatic emphasis",
+    "locked_static": "the camera holds a static shot on a locked tripod, keeping the framing steady",
+    "static": "the camera holds a static shot",
+    "rack_focus": "the camera holds a static shot and racks focus at slow speed from the foreground element onto the character",
+    "truck_left": "the camera trucks left with small amplitude at slow speed, parallel to the subject, revealing foreground depth",
+    "truck_right": "the camera trucks right with small amplitude at slow speed, parallel to the subject, revealing foreground depth",
+    "dolly_out": "the camera pulls out with small amplitude at slow speed, widening to reveal the surrounding space",
+    "pull_out": "the camera pulls out with small amplitude at slow speed, widening to reveal the surrounding space",
+    "zoom_out": "the camera zooms out with small amplitude at slow speed, widening the composition to reveal the environment",
+    "pan_left": "the camera pans left with small amplitude at slow speed, following the action across the space",
+    "pan_right": "the camera pans right with small amplitude at slow speed, landing on the reaction",
+    "pan": "the camera pans across with small amplitude at slow speed, connecting the characters in the space",
+    "pedestal_up": "the camera pedestals up with small amplitude at slow speed from a lower detail to eye level",
+    "pedestal_down": "the camera pedestals down with small amplitude at slow speed onto the decisive hand action",
+    "tilt_up": "the camera tilts up with small amplitude at slow speed from the hands to the face",
+    "tilt_down": "the camera tilts down with small amplitude at slow speed onto the prop in hand",
+    "arc_orbit": "the camera arcs around the subject with small amplitude at slow speed, shifting the background parallax",
+    "arc_fast": "the camera arcs around the subject with large amplitude at fast speed as the power turns",
+    "tracking": "a tracking shot follows the character with small amplitude at slow speed, matching their stride",
+    "handheld": "the handheld camera shakes slightly at slow speed with organic breathing",
+    "shake_slight": "the handheld camera shakes slightly at slow speed, staying close to the heated exchange",
+    "shake_strong": "the handheld camera shakes strongly at fast speed with the impact",
+    "pov": "a POV shot from the character's point of view moves with small amplitude at slow speed toward what they are looking at",
+    "roll_cw": "the camera rolls clockwise with small amplitude at slow speed, tilting the horizon off balance",
+    "roll_ccw": "the camera rolls counterclockwise with small amplitude at slow speed, tilting the horizon off balance",
+    "whip_pan": "the camera pans right with large amplitude at fast speed, whipping onto the decisive reaction",
+    "dolly_in": "the camera pushes in with small amplitude at slow speed toward the character for dramatic emphasis",
+    "push_in": "the camera pushes in with small amplitude at slow speed toward the character",
+    "zoom_in": "the camera zooms in with small amplitude at slow speed toward the character's eyes",
+    "low_angle_push_in": "from a low angle the camera pushes in with small amplitude at slow speed as the character takes control",
 }
+
+# 锁机位只作为这些镜头的默认：无脸道具插入镜与空镜
+STATIC_DEFAULT_MOVES = frozenset({"locked_static", "static"})
 
 EYELINE_DIRECTIVES: dict[str, str] = {
     "near_axis": "natural 3/4-front conversational eyeline aimed toward the off-camera scene partner just beside the lens, with clear facial readability and eye catchlights",
@@ -87,6 +107,21 @@ EYELINE_DIRECTIVES: dict[str, str] = {
     "to_camera": "deliberate direct eye contact into the camera lens (subjective POV), with natural blinking and authentic expression",
     "each_other": "characters look directly at each other in authentic face-to-face dramatic interaction",
 }
+
+# 首帧（t=0 静帧）朝向：H3 I2V 会继承首帧朝向，首帧不能是正脸直视镜头
+FIRST_FRAME_ORIENTATION: dict[str, str] = {
+    "near_axis": "face turned in a gentle three-quarter angle, eyes aimed just beside the lens at the off-screen scene partner, not looking into the lens",
+    "off_left": "body and face turned three-quarter toward screen-left, eyes on the off-screen scene partner at frame left, not looking into the lens",
+    "off_right": "body and face turned three-quarter toward screen-right, eyes on the off-screen scene partner at frame right, not looking into the lens",
+    "profile_left": "three-quarter side profile facing screen-left toward the scene partner, not looking into the lens",
+    "profile_right": "three-quarter side profile facing screen-right toward the scene partner, not looking into the lens",
+    "at_prop": "eyes lowered onto the prop in hand, face in a three-quarter angle away from the lens",
+    "each_other": "the characters turned three-quarter toward each other with their eyes meeting, neither looking into the lens",
+    "to_camera": "facing the lens with deliberate direct eye contact for the character's entrance",
+}
+
+_DIALOGUE_SCALES = frozenset({"ots", "two_shot"})
+_PARTNER_EYELINES = frozenset({"off_left", "off_right", "each_other", "profile_left", "profile_right"})
 
 # 建议景别对应的 H3 推荐帧数（24fps）：打破全员死板 141 帧（5.8s）
 RECOMMENDED_LENGTH_BY_SCALE: dict[str, int] = {
@@ -136,7 +171,96 @@ def infer_camera_angle(shot: dict[str, Any]) -> str:
     return "eye_level"
 
 
-def infer_eyeline(shot: dict[str, Any]) -> str:
+def is_intro_shot(shot: dict[str, Any]) -> bool:
+    """角色登场亮相镜（intro: True），允许对镜头亮相。"""
+    return any(bool(shot.get(k)) for k in ("intro", "is_intro", "character_intro"))
+
+
+def _shot_people(shot: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for key in ("cast", "refs"):
+        raw = shot.get(key)
+        if isinstance(raw, (list, tuple)):
+            names.extend(str(x).strip() for x in raw if str(x).strip())
+    for key in ("speaker", "focus", "listener"):
+        val = str(shot.get(key) or "").strip()
+        if val:
+            names.append(val)
+    return list(dict.fromkeys(names))
+
+
+def has_scene_partner(shot: dict[str, Any]) -> bool:
+    """该镜是否有其他角色在场（cast/refs 多于一人，或标了与说话人不同的听者）。"""
+    if "_partner_present" in shot:
+        return bool(shot.get("_partner_present"))
+    spk = str(shot.get("speaker") or shot.get("focus") or "").strip()
+    listener = str(shot.get("listener") or "").strip()
+    if listener and listener != spk:
+        return True
+    return len(_shot_people(shot)) >= 2
+
+
+def _shot_scale_for_policy(shot: dict[str, Any]) -> str:
+    raw = str(shot.get("shot_scale") or shot.get("scale") or "").strip().lower()
+    if raw in SHOT_SCALE_LENS:
+        return raw
+    if raw == "medium_closeup":
+        return "closeup"
+    return infer_shot_scale({"action": f"{shot.get('camera') or ''} {shot.get('action') or ''}", "prompt": shot.get("prompt") or ""})
+
+
+def is_dialogue_exchange(shot: dict[str, Any]) -> bool:
+    """对话戏：有台词且有其他角色在场，或本身就是正反打/过肩/双人镜。"""
+    scale = _shot_scale_for_policy(shot)
+    angle = str(shot.get("camera_angle") or "").strip().lower()
+    if scale in _DIALOGUE_SCALES or angle == "over_shoulder":
+        return True
+    line = str(shot.get("line") or shot.get("dialogue") or "").strip()
+    return bool(line) and has_scene_partner(shot)
+
+
+def eyeline_allows_to_camera(shot: dict[str, Any]) -> bool:
+    """登场亮相、单人特写或非对话镜允许对镜头；对话戏一律看向对手。"""
+    if is_intro_shot(shot):
+        return _shot_scale_for_policy(shot) not in _DIALOGUE_SCALES
+    return not is_dialogue_exchange(shot)
+
+
+def partner_eyeline(shot: dict[str, Any]) -> str:
+    """对话戏朝向对手的视线：双人镜互看，单人镜按站位或演员顺序守住 180 度轴线。"""
+    if _shot_scale_for_policy(shot) == "two_shot":
+        return "each_other"
+    side = str(shot.get("speaker_side") or "").strip().lower()
+    if side == "left":
+        return "off_right"
+    if side == "right":
+        return "off_left"
+    raw_order = shot.get("cast") or shot.get("refs") or []
+    cast_order = [str(x).strip() for x in raw_order if str(x).strip()] if isinstance(raw_order, (list, tuple)) else []
+    me = str(shot.get("speaker") or shot.get("focus") or "").strip()
+    if me and me in cast_order:
+        return "off_right" if cast_order.index(me) == 0 else "off_left"
+    return "off_right"
+
+
+def apply_eyeline_policy(shot: dict[str, Any], eyeline: str | None = None) -> str:
+    """视线规则：对话戏写了 to_camera 或留空时改成朝向对手；登场亮相和单人特写可对镜头。
+
+    非对话镜的空值原样返回空串，由调用方决定是否再推断。
+    """
+    if bool(shot.get("no_face")):
+        return str(eyeline if eyeline is not None else shot.get("eyeline") or "").strip().lower()
+    eye = str(eyeline if eyeline is not None else shot.get("eyeline") or "").strip().lower()
+    if eye and eye not in EYELINE_DIRECTIVES:
+        eye = ""
+    if eye == "to_camera":
+        return eye if eyeline_allows_to_camera(shot) else partner_eyeline(shot)
+    if not eye and is_dialogue_exchange(shot):
+        return partner_eyeline(shot)
+    return eye
+
+
+def _infer_eyeline_raw(shot: dict[str, Any]) -> str:
     raw = str(shot.get("eyeline") or "").strip().lower()
     if raw in EYELINE_DIRECTIVES:
         return raw
@@ -162,6 +286,27 @@ def infer_eyeline(shot: dict[str, Any]) -> str:
     if sc in ("wide", "medium_wide"):
         return "off_left"
     return "near_axis"
+
+
+def infer_eyeline(shot: dict[str, Any]) -> str:
+    """推断视线并套用视线规则（对话戏看向对手，仅登场亮相/单人特写/非对话镜保留 to_camera）。"""
+    eye = _infer_eyeline_raw(shot)
+    if eye == "to_camera" and not eyeline_allows_to_camera(shot):
+        return partner_eyeline(shot)
+    if eye == "near_axis" and not str(shot.get("eyeline") or "").strip() and is_dialogue_exchange(shot):
+        return partner_eyeline(shot)
+    return eye
+
+
+def first_frame_orientation_clause(shot: dict[str, Any]) -> str:
+    """首帧生图朝向描述：默认 3/4 侧脸看向画外对手；只有允许 to_camera 的登场亮相镜才正对镜头。"""
+    if is_no_face_shot(shot):
+        return ""
+    eye = infer_eyeline(shot)
+    if eye == "to_camera" and not is_intro_shot(shot):
+        # 非登场亮相的直视镜在首帧仍给 3/4 角度，由视频里自然转向镜头
+        return FIRST_FRAME_ORIENTATION["near_axis"]
+    return FIRST_FRAME_ORIENTATION.get(eye, FIRST_FRAME_ORIENTATION["near_axis"])
 
 
 def infer_duration_sec(shot: dict[str, Any]) -> float:
@@ -354,8 +499,8 @@ def compile_shot_cinematography(
     """将单镜结构化电影语言（景别/机位/运镜/视线/服装/场景）编译为可直接拼进 H3/Wan/Gemini 的专业摄影指令。"""
     scale = infer_shot_scale(shot)
     angle = infer_camera_angle(shot)
-    move = str(shot.get("camera_move") or shot.get("motion") or "locked_static").strip().lower()
     no_face = is_no_face_shot(shot)
+    move = resolve_camera_move_key(shot, no_face=no_face)
     eyeline = "" if no_face else infer_eyeline(shot)
     if no_face and scale not in ("wide", "extreme_closeup"):
         scale = "extreme_closeup"
@@ -372,6 +517,11 @@ def compile_shot_cinematography(
     angle_desc = CAMERA_ANGLE_DIRECTIVES.get(angle, CAMERA_ANGLE_DIRECTIVES["eye_level"])
     move_desc = CAMERA_MOVE_DIRECTIVES.get(move, CAMERA_MOVE_DIRECTIVES["static"]) if include_motion else ""
     eye_desc = EYELINE_DIRECTIVES.get(eyeline, "") if eyeline else ""
+    if eye_desc and not include_motion:
+        # 静态首帧补上身体与脸的朝向，H3 图生视频会继承首帧朝向
+        orient = first_frame_orientation_clause(shot)
+        if orient:
+            eye_desc = f"{eye_desc}, {orient}"
 
     eff_preset = preset or str(shot.get("preset") or "")
     eff_genre = genre or str(shot.get("genre") or "")
@@ -471,7 +621,9 @@ def _flatten_scene_beats_for_audit(shots: list[dict[str, Any]]) -> list[dict[str
                 "duration": round(max(0.5, en - st), 2),
                 "shot_scale": str(b.get("scale") or "") or infer_shot_scale({"action": cam}),
                 "camera_angle": str(b.get("camera_angle") or "") or infer_camera_angle({"action": cam}),
-                "eyeline": str(b.get("eyeline") or "") or ("each_other" if len(s.get("refs") or []) >= 2 else "off_right"),
+                # 展平后丢失对手站位，先按与送拍相同的规则确定本拍视线。
+                "eyeline": apply_eyeline_policy(_beat_policy_view(b, s)) or ("each_other" if len(s.get("refs") or []) >= 2 else "off_right"),
+                "intro": is_intro_shot(b),
                 "location": s.get("location"),
                 "scene_id": s.get("scene_id"),
                 "color_group": s.get("color_group"),
@@ -640,7 +792,7 @@ def audit_storyboard_diversity(
     shots = _flatten_scene_beats_for_audit(list(shots or []))
     n = len(shots)
     if n == 0:
-        return {"passed": False, "score": 0, "issues": ["分镜列表为空"], "metrics": {}}
+        return {"passed": False, "score": 0, "issues": ["分镜列表为空"], "to_camera_ratio": 0.0, "metrics": {}}
 
     scales = [infer_shot_scale(s) for s in shots]
     angles = [infer_camera_angle(s) for s in shots]
@@ -707,6 +859,7 @@ def audit_storyboard_diversity(
         "passed": len(issues) == 0,
         "score": score,
         "issues": issues,
+        "to_camera_ratio": to_cam_ratio,
         "metrics": {
             "shot_count": n,
             "distinct_scales": distinct_scales,
@@ -907,13 +1060,16 @@ _CAM_PULL_OUT_RE = re.compile(
 )
 _CAM_RACK_FOCUS_RE = re.compile(r"\b(?:rack(?:s|ing)?\s+(?:\w+\s+)?focus|focus\s+pull|shift(?:s|ing)?\s+(?:\w+\s+){0,2}focus)\b", re.IGNORECASE)
 _CAM_TRUCK_RE = re.compile(
-    r"\b(?:truck(?:s|ing)?\s+(?:\w+\s+)?(?:left|right|laterally)|lateral\s+(?:slide|track|dolly|truck|drift|glide)|sideways\s+(?:track|dolly|glide)|glid(?:e|es|ing)\s+(?:\w+\s+)?(?:sideways|alongside|parallel))\b",
+    r"\b(?:truck(?:s|ing)?\s+(?:\w+\s+)?(?:left|right|laterally)|lateral\s+(?:slide|track|dolly|truck|drift|glide)|sideways\s+(?:track|dolly|glide)|glid(?:e|es|ing)\s+(?:\w+\s+)?(?:sideways|alongside|parallel)|tracking\s+shot|steadicam\s+(?:follow|track)\w*)\b",
     re.IGNORECASE,
 )
 _CAM_ARC_RE = re.compile(r"\b(?:orbit(?:s|ing)?|arc(?:s|ing)?\s+(?:\w+\s+)?(?:around|left|right)|constant[- ]distance\s+arc)\b", re.IGNORECASE)
 _CAM_PAN_RE = re.compile(r"\b(?:whip[- ]?pan|pan(?:s|ning)?\s+(?:\w+\s+)?(?:left|right|across|horizontally|to|from)|sweeping\s+pan|tracking\s+pan)\b", re.IGNORECASE)
 _CAM_PEDESTAL_RE = re.compile(r"\b(?:pedestal(?:s|ing)?\s+(?:\w+\s+)?(?:up|down|upward|downward)|crane\s+(?:\w+\s+)?(?:up|down)|boom\s+(?:\w+\s+)?(?:up|down)|tilt(?:s|ing)?\s+(?:\w+\s+)?(?:up|down|upward|downward)|drop[- ]?track|rising\s+smoothly)\b", re.IGNORECASE)
-_CAM_STATIC_RE = re.compile(r"\b(?:locked[- ]?off|static|tripod|stationary|rock[- ]?steady|holds?\s+steady|motionless\s+framing)\b", re.IGNORECASE)
+_CAM_STATIC_RE = re.compile(r"\b(?:locked[- ]?off(?![-\w])|static|tripod|stationary|rock[- ]?steady|holds?\s+steady|motionless\s+framing)\b", re.IGNORECASE)
+_CAM_SHAKE_RE = re.compile(r"\b(?:shak(?:e|es|ing)\s+(?:\w+\s+)?(?:slightly|strongly)|handheld\s+camera\s+shakes|handheld)\b", re.IGNORECASE)
+_CAM_POV_RE = re.compile(r"\b(?:POV\s+shot|point[- ]of[- ]view\s+shot)\b", re.IGNORECASE)
+_CAM_ROLL_RE = re.compile(r"\brolls?\s+(?:counter)?clockwise\b", re.IGNORECASE)
 
 _PUSH_MOD_WORDS = (
     r"(?:slow(?:ly)?|subtle|subtly|quick(?:ly)?|brisk(?:ly)?|aggressive(?:ly)?|smooth(?:ly)?|"
@@ -935,62 +1091,73 @@ _PUSH_CLAUSE_STRIP_RE = re.compile(
     rf"tighten(?:s|ing)\s+(?:{_PUSH_MOD_WORDS}\s+){{0,2}}(?:in(?!\s+front\b)\b|(?=(?:onto|toward)\b))"
     rf")"
     rf"(?:\s+{_PUSH_MOD_WORDS}){{0,2}}"
-    rf"(?:\s+with\s+(?:small|medium|large|subtle|slow)\s+amplitude)?",
+    rf"(?:\s+with\s+(?:small|medium|large|subtle|slow)\s+amplitude)?"
+    rf"(?:\s+at\s+(?:slow|fast|steady|normal)\s+speed)?",
     re.IGNORECASE,
 )
 
-# 简洁正向的电影运镜句库（摒弃冗余否定词墙，特写镜不强加 arc_orbit 防变脸）
+# 简洁正向的 H3 官方运镜句库（类型 + 幅度 + 速度；有脸镜不再回落锁机位，特写镜不强加环绕防变脸）
 _H3_REPLACEMENT_MOVES_BY_SCALE: dict[str, tuple[tuple[str, str], ...]] = {
     "wide": (
-        ("truck_left", "the camera trucks smoothly left parallel to the scene, revealing spatial depth"),
-        ("pull_out", "the camera pulls steadily backward, widening to reveal the room and surrounding stakes"),
-        ("pan_right", "the camera pans smoothly right across the environment on a fluid head"),
-        ("locked_static", "steady locked-off tripod framing as actors move naturally through the space"),
+        ("truck_left", "the camera trucks left with small amplitude at slow speed parallel to the scene, revealing spatial depth"),
+        ("pull_out", "the camera pulls out with small amplitude at slow speed, widening to reveal the room and the stakes"),
+        ("pan_right", "the camera pans right with small amplitude at slow speed across the environment"),
+        ("tracking", "a tracking shot follows the actors with small amplitude at slow speed as they move through the space"),
     ),
     "medium_wide": (
-        ("truck_right", "the camera trucks smoothly right parallel to the characters, passing foreground depth"),
-        ("pan_left", "the camera pans smoothly left following movement across the space"),
-        ("pull_out", "the camera pulls steadily backward, opening up the room around the characters"),
-        ("locked_static", "steady locked-off tripod framing holding natural staging cleanly in frame"),
+        ("truck_right", "the camera trucks right with small amplitude at slow speed parallel to the characters, passing foreground depth"),
+        ("pan_left", "the camera pans left with small amplitude at slow speed following movement across the space"),
+        ("pull_out", "the camera pulls out with small amplitude at slow speed, opening up the room around the characters"),
+        ("tracking", "a tracking shot follows the character with small amplitude at slow speed, matching their stride"),
+    ),
+    "two_shot": (
+        ("arc_orbit", "the camera arcs around the pair with small amplitude at slow speed, shifting the background parallax"),
+        ("truck_left", "the camera trucks left with small amplitude at slow speed, keeping both characters in frame"),
+        ("pan_right", "the camera pans right with small amplitude at slow speed from one face to the other"),
     ),
     "extreme_closeup": (
-        ("locked_static", "steady locked-off macro tripod shot keeping every physical detail sharp"),
-        ("rack_focus", "stationary camera executing a crisp shallow-depth rack focus across the prop onto the reaction"),
-        ("pedestal_up", "the camera pedestals smoothly upward from the prop detail"),
+        ("rack_focus", "the camera holds a static shot and racks focus at slow speed across the detail onto the reaction"),
+        ("pedestal_up", "the camera pedestals up with small amplitude at slow speed from the detail"),
+        ("tilt_down", "the camera tilts down with small amplitude at slow speed onto the hands"),
     ),
     "ots": (
-        ("locked_static", "steady locked-off over-the-shoulder tripod shot anchored by the foreground shoulder"),
-        ("rack_focus", "stationary camera racking crisp focus from the foreground shoulder onto the speaker"),
-        ("truck_left", "the camera trucks subtly left behind the foreground shoulder, shifting parallax"),
+        ("truck_left", "the camera trucks left with small amplitude at slow speed behind the foreground shoulder, shifting parallax"),
+        ("rack_focus", "the camera holds a static shot and racks focus at slow speed from the foreground shoulder onto the speaker"),
+        ("truck_right", "the camera trucks right with small amplitude at slow speed behind the foreground shoulder"),
+        ("shake_slight", "the handheld camera shakes slightly at slow speed over the listener's shoulder"),
     ),
     "closeup": (
-        ("locked_static", "steady locked-off tripod close-up letting subtle eye and facial micro-acting lead"),
-        ("rack_focus", "stationary close-up camera shifting crisp focus from foreground detail onto the character"),
-        ("truck_left", "the camera trucks smoothly left parallel to the speaker at steady speed"),
-        ("pedestal_up", "the camera pedestals gently upward to eye level"),
+        ("shake_slight", "the handheld camera shakes slightly at slow speed, breathing with the performance"),
+        ("rack_focus", "the camera holds a static shot and racks focus at slow speed from a foreground detail onto the character"),
+        ("truck_left", "the camera trucks left with small amplitude at slow speed parallel to the speaker"),
+        ("pedestal_up", "the camera pedestals up with small amplitude at slow speed to eye level"),
     ),
     "medium": (
-        ("locked_static", "steady locked-off tripod medium shot letting posture and gesture carry the beat"),
-        ("truck_right", "the camera trucks smoothly right parallel to the subject"),
-        ("rack_focus", "stationary camera executing a crisp rack focus onto the character"),
-        ("pull_out", "the camera pulls gently backward to widen the surrounding tension"),
-        ("pan_right", "the camera pans smoothly right on a fluid head landing cleanly on the character"),
-        ("arc_orbit", "the camera orbits smoothly in a gentle constant-distance arc"),
+        ("truck_right", "the camera trucks right with small amplitude at slow speed parallel to the subject"),
+        ("arc_orbit", "the camera arcs around the subject with small amplitude at slow speed"),
+        ("shake_slight", "the handheld camera shakes slightly at slow speed, staying with the character"),
+        ("pull_out", "the camera pulls out with small amplitude at slow speed to widen the surrounding tension"),
+        ("pan_right", "the camera pans right with small amplitude at slow speed, landing on the character"),
+        ("rack_focus", "the camera holds a static shot and racks focus at slow speed onto the character"),
     ),
 }
+# 无脸道具插入镜与空镜：锁机位是默认
+_NO_FACE_STATIC_MOVE: tuple[str, str] = (
+    "locked_static", "the camera holds a static macro shot on a locked tripod, keeping every physical detail sharp",
+)
 
 _FLAT_NON_PUSH_ROTATION: tuple[str, ...] = (
-    "locked_static", "rack_focus", "truck_left", "dolly_out", "pan_right", "truck_right", "pedestal_up", "arc_orbit",
+    "truck_left", "arc_orbit", "dolly_out", "pan_right", "shake_slight", "truck_right", "pedestal_up", "rack_focus",
 )
 _FLAT_CLOSEUP_NON_PUSH_ROTATION: tuple[str, ...] = (
-    "locked_static", "rack_focus", "truck_left", "dolly_out", "pan_right", "truck_right", "pedestal_up",
+    "shake_slight", "rack_focus", "truck_left", "dolly_out", "pan_right", "truck_right", "pedestal_up",
 )
 
 
 def classify_camera_move(camera_text: str, explicit_move: str = "") -> str:
-    """将英文镜头描述或结构化运镜字段归类为 9 类标准运镜向量（含 unanchored 缺方向风险识别）。"""
+    """将英文镜头描述或结构化运镜字段归类为标准运镜向量（含 unanchored 缺方向风险识别）。"""
     em = str(explicit_move or "").strip().lower()
-    if em in ("dolly_in", "zoom_in", "zoom_in_handheld", "shock_zoom", "push_in"):
+    if em in ("dolly_in", "zoom_in", "zoom_in_handheld", "shock_zoom", "push_in", "low_angle_push_in"):
         return "push_in"
     if em in ("dolly_out", "pull_out", "zoom_out"):
         return "pull_out"
@@ -1002,8 +1169,14 @@ def classify_camera_move(camera_text: str, explicit_move: str = "") -> str:
         return "pedestal_tilt"
     if em in ("rack_focus",):
         return "rack_focus"
-    if em in ("arc_orbit", "orbit", "arc"):
+    if em in ("arc_orbit", "orbit", "arc", "arc_fast"):
         return "arc_orbit"
+    if em in ("handheld", "shake_slight", "shake_strong"):
+        return "handheld_shake"
+    if em == "pov":
+        return "pov"
+    if em in ("roll_cw", "roll_ccw"):
+        return "roll"
     if em in ("locked_static", "static"):
         return "locked_static"
 
@@ -1025,6 +1198,12 @@ def classify_camera_move(camera_text: str, explicit_move: str = "") -> str:
         return "pedestal_tilt"
     if _CAM_PUSH_IN_RE.search(cleaned):
         return "push_in"
+    if _CAM_POV_RE.search(cleaned):
+        return "pov"
+    if _CAM_ROLL_RE.search(cleaned):
+        return "roll"
+    if _CAM_SHAKE_RE.search(cleaned):
+        return "handheld_shake"
     if _CAM_STATIC_RE.search(cleaned):
         return "locked_static"
     return "unanchored"
@@ -1114,15 +1293,408 @@ def _rewrite_camera_clause_to_move(camera_text: str, scale: str, move_phrase: st
     return f"{base.rstrip(' ,.;')}, {move_phrase}"
 
 
+# =====================================================================
+# 有动机运镜：有脸镜头禁止默认锁机位，按情绪与景别挑 H3 官方三要素运镜
+# =====================================================================
+_LOCK_STRIP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"[,;]?\s*\b(?:zero|no|without)\s+camera\s+(?:zoom(?:ing|s)?|pan(?:ning|s)?|rotation|movement|motion|moves?|"
+        r"drift(?:ing)?|push(?:[- ]?ins?)?|tilt(?:ing)?|shake)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"[,;]?\s*\b(?:zero|no|without)\s+(?:sudden\s+|forward\s+|creeping\s+)?(?:zoom(?:[- ]?in)?s?|pan(?:ning)?|dolly(?:[- ]?in)?|push[- ]?ins?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:strictly\s+|perfectly\s+|completely\s+)?static\s+locked(?:[- ]off)?\s+tripod(?:\s+(?:shot|camera|framing))?\b", re.IGNORECASE),
+    re.compile(r"\b(?:steady\s+)?locked(?:[- ]off)?\s+tripod(?:\s+(?:shot|camera|framing))?\b", re.IGNORECASE),
+    re.compile(r"\btripod[- ]locked\b", re.IGNORECASE),
+    re.compile(r"\b(?:strictly|perfectly|completely)\s+static(?:\s+(?:camera|shot|framing))?\b", re.IGNORECASE),
+    re.compile(r"\b(?:steady\s+)?locked[- ]off(?![-\w])(?:\s+(?:shot|camera|framing))?", re.IGNORECASE),
+    re.compile(r"\b(?:steady|static)\s+tripod(?:\s+(?:shot|camera|framing))?\b", re.IGNORECASE),
+    re.compile(r"\blocked\s+camera\b|\bcamera\s+(?:stays|remains)\s+(?:locked|completely\s+still|static)\b", re.IGNORECASE),
+    re.compile(r"\bmotionless\s+(?:camera|framing)\b|\brock[- ]steady\b", re.IGNORECASE),
+    re.compile(r"\blocked\s+(?=\d{2,3}\s*mm\b)", re.IGNORECASE),
+    re.compile(r"\blocked\s+(?=(?:wide|medium|close-?up|two-shot|over-the-shoulder|establishing)\b)", re.IGNORECASE),
+    re.compile(r"\bstatic\s+(?=(?:wide|medium|close-?up|two-shot|over-the-shoulder|establishing|\d{2,3}\s*mm)\b)", re.IGNORECASE),
+)
+_EMO_ARGUE_RE = re.compile(
+    r"argu|quarrel|shout|yell|bark|snap(?:s|ping)?\b|furious|fury|rage|angry|heated|争吵|吵|怒|吼|骂|质问", re.IGNORECASE,
+)
+_EMO_BURST_RE = re.compile(
+    r"climax|explod|burst|erupt|slam|counter-?attack|reversal|turns? the tables|triumph|devastat|反杀|爆发|反转|翻盘|摊牌|打脸",
+    re.IGNORECASE,
+)
+_EMO_PRESSURE_RE = re.compile(
+    r"shock|stunned|freez|froze|pressur|threat|menac|loom|intimidat|cornered|dread|sneer|confrontation|tension|"
+    r"震惊|压迫|威胁|逼|愣住|僵住",
+    re.IGNORECASE,
+)
+_EMO_REVEAL_RE = re.compile(
+    r"reveal|discover|realiz|uncover|evidence|proof|holds? up|unveil|twist|揭示|揭开|真相|证据|发现|亮出", re.IGNORECASE,
+)
+_MOVING_RE = re.compile(
+    r"\b(?:walk(?:s|ing)?|strid(?:e|es|ing)|rush(?:es|ing)?|run(?:s|ning)?|enter(?:s|ing)?|follow(?:s|ing)?|pac(?:es|ing))\b|走进|冲进|跑|走向|快步",
+    re.IGNORECASE,
+)
+_SCALE_DEFAULT_MOVES: dict[str, tuple[str, ...]] = {
+    "wide": ("truck_right", "pan_left", "pull_out"),
+    "medium_wide": ("truck_left", "tracking", "pan_right"),
+    "two_shot": ("arc_orbit", "truck_right", "truck_left"),
+    "ots": ("truck_left", "truck_right", "rack_focus"),
+    "medium": ("truck_right", "arc_orbit", "shake_slight", "pedestal_up"),
+    "closeup": ("shake_slight", "truck_left", "pedestal_up", "truck_right"),
+    "extreme_closeup": ("rack_focus", "pedestal_up"),
+}
+
+
+def has_hard_camera_lock(text: str) -> bool:
+    """文本里是否写了「锁死机位 / 禁止运镜」（locked tripod、strictly static、ZERO camera pan 等）。"""
+    raw = str(text or "")
+    return bool(raw) and any(p.search(raw) for p in _LOCK_STRIP_PATTERNS)
+
+
+def _tidy_camera_text(text: str) -> str:
+    s = re.sub(r"\s{2,}", " ", str(text or ""))
+    s = re.sub(r"\s+([,;.])", r"\1", s)
+    s = re.sub(r"([,;])(?:\s*[,;])+", r"\1", s)
+    s = re.sub(r"^[\s,;.]+", "", s)
+    return s.strip().rstrip(",; ")
+
+
+def strip_camera_lock_phrases(text: str) -> str:
+    """删掉锁死机位/禁止运镜短语，保留焦段、景别、人物与其他禁令（如 zero text）。"""
+    raw = str(text or "")
+    if not has_hard_camera_lock(raw):
+        return raw
+    out = raw
+    for pat in _LOCK_STRIP_PATTERNS:
+        out = pat.sub(" ", out)
+    out = _tidy_camera_text(out)
+    if out and raw[:1].isupper():
+        out = out[0].upper() + out[1:]
+    return out
+
+
+def _beat_is_no_face(beat: dict[str, Any]) -> bool:
+    if bool(beat.get("no_face")):
+        return True
+    scale = str(beat.get("scale") or beat.get("shot_scale") or "").strip().lower()
+    if scale != "extreme_closeup":
+        return False
+    return not any(str(beat.get(k) or "").strip() for k in ("speaker", "focus", "line", "dialogue", "arcface_ref"))
+
+
+def _is_beat_like(shot: dict[str, Any]) -> bool:
+    return any(k in shot for k in ("scale", "focus", "at"))
+
+
+is_no_face_beat = _beat_is_no_face
+
+
+def _move_signal_text(shot: dict[str, Any], scene_emotion: str = "") -> str:
+    keys = ("emotion", "tone", "acting", "action", "micro_acting", "reaction", "camera", "prompt")
+    return " ".join([scene_emotion, *(str(shot.get(k) or "") for k in keys)])
+
+
+def pick_motivated_move(
+    shot: dict[str, Any],
+    *,
+    scene_emotion: str = "",
+    index: int = 0,
+    allow_push: bool = True,
+    avoid: str = "",
+) -> str:
+    """按情绪与景别挑有动机运镜：压迫/震惊→小幅慢推近，爆发/反杀→环绕或低角度推近，争吵→手持轻晃，
+    揭示→横移或拉出；无脸插入镜返回锁机位。推近额度用完时用环绕/横移/手持分担。"""
+    if _is_beat_like(shot):
+        if _beat_is_no_face(shot):
+            return "locked_static"
+    elif is_no_face_shot(shot):
+        return "locked_static"
+    scale = _shot_scale_for_policy(shot)
+    close = scale in ("closeup", "extreme_closeup")
+    txt = _move_signal_text(shot, scene_emotion)
+    pick = ""
+    if _EMO_ARGUE_RE.search(txt):
+        pick = "shake_slight"
+    elif _EMO_BURST_RE.search(txt):
+        if close or str(shot.get("camera_angle") or "").strip().lower() == "low_angle":
+            pick = "low_angle_push_in" if allow_push else "truck_right"
+        else:
+            pick = "arc_orbit" if scale != "ots" else "truck_left"
+    elif _EMO_REVEAL_RE.search(txt):
+        pick = ("truck_left" if index % 2 == 0 else "truck_right") if close or scale == "ots" else "pull_out"
+    elif _EMO_PRESSURE_RE.search(txt):
+        if allow_push:
+            pick = "dolly_in"
+        else:
+            pick = "truck_left" if close or scale == "ots" else "arc_orbit"
+    elif _MOVING_RE.search(txt) and scale in ("wide", "medium_wide", "medium"):
+        pick = "tracking"
+    if not pick or pick == avoid:
+        pool = _SCALE_DEFAULT_MOVES.get(scale, _SCALE_DEFAULT_MOVES["medium"])
+        pick = pool[index % len(pool)]
+        if pick == avoid and len(pool) > 1:
+            pick = pool[(index + 1) % len(pool)]
+    return pick
+
+
+def resolve_camera_move_key(shot: dict[str, Any], *, no_face: bool | None = None, index: int = 0) -> str:
+    """单镜最终运镜键：显式运镜照用；锁机位只给无脸插入镜或显式 lock_camera 的镜头，其余按情绪挑有动机运镜。"""
+    nf = is_no_face_shot(shot) if no_face is None else bool(no_face)
+    explicit = str(shot.get("camera_move") or shot.get("motion") or "").strip().lower()
+    if nf:
+        return explicit if explicit in CAMERA_MOVE_DIRECTIVES else "locked_static"
+    if explicit in CAMERA_MOVE_DIRECTIVES and explicit not in STATIC_DEFAULT_MOVES:
+        return explicit
+    if bool(shot.get("lock_camera")):
+        return explicit if explicit in STATIC_DEFAULT_MOVES else "locked_static"
+    return pick_motivated_move(shot, index=index)
+
+
+def motivate_camera_text(
+    camera_text: str,
+    beat: dict[str, Any],
+    *,
+    scene_emotion: str = "",
+    index: int = 0,
+    allow_push: bool = True,
+    avoid: str = "",
+) -> tuple[str, str]:
+    """把有脸镜头里的锁死/禁止运镜短语改写成有动机运镜；返回 (新机位文本, 选中的运镜键)。
+
+    无脸插入镜、显式 lock_camera、或本来就有明确运镜的镜头原样返回，运镜键为空串。
+    """
+    cam = str(camera_text or "")
+    explicit = str(beat.get("camera_move") or beat.get("motion") or "").strip().lower()
+    if bool(beat.get("lock_camera")) or _beat_is_no_face(beat):
+        return cam, ""
+    cls = classify_camera_move(cam, explicit)
+    locked_txt = has_hard_camera_lock(cam)
+    if not locked_txt and cls != "locked_static":
+        return cam, ""
+    stripped = strip_camera_lock_phrases(cam)
+    remaining = classify_camera_move(stripped)
+    if remaining not in ("unanchored", "locked_static"):
+        return stripped, ""
+    key = pick_motivated_move(beat, scene_emotion=scene_emotion, index=index, allow_push=allow_push, avoid=avoid)
+    phrase = CAMERA_MOVE_DIRECTIVES[key]
+    scale = _shot_scale_for_policy(beat)
+    return _rewrite_camera_clause_to_move(stripped, scale, phrase, replace_push=False), key
+
+
+def audit_static_camera_ratio(shots: list[dict[str, Any]], *, max_static_ratio: float = 0.4) -> dict[str, Any]:
+    """统计有脸镜头/beat 中锁机位的比例（含 locked tripod / strictly static / ZERO camera 等禁令），超过 40% 告警。"""
+    items: list[tuple[str, bool, bool]] = []
+    for si, s in enumerate(shots or [], 1):
+        if not isinstance(s, dict):
+            continue
+        beats = s.get("beats")
+        if isinstance(beats, list) and beats:
+            for bi, b in enumerate(beats, 1):
+                if not isinstance(b, dict) or _beat_is_no_face(b):
+                    continue
+                cam = str(b.get("camera") or "")
+                mv = classify_camera_move(cam, str(b.get("camera_move") or b.get("motion") or ""))
+                static = mv == "locked_static" or has_hard_camera_lock(cam)
+                items.append((f"{si}.{bi}", static, bool(b.get("lock_camera") or s.get("lock_camera"))))
+        else:
+            if is_no_face_shot(s):
+                continue
+            txt = str(s.get("camera") or s.get("prompt") or "")
+            mv = classify_camera_move(txt, str(s.get("camera_move") or s.get("motion") or ""))
+            static = mv == "locked_static" or has_hard_camera_lock(txt)
+            items.append((str(si), static, bool(s.get("lock_camera"))))
+    total = len(items)
+    static_ids = [k for k, st, _ in items if st]
+    ratio = round(len(static_ids) / total, 3) if total else 0.0
+    issues: list[str] = []
+    if total and ratio > max_static_ratio:
+        issues.append(
+            f"有脸镜头锁机位占比过高：{len(static_ids)}/{total} ({ratio * 100:.0f}% > {max_static_ratio * 100:.0f}%)，"
+            "画面会像广播剧，请改成有动机运镜（推近/横移/环绕/手持轻晃）"
+        )
+    return {
+        "passed": not issues,
+        "face_total": total,
+        "static_count": len(static_ids),
+        "static_ratio": ratio,
+        "explicit_lock_count": sum(1 for _, st, lk in items if st and lk),
+        "static_items": static_ids,
+        "issues": issues,
+    }
+
+
+def _scene_cast(scene: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for key in ("refs", "cast"):
+        raw = scene.get(key)
+        if isinstance(raw, (list, tuple)):
+            names.extend(str(x).strip() for x in raw if str(x).strip())
+    names.extend(str(k).strip() for k in dict(scene.get("cast_names") or {}) if str(k).strip())
+    return list(dict.fromkeys(names))
+
+
+def _beat_policy_view(beat: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
+    cast = _scene_cast(scene)
+    spk = str(beat.get("speaker") or beat.get("focus") or "").strip()
+    listener = str(beat.get("listener") or "").strip()
+    view = {**beat, "cast": cast}
+    view["_partner_present"] = len(cast) >= 2 or bool(listener and listener != spk)
+    return view
+
+
+def enforce_dialogue_eyelines(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """对话戏视线纠偏：写了 to_camera 或留空的对话镜改成朝向对手；登场亮相与单人特写保留 to_camera。"""
+    if not shots:
+        return shots
+    out: list[dict[str, Any]] = []
+    for s in shots:
+        if not isinstance(s, dict):
+            out.append(s)
+            continue
+        sc = dict(s)
+        beats = s.get("beats")
+        if isinstance(beats, list) and beats:
+            new_beats = []
+            for b in beats:
+                if not isinstance(b, dict):
+                    new_beats.append(b)
+                    continue
+                nb = dict(b)
+                if not _beat_is_no_face(nb):
+                    eye = apply_eyeline_policy(_beat_policy_view(nb, sc))
+                    if eye and eye != str(nb.get("eyeline") or "").strip().lower():
+                        nb["eyeline"] = eye
+                new_beats.append(nb)
+            sc["beats"] = new_beats
+        elif not is_no_face_shot(sc):
+            eye = apply_eyeline_policy(sc)
+            if eye and eye != str(sc.get("eyeline") or "").strip().lower():
+                sc["eyeline"] = eye
+        out.append(sc)
+    return out
+
+
+def enforce_motivated_camera(
+    shots: list[dict[str, Any]],
+    *,
+    max_push_in_ratio: float = 0.22,
+    max_push_per_scene: int = 1,
+) -> list[dict[str, Any]]:
+    """把有脸镜头里的锁机位/禁止运镜改写成按情绪和景别挑选的有动机运镜（无脸插入镜与 lock_camera 镜保留）。
+
+    推近额度与 audit_camera_choreography 的 0.22 上限一致，用完后由环绕/横移/手持分担。
+    """
+    if not shots:
+        return shots
+    is_h3 = any(isinstance(s, dict) and isinstance(s.get("beats"), list) and s.get("beats") for s in shots)
+    if is_h3:
+        out = []
+        for s in shots:
+            sc = dict(s)
+            if isinstance(s.get("beats"), list):
+                sc["beats"] = [dict(b) if isinstance(b, dict) else b for b in s["beats"]]
+            out.append(sc)
+        rows = [(si, bi) for si, sc in enumerate(out) for bi, b in enumerate(sc.get("beats") or []) if isinstance(b, dict)]
+        total = len(rows)
+        budget = max(1, int(total * max_push_in_ratio)) if total >= 4 else total
+        cls_of = {
+            (si, bi): classify_camera_move(str(out[si]["beats"][bi].get("camera") or ""),
+                                           str(out[si]["beats"][bi].get("camera_move") or out[si]["beats"][bi].get("motion") or ""))
+            for si, bi in rows
+        }
+        global_push = sum(1 for v in cls_of.values() if v == "push_in")
+        prev_key = ""
+        for pos, (si, bi) in enumerate(rows):
+            sc = out[si]
+            b = sc["beats"][bi]
+            if sc.get("lock_camera"):
+                prev_key = cls_of[(si, bi)]
+                continue
+            scene_push = sum(1 for (sj, bj), v in cls_of.items() if sj == si and v == "push_in")
+            prev_push = pos > 0 and cls_of.get(rows[pos - 1]) == "push_in"
+            allow_push = global_push < budget and scene_push < max_push_per_scene and not prev_push
+            view = _beat_policy_view(b, sc)
+            new_cam, key = motivate_camera_text(
+                str(b.get("camera") or ""), view, scene_emotion=str(sc.get("emotion") or ""),
+                index=pos, allow_push=allow_push, avoid=prev_key,
+            )
+            if key:
+                b["camera"] = new_cam
+                for fk in ("camera_move", "motion"):
+                    if fk in b:
+                        b[fk] = key
+                if b.get("action") and not _beat_is_no_face(b):
+                    b["action"] = strip_camera_lock_phrases(str(b["action"]))
+                cls_of[(si, bi)] = classify_camera_move(new_cam, key)
+                if cls_of[(si, bi)] == "push_in":
+                    global_push += 1
+                prev_key = key
+            else:
+                if new_cam != str(b.get("camera") or ""):
+                    b["camera"] = new_cam
+                prev_key = cls_of[(si, bi)]
+        return out
+
+    out = [dict(s) if isinstance(s, dict) else s for s in shots]
+    total = len(out)
+    budget = max(1, int(total * max_push_in_ratio)) if total >= 4 else total
+    cls_list = [
+        classify_camera_move(str(s.get("camera") or s.get("prompt") or ""), str(s.get("camera_move") or s.get("motion") or ""))
+        if isinstance(s, dict) else "unanchored"
+        for s in out
+    ]
+    global_push = cls_list.count("push_in")
+    prev_key = ""
+    for i, s in enumerate(out):
+        if not isinstance(s, dict) or s.get("lock_camera") or is_no_face_shot(s):
+            continue
+        txt = str(s.get("camera") or "")
+        prompt = str(s.get("prompt") or "")
+        explicit = str(s.get("camera_move") or s.get("motion") or "").strip().lower()
+        locked = explicit in STATIC_DEFAULT_MOVES or has_hard_camera_lock(txt) or has_hard_camera_lock(prompt) or (
+            not explicit and cls_list[i] == "locked_static"
+        )
+        if not locked:
+            continue
+        prev_push = i > 0 and cls_list[i - 1] == "push_in"
+        key = pick_motivated_move(
+            s, index=i, allow_push=global_push < budget and not prev_push, avoid=prev_key,
+        )
+        s["camera_move"] = key
+        s["motion"] = key
+        if txt:
+            s["camera"] = _rewrite_camera_clause_to_move(
+                strip_camera_lock_phrases(txt), _shot_scale_for_policy(s), CAMERA_MOVE_DIRECTIVES[key], replace_push=False,
+            )
+        if prompt and has_hard_camera_lock(prompt):
+            s["prompt"] = strip_camera_lock_phrases(prompt)
+            if s.get("action") == prompt:
+                s["action"] = s["prompt"]
+        cls_list[i] = classify_camera_move("", key)
+        if cls_list[i] == "push_in":
+            global_push += 1
+        prev_key = key
+    return out
+
+
 def enforce_camera_choreography(
     shots: list[dict[str, Any]],
     *,
     max_push_in_ratio: float = 0.22,
     max_push_per_scene: int = 1,
 ) -> list[dict[str, Any]]:
-    """确定性运镜多样性与防「由远及近」推近泛滥编排器（同时支持 H3 整场戏 beats 与演播台平铺分镜）。"""
+    """确定性运镜多样性与防「由远及近」推近泛滥编排器（同时支持 H3 整场戏 beats 与演播台平铺分镜）。
+
+    先把有脸镜头的锁机位/禁止运镜改写成有动机运镜（enforce_motivated_camera），再把对话戏视线
+    改成朝向对手（enforce_dialogue_eyelines），最后按推近预算修剪。
+    """
     if not shots:
         return shots
+    shots = enforce_motivated_camera(shots, max_push_in_ratio=max_push_in_ratio, max_push_per_scene=max_push_per_scene)
+    shots = enforce_dialogue_eyelines(shots)
     is_h3 = any(isinstance(s, dict) and isinstance(s.get("beats"), list) and s.get("beats") for s in shots)
     if not is_h3:
         out = [dict(s) for s in shots]
@@ -1152,8 +1724,11 @@ def enforce_camera_choreography(
             if (cur_mv == "push_in" and i not in keep_push) or cur_mv == "unanchored":
                 sc_flat = str(s.get("shot_scale") or infer_shot_scale(s)).strip().lower()
                 rot_pool = _FLAT_CLOSEUP_NON_PUSH_ROTATION if sc_flat in ("closeup", "extreme_closeup") else _FLAT_NON_PUSH_ROTATION
-                chosen = rot_pool[rot_i % len(rot_pool)]
-                rot_i += 1
+                if is_no_face_shot(s):
+                    chosen = "locked_static"
+                else:
+                    chosen = rot_pool[rot_i % len(rot_pool)]
+                    rot_i += 1
                 s["camera_move"] = chosen
                 s["motion"] = chosen
                 if cur_mv == "push_in" and s.get("camera"):
@@ -1209,11 +1784,14 @@ def enforce_camera_choreography(
         palette = _H3_REPLACEMENT_MOVES_BY_SCALE.get(sc_name, _H3_REPLACEMENT_MOVES_BY_SCALE["medium"])
 
         if (mv_cls == "push_in" and pos not in keep_pos) or mv_cls == "unanchored":
-            picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
-            if picked_kind == prev_move_kind and len(palette) > 1:
-                rot_cursor += 1
+            if _beat_is_no_face(b):
+                picked_kind, picked_phrase = _NO_FACE_STATIC_MOVE
+            else:
                 picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
-            rot_cursor += 1
+                if picked_kind == prev_move_kind and len(palette) > 1:
+                    rot_cursor += 1
+                    picked_kind, picked_phrase = palette[rot_cursor % len(palette)]
+                rot_cursor += 1
             b["camera"] = _rewrite_camera_clause_to_move(cam_txt, sc_name, picked_phrase, replace_push=mv_cls == "push_in")
             # 只改英文机位会被更高优先级的 motion 或 camera_move 重新覆盖，尤其在 Studio 往返时。
             if mv_cls == "push_in":
@@ -1893,9 +2471,37 @@ def build_multishot_scene_prompt(
         head.append("Show these required actions in the scene: " + "; ".join(scene_events) + ".")
     if previous_prop and not shot.get("break_continuity"):
         head.append(f"At the cut, preserve this prior prop state if visible: {previous_prop}.")
+    # 有脸镜头不再默认锁机位：锁死/禁止运镜短语按情绪与景别改写成 H3 官方三要素运镜（CLI 与演播台同一入口）
+    scene_lock = bool(shot.get("lock_camera"))
+    scene_emotion = str(shot.get("emotion") or "")
+    scene_view = {"refs": refs, "cast_names": names, "cast": list(shot.get("cast") or [])}
+    push_used = sum(
+        1 for b in beats
+        if classify_camera_move(str(b.get("camera") or ""), str(b.get("camera_move") or b.get("motion") or "")) == "push_in"
+    )
+    # 单场入口看不到全片，推近按镜号近似分摊（约每 4 场 1 次，高潮/反转场例外），与 0.22 推近上限兼容
+    try:
+        scene_no = int(shot.get("idx") or 0)
+    except (TypeError, ValueError):
+        scene_no = 0
+    if scene_no and scene_no % 4 != 1 and scene_emotion.strip().lower() not in ("climax", "twist", "reveal"):
+        push_used = max(push_used, 1)
+    prev_key = ""
     for i, b in enumerate(beats):
-        cam = clean_micro_acting_and_gadgets(str(b.get("camera") or "").strip(), allow_tactical=allow_tac)
-        raw_act = clean_micro_acting_and_gadgets(str(b.get("action") or "").strip(), allow_tactical=True)
+        raw_cam = str(b.get("camera") or "").strip()
+        raw_action = str(b.get("action") or "").strip()
+        if not scene_lock and not b.get("lock_camera") and not b.get("no_face"):
+            raw_cam, picked_key = motivate_camera_text(
+                raw_cam, _beat_policy_view(b, scene_view), scene_emotion=scene_emotion,
+                index=i, allow_push=push_used < 1, avoid=prev_key,
+            )
+            if picked_key:
+                raw_action = strip_camera_lock_phrases(raw_action)
+                if classify_camera_move("", picked_key) == "push_in":
+                    push_used += 1
+                prev_key = picked_key
+        cam = clean_micro_acting_and_gadgets(raw_cam, allow_tactical=allow_tac)
+        raw_act = clean_micro_acting_and_gadgets(raw_action, allow_tactical=True)
         raw_micro = clean_micro_acting_and_gadgets(str(b.get("micro_acting") or "").strip(), allow_tactical=allow_tac)
         reaction = clean_micro_acting_and_gadgets(str(b.get("reaction") or "").strip(), allow_tactical=allow_tac)
         act = _face_stain_re.sub("eyes glistening softly with natural even skin tone", raw_act)
@@ -1909,9 +2515,13 @@ def build_multishot_scene_prompt(
         seg = f"[Shot {i + 1}] "
         if i > 0:
             seg += f"At {_fmt_ts(windows[i][0])}, hard cut to "
-        seg += (cam[0].lower() + cam[1:] if (i > 0 and cam) else cam)
+        # 保留摄影指令原文，尤其是锁定镜头、人物专名和 POV 等缩写。
+        seg += cam
         seg += (same_place if (i > 0 and same_place and "same location" not in cam) else "") + ". "
         b_eye = str(b.get("eyeline") or "").strip().lower()
+        if not b.get("no_face"):
+            # 对话戏一律看向对手；只有登场亮相与单人特写可以对镜头
+            b_eye = apply_eyeline_policy(_beat_policy_view(b, scene_view), b_eye)
         b_scale = str(b.get("scale") or b.get("shot_scale") or "").strip().lower()
         line = str(b.get("line") or "").strip()
         spk = str(b.get("speaker") or "").strip()
@@ -2010,9 +2620,10 @@ def generate_character_angle_ref(
     from filmkit.serve import engines as srv_engines
 
     ang_desc = (
-        "three-quarter 45-degree side-profile chest-up portrait turning slightly to the side (not staring into the camera)"
+        "three-quarter 45-degree side-profile chest-up portrait turning slightly to the side, "
+        "eyes looking off-frame toward an unseen scene partner (not staring into the camera)"
         if angle == "three_quarter"
-        else "clean side-profile chest-up portrait"
+        else "clean side-profile chest-up portrait with eyes looking off-frame, not into the camera"
     )
     look_txt = portrait_casting_look_clause(portrait_look, preset=preset, style_base=character_desc)
     prompt = (
@@ -2074,6 +2685,9 @@ def build_cinema_h3_prompt(
     if not no_face and action:
         action = re.sub(r"\bwithout\s+blinking\b", "with calm natural blinks", action, flags=re.I)
         action = re.sub(r"\bunblinking\b", "composed steady", action, flags=re.I)
+        if not shot.get("lock_camera"):
+            # 运镜已由 compile_shot_cinematography 按情绪选好，动作里的锁死机位禁令会与之打架
+            action = strip_camera_lock_phrases(action)
     sound = str(shot.get("sound") or "Authentic realistic on-location ambient room tone and natural foley.").strip()
     eff_style = strip_human_skin_clauses(style_base) if no_face else style_base.strip()
     style_part = f"{eff_style}. " if eff_style else ""
@@ -2336,6 +2950,10 @@ def generate_scene_first_frame(
             + (f"({skin_txt}, " if skin_txt else "(")
             + "strictly NO on-screen text, subtitles, or watermarks)."
         )
+        orient = first_frame_orientation_clause(shot)
+        if orient:
+            # H3 图生视频继承首帧朝向：首帧就定下 3/4 侧脸看向画外对手
+            subject_clause += f" Opening-frame orientation: {orient}."
     prompt = (
         f"Single crisp high-budget Chinese cinema movie still frame. {cinema_dir}. "
         f"Opening frame scene & blocking: {scene_desc}. "

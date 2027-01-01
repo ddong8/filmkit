@@ -374,6 +374,10 @@ def create_public_router(srv: Any, studio: Any, stream_file_fn: Any) -> APIRoute
             raise HTTPException(status_code=404, detail="该剧集尚未完成成片")
         return proj, ep, src
 
+    from filmkit.serve.screenings import register_public_screenings
+
+    register_public_screenings(router, srv, studio, stream_file_fn, _compute_visitor_hash)
+
     def _attach_watch_stats(payload: dict[str, Any]) -> dict[str, Any]:
         """在缓存目录之上实时叠加轻量 SQLite 播放量、UV、完播率与热播分，保证播放量计数即时可见且不破坏目录缓存。"""
         try:

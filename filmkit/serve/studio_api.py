@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from filmkit.pipeline.budget import queued_peak_gb
 from filmkit.pipeline.voice_source import bind_studio_voice, studio_voice
 from filmkit.serve import engines
+from filmkit.serve.routes_script_review import check_shoot_review
 from filmkit.serve.studio_store import StudioStore, is_qc_failed_source, make_slug, normalize_qc_fail_policy, qc_failed_shot_numbers
 
 _MAX_UPLOAD_BYTES = 500 * 1024 * 1024
@@ -957,16 +958,19 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         return {"ok": True}
 
     @router.post("/episodes/{eid}/ai-breakdown")
-    def ai_breakdown(eid: str, body: BreakdownReq):
+    def ai_breakdown(request: Request, eid: str, body: BreakdownReq):
         ep = studio.get_episode(eid)
         if not ep:
             raise HTTPException(status_code=404, detail="剧集不存在")
         if not body.story_text.strip():
             raise HTTPException(status_code=400, detail="请输入故事梗概或小说章节")
-        proj = studio.get_project(ep["project_id"])
+        proj = _ensure_project_access(request, ep["project_id"])
         chars = studio.list_characters(proj["id"])
         st = studio.get_settings()
         num_shots = max(2, min(24, int(body.shots)))
+        from filmkit.serve.screenings import creation_context
+        brief = creation_context(studio, proj["id"], body.story_text, body.audience, body.comparables,
+                                 quick=not body.use_writers_room)
         context, latest_episode = studio.writing_context(ep)
         t0 = time.time()
         wr_report: dict[str, Any] | None = None
@@ -974,7 +978,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             if body.use_writers_room is True:
                 from filmkit import writers_room as _wr
                 wr_res = _wr.run_writers_room(
-                    body.story_text,
+                    brief, audience=body.audience, comparables=body.comparables,
                     title=str(ep.get("title") or ""),
                     **context,
                     genre=str(proj.get("preset") or proj.get("style") or ""),
@@ -988,6 +992,8 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                     target_score=int(body.target_score or st.get("writers_room_target_score") or 85),
                     settings=st,
                 )
+                if wr_res.get("review_passed") is False:
+                    raise ValueError("编剧室未通过终审，保留原稿。" + str(wr_res.get("summary") or "请复核提案"))
                 spec = wr_res["director_spec"]
                 used_model = f"writers_room({wr_res['models_used'].get('dialogue') or wr_res['models_used'].get('architect') or 'auto'})"
                 wr_report = {
@@ -1016,7 +1022,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
                 }
             else:
                 used_model, spec = engines.run_ai_breakdown(
-                    body.story_text, num_shots, chars, ep["engine"], ep["aspect"], st,
+                    brief, num_shots, chars, ep["engine"], ep["aspect"], st,
                     preset=proj.get("preset", ""),
                     continuity_summary=context["continuity_summary"],
                 )
@@ -1272,6 +1278,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ep = studio.get_episode(shot["episode_id"])
         proj = studio.get_project(ep["project_id"])
         chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        check_shoot_review(studio, ep["id"])
         scene_ref_abs, _ = _resolve_shot_scene_and_last_frame(shot, proj)
         ref_paths: list[Path] = []
         if scene_ref_abs:
@@ -1466,6 +1473,7 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
         ep = studio.get_episode(shot["episode_id"])
         proj = studio.get_project(ep["project_id"])
         chars = {c["name"]: c for c in studio.list_characters(proj["id"])}
+        check_shoot_review(studio, ep["id"])
         dial = (shot.get("dialogue") or "").strip()
         spk_name, _ = engines._split_dialogue_speaker(dial, shot.get("cast"))
         bgm_rel = ep.get("bgm_path") or proj.get("bgm_path")
@@ -1647,12 +1655,14 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
             cfg, yaml_text = studio.compile_episode_config(srv.root, eid)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        needs_comfy = queued_peak_gb(cfg) > 0
+        if needs_comfy:
+            check_shoot_review(studio, eid, compiled_shots=cfg["shots"])
         cfg_dir = srv.root / "configs"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         (cfg_dir / f"{cfg['title']}.yaml").write_text(yaml_text, encoding="utf-8")
 
         st = studio.get_settings()
-        needs_comfy = queued_peak_gb(cfg) > 0
         compute_started = False
         if not needs_comfy:
             host = "local"
@@ -1869,11 +1879,15 @@ def create_studio_router(srv: Any, studio: StudioStore, require_auth: Any) -> AP
     register_compute_routes(router, srv, studio, _require_admin_user)
     register_publish_routes(router, srv, studio)
     register_continuity_routes(router, studio)
-    register_script_review_routes(router, srv, studio)
+    from filmkit.serve.screenings import register_studio_screenings
+
+    register_studio_screenings(router, srv, studio, _ensure_project_access)
+    register_script_review_routes(router, srv, studio, ensure_project_access=_ensure_project_access)
     register_qc_storage_routes(router, srv, studio, _guard_qc_failed_shots)
     register_timeline_routes(router, srv, studio)
     register_admin_routes(router, srv, studio)
-    register_optimization_routes(router, srv, studio, batch_animate_fn=batch_animate_episode, batch_coord=batch_coord)
+    register_optimization_routes(router, srv, studio, batch_animate_fn=batch_animate_episode, batch_coord=batch_coord,
+                                 ensure_project_access=_ensure_project_access)
     register_v3_frontier_routes(router, srv, studio, _read_upload, _safe_suffix)
     register_series_workflow_routes(router, srv, studio, batch_upscale_episode, _read_upload, _safe_suffix)
 

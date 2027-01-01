@@ -50,7 +50,7 @@ jobs:
       - name: Install Python deps (aligned with Dockerfile + dev tools)
         run: |
           pip install -r requirements.txt
-          pip install "pytest>=8.3.0,<10.0" "pytest-xdist>=3.6.0,<4.0" "ruff>=0.8.0,<1.0"
+          pip install "pytest>=8.3.0,<10.0" "pytest-xdist>=3.6.0,<4.0" "ruff>=0.8.0,<1.0" "httpx>=0.27,<1"
 
       - name: Static syntax & lint checks
         run: |
@@ -149,7 +149,7 @@ jobs:
             echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "extra_tag=ghcr.io/ddong8/filmkit:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=6.2.1-${sha}" >> "$GITHUB_OUTPUT"
+            echo "version=6.3.0-${sha}" >> "$GITHUB_OUTPUT"
             echo "extra_tag=" >> "$GITHUB_OUTPUT"
           fi
 

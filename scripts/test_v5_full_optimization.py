@@ -215,6 +215,13 @@ def test_auto_voice_anchor_extraction_and_propagation():
                 return out_path, ("comfy_h3_ref2va:mock" if kw.get("voice_ref_path") else "comfy_h3:mock")
 
             with patch.object(engines, "animate_shot_i2v", side_effect=_fake_anim):
+                # 原稿三秒内念不完，审核应先于调度。按镜头长度精简对白后再验证音色传递。
+                status, blocked = _req_err(base, "POST", f"/api/studio/episodes/{eid}/batch-animate",
+                                           {"force": True, "chain_frames": False})
+                assert status == 409 and "台词过长" in blocked["error"], blocked
+                assert not seen_vrefs and not srv.studio.get_batch_job(f"episode:{eid}")
+                for shot, line in zip(shots, ("现在拆封遗嘱。", "公证词已备案。")):
+                    srv.studio.update_shot(shot["id"], dialogue=f"沈清岚：{line}")
                 _req(base, "POST", f"/api/studio/episodes/{eid}/batch-animate", {"force": True, "chain_frames": False})
                 for _ in range(60):
                     st = _req(base, "GET", f"/api/studio/episodes/{eid}/batch-status")[1]["batch"]

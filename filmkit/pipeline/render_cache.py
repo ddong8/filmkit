@@ -79,8 +79,17 @@ def write_record(path, record):
     tmp.replace(path)
 
 
+def _ai_label_sidecar(p: Path) -> Path:
+    from filmkit.video_ai_label import ai_label_sidecar_path
+
+    return ai_label_sidecar_path(p)
+
+
 def publish_verified(staged: Path, target: Path) -> Path:
-    """调用者持有输出目录锁。备份失败时保留原片，读者始终只能读到完整文件。"""
+    """调用者持有输出目录锁。备份失败时保留原片，读者始终只能读到完整文件。
+
+    成片旁的 AI 标识记录（<名>.ai_label.json）随成片一起改名；新片没有记录时删掉目标旁旧记录。
+    """
     if staged == target or not staged.is_file() or not staged.stat().st_size:
         raise ValueError("合成临时文件无效")
     if target.is_file():
@@ -91,7 +100,13 @@ def publish_verified(staged: Path, target: Path) -> Path:
             os.link(target, backup)
         except OSError:
             shutil.copy2(target, backup)
-    return staged.replace(target)
+    staged_side, target_side = _ai_label_sidecar(staged), _ai_label_sidecar(target)
+    out = staged.replace(target)
+    if staged_side.is_file():
+        staged_side.replace(target_side)
+    else:
+        target_side.unlink(missing_ok=True)
+    return out
 
 
 def copy_verified(source: Path, target: Path) -> Path:
@@ -100,6 +115,9 @@ def copy_verified(source: Path, target: Path) -> Path:
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".stage-") as tmp:
         staged = Path(tmp) / target.name
         shutil.copy2(source, staged)
+        src_side = _ai_label_sidecar(Path(source))
+        if src_side.is_file():
+            shutil.copy2(src_side, _ai_label_sidecar(staged))
         return publish_verified(staged, target)
 
 

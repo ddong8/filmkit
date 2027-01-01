@@ -434,6 +434,24 @@ from filmkit.video_subtitles import (  # noqa: E402, F401
     escape_filter_path,
     write_ass,
 )
+from filmkit.video_ai_label import (  # noqa: E402, F401
+    AI_LABEL_DEFAULT_TEXT,
+    AI_LABEL_SIDECAR_SUFFIX,
+    ai_label_filter,
+    ai_label_geometry,
+    ai_label_needed,
+    ai_label_sidecar_path,
+    ai_label_summary,
+    ai_label_vf_for_reencode,
+    apply_ai_label,
+    check_ai_label,
+    detect_ai_label,
+    propagate_ai_label_sidecar,
+    read_ai_label_sidecar,
+    resolve_ai_label_config,
+    resolve_ai_label_font,
+    write_ai_label_sidecar,
+)
 
 def extract_last_frame(ffmpeg, src, dst, *, trim_start=0.0, trim_end=0.0):
     """抽视频**最后一帧**存成图片,给下一镜当 first_frame(link_frames 衔接)。
@@ -2044,11 +2062,23 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
              transition_filter=None, duck_bgm=True, loudnorm=True, target_lufs=-15.0,
              film_finish=False, video_fade_out=0.0, output_fps=None, strip_metadata=True,
              bgm_emotion_filter=None, bgm_vocal_pocket=True, suppress_native_speech=False,
-             room_tone_audio=None, room_tone_volume=0.06, film_mastering=None, approved_audio=None):
-    """最后一道:全片电影母带收口 + 烧字幕 + 可选自然淡出/帧率规整 + 48kHz真立体声混音（支持 BGM acrossfade 平滑交叉循环、人声频段 2.2kHz 让位雕刻、同场景连续底噪 Room Tone 黏合、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + BT.709 h264/faststart。"""
+             room_tone_audio=None, room_tone_volume=0.06, film_mastering=None, approved_audio=None,
+             ai_label=None):
+    """最后一道:全片电影母带收口 + 烧字幕 + 可选自然淡出/帧率规整 + 右上角 AI 生成标识 + 48kHz真立体声混音（支持 BGM acrossfade 平滑交叉循环、人声频段 2.2kHz 让位雕刻、同场景连续底噪 Room Tone 黏合、原生与外置对白双通道闪避及情绪包络）+ 净身元数据 + BT.709 h264/faststart。
+
+    ai_label: None=默认开启（FILMKIT_AI_LABEL=0 可全局关）| bool | 文案字符串 | dict(enabled/text/style)。
+    标识叠在字幕、淡出、帧率规整之后（全片常驻、淡出时也清晰），与调色/字幕同一次编码；成片旁写 <成片名>.ai_label.json。
+    """
     import uuid as _uuid
 
     workdir_p = Path(workdir)
+    label_cfg = resolve_ai_label_config(ai_label)
+    label_meta = None
+    label_w = label_h = 0
+    if label_cfg["enabled"]:
+        label_w, label_h = probe_resolution(workdir_p / video_name, ffmpeg)
+        if label_w <= 0 or label_h <= 0:
+            raise FFmpegError(f"读不到 {video_name} 的分辨率，无法叠加 AI 生成标识")
     eff_total = total
     if not eff_total and (bgm or room_tone_audio or dialogue_audio or native_audio):
         try:
@@ -2160,6 +2190,14 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             if vchain:
                 # 简单单路视频滤镜改走独立 -vf，彻底隔离视频中段 SPS 变化对音频 filter_complex（sidechain/loudnorm）的重初始化冲击
                 simple_vf = vchain
+            if label_cfg["enabled"]:
+                # -vf 图写法 [in]…[out]：原整条视频滤镜作为前段，标识叠在最后，仍是同一次编码
+                simple_vf, label_meta = ai_label_filter(label_w, label_h, label=label_cfg, pre=vchain, ffmpeg=ffmpeg)
+        if label_cfg["enabled"] and not simple_vf:
+            src_lbl = video_label if video_label.startswith("[") else f"[{video_label}]"
+            lbl_graph, label_meta = ai_label_filter(label_w, label_h, label=label_cfg, src=src_lbl, dst="[v_ai]", ffmpeg=ffmpeg)
+            chains.append(lbl_graph)
+            video_label = "[v_ai]"
 
         audio_label = None
         audio_chain_start = len(chains)
@@ -2315,6 +2353,11 @@ def finalize(ffmpeg, workdir, video_name, out_name, *, subtitle_filter=None, nat
             cwd=workdir,
             hw_mode=_resolve_master_hw_mode(),
         )
+        if label_meta is None:
+            # 标识关闭也写一份记录（enabled=false），自检据此区分「按配置关闭」与「漏加」
+            lw, lh = probe_resolution(workdir_p / out_name, ffmpeg)
+            _, label_meta = ai_label_filter(max(2, lw), max(2, lh), label=label_cfg, ffmpeg=ffmpeg)
+        write_ai_label_sidecar(workdir_p / out_name, label_meta)
         return workdir_p / out_name
     finally:
         if bgm_loop_tmp is not None:

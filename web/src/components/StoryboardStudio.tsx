@@ -92,6 +92,13 @@ export function StoryboardStudio({
   const [showWritersArchive, setShowWritersArchive] = useState(false);
   const [showRouteSpecModal, setShowRouteSpecModal] = useState(false);
   const [storyText, setStoryText] = useState("");
+  const [audience, setAudience] = useState("");
+  const [references, setReferences] = useState("");
+  useEffect(() => {
+    setAudience("");
+    setReferences("");
+  }, [project.id]);
+  const brief = { audience: audience.trim(), comparables: references.split("\n").map(line => line.trim()).filter(Boolean) };
   const [shotCount, setShotCount] = useState(6);
   const [aiBusy, setAiBusy] = useState(false);
   const [renderBusy, setRenderBusy] = useState(false);
@@ -537,7 +544,7 @@ export function StoryboardStudio({
     setAiBusy(true);
     setNotice({ text: "正在快速拆解分镜、角色与台词…", ok: true });
     try {
-      const res = await studioApi.aiBreakdown(episode.id, text, shotCount);
+      const res = await studioApi.aiBreakdown(episode.id, text, shotCount, brief);
       setNotice({
         text: `快速拆镜完成 (${res.model})：已生成 ${res.shots.length} 镜并同步 ${res.characters.length} 位角色`,
         ok: true,
@@ -564,12 +571,17 @@ export function StoryboardStudio({
     try {
       const res = await studioApi.runWritersRoom(episode.id, {
         story_text: text,
+        ...brief,
         shots: shotCount,
         num_scenes: Math.max(3, Math.min(6, Math.round(shotCount / 2))),
         apply_to_episode: true,
         update_ledger: true,
       });
       const wr = res.writers_room;
+      if (wr.review_passed === false) {
+        setNotice({ text: `终审未通过，原分镜和伏笔已保留。${wr.summary || wr.pitch_selection?.selection_reason || "请补充人物选择和结尾回报。"}`, ok: false });
+        return;
+      }
       setNotice({
         text: `编剧室精写完成（终审 ${wr.overall_score}/100，${wr.rounds.length} 轮，耗时 ${wr.elapsed_sec}s）：已生成 ${res.shots.length} 镜并更新跨集伏笔账本`,
         ok: true,
@@ -1756,11 +1768,27 @@ export function StoryboardStudio({
                     await onRefreshAll();
                   }
                 }}
-                placeholder="粘贴本集小说或剧情大纲，Gemini 会结合角色库自动拆出连续分镜、中文对白与英文画面 Prompt…"
+                placeholder="贴入剧情大纲，写清主角想要什么、谁在阻止，以及这集结束时发生了什么变化。"
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
               />
             </div>
 
+            <details className="min-w-0 rounded-xl border border-slate-700/70 bg-slate-950/60 p-3 text-xs text-slate-300">
+              <summary className="cursor-pointer font-medium text-slate-200">选题与观众 · {brief.comparables.length} 条参考</summary>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <label>目标观众与期待
+                  <textarea rows={3} value={audience} maxLength={300} onChange={e => setAudience(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-sm"
+                    placeholder="谁会停下来看？他们希望主角做出什么选择？" />
+                </label>
+                <label>同类作品与来源 · 每行一条，最多 12 条
+                  <textarea rows={3} value={references} onChange={e => setReferences(e.target.value.split("\n").slice(0, 12).join("\n"))}
+                    className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-sm"
+                    placeholder="片名、平台、开场动作、关键反转和观察日期。只填写查证过的内容。" />
+                </label>
+              </div>
+              <p className="mt-1 text-slate-400">用于本次拆镜和提案去重，不写进剧本正文。无需提供时可留空。</p>
+            </details>
             <div className="flex flex-wrap items-center gap-3">
               <label className="inline-flex items-center gap-2 text-xs text-slate-400">
                 目标分镜数

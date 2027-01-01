@@ -35,6 +35,7 @@ def normalize_spec_dict(raw: dict[str, Any]) -> dict[str, Any]:
             "look": str(c.get("look") or c.get("appearance") or "").strip(),
             "voice": str(c.get("voice") or "zh-CN-YunxiNeural").strip(),
             "reference_path": str(c.get("reference_path") or c.get("image") or "").strip(),
+            "face_lock_source": str(c.get("face_lock_source") or c.get("real_face_path") or "").strip(),
             "voice_ref_path": str(c.get("voice_ref_path") or c.get("voice_ref") or "").strip(),
             "voice_card": c.get("voice_card") if isinstance(c.get("voice_card"), dict) else None,
         })
@@ -76,6 +77,7 @@ def normalize_spec_dict(raw: dict[str, Any]) -> dict[str, Any]:
             "eyeline": str(sh.get("eyeline") or "").strip().lower(),
             "acting": str(sh.get("acting") or "").strip(),
             "emotion": str(sh.get("emotion") or "").strip(),
+            **_review_fields(sh),
             "audio_bridge": str(sh.get("audio_bridge") or "").strip().lower(),
             "speaker_side": str(sh.get("speaker_side") or "").strip().lower(),
             "voice_space": str(sh.get("voice_space") or "indoor_room").strip(),
@@ -104,11 +106,18 @@ def normalize_spec_dict(raw: dict[str, Any]) -> dict[str, Any]:
         "aspect": aspect,
         "engine": str(raw.get("engine") or "h3").strip(),
         "story_text": str(raw.get("story_text") or raw.get("synopsis") or "").strip(),
+        "script_review_policy": str(raw.get("script_review_policy") or "").strip(),
         "routing_policy": str(raw.get("routing_policy") or "balanced").strip(),
+        "face_lock_auto": bool(raw.get("face_lock_auto", False)),
         "characters": characters,
         "scenes": scenes,
         "shots": shots,
     }
+
+
+def _review_fields(shot: dict[str, Any]) -> dict[str, Any]:
+    # 保持无新增标注的旧分镜渲染键不变。
+    return {key: shot[key] for key in ("speech_start", "payoff_type", "hook_type") if key in shot}
 
 
 def export_episode_to_spec(
@@ -158,6 +167,7 @@ def export_episode_to_spec(
             "eyeline": str(s.get("eyeline") or ""),
             "acting": str(s.get("acting") or ""),
             "emotion": str(s.get("emotion") or ""),
+            **_review_fields(s),
             "audio_bridge": str(s.get("audio_bridge") or ""),
             "speaker_side": str(s.get("speaker_side") or ""),
             "voice_space": str(s.get("voice_space") or "indoor_room"),
@@ -183,6 +193,7 @@ def export_episode_to_spec(
         "aspect": str(ep.get("aspect") or proj.get("aspect") or "vertical").strip(),
         "engine": str(ep.get("engine") or proj.get("default_engine") or "h3").strip(),
         "story_text": str(ep.get("story_text") or "").strip(),
+        "script_review_policy": str(ep.get("script_review_policy") or "").strip(),
         "characters": out_chars,
         "scenes": out_scenes,
         "shots": out_shots,
@@ -233,6 +244,7 @@ def spec_to_film_spec(
     slug = f"{proj_slug}_{ep_slug}"
 
     ref_files: dict[str, Path] = {}
+    face_lock_sources: dict[str, Path] = {}
     person_of: dict[str, str] = {}
     initial_anchors: dict[str, Path] = {}
     char_by_name: dict[str, str] = {}
@@ -246,6 +258,11 @@ def spec_to_film_spec(
             p_abs = Path(rp) if Path(rp).is_absolute() else (base_root / rp.lstrip("/"))
             if p_abs.is_file():
                 ref_files[ckey] = p_abs.resolve()
+        flp = str(c.get("face_lock_source") or "").strip()
+        if flp:
+            fl_abs = Path(flp) if Path(flp).is_absolute() else (base_root / flp.lstrip("/"))
+            if fl_abs.is_file():
+                face_lock_sources[ckey] = fl_abs.resolve()
         vp = str(c.get("voice_ref_path") or "").strip()
         if vp:
             v_abs = Path(vp) if Path(vp).is_absolute() else (base_root / vp.lstrip("/"))
@@ -287,6 +304,7 @@ def spec_to_film_spec(
             "eyeline": str(s.get("eyeline") or ""),
             "acting": str(s.get("acting") or ""),
             "emotion": str(s.get("emotion") or ""),
+            **_review_fields(s),
             "audio_bridge": str(s.get("audio_bridge") or ""),
             "sfx": str(s.get("sfx") or ""),
             "engine_override": str(s.get("engine_override") or ""),
@@ -317,8 +335,12 @@ def spec_to_film_spec(
     return prod.FilmSpec(
         slug=slug,
         title=norm["title"],
+        story_text=norm["story_text"],
+        script_review_policy=norm["script_review_policy"],
         shots=prod_shots,
         ref_files=ref_files,
+        face_lock_sources=face_lock_sources,
+        face_lock_auto=bool(norm.get("face_lock_auto", False)),
         h3_prompt=_build_h3_prompt,
         project_slug=proj_slug,
         project_name=norm["project_name"],
@@ -342,10 +364,15 @@ def main(argv: list[str] | None = None) -> None:
     """CLI 入口：一条命令直接运行标准 YAML/JSON 剧集规格（支持混合路由），告别手工单集 Python 脚本。"""
     import argparse
     from filmkit import production as prod
+    from filmkit.production_preflight import SCRIPT_REVIEW_POLICIES
 
     ap = argparse.ArgumentParser(description="FilmKit 数据驱动剧集规格执行器（filmkit.spec/v6）")
     ap.add_argument("spec_path", help="YAML/JSON 剧集规格文件路径")
-    ap.add_argument("action", nargs="?", default="preflight", choices=["preflight", "render", "master", "confirm", "upscale", "all", "route-preview"])
+    ap.add_argument("action", nargs="?", default="preflight",
+                    choices=["review", "approve-script", "preflight", "render", "master", "confirm", "upscale", "all", "route-preview"])
+    ap.add_argument("--script-review-policy", choices=SCRIPT_REVIEW_POLICIES, help="风险复核、逐稿批准或仅警告")
+    ap.add_argument("--review-id", default="", help="已审阅的剧本版本")
+    ap.add_argument("--note", default="", help="剧本批准或成片确认时记录的意见")
     ap.add_argument("--host", default="", help="ComfyUI 地址")
     ap.add_argument("--hybrid", action="store_true", help="开启镜头级混合模型路由")
     ap.add_argument("--hybrid-policy", default="balanced", choices=["quality_first", "balanced", "speed_economy"])
@@ -371,14 +398,22 @@ def main(argv: list[str] | None = None) -> None:
         hybrid_policy=args.hybrid_policy,
         hybrid_settings=({"comfy_host": args.host} if args.host else {}),
     )
-    if args.action == "preflight":
+    if args.script_review_policy:
+        fspec.script_review_policy = args.script_review_policy
+    fspec.film_dir.mkdir(parents=True, exist_ok=True)
+    _output_guard = prod.lock_output(fspec.film_dir)
+    if args.action == "review":
+        prod.review_script(fspec)
+    elif args.action == "approve-script":
+        prod.approve_script(fspec, review_id=args.review_id, note=args.note)
+    elif args.action == "preflight":
         prod.preflight(fspec)
     elif args.action == "render":
         prod.render(fspec, comfy_url=(args.host or None))
     elif args.action == "master":
         prod.master(fspec)
     elif args.action == "confirm":
-        prod.confirm_story(fspec)
+        prod.confirm_story(fspec, note=args.note)
     elif args.action == "upscale":
         prod.upscale(fspec, comfy_url=(args.host or None))
     elif args.action == "all":

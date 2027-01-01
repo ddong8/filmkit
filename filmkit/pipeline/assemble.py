@@ -465,7 +465,9 @@ def assemble(cfg, workdir, ffmpeg, ffprobe, segments, durations, subtitles,
                        bgm_vocal_pocket=bool(cfg.get("bgm_vocal_pocket", True)),
                        suppress_native_speech=bool(cfg.get("suppress_native_speech", False)),
                        room_tone_audio=room_tone_track,
-                       room_tone_volume=float(cfg.get("room_tone_volume", 0.06) or 0.06))
+                       room_tone_volume=float(cfg.get("room_tone_volume", 0.06) or 0.06),
+                       # 每集画面右上角常驻 AI 生成标识（默认开启；yaml ai_label: false / ai_label_text 可改）
+                       ai_label=vid.resolve_ai_label_config(cfg.get("ai_label"), text=cfg.get("ai_label_text")))
     vid.cleanup(workdir, ["_list.txt", "_alist.txt", "_cat.mp4", "_cat_audio.wav", "_cat_audio.m4a",
                           "_dialogue.wav", "_dialogue.m4a", "_sfx.wav", "_sfx.m4a"]
                 + cleanup_extra + [f"_a{i:02d}.wav" for i in range(len(segments))])

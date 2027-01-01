@@ -15,6 +15,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
+from filmkit.serve.audience_signal import ExternalMetricItemReq
 from filmkit.serve.security import is_path_under, is_trusted_proxy_ip, validate_outbound_url
 from filmkit.serve.studio_schemas import (
     PublishAgentClaimReq,
@@ -39,21 +40,12 @@ class OverseasDubReq(_OverseasBaseModel):
     enable_lip_sync: bool = False
     per_shot_lip_sync: bool = True
     burn_subtitles: bool = True
+    ai_label: bool | None = None
+    ai_label_text: str = ""
 
 
-class PublishAgentMetricEntry(_OverseasBaseModel):
+class PublishAgentMetricEntry(ExternalMetricItemReq):
     project_id: str = ""
-    episode_id: str = ""
-    platform: str
-    views: int = 0
-    hook_3s_rate: float = 0.0
-    retention_30s_rate: float = 0.0
-    completion_rate: float = 0.0
-    avg_watch_sec: float = 0.0
-    likes: int = 0
-    shares: int = 0
-    comments: int = 0
-    note: str = ""
 
 
 class PublishAgentMetricsReportReq(_OverseasBaseModel):
@@ -188,51 +180,37 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
         _require_publish_agent_or_admin(request)
         if not body.items:
             raise HTTPException(status_code=400, detail="战报条目不能为空")
-        saved: list[dict[str, Any]] = []
-        touched_projects: set[str] = set()
-        for it in body.items:
-            pid = str(it.project_id or "").strip()
-            eid = str(it.episode_id or "").strip()
-            if not pid and eid:
-                ep_row = studio.get_episode(eid)
-                if ep_row:
-                    pid = str(ep_row.get("project_id") or "")
+        pending = []
+        for item in body.items:
+            pid = item.project_id.strip()
+            if item.episode_id:
+                owner = (studio.get_episode(item.episode_id) or {}).get("project_id")
+                if not owner or (pid and pid != owner):
+                    raise HTTPException(status_code=400, detail="请核对战报的剧集和项目归属")
+                pid = owner
             if not pid or not studio.get_project(pid):
-                continue
-            rec = studio.record_external_platform_metric(
-                pid,
-                platform=it.platform,
-                episode_id=eid,
-                views=it.views,
-                hook_3s_rate=it.hook_3s_rate,
-                retention_30s_rate=it.retention_30s_rate,
-                completion_rate=it.completion_rate,
-                avg_watch_sec=it.avg_watch_sec,
-                likes=it.likes,
-                shares=it.shares,
-                comments=it.comments,
-                note=it.note or f"agent:{body.agent_id}",
-            )
-            saved.append(rec)
-            touched_projects.add(pid)
+                raise HTTPException(status_code=400, detail="该战报缺少有效项目")
+            fields = item.model_dump(exclude={"project_id"})
+            fields["note"] = item.note or f"agent:{body.agent_id}"
+            pending.append((pid, fields))
+        saved = [studio.record_external_platform_metric(pid, **fields) for pid, fields in pending]
+        touched_projects = sorted({r["project_id"] for r in saved})
         now_ts = time.time()
-        try:
+        for pid in touched_projects:
             studio.set_shared_runtime_kv(
-                "publish_agent_metrics_sync",
+                f"publish_agent_metrics_sync:{pid}",
                 {
                     "agent_id": body.agent_id,
                     "synced_at": now_ts,
-                    "saved_count": len(saved),
-                    "projects": sorted(touched_projects),
+                    "saved_count": sum(not r["duplicate"] and r["project_id"] == pid for r in saved),
                 },
             )
-        except Exception:
-            pass
         return {
             "ok": True,
             "agent_id": body.agent_id,
-            "saved_count": len(saved),
-            "projects_updated": sorted(touched_projects),
+            "saved_count": sum(not r["duplicate"] for r in saved),
+            "projects_updated": touched_projects,
+            "items": saved,
             "synced_at": now_ts,
         }
 
@@ -1115,6 +1093,8 @@ def register_publish_routes(router: APIRouter, srv: Any, studio: StudioStore) ->
                     lip_sync_runner=lip_runner,
                     per_shot_lip_sync=bool(req_b.per_shot_lip_sync),
                     burn_subtitles=bool(req_b.burn_subtitles),
+                    ai_label=req_b.ai_label,
+                    ai_label_text=str(req_b.ai_label_text or ""),
                 )
                 dubbed_video_url = f"/api/studio/episodes/{eid}/overseas-dub/{lang}/video"
                 lip_synced = bool(vid_pkg.get("lip_synced"))

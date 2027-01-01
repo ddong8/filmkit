@@ -87,9 +87,10 @@ def test_camera_rewrite_survives_structured_fields_and_studio_roundtrip():
 
 def test_stable_frame_does_not_override_intentional_movement():
     shot = {"refs": ["沈"], "beats": [
-        {"speaker": "沈", "line": "我说的。", "scale": "closeup", "camera": "locked-off tripod"},
+        {"speaker": "沈", "line": "我说的。", "scale": "closeup", "camera": "locked-off tripod", "lock_camera": True},
     ]}
     prompt = cine.build_multishot_scene_prompt(shot)
+    # v6.3：有脸镜头只有显式 lock_camera 才保留锁机位原文
     assert "locked-off tripod" in prompt and "both eyes aligned" not in prompt
     shot["beats"][0]["camera"] = "camera pulls steadily backward"
     assert "camera pulls steadily backward" in cine.build_multishot_scene_prompt(shot)

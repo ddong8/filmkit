@@ -642,7 +642,10 @@ _ANGLE_PROMPT_MAP = {
 
 
 def compose_shot_prompt(style: str, prompt: str, shot_scale: str = "", camera_angle: str = "", eyeline: str = "") -> str:
-    """把项目全局画风、景别、机位角度、视线方向与单镜描述拼成高一致性影视级 Prompt。"""
+    """把项目全局画风、景别、机位角度、视线方向与单镜描述拼成高一致性影视级 Prompt。
+
+    该 Prompt 同时用于首帧生图：非直视镜头会补上 3/4 侧脸朝向画外对手的描述，避免 H3 继承正脸直视首帧。
+    """
     eye_hint = ""
     if "Insert detail only" in (prompt or ""):
         from filmkit import cinematography as _cine
@@ -653,7 +656,10 @@ def compose_shot_prompt(style: str, prompt: str, shot_scale: str = "", camera_an
             camera_angle = ""
     elif (eyeline or "").strip():
         from filmkit import cinematography as _cine
-        eye_hint = _cine.EYELINE_DIRECTIVES.get((eyeline or "").strip().lower(), "")
+        eye_key = (eyeline or "").strip().lower()
+        eye_hint = _cine.EYELINE_DIRECTIVES.get(eye_key, "")
+        if eye_hint and eye_key != "to_camera":
+            eye_hint = f"{eye_hint}, {_cine.FIRST_FRAME_ORIENTATION.get(eye_key, '')}".rstrip(", ")
     parts = [
         (style or "").strip(),
         _SCALE_PROMPT_MAP.get((shot_scale or "").strip(), ""),
@@ -699,10 +705,24 @@ def directed_action(shot: dict[str, Any]) -> str:
     return " ".join([visual.rstrip(), *parts]).strip() + ("\n" + marker + sound if marker else "")
 
 
+def studio_shot_eyeline(shot: dict[str, Any]) -> str:
+    """演播台分镜视线：对话戏写了 to_camera 或留空时改成朝向对手（与 CLI 制片同一套规则）。"""
+    if shot.get("no_face"):
+        return ""
+    from filmkit import cinematography as _cine
+
+    view = dict(shot)
+    if not str(view.get("speaker") or "").strip() and str(view.get("dialogue") or "").strip():
+        spk, _ = _split_dialogue_speaker(str(view.get("dialogue") or ""), view.get("cast"))
+        if spk:
+            view["speaker"] = spk
+    return _cine.apply_eyeline_policy(view)
+
+
 def compose_studio_prompt(style: str, shot: dict[str, Any]) -> str:
     return compose_shot_prompt(
         style, directed_action(shot), shot.get("shot_scale", ""), shot.get("camera_angle", ""),
-        "" if shot.get("no_face") else shot.get("eyeline", ""),
+        studio_shot_eyeline(shot),
     )
 
 
@@ -763,7 +783,7 @@ def run_ai_breakdown(
         "- `sfx`: optional sound cue (`soft_whoosh`, `sub_impact`, `warm_chime`, `paper_rustle`, `door_open`, `camera_shutter`, `page_turn`, `flashlight_click`, `midnight_bell`, `bulb_buzz`, `knock_3`, `heartbeat`, `horror_boom`, `lock_slide,riser_cut`, or empty string)\n"
         "For live-action Chinese videos, describe characters with flattering natural motivated cinema lighting (soft diffused key light matching the scene's real light source, illuminating fair, clear, translucent luminous skin with sparkling eye catchlights against richly defocused backgrounds — natural lived-in film tone).\n"
         "[Two-Person Shot-Reverse-Shot & Natural 180-Degree Eye-Line Continuity]\n"
-        "- In dialogue scenes, alternate varied cinematic coverage (establishing `wide`, two-shot `two_shot`, Over-The-Shoulder `ots`, tight speaker `closeup`, reaction cutaways) using natural 180-degree inter-character eyelines (`off_left`, `off_right`, `each_other`, `near_axis`, `at_prop`) so actors look at each other rather than staring at the lens; reserve `to_camera` strictly for rare deliberate POV or fourth-wall beats.\n"
+        "- In dialogue scenes, alternate varied cinematic coverage (establishing `wide`, two-shot `two_shot`, Over-The-Shoulder `ots`, tight speaker `closeup`, listener reaction cutaways) and ALWAYS point dialogue eyelines at the scene partner (`off_left` / `off_right` for shot-reverse-shot, `each_other` for two-shots, `at_prop` for props). Never let the cast broadcast lines into the lens. `to_camera` is allowed ONLY for a character's entrance shot marked `intro: true` or a solo close-up with no partner dialogue in that shot.\n"
         "- Mark consecutive same-scene coverage shots with `link_prev: true` and use `audio_bridge: \"jcut\"` or `\"lcut\"` only when motivated by a reaction cutaway.\n"
         "[Chinese Character & Environment Authenticity]\n"
         "- Match character `look`, wardrobe, makeup, and locations authentically to the story's specific genre, era, and aesthetic (whether modern luxury, warm urban romance, office comedy, historical palace, or frontier drama) — keep East Asian facial harmony natural, photogenic, and clear without forcing a single dull stereotype.\n"
@@ -776,13 +796,13 @@ def run_ai_breakdown(
         "- 3D Scene Lighting Geography Lock: within every continuous scene (`link_prev: true`), lock the primary key-light side (e.g., camera-left 3/4 key with camera-right fill) across every cut and reverse-shot so shadows and highlights never flip left-to-right between shots.\n"
         "[Cinema Blocking & Scale Variety]\n"
         "- Use real television drama blocking with foreground/midground depth and dynamic movement instead of static frozen standing.\n"
-        "- Use natural 180-degree dialogue eyelines (`off_left`, `off_right`, `each_other`, `near_axis`) for speaking close-ups and medium shots (reserve `to_camera` only for rare deliberate POV beats). Use `at_prop` when a visible actor looks at a prop. For pure object inserts use `no_face: true`, empty cast and empty eyeline. Never add an actor looking up from an insert.\n"
+        "- Dialogue eyelines look at the scene partner (`off_left`, `off_right`, `each_other`) for every speaking close-up and medium shot; `to_camera` only for an `intro: true` entrance shot or a solo close-up without partner dialogue. Use `at_prop` when a visible actor looks at a prop. For pure object inserts use `no_face: true`, empty cast and empty eyeline. Never add an actor looking up from an insert.\n"
         "- List plot-critical visible actions in must_show_events as an array of observable changes specific to this shot. Keep the original prop, actor and outcome. Leave the array empty when no action is essential.\n"
         "- Action Cut-on-Impact & Hero Prop Discipline: split intense physical actions (combat, grabbing, slamming, shattering) into punchy cut-on-impact beats (windup -> impact cutaway -> reaction). Hold contracts, certificates and screens steady, showing the plain reverse or supplied artwork. Never invent text.\n"
         "[Natural Live-Action Directing Rules]\n"
         "- Everyday colloquial dialogue: write short, sharp spoken Mandarin lines with realistic breath pauses and interruptions; avoid literary essays or overly uniform sentence lengths.\n"
         "- Physical micro-actions while speaking: anchor characters in real spaces with tangible micro-actions (setting a cup down, checking a phone, turning slightly, folding a document, natural blinking and subtle shoulder shift) instead of frozen staring.\n"
-        "- Varied camera choreography (ANTI-PUSH-IN RULE): actively rotate across `locked_static` (locked-off tripod with zero forward zoom), `rack_focus` (foreground-to-eyes focus shift), `truck_left`/`truck_right` (lateral slide at constant distance), `dolly_out` (pulling back to reveal the space), `pan_left`/`pan_right`, `pedestal_up`/`pedestal_down`, and `arc_orbit` — keep `zoom_in`/`dolly_in` strictly <= 20% of shots (reserve ONLY for climax/reveal beats, NEVER two consecutive push-ins).\n"
+        "- Motivated camera choreography (MiniMax-H3 official wording: motion type + amplitude + speed, written as a natural sentence, e.g. `the camera pushes in with small amplitude at slow speed toward her eyes`, `the camera trucks left with small amplitude at slow speed`, `the camera arcs around them with small amplitude at slow speed`, `the handheld camera shakes slightly at slow speed`). Choose by emotion: pressure/shock -> small slow push-in; outburst/counterattack -> arc shot or low-angle push-in; argument -> slight handheld shake; reveal -> truck or pull out; walking -> tracking shot. Set `camera_move` to one of `dolly_in`, `truck_left`, `truck_right`, `arc_orbit`, `shake_slight`, `tracking`, `dolly_out`, `pan_left`, `pan_right`, `pedestal_up`, `rack_focus`. A static locked camera is ONLY for faceless prop inserts and empty establishing plates — never write `locked tripod`, `strictly static` or `ZERO camera pan/zoom` on shots with faces. Keep push-ins <= 20% of shots and never two in a row.\n"
         "[Anti-Repetition & Cross-Episode Evolution Rules]\n"
         "- Avoid repeating the exact same `shot_scale` and `camera_angle` for more than 2 consecutive shots.\n"
         "- For sequel episodes (Ep 2+), evolve the physical location, lighting atmosphere, wardrobe styling, and dramatic conflict beat order so episodes feel fresh.\n"
@@ -795,8 +815,8 @@ def run_ai_breakdown(
         drama_addon += (
             "\n[MiniMax-H3 Scene Coverage Mode (Focused 5–8s Golden Beats or Compact 2-Beat Exchanges)]\n"
             "- Prefer focused 5–8 second single-beat or compact 2-beat exchanges with natural breathing room rather than choppy 2-second talking heads or chaotic 5-cut marathons.\n"
-            "- For each scene entry, ALSO include a `beats` array of 1–2 timed beats (`at` in seconds starting at `0.0`, `scale`, `camera`, `action`, `speaker`, `line`, `tone`) with clear motivated camera choreography.\n"
-            "- Keep natural 180-degree inter-character eyelines (`off_left`, `off_right`, `each_other`, `near_axis`, `at_prop`) so actors look at each other naturally across cuts; reserve `to_camera` strictly for rare deliberate POV beats.\n"
+            "- For each scene entry, ALSO include a `beats` array of 1–2 timed beats (`at` in seconds starting at `0.0`, `scale`, `camera`, `action`, `speaker`, `line`, `tone`) with clear motivated camera choreography written in H3 wording (motion type + `with small/large amplitude` + `at slow/fast speed`).\n"
+            "- Dialogue beats look at the scene partner (`off_left`, `off_right`, `each_other`) across cuts; `to_camera` only for an `intro: true` entrance beat or a solo close-up without partner dialogue.\n"
         )
     prompt = prompt + drama_addon
     llm_provider = (settings.get("llm_provider") or "gemini").strip().lower()
@@ -829,6 +849,7 @@ def run_ai_breakdown(
         spec["shots"] = cine.enforce_camera_choreography(spec["shots"])
         spec["storyboard_audit"] = cine.audit_storyboard_diversity(spec["shots"])
         spec["viral_pacing_audit"] = cine.audit_viral_pacing_and_scenes(spec["shots"])
+        spec["static_camera_audit"] = cine.audit_static_camera_ratio(spec["shots"])
     return used_model, spec
 
 
@@ -1045,25 +1066,18 @@ def release_remote_tts_vram(settings: dict[str, Any] | None) -> bool:
         return False
 
 
-_H3_MOTION_HINTS = {
-    "locked_static": "Steady locked-off tripod framing holding consistent camera distance.",
-    "static": "Steady tripod framing letting natural character acting carry the frame.",
-    "rack_focus": "Stationary camera executing a crisp shallow-depth rack focus from foreground element onto the character.",
-    "truck_left": "The camera trucks smoothly left at steady speed parallel to the subject, revealing depth.",
-    "truck_right": "The camera trucks smoothly right at steady speed parallel to the subject, revealing depth.",
-    "dolly_out": "The camera pulls steadily backward, widening to reveal the surrounding room and stakes.",
-    "pull_out": "The camera pulls steadily backward, widening to reveal the surrounding room and stakes.",
-    "zoom_out": "The camera pulls back steadily, widening the space around the character.",
-    "pan_left": "The camera pans smoothly left on a fluid tripod head following the action.",
-    "pan_right": "The camera pans smoothly right on a fluid tripod head sweeping onto the reaction.",
-    "pedestal_up": "The camera pedestals smoothly upward from lower detail to eye level.",
-    "pedestal_down": "The camera pedestals smoothly downward onto key action or props.",
-    "arc_orbit": "The camera orbits smoothly in a subtle constant-distance arc shifting background parallax.",
-    "dolly_in": "The camera pushes in deliberately at slow speed toward the character for dramatic emphasis.",
-    "zoom_in": "The camera pushes in gently with subtle organic handheld breathing on a 50mm cinema lens.",
-    "zoom_in_handheld": "The camera pushes in gently with subtle handheld tension.",
-    "shock_zoom": "The camera pushes in decisively with sharp dramatic tension.",
-}
+def _h3_motion_hints() -> dict[str, str]:
+    """H3 单镜运镜句：直接复用 cinematography.CAMERA_MOVE_DIRECTIVES（类型 + 幅度 + 速度的官方写法），CLI 与演播台一致。"""
+    from filmkit import cinematography as _cine
+
+    hints = {k: v[0].upper() + v[1:] + "." for k, v in _cine.CAMERA_MOVE_DIRECTIVES.items()}
+    hints["zoom_in_handheld"] = "The handheld camera pushes in with small amplitude at slow speed, shaking slightly with tension."
+    hints["shock_zoom"] = "The camera zooms in with large amplitude at fast speed onto the shocked reaction."
+    return hints
+
+
+_H3_MOTION_HINTS = _h3_motion_hints()
+_H3_DEFAULT_MOTION_HINT = "The handheld camera shakes slightly at slow speed with organic breathing."
 
 _H3_SOUNDSCAPE_HINTS = {
     "indoor_room": "Authentic live-set indoor room tone with natural off-axis boom microphone presence, subtle clothing rustle, faint natural breathing, and realistic everyday room acoustics.",
@@ -1186,6 +1200,7 @@ def build_h3_multimodal_prompt(
     has_bgm: bool = False,
     has_voice_ref: bool = False,
     voice_ref_index: int = 1,
+    lock_camera: bool = False,
 ) -> str:
     """按 MiniMax-H3 官方多模态 I2V / Ref2VA 规范生成高质量音画一体化 Prompt（含 <Picture 1>、<Audio 1> 声纹锁、说话人 ID、<d>[Chinese]</d> 与静默角色防串嘴约束）。"""
     raw_visual = (visual_prompt or "").strip()
@@ -1207,17 +1222,41 @@ def build_h3_multimodal_prompt(
 
     from filmkit.pipeline.dialogue import sanitize_mandarin_dialogue_text
 
+    if "Insert detail only" not in raw_visual:
+        # 对话戏视线一律看向对手（CLI 制片与演播台同一入口），登场亮相/单人特写才允许 to_camera
+        from filmkit import cinematography as _cine
+
+        spk_guess = str((speaker_info or {}).get("name") or "").strip()
+        eye_view = {
+            "eyeline": eyeline, "shot_scale": shot_scale, "camera_angle": camera_angle, "line": dialogue,
+            "cast": [c for c in [spk_guess, *(other_cast or [])] if c], "speaker": spk_guess,
+        }
+        eyeline = _cine.apply_eyeline_policy(eye_view) or eyeline
+
     composed_visual = compose_shot_prompt(
         style, directed_action({"prompt": raw_visual, "shot_scale": shot_scale, "dialogue": dialogue}),
         shot_scale, camera_angle, eyeline=eyeline,
     )
-    cam_hint = _H3_MOTION_HINTS.get((motion or "").strip(), "The camera moves subtly with organic handheld cinema breathing.")
+    cam_key = (motion or "").strip().lower()
+    insert_only = "Insert detail only" in composed_visual
+    if cam_key in ("locked_static", "static") and not insert_only and not lock_camera:
+        # 有脸镜头不再默认锁机位：按情绪与景别挑有动机运镜（无脸插入镜与显式 lock_camera 保留锁机位）
+        from filmkit import cinematography as _cine
+
+        cam_key = _cine.pick_motivated_move({
+            "prompt": raw_visual, "shot_scale": shot_scale, "camera_angle": camera_angle,
+            "line": dialogue, "acting": acting,
+        })
+    cam_hint = _H3_MOTION_HINTS.get(cam_key, _H3_DEFAULT_MOTION_HINT)
+    if (cam_key == "zoom_in" and not insert_only and not lock_camera and (dialogue or "").strip()
+            and (preset or "").strip() in {"live_action_drama", "urban_romance", "costume_drama", "chinese_viral_skit"}):
+        # 保留指定的光学慢变焦。对白近景只附加轻微手持呼吸，不改为急推或争吵晃镜。
+        cam_hint = cam_hint.rstrip(".") + ", with subtle organic handheld breathing."
     speaker_name = (speaker_info or {}).get("name")
     speaker, raw_line = _split_dialogue_speaker(dialogue, [speaker_name] if speaker_name else other_cast)
     line = sanitize_mandarin_dialogue_text(raw_line, strict_mandarin=True) if raw_line else ""
 
     desc_parts = [f"[Shot 1] {composed_visual}.", cam_hint]
-    insert_only = "Insert detail only" in composed_visual
     if line and insert_only:
         desc_parts.append(f'{speaker or "The speaker"} (S1) speaks off-screen in standard Mainland Mandarin Chinese: <d>[Chinese] {line} </d>')
     elif line:
@@ -1572,6 +1611,7 @@ def _animate_via_comfy_h3(
     h3_prompt = build_h3_multimodal_prompt(
         prompt,
         motion=motion,
+        lock_camera=bool(settings.get("lock_camera")),
         dialogue=dialogue,
         acting=acting,
         speaker_info=speaker_info,

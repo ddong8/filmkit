@@ -44,6 +44,7 @@ from typing import Any, Callable
 from filmkit import graphs, sfx as sfx_mod
 from filmkit import video as vid
 from filmkit.comfy import ComfyClient, ComfyUnreachable
+from filmkit.cut_review import ass_dialogue_cues, review_edit_plan
 from filmkit.pipeline import direction, vlm_qc
 from filmkit.pipeline.render_cache import RenderCache, copy_verified, digest, file_digest, lock_output, read_record, write_record
 
@@ -181,6 +182,9 @@ class FilmSpec:
     turbo_direct: bool = False
     selective_face_refine: bool = False
     face_refine_min_sim: float = 0.72
+    # 真人演员原照锁脸基准（ref_key -> 真人原照/特写路径）：质检附加原照相似度、锁脸优先锚定真人原照防二次AI化漂移
+    face_lock_sources: dict[str, Path] = field(default_factory=dict)
+    face_lock_auto: bool = False
     upscale_matte_blend: bool = False
     chain_scene_tail_frames: int = 0
     extra_loras: list[Any] = field(default_factory=list)
@@ -212,6 +216,11 @@ class FilmSpec:
     hybrid_routing_enabled: bool = False
     hybrid_routing_policy: str = "balanced"
     hybrid_settings: dict[str, Any] = field(default_factory=dict)
+    # 《微短剧发展管理办法》：每集成片画面右上角常驻 AI 生成标识（制片脚本 AI_LABEL / AI_LABEL_TEXT，默认开启）
+    ai_label: bool = True
+    ai_label_text: str = "AI生成"
+    story_text: str = ""
+    script_review_policy: str = ""
 
     @property
     def raw_dir(self) -> Path:
@@ -300,6 +309,8 @@ class FilmSpec:
             turbo_direct=bool(g("TURBO_DIRECT", False)),
             selective_face_refine=bool(g("SELECTIVE_FACE_REFINE", os.environ.get("FILMKIT_SELECTIVE_FACE_REFINE", "0") in ("1", "true", "on"))),
             face_refine_min_sim=float(g("FACE_REFINE_MIN_SIM", 0.72)),
+            face_lock_sources={k: Path(v) for k, v in dict(g("FACE_LOCK_SOURCES") or {}).items() if v},
+            face_lock_auto=bool(g("FACE_LOCK_AUTO", os.environ.get("FILMKIT_FACE_LOCK_AUTO", "0") in ("1", "true", "on"))),
             upscale_matte_blend=bool(g("UPSCALE_MATTE_BLEND", os.environ.get("FILMKIT_UPSCALE_MATTE_BLEND", "0") in ("1", "true", "on"))),
             chain_scene_tail_frames=int(g("CHAIN_SCENE_TAIL_FRAMES", int(os.environ.get("FILMKIT_CHAIN_TAIL_FRAMES") or 0))),
             extra_loras=list(g("EXTRA_LORAS") or []),
@@ -328,10 +339,35 @@ class FilmSpec:
             acoustic_space_match=bool(g("ACOUSTIC_SPACE_MATCH", os.environ.get("FILMKIT_ACOUSTIC_SPACE_MATCH", "0") in ("1", "true", "on"))),
             audio_jcut_sec=max(0.0, min(0.55, float(g("AUDIO_JCUT_SEC", float(os.environ.get("FILMKIT_AUDIO_JCUT_SEC") or 0.0))))),
             audio_lcut_sec=max(0.0, min(0.65, float(g("AUDIO_LCUT_SEC", float(os.environ.get("FILMKIT_AUDIO_LCUT_SEC") or 0.0))))),
+            ai_label=vid.resolve_ai_label_config(g("AI_LABEL"))["enabled"],
+            ai_label_text=vid.resolve_ai_label_config(g("AI_LABEL"), text=g("AI_LABEL_TEXT"))["text"],
+            story_text=str(g("STORY_TEXT") or "").strip(),
+            script_review_policy=str(g("SCRIPT_REVIEW_POLICY") or "").strip(),
         )
 
     def person(self, ref_key: str) -> str:
         return self.person_of.get(ref_key, ref_key)
+
+    def face_lock_source_for(self, ref_key: str) -> Path | None:
+        """返回角色锁脸源图：若配置了真人原照（FACE_LOCK_SOURCES）且存在则优先使用，否则回退到定妆参考照。"""
+        real_p = self.face_lock_sources.get(ref_key)
+        if real_p and Path(real_p).is_file():
+            return Path(real_p)
+        ref_p = self.ref_files.get(ref_key)
+        return Path(ref_p) if (ref_p and Path(ref_p).is_file()) else None
+
+    def real_face_anchor_for(self, ref_key: str) -> Path | None:
+        """仅当角色配置了独立于定妆照之外的真人原照基准时返回该路径，用于防二次 AI 化身份漂移核验。"""
+        real_p = self.face_lock_sources.get(ref_key)
+        if not real_p or not Path(real_p).is_file():
+            return None
+        ref_p = self.ref_files.get(ref_key)
+        try:
+            if ref_p and Path(ref_p).is_file() and Path(real_p).resolve() == Path(ref_p).resolve():
+                return None
+        except Exception:
+            pass
+        return Path(real_p)
 
     def resolution_768p(self) -> tuple[int, int]:
         return {"landscape": (1344, 768), "square": (1024, 1024)}.get(self.aspect, (768, 1344))
@@ -495,7 +531,7 @@ def score_scene_identity(spec: "FilmSpec", shot: dict[str, Any], clip: Path, ff:
                 })
             pr_nf = bool(pr.get("no_face_detected")) and not detector_skipped
             pr_sk = detector_skipped or (bool(pr.get("skipped")) and not pr_nf and not pr.get("mean"))
-            per_beat.append({
+            beat_entry: dict[str, Any] = {
                 "beat": bi, "key": key, "start": st, "end": en,
                 "mean": float(pr.get("mean") or 0.0), "presence": float(pr.get("presence") or 0.0),
                 "detected_frames": int(pr.get("detected_frames") or 0),
@@ -504,7 +540,14 @@ def score_scene_identity(spec: "FilmSpec", shot: dict[str, Any], clip: Path, ff:
                 "scale": scale, "eyeline": str(b.get("eyeline") or "").strip().lower(), "min_id": b.get("min_id"),
                 "costars": costars_res,
                 "skipped": pr_sk,
-            })
+            }
+            real_anchor = spec.real_face_anchor_for(key)
+            if real_anchor is not None and not pr_sk:
+                real_r = vlm_qc.score_clip_identity(real_anchor, seg, frames=4, ffmpeg=ff, ffprobe=fp)
+                if not real_r.get("skipped"):
+                    beat_entry["real_face_mean"] = round(float(real_r.get("mean") or 0.0), 4)
+                    beat_entry["real_face_ref"] = str(real_anchor)
+            per_beat.append(beat_entry)
     return {"per_beat": per_beat}
 
 
@@ -1176,17 +1219,22 @@ def select_beats_for_face_refine(
         if b.get("no_face") or b.get("face_refine") is False:
             continue
         scale = str(pb.get("scale") or b.get("scale") or "").strip().lower()
-        # 排除远景与双人/过肩镜头，严禁 FaceFusion(mode='one' 左起单脸替换) 在男女同框画面中把角色脸换到另一位配角头上
-        if scale in ("wide", "medium_wide", "extreme_closeup", "two_shot", "ots"):
-            continue
-        mean_v = float(pb.get("mean") or 0.0)
         key = str(pb.get("key") or b.get("focus") or b.get("speaker") or "").strip()
+        roi_map = shot.get("face_lock_roi") if isinstance(shot.get("face_lock_roi"), dict) else {}
+        roi_box = b.get("face_lock_roi") or roi_map.get(key)
+        # 无显式 ROI 隔离框时排除远景与双人/过肩镜头，严禁 FaceFusion(mode='one') 在男女同框画面中串脸
+        if not roi_box and scale in ("wide", "medium_wide", "extreme_closeup", "two_shot", "ots"):
+            continue
+        mean_v = float(pb["real_face_mean"]) if pb.get("real_face_mean") is not None else float(pb.get("mean") or 0.0)
         if not key or mean_v >= float(min_sim):
             continue
-        targets.append({
+        item: dict[str, Any] = {
             "beat": bi, "key": key, "mean": mean_v, "scale": scale,
             "start": float(pb.get("start") or 0.0), "end": float(pb.get("end") or 0.0),
-        })
+        }
+        if roi_box:
+            item["roi"] = list(roi_box)
+        targets.append(item)
     return targets
 
 
@@ -1426,6 +1474,7 @@ def _resolve_run_models(
 def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | None = None) -> list[dict[str, Any]]:
     from filmkit.pipeline import audio_sync, vlm_qc
 
+    ensure_script_reviewed(spec)
     for d in (spec.raw_dir, spec.cand_dir, spec.anchor_dir):
         d.mkdir(parents=True, exist_ok=True)
     api_base, proxy_secret, api_key = load_gemini_credentials()
@@ -2455,6 +2504,12 @@ def _validate_edit_plan(spec, plan):
         raise SystemExit("缺少已确认的剪辑记录或帧率、转场、镜号发生变化，先运行 master 审看并重新确认")
 
 
+def _spec_ai_label(spec: FilmSpec) -> dict[str, Any]:
+    """制片脚本的 AI 标识开关与文案；剧情版、母带、768P/1080P 超分版都经 _assemble → vid.finalize 叠加。"""
+    return vid.resolve_ai_label_config(bool(getattr(spec, "ai_label", True)),
+                                       text=getattr(spec, "ai_label_text", None) or None)
+
+
 def _assemble(
     spec: FilmSpec,
     sources: list[Path],
@@ -2530,11 +2585,8 @@ def _assemble(
         # 生成窗口受最少帧数约束，实际剪辑按导演标记缩短无词反应与无脸道具微距插镜，保留前段最稳画面、不截断对白和受保护物件交接。
         if approved:
             hold = approved["hold"]
-        elif s.get("reaction_cut") and not line_text and len(beats_list) == 1 and not protected:
-            default_hold = "2.6" if beats_list[0].get("no_face") else "2.2"
-            requested = float(s.get("reaction_duration", os.environ.get("FILMKIT_REACTION_HOLD_SEC", default_hold)))
-            if 1.2 <= requested < dur - 0.1:
-                hold = requested
+        else:
+            hold = reaction_hold_sec(s, dur)
         if hold:
             dest = work / f"hold_{idx:02d}.mp4"
             vid.run([ff, "-y", "-v", "error", "-i", str(seg), "-t", f"{hold:.3f}",
@@ -2782,8 +2834,9 @@ def _assemble(
             approved_audio=_story_mp4_path(spec).resolve(), video_fade_out=approved_plan["fade"],
             total=total, crf=crf, preset="medium", threads=6, film_finish=False,
             film_mastering=spec.film_finish or "none", output_fps=eff_fps, strip_metadata=True,
+            ai_label=_spec_ai_label(spec),
         )
-        ok, errs, warns = verify_film(out_mp4, ff, fp)
+        ok, errs, warns = verify_film(out_mp4, ff, fp, require_ai_label=bool(spec.ai_label) or None)
         log(f"[VERIFY] ok={ok} errors={errs} warnings={warns}")
         if not ok:
             raise RuntimeError(f"成片自检未通过: {errs}")
@@ -2950,14 +3003,16 @@ def _assemble(
         fade_out=aud_fade_out, video_fade_out=vid_fade_out, total=total, crf=crf, preset="medium", threads=6,
         loudnorm=True, target_lufs=-15.0, film_finish=False, film_mastering=eff_mastering,
         output_fps=int(spec.output_fps or 24), strip_metadata=True,
+        ai_label=_spec_ai_label(spec),
     )
-    ok, errs, warns = verify_film(out_mp4, ff, fp)
+    ok, errs, warns = verify_film(out_mp4, ff, fp, require_ai_label=bool(spec.ai_label) or None)
     log(f"[VERIFY] ok={ok} errors={errs} warnings={warns}")
     if not ok:
         raise RuntimeError(f"成片自检未通过: {errs}")
     write_record(work / "edit_plan.json", {
         "version": 1, "fps": eff_fps, "transition": spec.scene_transition, "fade": vid_fade_out,
         "clips": timeline, "edits": edits, "starts": shot_starts, "total": total,
+        "dialogue_cues": ass_dialogue_cues(ass_txt),
     })
     return Path(out_mp4), total
 
@@ -3085,6 +3140,8 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     missing = [str(p) for p in sources if not p.is_file()]
     if missing:
         raise SystemExit(f"还有镜头没拍完: {missing}")
+    if publish:
+        ensure_script_reviewed(spec)
     fps_tag = int(spec.output_fps or 24)
     out_name = f"{spec.slug}_h3_768p_{fps_tag}fps_story.mp4"
     w_768, h_768 = spec.resolution_768p()
@@ -3095,10 +3152,20 @@ def master(spec: FilmSpec, *, allow_qc_fail: bool = False, publish: bool = True)
     if spec.artifact_dir.resolve() != spec.film_dir.resolve():
         copy_verified(out_mp4, spec.artifact_dir / out_name)
     build_sheets(spec, final_local)
-    write_record(spec.film_dir / ".story_edit.json", read_record(spec.work_dir("768p") / "edit_plan.json"))
-    write_record(spec.film_dir / ".story_draft.json", _story_snapshot(spec, final_local))
+    plan = read_record(spec.work_dir("768p") / "edit_plan.json")
+    write_record(spec.film_dir / ".story_edit.json", plan)
+    snapshot = _story_snapshot(spec, final_local)
+    write_record(spec.film_dir / ".story_draft.json", snapshot)
     # 素材变了，之前的剧情确认作废
     (spec.film_dir / STORY_CONFIRMED_MARK).unlink(missing_ok=True)
+    try:
+        cut_review = review_edit_plan(plan)
+    except ValueError as exc:
+        publish = False
+        cut_review = {"status": "unavailable", "findings": [{"title": "缺少有效时间轴，禁止自动发布", "suggestion": str(exc)}]}
+    write_record(spec.film_dir / "story_review_report.json", {**cut_review, "version_hash": digest(snapshot)})
+    for finding in cut_review["findings"]:
+        log(f"[剪后复核] {finding['title']}。{finding['suggestion']}")
     if publish:
         _publish(spec, final_local, "768P剧情版")
     log(f"[MASTER DONE] {final_local} ({total:.2f}s, {fps_tag}fps, {final_local.stat().st_size / 1024 / 1024:.2f} MB)")
@@ -3172,10 +3239,11 @@ def _refine_upscaled_scene_faces(
     if not cine.is_scene_shot(shot) or not clip_1080p.is_file():
         return {"refined": [], "skipped": True}
     targets = select_beats_for_face_refine(shot, (meta or {}).get("identity"), min_sim=min_sim)
-    targets = [t for t in targets if t["key"] in spec.ref_files and spec.ref_files[t["key"]].is_file()]
+    targets = [t for t in targets if spec.face_lock_source_for(t["key"]) is not None]
     if not targets:
         return {"refined": [], "skipped": True, "reason": "all_beats_above_threshold"}
-    if face_lock.resolve_facefusion_env() is None:
+    remote_ctrl = face_lock.read_session_face_lock_control(spec.session_file)
+    if not remote_ctrl and face_lock.resolve_facefusion_env() is None:
         return {"refined": [], "skipped": True, "reason": "facefusion_missing"}
 
     total = float(vid.probe_duration(clip_1080p, ff, fp) or 0.0)
@@ -3185,6 +3253,11 @@ def _refine_upscaled_scene_faces(
     wins = cine.scene_beat_windows(shot, total)
     target_by_beat = {t["beat"]: t for t in targets}
     refined_info: list[dict[str, Any]] = []
+    fl_settings = {
+        "face_lock_enhancer_blend": 52,
+        "face_lock_angle_adaptive": True,
+        **remote_ctrl,
+    }
     with tempfile.TemporaryDirectory(prefix="filmkit_up_facerefine_") as td:
         td_p = Path(td)
         seg_files: list[Path] = []
@@ -3200,16 +3273,27 @@ def _refine_upscaled_scene_faces(
             if not tgt:
                 seg_files.append(seg_src)
                 continue
-            ref_p = spec.ref_files[tgt["key"]]
+            ref_p = spec.face_lock_source_for(tgt["key"])
+            assert ref_p is not None
             before_r = vlm_qc.score_clip_identity(ref_p, seg_src, frames=4, ffmpeg=ff, ffprobe=fp)
             before_sim = float(before_r.get("mean") or tgt["mean"] or 0.0)
             seg_out = td_p / f"seg_{bi:02d}_ref.mp4"
-            _, fl_meta = face_lock.lock_video_faces(
-                seg_src, seg_out,
-                targets=[{"source": ref_p, "label": tgt["key"], "mode": "one", "shot_scale": tgt["scale"]}],
-                settings={"face_lock_enhancer_blend": 52, "face_lock_angle_adaptive": True},
-                fail_open=True, log=log,
-            )
+            if tgt.get("roi"):
+                _, fl_meta = face_lock.lock_video_face_roi(
+                    seg_src, seg_out,
+                    source_path=ref_p,
+                    roi_box=tgt["roi"],
+                    label=tgt["key"],
+                    settings=fl_settings,
+                    fail_open=True, log=log,
+                )
+            else:
+                _, fl_meta = face_lock.lock_video_faces(
+                    seg_src, seg_out,
+                    targets=[{"source": ref_p, "label": tgt["key"], "mode": "one", "shot_scale": tgt["scale"]}],
+                    settings=fl_settings,
+                    fail_open=True, log=log,
+                )
             if fl_meta.get("applied") and seg_out.is_file() and vid.mp4_valid(seg_out, ff, fp):
                 after_r = vlm_qc.score_clip_identity(ref_p, seg_out, frames=4, ffmpeg=ff, ffprobe=fp)
                 after_sim = float(after_r.get("mean") or 0.0)
@@ -3242,6 +3326,87 @@ def _refine_upscaled_scene_faces(
             return {"refined": refined_info, "skipped": False}
         out_tmp.unlink(missing_ok=True)
         return {"refined": [], "skipped": False, "reason": "mux_invalid"}
+
+
+def face_lock_raw(
+    spec: FilmSpec,
+    *,
+    only: set[int] | None = None,
+    min_sim: float | None = None,
+) -> list[dict[str, Any]]:
+    """对 768P 原片按 FACE_LOCK_SOURCES 真人原照基准执行可控锁脸（自动优先 G4 远端 GPU，支持 ROI 隔离），同步更新原片质检与渲染凭证。"""
+    from filmkit.pipeline import face_lock, motion_qc, vlm_qc
+
+    if not spec.face_lock_sources:
+        log("[FACE-LOCK RAW] 制片脚本未配置 FACE_LOCK_SOURCES，跳过原片真人锁脸")
+        return []
+    ff = vid.find_ffmpeg(None)
+    fp = vid.find_ffprobe(ff)
+    remote_ctrl = face_lock.read_session_face_lock_control(spec.session_file)
+    if not remote_ctrl and face_lock.resolve_facefusion_env() is None:
+        raise RuntimeError("未检测到远端 GPU 控制通道（SESSION_FILE）或本机 FaceFusion，无法执行真人锁脸")
+
+    thresh = float(spec.face_refine_min_sim if min_sim is None else min_sim)
+    results: list[dict[str, Any]] = []
+    backup_dir = spec.film_dir / ".versions" / f"face-lock-{time.time_ns()}"
+    for s in spec.shots:
+        idx = int(s["idx"])
+        if only and idx not in only:
+            continue
+        raw = spec.raw_dir / f"shot_{idx:02d}_raw.mp4"
+        mf = spec.raw_dir / f"shot_{idx:02d}_meta.json"
+        if not raw.is_file():
+            continue
+        m = read_record(mf) if mf.is_file() else {}
+        ref_keys = [k for k in (s.get("refs") or []) if k in spec.face_lock_sources and Path(spec.face_lock_sources[k]).is_file()]
+        if not ref_keys:
+            continue
+        work_copy = raw.with_suffix(".facelock.mp4")
+        shutil.copy2(raw, work_copy)
+        res_info = _refine_upscaled_scene_faces(spec, s, work_copy, m, ff, fp, min_sim=thresh)
+        if not res_info.get("refined"):
+            work_copy.unlink(missing_ok=True)
+            results.append({"shot": idx, "applied": False, "reason": res_info.get("reason") or "unchanged"})
+            continue
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(raw, backup_dir / raw.name)
+        if mf.is_file():
+            shutil.copy2(mf, backup_dir / mf.name)
+        os.replace(work_copy, raw)
+        new_digest = file_digest(raw)
+        ident = score_scene_identity(spec, s, raw, ff, fp) if s.get("beats") else vlm_qc.score_clip_identity_multi(
+            [spec.ref_files[k] for k in spec.face_refs_for(s)], raw, frames=5, ffmpeg=ff, ffprobe=fp,
+        )
+        motion = motion_qc.evaluate_clip_dynamics(raw, ff=ff, fp=fp)
+        vision = m.get("vlm") or {}
+        vlm_ok = vlm_qc.review_passed(vision)
+        asr_ok = bool(m.get("asr_ok", not s.get("line"))) and not vlm_qc.review_pending(m.get("asr"))
+        checks = dict(vlm_ok=vlm_ok, asr_ok=asr_ok, events_ok=vision.get("events_ok", True), missing_events=vision.get("missing_events"))
+        judge = (
+            judge_scene_candidate(s, ident, **checks)
+            if s.get("beats")
+            else judge_candidate(s, ident, spec.face_refs_for(s), **checks, costar_min_id=spec.costar_min_id, presence_min=spec.presence_min)
+        )
+        m.pop("qc_failed", None)
+        m.pop("review_pending", None)
+        m.update({
+            "shot": idx,
+            "raw_digest": new_digest,
+            "identity": ident,
+            "motion": motion,
+            "judge": judge,
+            "face_lock_refined": res_info["refined"],
+        })
+        m = direction.review_take(s, m)
+        write_record(mf, m)
+        rf = raw.with_name(f"{raw.stem}.render.json")
+        if rf.is_file():
+            rec = read_record(rf)
+            rec["digest"] = new_digest
+            rec["size"] = raw.stat().st_size
+            write_record(rf, rec)
+        results.append({"shot": idx, "applied": True, "refined": res_info["refined"], "passed": bool(m["judge"]["passed"])})
+    return results
 
 
 def upscale(
@@ -3534,11 +3699,14 @@ def _final_sheet(spec: FilmSpec, final_mp4: Path, total: float, name: str, tmp: 
 
 from filmkit.production_preflight import (  # noqa: E402, F401
     _deoil_compare_sheet,
+    approve_script,
     build_sheets,
+    ensure_script_reviewed,
     expand_scene_beats_for_review,
     main,
     polish_script,
     preflight,
+    reaction_hold_sec,
     rescore,
     review_script,
 )

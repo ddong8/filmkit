@@ -1124,15 +1124,16 @@ def main():
     except vid.FFmpegError as e:
         sys.exit(str(e))
 
-    # 出片后自动质量自检:音轨完整性(对白是否被切)+ 结尾人声截断
+    # 出片后自动质量自检:音轨完整性(对白是否被切)+ 结尾人声截断 + 右上角 AI 生成标识
     from filmkit.pipeline.verify import verify
-    ok, errors, warnings = verify(out, ffmpeg, ffprobe)
+    label_cfg = vid.resolve_ai_label_config(cfg.get("ai_label"), text=cfg.get("ai_label_text"))
+    ok, errors, warnings = verify(out, ffmpeg, ffprobe, require_ai_label=label_cfg["enabled"] or None)
     for w in warnings:
         log(f"  ! 自检 warning: {w}")
     if not ok or errors:
         for e in errors:
             log(f"  ! 自检 FAIL: {e}")
-        for ext in ("mp4", "ass", "srt"):
+        for ext in ("mp4", "ass", "srt", "ai_label.json"):
             (workdir / f"{staging_stem}.{ext}").unlink(missing_ok=True)
         sys.exit("成片自检未通过,修复后重跑(镜头产物都在,只重做拼接)。")
     dest_stem = cfg["title"] + ("_partial" if partial else "")
@@ -1144,7 +1145,7 @@ def main():
     if not do_upscale and not args.proxy and not partial:
         write_record(workdir / f".{cfg['title']}.draft.json",
                      {"version": version, "film": file_digest(out)})
-    log("  自检通过:可播放、音轨完整" + ("(有 warning,见上)" if warnings else ""))
+    log("  自检通过:可播放、音轨完整、AI 生成标识在位" + ("(有 warning,见上)" if warnings else ""))
     log(f"{'局部预览' if partial else '成片'} -> {out}  ({out.stat().st_size // 1024 // 1024}M)")
     log("=== 完成 ===")
 

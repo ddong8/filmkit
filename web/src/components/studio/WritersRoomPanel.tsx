@@ -480,7 +480,7 @@ export function WritersRoomPanel({ projectId, episodeId = "", report, onUnauthor
                   <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-slate-200">
-                        3 路差异化提案择优（胜出：方案 {report.pitch_selection?.winner_id || ""}）
+                        {pitches.length} 路差异化提案 · {report.pitch_selection?.winner_id ? `选用方案 ${report.pitch_selection.winner_id}` : "需要补充提案"}
                       </span>
                       {report.pitch_selection?.selection_reason && (
                         <span className="text-[11px] text-slate-400">{report.pitch_selection.selection_reason}</span>
@@ -506,6 +506,12 @@ export function WritersRoomPanel({ projectId, episodeId = "", report, onUnauthor
                             </div>
                             <p className="mt-1 font-medium text-slate-200">{p.episode_title}</p>
                             {p.anti_formula_edge && <p className="mt-1 text-slate-400">{p.anti_formula_edge}</p>}
+                            {[["开场", p.opening_action], ["选择", p.choice], ["兑现", p.payoff], ["观众", p.audience_fit]].map(([label, value]) =>
+                              value && <p key={label} className="mt-1 break-words"><span className="text-slate-400">{label} · </span>{value}</p>
+                            )}
+                            {[...(p.excluded || []), ...(p.risks || [])].map((risk, i) =>
+                              <p key={i} className="mt-1 text-amber-300">{risk}</p>
+                            )}
                           </div>
                         );
                       })}

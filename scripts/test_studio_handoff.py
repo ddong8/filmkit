@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from filmkit import graphs, writers_room
 from filmkit.serve import engines, routes_script_review
@@ -49,13 +49,14 @@ def test_applied_shots_survive_preview_and_hand_edits(episode, tmp_path, monkeyp
     run = Mock(side_effect=[_report("这枚章谁盖的？"), _report("这是未应用预览。")])
     monkeypatch.setattr(writers_room, "run_writers_room", run)
     apply = api["writers-room"]
-    result = apply(eid, WritersRoomReq(story_text="交锋", output_format="h3_scenes"))
+    request = Request({"type": "http", "state": {"user": {"id": "director", "role": "editor"}}})
+    result = apply(request, eid, WritersRoomReq(story_text="交锋", output_format="h3_scenes"))
     first, reaction = result["shots"]
     store.update_shot(first["id"], dialogue="沈：这份合同谁签的？")
     pid = store.get_episode(eid)["project_id"]
     old_ledger = store.get_story_ledger(pid)
     saved = store.get_episode(eid)["writers_room_report"]
-    preview = apply(eid, WritersRoomReq(story_text="改稿", apply_to_episode=False))
+    preview = apply(request, eid, WritersRoomReq(story_text="改稿", apply_to_episode=False))
     assert "未应用" in str(preview["writers_room"])
     assert store.get_episode(eid)["writers_room_report"] == saved
     assert store.get_story_ledger(pid) == old_ledger
@@ -69,7 +70,9 @@ def test_applied_shots_survive_preview_and_hand_edits(episode, tmp_path, monkeyp
     req = ExportScriptReq(shot_granularity="focused_shots")
     code = export(eid, req)["script_code"]
     assert "这份合同谁签的" in code and "这枚章谁盖的" not in code and "未应用预览" not in code
-    assert "side-lit amber" in code and "递出合同" in code and "Locked-off tripod shot" in code
+    # v6.3：有脸双人镜的锁机位在导出时改写成 H3 三要素有动机运镜
+    assert "side-lit amber" in code and "递出合同" in code and "Locked-off tripod shot" not in code
+    assert "with small amplitude at slow speed" in code
     store.reorder_shots(eid, [reaction["id"], first["id"]])
     reordered = export(eid, req)["script_code"]
     assert reordered.index("reaction_duration") < reordered.index("这份合同谁签的")

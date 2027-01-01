@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -341,7 +341,36 @@ def _current_director(doc: dict, shots: list[dict], style: str) -> dict:
     return {**spec, "style": spec.get("style") or style, "shots": rows, "h3_scenes": scenes}
 
 
-def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> None:
+def check_shoot_review(studio: Any, eid: str, *, compiled_shots=()) -> None:
+    """单镜、整集与跨集使用同一版本门槛。单纯慢叙事不阻断。"""
+    settings = studio.get_settings()
+    if studio.is_script_approved_fresh(eid):
+        return
+    ep = studio.get_episode(eid)
+    if not ep:
+        raise HTTPException(404, "剧集不存在")
+    if settings.get("require_script_approval_before_shoot") or ep.get("script_review_status") == "changes_requested":
+        raise HTTPException(409, "开拍前请在「前期剧情审定」面板完成审稿并点击「审定通过」，改稿后需重新审定")
+    if not settings.get("review_story_risks_before_shoot", True):
+        return
+    shots = studio.list_shots(eid)
+    if not shots:
+        return
+    # 仅成片合成传入已过素材校验的编译结果。新拍、强制重拍仍要求动作描述。
+    reused_clip_ids = set()
+    for shot, compiled in zip(shots, compiled_shots):
+        path = (shot.get("active_candidate") or {}).get("path")
+        if path and compiled.get("clip") == f"../{path.lstrip('/')}":
+            reused_clip_ids.add(shot["id"])
+    chars, scenes, props, cont, season = _collect_project_context(studio, ep["project_id"])
+    report = sr_mod.audit_script_deterministic(ep, shots, characters=chars, scenes=scenes, props=props,
+                                               continuity=cont, season_plan=season, reused_clip_ids=frozenset(reused_clip_ids))
+    risks = sr_mod.review_risks(report)
+    if risks:
+        raise HTTPException(409, f"请先在「前期剧情审定」复核当前版本。{risks[0]}")
+
+
+def register_script_review_routes(router: APIRouter, srv: Any, studio: Any, *, ensure_project_access=None) -> None:
     """将前期剧情审定、逐镜批注、一键智能修订、历史回滚与 0-GPU 有声分镜预演挂载到 Studio 路由。"""
 
     def _build_state_payload(eid: str) -> dict[str, Any]:
@@ -564,7 +593,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         return FileResponse(path=str(p), media_type="video/mp4", filename=p.name)
 
     @router.post("/episodes/{eid}/writers-room")
-    def run_episode_writers_room(eid: str, body: WritersRoomReq | None = None):
+    def run_episode_writers_room(request: Request, eid: str, body: WritersRoomReq | None = None):
         """运行 4 阶段多智能体编剧室（故事结构师 -> 语态卡潜台词对白 -> 真多轮裁判改稿 -> 视听导演转译）。"""
         ep = studio.get_episode(eid)
         if not ep:
@@ -572,6 +601,8 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         proj = studio.get_project(ep["project_id"])
         if not proj:
             raise HTTPException(status_code=404, detail="项目不存在")
+        if ensure_project_access:
+            ensure_project_access(request, proj["id"])
         req_b = body or WritersRoomReq()
         story_in = (req_b.story_text or ep.get("story_text") or "").strip()
         if not story_in:
@@ -582,18 +613,14 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
         context, latest_episode = studio.writing_context(ep)
         out_fmt = "h3_scenes" if req_b.output_format == "h3_scenes" else "studio_shots"
 
-        # 观众留存数据反哺编剧室（v6.0.0）：有真实播放漏斗数据时自动注入前 3 秒钩子与中段节奏指令
-        from filmkit.serve.analytics_feedback import build_retention_feedback_for_writers_room
+        from filmkit.serve.screenings import creation_context
 
-        retention_fb = build_retention_feedback_for_writers_room(studio, proj["id"])
-        story_for_room = story_in
-        if retention_fb.get("prompt_block"):
-            story_for_room = f"{story_in}\n\n{retention_fb['prompt_block']}"
+        story_for_room = creation_context(studio, proj["id"], story_in)
 
         t0 = time.time()
         try:
             res = wr_mod.run_writers_room(
-                story_for_room,
+                story_for_room, audience=req_b.audience, comparables=req_b.comparables,
                 title=(req_b.title or ep.get("title") or "").strip(),
                 **context,
                 genre=str(proj.get("preset") or proj.get("style") or ""),
@@ -635,6 +662,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
             "findings": res["findings"],
             "rounds": res["rounds"],
             "pitch_selection": res.get("pitch_selection"),
+            "review_passed": res.get("review_passed", True),
             "blind_attribution": res.get("blind_attribution"),
             "spatial_blocking": res.get("spatial_blocking"),
             "lorebook_hits": res.get("lorebook_hits") or [],
@@ -647,7 +675,7 @@ def register_script_review_routes(router: APIRouter, srv: Any, studio: Any) -> N
 
         updated_ledger = ledger
         new_shots = studio.list_shots(eid)
-        if req_b.apply_to_episode:
+        if req_b.apply_to_episode and wr_summary_doc["review_passed"]:
             old_shots = list(new_shots)
             dir_spec = res.get("director_spec") or {}
             raw_shots = list(dir_spec.get("shots") or [])

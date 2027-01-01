@@ -91,6 +91,8 @@ def test_cursor_ties_and_queue_shrinking(queue):
 
 
 def test_studio_redrive_routing_and_vram(studio, queue):
+    from filmkit.serve.routes_script_review import check_shoot_review
+
     pid = studio.create_project("route")["id"]
     eid = studio.create_episode(pid, "clip")["id"]
     sid = studio.add_shot(eid, shot_type="clip", dialogue="甲：你好")["id"]
@@ -98,6 +100,16 @@ def test_studio_redrive_routing_and_vram(studio, queue):
     studio.add_shot_candidate(sid, path="clip.mp4", kind="clip", source="h3")
     studio.update_settings({"tts_engine": "cosyvoice", "lip_redrive_mode": "auto", "upscale_enabled": False})
     render = endpoints(studio, queue)["/api/studio/episodes/{eid}/render", "POST"]
+    # 既有成片允许只重驱口型，无动作描述时仍不可重拍，也不能绕过明确的审定要求。
+    with pytest.raises(HTTPException, match="缺少画面动作描述"):
+        check_shoot_review(studio, eid)
+    with pytest.raises(HTTPException, match="缺少画面动作描述"):
+        check_shoot_review(studio, eid, compiled_shots=[{"clip": "../other.mp4"}])
+    studio.update_settings({"require_script_approval_before_shoot": True})
+    with pytest.raises(HTTPException, match="审定通过"):
+        render(eid)
+    assert not queue.store.list_tasks()
+    studio.update_settings({"require_script_approval_before_shoot": False})
     task = render(eid)["task"]
     assert task["host"] == "https://gpu.invalid"
     assert budget.needs_lips(yaml.safe_load(task["config_text"]))

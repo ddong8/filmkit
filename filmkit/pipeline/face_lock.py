@@ -30,7 +30,7 @@ DEFAULT_FACE_LOCK_PIXEL_BOOST = "512x512"
 DEFAULT_FACE_LOCK_ENHANCER = "gpen_bfr_512"
 DEFAULT_FACE_LOCK_ENHANCER_BLEND = 65
 DEFAULT_FACE_LOCK_OCCLUDER = "xseg_3"
-DEFAULT_FACE_LOCK_MASK_BLUR = 0.32
+DEFAULT_FACE_LOCK_MASK_BLUR = 0.30
 DEFAULT_FACE_LOCK_COLOR_MATCH = True
 DEFAULT_FACE_LOCK_TEMPORAL_BLEND = 0.0
 DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE = True
@@ -354,6 +354,8 @@ def lock_video_faces_remote(
             "distance": float(tgt.get("distance", DEFAULT_FACE_LOCK_REF_DISTANCE)),
         })
 
+    raw_blur = float(st.get("face_lock_mask_blur", DEFAULT_FACE_LOCK_MASK_BLUR))
+    quant_blur = round(max(0.0, min(1.0, round(raw_blur / 0.05) * 0.05)), 2)
     payload = {
         "video_b64": base64.b64encode(video_abs.read_bytes()).decode("ascii"),
         "targets": encoded_targets,
@@ -362,7 +364,7 @@ def lock_video_faces_remote(
         "enhancer_model": str(st.get("face_lock_enhancer") or DEFAULT_FACE_LOCK_ENHANCER).strip(),
         "enhancer_blend": int(st.get("face_lock_enhancer_blend", DEFAULT_FACE_LOCK_ENHANCER_BLEND)),
         "occluder_model": str(st.get("face_lock_occluder") or DEFAULT_FACE_LOCK_OCCLUDER).strip(),
-        "mask_blur": float(st.get("face_lock_mask_blur", DEFAULT_FACE_LOCK_MASK_BLUR)),
+        "mask_blur": quant_blur,
         "angle_adaptive": bool(st.get("face_lock_angle_adaptive", DEFAULT_FACE_LOCK_ANGLE_ADAPTIVE)),
         "shot_scale": str(st.get("_shot_scale") or "").strip(),
         "threads": int(st.get("face_lock_threads") or 4),
@@ -405,6 +407,121 @@ def lock_video_faces_remote(
     meta.update(post_meta)
     meta.setdefault("elapsed_s", round(time.time() - t0, 2))
     return out_abs, meta
+
+
+def read_session_face_lock_control(session_file: Path | None) -> dict[str, str]:
+    """从制片会话文件（如 Colab G4 live session）读取远端 GPU 锁脸控制通道；缺失或无效时返回空字典。"""
+    if not session_file:
+        return {}
+    p = Path(session_file)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    url = str(data.get("control_url") or data.get("face_lock_control_url") or "").strip().rstrip("/")
+    tok = str(data.get("control_token") or data.get("face_lock_control_token") or "").strip()
+    if url and tok:
+        return {"face_lock_control_url": url, "face_lock_control_token": tok}
+    return {}
+
+
+def resolve_roi_pixels(
+    roi_box: tuple[float, float, float, float] | list[float],
+    frame_w: int,
+    frame_h: int,
+) -> tuple[int, int, int, int]:
+    """把像素或归一化 [0,1] ROI 框转换为偶数宽高像素坐标 (x, y, w, h)。"""
+    if len(roi_box) != 4:
+        raise ValueError(f"ROI 框需要 4 个数值 (x, y, w, h)，收到: {roi_box!r}")
+    rx, ry, rw, rh = [float(v) for v in roi_box]
+    if max(rx, ry, rw, rh) <= 1.0 and rw > 0 and rh > 0:
+        rx, ry, rw, rh = rx * frame_w, ry * frame_h, rw * frame_w, rh * frame_h
+    x = max(0, min(frame_w - 64, int(round(rx)) // 2 * 2))
+    y = max(0, min(frame_h - 64, int(round(ry)) // 2 * 2))
+    w = max(64, min(frame_w - x, int(round(rw)) // 2 * 2))
+    h = max(64, min(frame_h - y, int(round(rh)) // 2 * 2))
+    return (x, y, w, h)
+
+
+def lock_video_face_roi(
+    video_path: Path,
+    out_path: Path,
+    *,
+    source_path: Path,
+    roi_box: tuple[float, float, float, float] | list[float],
+    upscale_factor: int = 2,
+    feather_px: int = 24,
+    label: str = "",
+    settings: dict[str, Any] | None = None,
+    fail_open: bool = True,
+    log: Callable[[str], None] = print,
+) -> tuple[Path, dict[str, Any]]:
+    """多人同框 ROI 隔离锁脸：仅裁出目标角色区域超采锁脸再羽化合回，100% 保留同框配角原像素与原片无损音轨。"""
+    src_vid = Path(video_path).resolve()
+    dst_vid = Path(out_path).resolve()
+    src_face = Path(source_path).resolve()
+    if not src_vid.is_file() or not src_face.is_file():
+        return src_vid, {"applied": False, "reason": "missing_input"}
+    ffmpeg = vid.find_ffmpeg(None)
+    ffprobe = vid.find_ffprobe(ffmpeg)
+    vw, vh = vid.probe_resolution(src_vid, ffmpeg, ffprobe)
+    if vw < 64 or vh < 64:
+        return src_vid, {"applied": False, "reason": "invalid_resolution"}
+    rx, ry, rw, rh = resolve_roi_pixels(roi_box, vw, vh)
+    up = max(1, min(3, int(upscale_factor)))
+    f_px = max(2, min(int(feather_px), rw // 6, rh // 6))
+
+    with tempfile.TemporaryDirectory(prefix="filmkit_roi_lock_") as tmpdir:
+        td = Path(tmpdir)
+        roi_in = td / "roi_in.mp4"
+        roi_locked = td / "roi_locked.mp4"
+        crop_vf = f"crop={rw}:{rh}:{rx}:{ry}" + (f",scale={rw * up}:{rh * up}:flags=lanczos" if up > 1 else "")
+        vid.run([
+            ffmpeg, "-y", "-v", "error", "-i", str(src_vid),
+            "-vf", crop_vf, "-c:v", "libx264", "-crf", "14", "-preset", "fast", "-pix_fmt", "yuv420p", "-an",
+            str(roi_in),
+        ])
+        locked_p, fl_meta = lock_video_faces(
+            roi_in,
+            roi_locked,
+            targets=[{"source": src_face, "label": label or src_face.stem, "mode": "one"}],
+            settings=settings,
+            fail_open=fail_open,
+            log=log,
+        )
+        if not fl_meta.get("applied") or not Path(locked_p).is_file():
+            return src_vid, {**fl_meta, "roi": [rx, ry, rw, rh]}
+
+        lx = f"X/{f_px}" if rx > 0 else "1"
+        rx_e = f"(W-1-X)/{f_px}" if (rx + rw) < vw else "1"
+        ty = f"Y/{f_px}" if ry > 0 else "1"
+        by = f"(H-1-Y)/{f_px}" if (ry + rh) < vh else "1"
+        alpha_expr = f"255*min(1,min(min({lx},{rx_e}),min({ty},{by})))"
+        fc = (
+            f"[1:v]scale={rw}:{rh}:flags=lanczos,format=rgba,"
+            f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha_expr}'[ov];"
+            f"[0:v][ov]overlay={rx}:{ry}:shortest=1:format=auto[v]"
+        )
+        dst_vid.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = dst_vid.with_suffix(".roi.tmp.mp4")
+        vid.run([
+            ffmpeg, "-y", "-v", "error",
+            "-i", str(src_vid), "-i", str(locked_p),
+            "-filter_complex", fc,
+            "-map", "[v]", "-map", "0:a?",
+            "-c:v", "libx264", "-crf", "15", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-c:a", "copy", "-movflags", "+faststart",
+            str(tmp_out),
+        ])
+        if tmp_out.is_file() and vid.mp4_valid(tmp_out, ffmpeg, ffprobe):
+            os.replace(tmp_out, dst_vid)
+            return dst_vid, {**fl_meta, "applied": True, "roi": [rx, ry, rw, rh], "upscale_factor": up}
+        tmp_out.unlink(missing_ok=True)
+        return src_vid, {**fl_meta, "applied": False, "reason": "roi_composite_failed", "roi": [rx, ry, rw, rh]}
 
 
 def lock_video_faces(

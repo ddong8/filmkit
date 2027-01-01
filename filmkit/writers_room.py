@@ -34,6 +34,7 @@ from filmkit import cinematography as cine
 from filmkit import google_models as gm
 from filmkit import lorebook as lb
 from filmkit import storyboard as gs
+from filmkit import writers_room_selection as selection
 from filmkit.speech import split_dialogue_speaker
 
 # 典型 AI 编剧“体检报告式”高频模板词与书面说教腔（确定性硬检）
@@ -610,11 +611,18 @@ def extract_episode_structure_fingerprint(
         loc = str(s.get("location") or "").strip()
         if loc and loc not in locations:
             locations.append(loc[:60])
-    first_line = str(shots[0].get("dialogue") or shots[0].get("line") or "").strip() if shots else ""
+    opening = shots[0] if shots else {}
+    if isinstance(opening.get("beats"), list):
+        opening = next((b for b in opening["beats"] if isinstance(b, dict)), opening)
+    first_line = str(opening.get("dialogue") or opening.get("line") or "").strip()
+    action = str(opening.get("physical_tell") or opening.get("action") or opening.get("prompt") or "").strip()
     last_line = str(shots[-1].get("dialogue") or shots[-1].get("line") or "").strip() if shots else ""
     return {
         "prev_title": str(ep.get("title") or "").strip(),
-        "prev_hook_3s": str(wr.get("hook_3s") or first_line)[:140],
+        "prev_hook_3s": str(wr.get("hook_3s") or first_line or action)[:140],
+        "prev_opening_action": action[:180],
+        "prev_opening_line": first_line[:140],
+        "prev_opening_scale": str(opening.get("scale") or opening.get("shot_scale") or "")[:32],
         "prev_cliffhanger": str(wr.get("cliffhanger") or last_line)[:140],
         "prev_emotions": emotions[:8],
         "prev_locations": locations[:6],
@@ -1081,6 +1089,7 @@ def _format_anti_formula_block(
             "【跨集防套路雷同硬约束（禁止复刻上一集三板斧）】\n"
             f"- 上一集：《{fp.get('prev_title', '')}》\n"
             f"- 上集开场手法：{fp.get('prev_hook_3s', '无')}\n"
+            f"- 上集首拍景别与动作：{fp.get('prev_opening_scale', '')} {fp.get('prev_opening_action', '')}\n"
             f"- 上集结尾钩子：{fp.get('prev_cliffhanger', '无')}\n"
             f"- 上集常用场景：{', '.join(fp.get('prev_locations') or []) or '无'}\n"
             "- 本集铁律：严禁重复“同地点验物 -> 抓人对峙 -> 同类型意外打断”的模板顺序，必须变换空间调度、双线剪辑或高潮反转形态！"
@@ -1088,6 +1097,77 @@ def _format_anti_formula_block(
     if isinstance(season_plan, dict) and season_plan:
         blocks.append(f"【全季弧光与分集大纲锚点（必须服务季线升级）】\n{json.dumps(season_plan, ensure_ascii=False)[:1800]}")
     return "\n\n".join(blocks)
+
+
+# ---------- 爆款短剧台词与爽点节拍（v6.3 · 与 script_review.audit_viral_hooks 同口径）----------
+VIRAL_BEAT_TEMPLATE = ("压", "反压", "爽", "钩子")
+VIRAL_SOFT_BEAT_TEMPLATE = ("铺垫", "小阻碍", "暖点/笑点", "余韵钩子")
+FACE_SLAP_REACTION_CHAIN = ("嘲讽", "震惊", "恐惧/懊悔", "崇拜")
+VIRAL_POISON_BANS = (
+    "隔夜仇：主角无故忍让、反派被轻易放过或拖到下集才还手",
+    "伪爽点：标了高潮却没让对手付出可见代价（认错、失势、底牌被夺）",
+    "降智反派：为推动剧情让反派突然变蠢或主动交出底牌",
+    "圣母主角：主角占理时替反派求情、把到手的反击让掉",
+)
+VIRAL_LINE_MAX_CHARS = 16
+VIRAL_LINE_MAX_TERMS = 1
+
+
+def format_viral_dialogue_block(genre: str = "", *, stage: str = "dialogue") -> str:
+    """爆款短剧剧本/台词硬约束：角色立场对戏改写（HoLLMwood/FilmAgent）、压→反压→爽→钩子节拍、
+    打脸围观者四层反应链、毒点禁止项与单句长度/术语密度约束。
+
+    stage: architect（结构节拍）| dialogue（对白生成，完整版）| humanizer（打磨改写）| critic（评审清单）。
+    温情/生活/喜剧类题材改用「铺垫→小阻碍→暖点/笑点→余韵钩子」，不硬塞打脸链。
+    """
+    soft = _is_non_scheming_genre(genre)
+    beats = "→".join(VIRAL_SOFT_BEAT_TEMPLATE if soft else VIRAL_BEAT_TEMPLATE)
+    chain = "→".join(FACE_SLAP_REACTION_CHAIN)
+    beat_rule = (
+        f"节拍模板「{beats}」循环：每 15 秒至少升或降一个情绪台阶，30 秒内先落一个小转折，结尾 5 秒留一个让人想看下集的余韵。"
+        if soft else
+        f"节拍模板「{beats}」循环：反派先拿到阶段性胜利（压），主角当场用物证/信息差反击（反压），对手付出可见代价（爽），"
+        "立刻抛出更大的未解威胁（钩子）；每 15 秒一个情绪台阶，30 秒内第一个小反转，每分钟 3-4 个爆点，"
+        "从五类爽点（逆袭打脸/身份反转/真相揭露/温情瞬间/视觉奇观）里至少混搭两类；结尾 5 秒钩子必须绑定主线悬念。"
+    )
+    hook_rule = (
+        "开场钩子任选一型：冲突前置 / 悬念提问 / 强结果预告 / 反常识；前 3 秒同时给出人物、筹码、冲突动作至少 3 个新信息点，"
+        "6 秒内让观众知道主角要什么；首镜不要用无人道具空镜开场。"
+    )
+    chain_rule = (
+        "" if soft else
+        f"打脸围观者四层反应链「{chain}」：打脸前让围观者或反派先嘲讽，打脸后依次给震惊、恐惧/懊悔、服气/崇拜的可见反应（可写成无词 reaction 拍，各 1-2 秒），"
+        "不要让打脸只停在主角一句宣言上。"
+    )
+    stance_rule = (
+        "角色立场对戏改写：每句台词先想清这个角色此刻想要什么、怕失去什么、对眼前这个人是什么立场，再从这三点直接对对方说话"
+        "（命令、威胁、讨价还价、试探、反问、揭对方的短）；禁止替叙述者或观众报信息，不念双方都已知道的背景、时间点、金额清单和流程。"
+        "示范：报信息「你批的三百万绕了三道手，全进了水军结算卡！」→ 对戏「三百万，走的是你自己的卡。要我念卡号吗？」。"
+    )
+    line_rule = (
+        f"台词短、狠、可传播：单句（句号/问号/感叹号之间）≤{VIRAL_LINE_MAX_CHARS} 字，需要交代因果时拆成两个短句；"
+        f"一句最多 {VIRAL_LINE_MAX_TERMS} 个专业术语或 1 个数字筹码，其余信息交给道具特写和动作；"
+        "感叹号只留给真正的爆点句（全集不超过 30% 的句子），威胁感靠压低的冷句与反问；全集至少 1 句 ≤10 字、能被截图转发的金句。"
+    )
+    poison_rule = "毒点禁止项：" + "；".join(VIRAL_POISON_BANS) + "。"
+    compliance_rule = (
+        "题材合规：主线不落在政治、军事、外交、国家安全、民族、宗教、司法、公安（属一类需国家局审核），权谋斗争落在家族/商战/江湖/宗门/智斗；"
+        "用架空王朝与虚构人名，不魔改名著、不仿冒真实历史人物或公众人物。"
+    )
+    if stage == "architect":
+        parts = [hook_rule, beat_rule, chain_rule, poison_rule, compliance_rule]
+        head = "【爆款情绪结构硬约束（与开拍前剧本审定 viral 维度同口径）】"
+    elif stage == "humanizer":
+        parts = [stance_rule, line_rule, poison_rule]
+        head = "【爆款台词打磨硬约束（只改说法，不改因果）】"
+    elif stage == "critic":
+        parts = [hook_rule, beat_rule, chain_rule, stance_rule, line_rule, poison_rule]
+        head = "【爆款情绪加审清单（问题归入 hook / pacing_density / subtext 对应维度，逐条给场次和改法）】"
+    else:
+        parts = [stance_rule, hook_rule, beat_rule, chain_rule, line_rule, poison_rule, compliance_rule]
+        head = "【爆款台词与爽点节拍硬约束（与开拍前剧本审定 viral 维度同口径）】"
+    body = "\n".join(f"- {p}" for p in parts if p)
+    return f"{head}\n{body}\n"
 
 
 def _build_pitch_brainstorm_prompt(
@@ -1142,6 +1222,10 @@ def _build_pitch_brainstorm_prompt(
         '      "episode_title": "8-12字抓眼分集标题",\n'
         '      "logline": "一句话核心冲突",\n'
         '      "hook_3s": "0-3秒炸裂开场画面与冲突",\n'
+        '      "opening_action": "第一帧入画的是谁、正在做什么、谁被迫改变动作",\n'
+        '      "audience_fit": "目标观众想确认的具体问题，未提供目标观众时写明假设",\n'
+        '      "choice": "主角为了什么主动放弃什么",\n'
+        '      "payoff": "本集内能看见的结果，回答开场的问题",\n'
         '      "midpoint_twist": "中段意想不到但合乎逻辑的局势翻转",\n'
         '      "cliffhanger": "结尾最令人窒息的追更钩子",\n'
         '      "anti_formula_edge": "相比上一集或俗套短剧最反套路的亮点",\n'
@@ -1196,11 +1280,14 @@ def _build_architect_prompt(
         "本阶段只做「戏剧结构、严密物理因果、空间调度过场、信息差与反转设计」，严禁操心英文画面 Prompt！\n\n"
         "硬性创作铁律：\n"
         f"1) 本集共规划恰好 {num_scenes} 场。24~48 字只是文学场次的容量参考，允许静默和短句。每段按每秒 2.4 字加气口与动作安排，超过 15 秒应在完整句之间另起段落；\n"
-        "2) 黄金 3 秒与清晰筹码（第 1 场）：开局直接亮明具体冲突筹码（哪套房/哪笔钱/哪份合同/哪件证物、谁在逼谁做什么），让新观众第一眼就完全看懂局势，严禁没头没脑的半截黑话谜语，严禁末场突然天降前文零铺垫的陌生大佬（如某董/某总）；\n"
+        "2) 前 3 秒让新观众看见谁遇到什么麻烦。第一拍给角色正在作出的选择或反常结果，避免总用物件特写接桌边两人全景。"
+        "把胜出提案的 opening_action 拍出来，choice 由主角自己做，payoff 在本集内用可见后果兑现。末场不许突然引入陌生人解决难题。\n"
         "3) 让观众看到人物互相改变选择。写清关键双方的姓名和位置，重要冲突场用 duel 列出同处一地的两个直接对手。把相邻的亮底牌和抢证物交给不同人，禁止用主角连讲结论代替行动。标题只写困境，保留结局；\n"
-        "4) 物理与空间因果严密：任何角色离开盯防、转场汇合、取证反制都必须写出经得起推敲的物理逻辑，都市/古装文戏一律用真实纸质契约/钢印公证/账册信物，严禁编造执法记录仪、领夹录音笔、对讲机等违和保安小道具；\n"
+        "4) 任何角色离开盯防、转场汇合、取证反制都应有物理依据。优先用本故事独有的规则、职业动作和已有道具，"
+        "避免把所有题材写成签字、查账和展示文件。不得凭空添加执法记录仪、领夹录音笔、对讲机等违和小道具。\n"
         "5) 严守信息差矩阵与结尾强高潮/悬念：每场明确「谁比谁多知道一条情报」，结尾爽点或悬念必须真正落到末场的具体动作与台词拍中；\n"
-        "6) 商业爆款多场景空间律动：单集必须跨越 2~4 个有光影与材质反差的独立物理空间（每 20~30 秒切换一次空间，全剧 6 集规划 6~8 个不同场景），严禁整集困在同一个房间里站桩对话。\n\n"
+        "6) 追逐和并行行动可跨越 2~4 个有光影与材质反差的独立物理空间。单场戏用走位、遮挡、角色距离变化表现关系，避免站桩对话。\n\n"
+        f"{format_viral_dialogue_block(genre, stage='architect')}\n"
         f"剧集信息：第 {episode_num} 集《{title or '未命名'}》｜题材/风格：{genre or '古装历史悬疑精品短剧'}\n"
         f"本集核心指令/梗概：\n{topic.strip()}\n\n"
         f"{pitch_block}\n"
@@ -1411,6 +1498,7 @@ def _build_humanizer_prompt(
         "3) 消灭 AI 动作套话：把「一字一顿」「嘴角微微上扬」「眼底闪过」「深吸一口气」「空气仿佛凝固」替换成具体手眼/道具冷白描；\n"
         "4) 强化口语毛边与声学张力：保留 `tone` 里的具体声学表演细节（呼吸、冷笑、语速骤变、咬字停顿），保留完整因果和必要停顿，不把长句强行切成短句；保留 duel、listener、reaction、prop_state 和无词拍；\n"
         "5) 严禁删减场次、严禁改坏角色名、严禁丢失 `spatial_state` 或 `ledger_updates`，文本内部引用用中文「」不用英文双引号。\n\n"
+        f"{format_viral_dialogue_block(genre, stage='humanizer')}\n"
         f"题材：{genre or '中文精品剧情短剧'}\n"
         f"角色语态卡：\n{vc_block}\n\n"
         f"【本轮检出的 AI 指纹清单】\n{issue_lines}\n\n"
@@ -1477,6 +1565,7 @@ def _build_dialogue_prompt(
         "遇到连续揭底，听者在第一条线索出现时就应行动。让对方打断、掩饰或试着取回眼前的东西，后一句令动作中止或变向。独处时用行动代替解释。别把所有反应留到结尾。\n"
         "先写一次不靠对白就能看懂的选择，删掉复述它的台词。重要转折给动作及无词反应留约两秒，反应发生就切走。同框的听者也要从一种状态变到另一种，避免从头笑到尾。\n"
         "7) JSON 精简规范：`objective`/`subtext` 各限 25 字内、`physical_tell` 限 45 字内、`actor_ooc_check` 限 18 字内；文本内部引用一律用中文「」严禁使用未转义英文双引号。\n\n"
+        f"{format_viral_dialogue_block(genre, stage='dialogue')}\n"
         f"{fs_block}\n{ex_block}\n"
         f"角色机械语态卡：\n{vc_block}\n\n"
         f"{ld_block}\n{lb_block}\n{dsr_block}{ibsen_block}"
@@ -1512,7 +1601,7 @@ def _build_dialogue_prompt(
         '          "prop_state": "本拍关键物品的固定外观、朝向、持有人，无则空串",\n'
         '          "line": "12-24字信息清晰完整、带情绪锋芒的自然中文台词（纯动作/沉默破防拍留空）",\n'
         '          "tone": "具体声学表演指示（如：先停顿半拍压低气声冷笑再重字逼问 / 呼吸微顿带着克制颤音低声反问，节奏从容有气口）",\n'
-        '          "eyeline_hint": "off_left|off_right|each_other|near_axis|ots|at_prop|wide（正常影视180度对话轴线，人物彼此对视，非打破第四面墙不用to_camera）",\n'
+        '          "eyeline_hint": "off_left|off_right|each_other|ots|at_prop|wide（对话戏一律看向对手；仅角色登场亮相或单人特写且无对手对话时可用to_camera）",\n'
         '          "actor_ooc_check": "演员围读一句自检"\n'
         "        }\n"
         "      ]\n"
@@ -1534,6 +1623,7 @@ def _build_critic_prompt(
     prev_fingerprint: dict[str, Any] | None = None,
     lorebook_hits: list[dict[str, Any]] | None = None,
     blind_attribution: dict[str, Any] | None = None,
+    genre: str = "",
 ) -> str:
     vc_block = format_voice_cards_prompt(characters)
     ld_block = format_story_ledger_prompt(story_ledger, current_ep=episode_num)
@@ -1561,6 +1651,7 @@ def _build_critic_prompt(
         "4) subtext：台词是否藏锋有话外之音、嘴上聊事心里藏刀、动作与语言有张力错位；\n"
         "5) causality：空间调度（spatial_state 跨场动线严密零瞬移）、人物脱身/汇合、物理物证与动作爆发是否完全经得起推敲且可拍摄；\n"
         "6) continuity_payoff：是否严守角色信息差（不让不知情者全知剧透）、承接超长剧历史记忆库、推进旧伏笔并自然埋下新钩子。\n\n"
+        f"{format_viral_dialogue_block(genre, stage='critic')}\n"
         f"及格目标线：{target_score}/100\n"
         f"{ba_line}{sp_line}"
         f"规则与围读体检已检出问题：{json.dumps(det_audit.get('findings') or [], ensure_ascii=False)}\n"
@@ -1595,6 +1686,16 @@ def _build_director_prompt(
         for c in characters if c.get("name")
     ]
     ratio_hint = {"vertical": "9:16 竖屏特写与近景为主", "square": "1:1 方屏", "landscape": "16:9 横屏电影构图"}.get(aspect, "9:16 竖屏")
+    opening_rule = (
+        "首镜按情境选择。奔逃从行动中的跟拍切入，试探从对手肩后看说话人，关系戏先给听者的反应。"
+        "首句中的关键决定要有清晰的手势或对方动作变化来承接。不在原剧首句前另加道具空镜、桌边全景或称呼寒暄。\n"
+    )
+
+    eyeline_rule = (
+        "保持 180 度视线轴线，同一场对话的机位留在轴线同侧。按人物站位安排正反打，画左角色看向右侧对手 `off_right`，"
+        "画右角色看向左侧对手 `off_left`。过肩镜拍说话人看向前景听者，双人同框用 `each_other`，看道具用 `at_prop`，并穿插听者反应镜。"
+        "严禁把整部剧拍成全员盯着镜头播报。`to_camera` 仅限角色登场亮相（标 `intro: true`）或没有对手对话的单人特写。"
+    )
 
     if output_format == "h3_scenes":
         return (
@@ -1607,12 +1708,16 @@ def _build_director_prompt(
             "2c) 同框优先选择 duel 中真正交锋的两个人。首句结束前把反应放到听者或证据上，主要反转前后保留无词动作。切镜后道具外观、持有人、手势和轴线相接。只写当前动作产生的声音。\n"
             "连续三句以上，先交代人物关系，再拍对方试图阻止或收回动作的瞬间，最后一句才揭底。每镜从第一帧就达到所写景别，拍反应时让手势和表情变化，保持人脸大小。\n"
             "同框写清听者在何时改变动作，过肩用肩背或手的反应。反应特写在约两秒内完成，避免空等。每次重现同一道具都复用其颜色、材质、形状和 prop_refs，交接后只改变持有者和位置。\n"
-            "2b) 运镜多样性（自然影视语汇）：结合情绪交替使用过肩反打、横向滑轨、稳定三脚架、移焦、由近及远后拉、跟拍与关键爆点的温和推近（push-in 控制在 <= 28% 且不连续推近），杜绝所有镜头千篇一律；\n"
-            "3) 自然影视 180 度视线轴线（必须遵守）：人物在真实空间里彼此对话和互动，默认按机位使用 `off_left` / `off_right`（正反打看画外对手）、`each_other`（双人同框互看）、`near_axis`（近轴对话微偏镜头一侧）或 `at_prop`（低头看关键道具），严禁把整部剧拍成全员盯着镜头播报！`to_camera` 仅限极少数刻意打破第四面墙的主观镜头；\n"
+            "2b) 有动机运镜（MiniMax-H3 官方写法）：`camera` 里的运镜写成镜头内的自然英文句子，包含运动类型 + 幅度（with small/large amplitude）+ 速度（at slow/fast speed），"
+            "如 `the camera pushes in with small amplitude at slow speed toward her eyes`、`the camera trucks left with small amplitude at slow speed`、`the camera arcs around them with small amplitude at slow speed`、`the handheld camera shakes slightly at slow speed`。"
+            "按情绪选：压迫/震惊→小幅慢推近，爆发/反杀→弧形环绕或低角度推近，争吵→手持轻晃，揭示→横移或拉出，走位→跟拍；只改景别或角度时优先用运镜而不是硬切。"
+            "有脸镜头严禁写 `locked tripod` / `strictly static` / `ZERO camera pan/zoom` 之类锁死机位禁令，锁机位只用于无脸道具插入镜和空镜；push-in 控制在 <= 22% 且不连续推近；\n"
+            f"3) 视线规则（必须遵守）：{eyeline_rule}\n"
             "3b) 3D 场景光源地理锁 + 动作遮丑快切 + 带字信物防乱码（2026 院线级短剧铁律）：每场戏必须输出 `light_geography` 锁死主光与阴影方位（例如主光恒定在镜头左侧 3/4、右侧柔和补光，同一场所有正反打/切镜绝不左右翻光）；遇到拔刀/擒拿/摔杯/近身格斗等复杂肢体交互时，严禁单拍连续扭打 >4 秒，必须按「起势 1s -> 撞击瞬切 -> 对手震惊反应」切镜遮丑；遇到证书、合同、密信、手机屏等道具时，拍清持握与交接，保留参考图案，没有原稿时展示无字背面或侧面，禁止编造字样。\n"
             "4) 英文 `sound` 写明具体物理拟音词（供 MMAudio v2 44k 帧级拟音使用）；\n"
             "5) 保留原台词和发言人，英文 tone 写重音与呼吸。对白按每秒约 2.4 字另留 0.65 秒气口；无声反应 1.8~3 秒。超预算时保留完整语句交由后续分段，不压缩口播；\n"
-            "6) 商业多场景与黄金 3 秒钩子：第 1 场首拍须在 3.5 秒内直给强冲突动作/物证微距爆点（绝不做慢吞吞 6 秒空镜），全集涵盖 2~4 个有光影反差的独立场景，跨场景切镜配 `audio_bridge: \"jcut\"` 声音先导、听者反应镜配 `\"lcut\"` 台词尾音自然延展。\n\n"
+            f"6) 黄金 3 秒钩子要让观众看见剧情变化。{opening_rule}"
+            '按实际剧情决定是否换场，跨场景切镜可用 audio_bridge: "jcut" 声音先导、听者反应镜可用 "lcut" 延展台词尾音。\n\n'
             f"角色外貌表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
             f"{('画面连戏约束：' + continuity_summary) if continuity_summary else ''}\n"
             f"终审锁定完整文学剧本：\n{_dump_full_json(locked_draft, max_chars=32000)}\n\n"
@@ -1644,7 +1749,7 @@ def _build_director_prompt(
             '          "scale": "wide|medium_wide|two_shot|medium|ots|closeup|extreme_closeup",\n'
             '          "camera_angle": "eye_level|low_angle|high_angle|over_shoulder|dutch",\n'
             '          "eyeline": "near_axis|off_left|off_right|each_other|at_prop|to_camera",\n'
-            '          "camera": "Detailed English cinema framing + clear camera movement (e.g. steady locked-off tripod / crisp rack focus / smooth lateral truck left / steady backward pull revealing the room / smooth upward pedestal; max 1 push-in per scene)",\n'
+            '          "camera": "Detailed English framing + one motivated H3 camera move as a natural sentence with type + amplitude + speed (e.g. the camera trucks left with small amplitude at slow speed / the camera arcs around them with small amplitude at slow speed / the handheld camera shakes slightly at slow speed / the camera pulls out with small amplitude at slow speed / the camera pushes in with small amplitude at slow speed toward her eyes; max 1 push-in per scene; never locked tripod or ZERO camera on faces)",\n'
             '          "action": "Detailed English physical acting and prop interaction",\n'
             '          "micro_acting": "Concise natural facial and hand expression in English (<=15 words, no clinical prefixes)",\n'
             '          "subtext": "保留自文学剧本的潜台词说明",\n'
@@ -1662,14 +1767,16 @@ def _build_director_prompt(
         f"忠实转译为约 {num_shots} 条演播台可执行分镜 JSON（绝对忠实保留每一句锁定中文台词与潜台词张力）。\n\n"
         f"画幅：{ratio_hint}；目标引擎：{engine}；题材预设：{preset or 'live_action_drama'}。\n"
         "分镜硬规范：\n"
-        "1) 景别与运镜交替：`wide` / `medium_wide` / `ots` / `medium` / `closeup` / `extreme_closeup` 错落推进，禁止连续 >2 镜同景别同角度；运镜积极轮换 `locked_static` / `rack_focus` / `truck_left` / `truck_right` / `dolly_out` / `pan_left` / `pan_right` / `pedestal_up` / `arc_orbit`，`zoom_in`/`dolly_in` 全集严格 <= 20% 且严禁连续推近；\n"
-        "2) 自然影视 180 度视线轴线：人物在真实空间里彼此对视对话，默认按机位交替使用 `off_left` / `off_right` / `each_other` / `near_axis` / `at_prop`（正反打、过肩、双人同框、道具视角丰富交替），严禁让全剧所有角色一直直盯镜头说话；`to_camera` 仅用于极少数主观视角或打破第四面墙镜头；\n"
+        f"{opening_rule}"
+        "1) 景别与运镜交替：`wide` / `medium_wide` / `ots` / `medium` / `closeup` / `extreme_closeup` 错落推进，禁止连续 >2 镜同景别同角度；运镜按情绪选有动机的 `dolly_in`（压迫/震惊）/ `arc_orbit`（爆发/反杀）/ `shake_slight`（争吵）/ `truck_left` / `truck_right` / `dolly_out`（揭示）/ `tracking`（走位）/ `pan_left` / `pan_right` / `pedestal_up` / `rack_focus`，`locked_static` 只用于无脸道具插入镜与空镜，`zoom_in`/`dolly_in` 全集严格 <= 20% 且严禁连续推近；\n"
+        f"2) 视线规则：{eyeline_rule}\n"
         "2b) 3D 场景光源地理锁 + 动作快切防穿帮：同场景连续镜头的 `prompt` 必须锁死同一主光方位（如主光固定镜头左侧、右侧补光，严禁正反打翻光）；复杂近身格斗/摔物用「起势 -> 撞击瞬切 -> 反应」短拍规避多手畸变；证书、合同、印章、手机屏等须稳定呈现交接动作和材质，保留参考图案，无原稿用无字背面或侧面，禁止编造字样。\n"
         "连续三句以上，第一条关键信息出现后就让听者介入，拍他被打断的动作。反应镜从第一帧即为目标景别，表演时保持人脸大小。\n"
         "3) `prompt` 必须写细致的英文电影画面描述，把文学剧本里的 `physical_tell` 具象化为镜头、光线、道具交互与自然微动作（按题材匹配清透柔光人像或对应时代电影质感，无文字水印）；\n"
         "4) `acting` 把 `subtext` 与 `tone` 凝练为给视频模型与配音的表演指导；\n"
         "5) 写明 scene_idx 对应文学场次。两人对峙优先让真正对手同框 two_shot 或过肩 ots，镜头在对手方向。反转优先拍听者或物证的无词动作，保留朝向与持有人。对白时长按每秒约 2.4 字另留气口，不要整齐的念稿节奏；\n"
-        "6) 2026 商业爆款节奏铁律：单集跨越 2~4 个有光影材质反差的独立物理空间（每 20~30s 切场），第 1 镜为 <=3.5s 黄金 3 秒强冲突/特写视觉钩子（绝不慢摇空镜），单集约 16~20 镜（均镜 2.0~4.0s，穿插 1.8~2.8s 无词反应/道具微距插镜），切场与插入镜善用 `audio_bridge: \"jcut\"`（声先入画）与 `\"lcut\"`（话尾拖入反应镜）。\n\n"
+        "6) 2026 商业爆款节奏铁律：前 3 秒让观众看见剧情变化，切场跟随人物目标，首句不为凑镜长截断。"
+        "16~20 镜仅作默认参考，优先按指定镜数和剧情安排。切场与插入镜可用 jcut 声先入画和 lcut 话尾拖入反应镜。\n\n"
         f"角色表：\n{chr(10).join(char_lines) or '(见剧本角色)'}\n"
         f"{('画面连戏约束：' + continuity_summary) if continuity_summary else ''}\n"
         f"终审锁定完整文学剧本：\n{_dump_full_json(locked_draft, max_chars=32000)}\n\n"
@@ -1681,7 +1788,8 @@ def _build_director_prompt(
         "    {\n"
         '      "hero": true,\n'
         '      "duration": 4.2,\n'
-        '      "motion": "locked_static|rack_focus|truck_left|truck_right|dolly_out|pan_left|pan_right|pedestal_up|arc_orbit|zoom_in",\n'
+        '      "motion": "dolly_in|arc_orbit|shake_slight|truck_left|truck_right|dolly_out|tracking|pan_left|pan_right|pedestal_up|rack_focus|locked_static(仅无脸插入镜)",\n'
+        '      "intro": false,\n'
         '      "shot_scale": "wide|medium_wide|two_shot|medium|ots|closeup|extreme_closeup",\n'
         '      "scene_idx": 1, "speaker": "说话者", "reaction_cut": false, "no_face": false,\n'
         '      "camera_angle": "eye_level|low_angle|high_angle|dutch",\n'
@@ -1818,7 +1926,16 @@ def h3_scenes_to_studio(scenes: list[dict[str, Any]], original: list[dict[str, A
                 "pan": "pan_left" if "left" in camera.lower() else "pan_right",
                 "truck_lateral": "truck_left" if "left" in camera.lower() else "truck_right",
                 "pedestal_tilt": "pedestal_down" if "down" in camera.lower() else "pedestal_up",
-            }.get(move, "locked_static")
+                "handheld_shake": "shake_strong" if "strongly" in camera.lower() else "shake_slight",
+                "pov": "pov", "roll": "roll_ccw" if "counterclockwise" in camera.lower() else "roll_cw",
+            }.get(move, "")
+            if not motion:
+                # 锁机位只给无脸插入镜或显式 lock_camera，有脸镜头按情绪挑有动机运镜
+                motion = cine.resolve_camera_move_key(
+                    {**beat, "camera_move": "locked_static" if move == "locked_static" else "",
+                     "emotion": beat.get("emotion") or scene.get("emotion") or ""},
+                    no_face=cine.is_no_face_beat(beat), index=bi,
+                )
             shots.append({
                 **prev, "scene_idx": scene.get("idx") or scene.get("scene_idx") or si, "cast": cast,
                 **{k: scene[k] for k in ("scene_id", "continuity_id", "location") if scene.get(k)},
@@ -1903,7 +2020,9 @@ def _listener_beat(partner: str, step: dict[str, Any], start: float) -> dict[str
     }
 
 
-def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -> dict[str, Any]:
+def _stage_scene(
+    source: dict[str, Any], proposal: dict[str, Any], index: int, *, previous_scale: str = "",
+) -> dict[str, Any]:
     """只用本场已出现的人物；缺镜或改词的场次回到原文，保留其它场次的导演设计。"""
     original = [b for b in source.get("beats") or [] if isinstance(b, dict)]
     beats = [b for b in proposal.get("beats") or [] if isinstance(b, dict)]
@@ -1913,6 +2032,17 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
     aligned = _align_direction_beats(original, beats)
     if aligned is None or any(n not in cast for n in _names(proposal.get("cast"))):
         proposal, beats, aligned = {}, original, original
+    # 导演只能补镜，不得用额外的无脸道具镜把原稿首句挤到后面。剧本中的无词拍、
+    # 必须展示的动作、带连戏或物证状态的插入镜均原样保留。
+    trimmed = 0
+    if index == 1 and original and _line(original[0]):
+        while beats and not aligned[0] and not _line(beats[0]) and cine.is_no_face_beat(beats[0]):
+            if any(beats[0].get(key) for key in (
+                "must_show_events", "prop_refs", "prop_state", "continue_action", "chain_tail", "lock_camera",
+            )):
+                break
+            beats, aligned = beats[1:], aligned[1:]
+            trimmed += 1
     idx = source.get("scene_idx") or index
     emotion = source.get("emotion") or proposal.get("emotion") or "tension"
     climax = emotion in ("climax", "reveal", "twist", "confrontation")
@@ -1958,7 +2088,26 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
             listener = listener or partner
             if scale not in ("two_shot", "ots") and not has_director_staging:
                 scale = "two_shot"
-                camera = "Natural 35mm waist-up two-shot framing both characters in shared conversation."
+                # 只设计导演未明确指定的拍法。交接物证要看清双方的手，追逐要跟住行动。
+                move = str(item.get("motion") or item.get("camera_move") or "")
+                if not move and not item.get("lock_camera") and not item.get("continue_action"):
+                    if re.search(r"冲出|追上|追赶|飞奔|快步|转身跑|\b(?:runs?|sprints?|chases?|rushes)\b", action, re.I):
+                        move = "tracking"
+                    elif not item.get("prop_state") and not item.get("prop_refs") and (
+                        (index == 1 and bi == 0 and previous_scale == "two_shot")
+                        or (line.endswith(("？", "?")) and emotion in ("tension", "suspense", "conflict"))
+                    ):
+                        scale = "ots"
+                        item["camera_angle"] = "over_shoulder"
+                        move = "rack_focus"
+                framing = (
+                    "Over the listener's shoulder, keep the speaker's face clear."
+                    if scale == "ots" else "Natural 35mm waist-up two-shot framing both characters in shared conversation."
+                )
+                camera = framing
+                if move in cine.CAMERA_MOVE_DIRECTIVES:
+                    camera += " " + cine.CAMERA_MOVE_DIRECTIVES[move]
+                    item["camera_move"] = item["motion"] = move
             pair_seen = True
             if not directed_reaction:
                 item["reaction"] = listener_reaction({**item, "scale": scale})
@@ -2011,14 +2160,17 @@ def _stage_scene(source: dict[str, Any], proposal: dict[str, Any], index: int) -
             last_reply = bi
     return {
         **proposal, "idx": idx, "cast": cast, "emotion": emotion,
-        "length": proposal.get("length") or max(124, min(362, math.ceil((cur_t * 24 - 5) / 17) * 17 + 5)),
+        "length": (proposal.get("length") if not trimmed else None) or max(124, min(362, math.ceil((cur_t * 24 - 5) / 17) * 17 + 5)),
+        **({"trimmed_leading_inserts": trimmed, "duration": round(cur_t, 2)} if trimmed else {}),
         "location": proposal.get("location") or source.get("location") or "",
         "sound": proposal.get("sound") or source.get("sound_cue") or "",
         "beats": prepared, "restored_from_script": not bool(proposal),
     }
 
 
-def _finalize_direction(draft: dict[str, Any], director: dict[str, Any] | None, output_format: str) -> dict[str, Any]:
+def _finalize_direction(
+    draft: dict[str, Any], director: dict[str, Any] | None, output_format: str, *, previous_scale: str = "",
+) -> dict[str, Any]:
     result = dict(director or {})
     studio = output_format != "h3_scenes"
     raw = list(result.get("shots") or []) if studio else []
@@ -2027,12 +2179,14 @@ def _finalize_direction(draft: dict[str, Any], director: dict[str, Any] | None, 
     scenes = []
     for pos, sc in enumerate(sources):
         candidate = candidates[pos] if pos < len(candidates) and isinstance(candidates[pos], dict) else {}
-        scenes.append(_stage_scene(sc, candidate, pos + 1))
+        scenes.append(_stage_scene(sc, candidate, pos + 1, previous_scale=previous_scale))
     scenes = cine.enforce_camera_choreography(scenes)
     result["h3_scenes"] = scenes
     result.setdefault("style", "Natural live-action drama with motivated scene lighting.")
     all_beats = [b for sc in scenes for b in sc["beats"]]
     result["direction_audit"] = {
+        "trimmed_leading_inserts": scenes[0].get("trimmed_leading_inserts", 0) if scenes else 0,
+        "opening_scales": [b["scale"] for b in all_beats[:2]],
         "restored_scenes": [sc["idx"] for sc in scenes if sc["restored_from_script"]],
         "paired_beats": sum(bool(b.get("listener")) for b in all_beats),
         "reaction_cuts": sum(bool(b.get("reaction_cut")) for b in all_beats),
@@ -2047,6 +2201,7 @@ def _finalize_direction(draft: dict[str, Any], director: dict[str, Any] | None, 
     else:
         result["viral_pacing_audit"] = cine.audit_viral_pacing_and_scenes(scenes)
     result["camera_choreography_audit"] = cine.audit_camera_choreography(scenes)
+    result["static_camera_audit"] = cine.audit_static_camera_ratio(scenes)
     return result
 
 
@@ -2240,6 +2395,8 @@ def run_writers_room(
     topic: str,
     *,
     title: str = "",
+    audience: str = "",
+    comparables: list[str] | None = None,
     episode_num: int = 1,
     genre: str = "",
     num_scenes: int = 5,
@@ -2274,6 +2431,10 @@ def run_writers_room(
     st = dict(settings or {})
     chars = list(characters or [])
     base_ledger = normalize_story_ledger(story_ledger)
+    topic, brief = selection.prepare_brief(
+        topic, audience=audience, comparables=comparables, previous=prev_fingerprint, ledger=base_ledger,
+    )
+    creative_topic = f"{topic.rstrip()}\n{brief.prompt()}"
     n_scenes = max(2, min(8, int(num_scenes or 5)))
     n_shots = max(4, min(24, int(num_shots or 18)))
     max_rd = max(1, min(4, int(max_rounds or 2)))
@@ -2336,7 +2497,7 @@ def run_writers_room(
         if p_cnt >= 2:
             log(f"[WRITERS ROOM] Stage 1a 创意头脑风暴：{p_cnt} 路差异化反转提案横向择优...")
             bs_prompt = _build_pitch_brainstorm_prompt(
-                topic=topic, title=title, genre=genre, pitch_count=p_cnt,
+                topic=creative_topic, title=title, genre=genre, pitch_count=p_cnt,
                 characters=chars, story_ledger=base_ledger,
                 prev_fingerprint=prev_fingerprint, season_plan=season_plan,
                 episode_num=episode_num, lorebook_hits=lore_hits,
@@ -2345,29 +2506,16 @@ def run_writers_room(
                 m_bs, bs_res = invoke_stage_json("architect", bs_prompt, st, temperature=0.82, llm_caller=llm_caller)
                 if bs_res and isinstance(bs_res.get("pitches"), list) and bs_res["pitches"]:
                     models_used["brainstorm"] = m_bs
-                    win_id = str(bs_res.get("winner_id") or "").strip().upper()
-                    winning_pitch = next(
-                        (p for p in bs_res["pitches"] if isinstance(p, dict) and str(p.get("id") or "").strip().upper() == win_id),
-                        None,
-                    )
-                    if winning_pitch is None:
-                        pitches_valid = [p for p in bs_res["pitches"] if isinstance(p, dict)]
-                        winning_pitch = max(pitches_valid, key=lambda x: float(x.get("score") or 0)) if pitches_valid else None
-                    pitch_selection = {
-                        "pitches": bs_res["pitches"][:3],
-                        "winner_id": (winning_pitch or {}).get("id") or win_id,
-                        "selection_reason": str(bs_res.get("selection_reason") or "").strip(),
-                    }
-                    log(
-                        f"[WRITERS ROOM] Stage 1a 择优完成 ({m_bs}): 胜出方案 [{pitch_selection['winner_id']}] "
-                        f"《{(winning_pitch or {}).get('episode_title') or title}》 — {pitch_selection['selection_reason'][:80]}"
-                    )
+                    winning_pitch, pitch_selection = selection.select_pitch(bs_res, brief, p_cnt)
+                    if not winning_pitch:
+                        creative_topic += "已有提案均缺少独立开场或核心冲突，须另设计可见的人物选择与本集后果。\n"
+                    log(f"[WRITERS ROOM] Stage 1a ({m_bs}) {pitch_selection['selection_reason']}")
             except Exception as exc:
                 log(f"[WRITERS ROOM] Stage 1a 提案择优跳过并直入架构: {exc}")
 
         log(f"[WRITERS ROOM] Stage 1b 故事结构师起草 {n_scenes} 场严密因果、空间动线与实体图谱骨架...")
         arch_prompt = _build_architect_prompt(
-            topic=topic, title=title, genre=genre, num_scenes=n_scenes,
+            topic=creative_topic, title=title, genre=genre, num_scenes=n_scenes,
             characters=chars, story_ledger=base_ledger,
             continuity_summary=continuity_summary, episode_num=episode_num,
             winning_pitch=winning_pitch, prev_fingerprint=prev_fingerprint,
@@ -2461,6 +2609,7 @@ def run_writers_room(
 
     for rd in range(1, max_rd + 1):
         det = audit_writers_room_draft(cur_draft, characters=chars, story_ledger=base_ledger, genre=genre)
+        det["findings"].extend(selection.opening_findings(cur_draft, brief))
         spatial_rep = det.get("spatial_blocking") or audit_spatial_blocking(cur_draft)
         ai_flavor_rep = det.get("ai_flavor_audit") or audit_chinese_ai_flavor(cur_draft)
         sg_rep = det.get("storygraph_audit") or audit_storygraph_continuity(cur_draft, story_ledger=base_ledger)
@@ -2492,7 +2641,7 @@ def run_writers_room(
             draft=cur_draft, characters=chars, story_ledger=base_ledger,
             det_audit=det, target_score=tgt, episode_num=episode_num,
             prev_fingerprint=prev_fingerprint, lorebook_hits=lore_hits,
-            blind_attribution=blind_attr,
+            blind_attribution=blind_attr, genre=genre,
         )
         m_crit, llm_crit = invoke_stage_json("critic", crit_prompt, st, temperature=0.32, llm_caller=llm_caller)
         models_used["critic"] = m_crit
@@ -2531,7 +2680,7 @@ def run_writers_room(
             if rev_route == "structural+dialogue":
                 log(f"[WRITERS ROOM] 检出结构/空间因果短板，先由结构师修补骨架（第 {rd + 1} 轮），再由对白医生精修台词...")
                 s_prompt = _build_architect_prompt(
-                    topic=topic, title=title, genre=genre, num_scenes=n_scenes,
+                    topic=creative_topic, title=title, genre=genre, num_scenes=n_scenes,
                     characters=chars, story_ledger=base_ledger,
                     continuity_summary=continuity_summary, episode_num=episode_num,
                     winning_pitch=winning_pitch, prev_fingerprint=prev_fingerprint,
@@ -2587,7 +2736,9 @@ def run_writers_room(
                 break
 
     # ---------- Stage 4: 视听导演转译 ----------
-    log(f"[WRITERS ROOM] Stage 4/4 视听导演将终审锁定剧本转译为 {output_format} 分镜...")
+    passed = best_eval["overall_score"] >= tgt and not best_eval["error_count"]
+    status = "达标稿" if passed else "待修订预览稿"
+    log(f"[WRITERS ROOM] Stage 4/4 视听导演将{status}转译为 {output_format} 分镜...")
     dir_prompt = _build_director_prompt(
         locked_draft=best_draft,
         characters=chars,
@@ -2598,6 +2749,8 @@ def run_writers_room(
         preset=genre,
         continuity_summary=continuity_summary,
     )
+    if prev_fingerprint:
+        dir_prompt = _format_anti_formula_block(prev_fingerprint, None) + "\n" + dir_prompt
     director_spec: dict[str, Any] | None = None
     try:
         m_dir, director_spec = invoke_stage_json("director", dir_prompt, st, temperature=0.45, llm_caller=llm_caller)
@@ -2606,7 +2759,9 @@ def run_writers_room(
         log(f"[WRITERS ROOM] 导演阶段调用异常，启用确定性转译兜底: {exc}")
         models_used["director"] = "fallback_rules"
 
-    director_spec = _finalize_direction(best_draft, director_spec, output_format)
+    director_spec = _finalize_direction(
+        best_draft, director_spec, output_format, previous_scale=(prev_fingerprint or {}).get("prev_opening_scale", ""),
+    )
 
     # ---------- 更新跨集因果伏笔账本 + StoryGraph/DraMaze 冷却记忆 + 沉淀超长剧 Lorebook 条目 ----------
     ep_tag = f"ep{int(episode_num):02d}"
@@ -2633,6 +2788,7 @@ def run_writers_room(
         "hook_3s": str(best_draft.get("hook_3s") or "").strip(),
         "cliffhanger": str(best_draft.get("cliffhanger") or "").strip(),
         "overall_score": best_eval["overall_score"],
+        "review_passed": passed,
         "scores": best_eval["scores"],
         "summary": best_eval["summary"],
         "findings": best_eval["findings"],
@@ -2669,15 +2825,23 @@ def render_writers_room_markdown(result: dict[str, Any]) -> str:
     ]
     ps = result.get("pitch_selection")
     if isinstance(ps, dict) and ps.get("pitches"):
-        lines.append(f"\n## 3 路提案头脑风暴择优（胜出：方案 {ps.get('winner_id', '')}）")
+        winner = f"方案 {ps['winner_id']}" if ps.get("winner_id") else "重新构思"
+        lines.append(f"\n## {len(ps['pitches'])} 路提案头脑风暴择优（{winner}）")
+        if ps.get("audience"):
+            lines.append(f"- 目标观众：{ps['audience']}")
         if ps.get("selection_reason"):
             lines.append(f"- 选中理由：{ps['selection_reason']}")
         for p in ps["pitches"]:
             if isinstance(p, dict):
-                mark = "★ 胜出" if str(p.get("id") or "") == str(ps.get("winner_id") or "") else "备选"
+                mark = "胜出" if p.get("id") and p["id"] == ps.get("winner_id") else "排除" if p.get("excluded") else "备选"
                 lines.append(
                     f"- [{mark} · 方案 {p.get('id')} / {p.get('angle', '')} / {p.get('score', '')}分] 《{p.get('episode_title', '')}》：{p.get('logline', '')} | 反套路亮点：{p.get('anti_formula_edge', '')}"
                 )
+                for key, label in (("opening_action", "首拍动作"), ("choice", "人物选择"), ("payoff", "本集回报")):
+                    if p.get(key):
+                        lines.append(f"  - {label}：{p[key]}")
+                for detail in [*p.get("excluded", []), *p.get("risks", [])]:
+                    lines.append(f"  - {detail}")
     lines.append("\n## 迭代打分轨迹")
     for rd in result.get("rounds") or []:
         ba_tag = f" | 盲测归因={rd['blind_accuracy'] * 100:.0f}%" if rd.get("blind_accuracy") is not None else ""
@@ -2735,7 +2899,8 @@ def render_writers_room_markdown(result: dict[str, Any]) -> str:
         lines.append(f"\n## 超长剧 Lorebook Hybrid RAG 精准召回（{len(lh)} 条）")
         for h in lh[:8]:
             lines.append(f"- [EP{int(h.get('episode_num') or 0):02d}/{h.get('category', 'event')}] {h.get('title', '')}：{h.get('content', '')}")
-    lines.append("\n## 终审锁定双层文学剧本（含隐藏目标 / 潜台词 / 泄密动作 / 空间动线）")
+    status = "待修订" if result.get("review_passed") is False else "终审"
+    lines.append(f"\n## {status}双层文学剧本（含隐藏目标 / 潜台词 / 泄密动作 / 空间动线）")
     lit = result.get("literary_script") or {}
     for sc in lit.get("scenes") or []:
         lines.append(f"\n### 第 {sc.get('scene_idx')} 场 · {sc.get('location', '')}（{sc.get('emotion', '')}）")
@@ -2774,6 +2939,8 @@ def render_writers_room_markdown(result: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="python -m filmkit.writers_room", description="FilmKit 多智能体编剧室 CLI")
     ap.add_argument("--topic", required=True, help="本集剧情梗概或创作指令")
+    ap.add_argument("--audience", default="", help="目标观众及想获得的情绪体验")
+    ap.add_argument("--comparable", action="append", default=[], help="对标作品，建议填写片名、核心动作与来源，可多次指定")
     ap.add_argument("--title", default="", help="分集标题")
     ap.add_argument("--ep", type=int, default=1, help="集数序号")
     ap.add_argument("--genre", default="古装历史悬疑精品短剧", help="题材风格")
@@ -2815,6 +2982,8 @@ def main(argv: list[str] | None = None) -> None:
         exemplars = extract_style_exemplars([prev_spec.shots])
     res = run_writers_room(
         args.topic,
+        audience=args.audience,
+        comparables=args.comparable,
         title=args.title,
         episode_num=args.ep,
         genre=args.genre,

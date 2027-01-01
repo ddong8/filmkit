@@ -14,6 +14,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { AdaptiveVideo } from "../studio/AdaptiveVideo";
+import { createPlaybackReporter } from "../../api/played";
 import {
   formatDuration,
   formatViewCount,
@@ -88,8 +89,6 @@ export function TheaterPlayer({
   const viewedEpisodeRef = useRef<string>("");
   const prefetchedNextRef = useRef<string>("");
   const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
-  const reportedMilestonesRef = useRef<Set<number>>(new Set());
-  const latestProgressRef = useRef<{ eid: string; cur: number; dur: number }>({ eid: "", cur: 0, dur: 0 });
 
   useEffect(() => {
     const idx = resolveInitialIndex();
@@ -100,6 +99,11 @@ export function TheaterPlayer({
   }, [drama.id, initialEpisodeId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const episode: PublicEpisode | undefined = drama.episodes[epIndex] ?? drama.episodes[0];
+  const episodeId = episode?.id ?? "";
+  const metrics = useMemo(
+    () => createPlaybackReporter((progress, beacon) => reportEpisodeProgress(episodeId, progress, beacon)),
+    [episodeId]
+  );
   const hasPrev = epIndex > 0;
   const hasNext = epIndex < drama.episodes.length - 1;
   const nextEpisode = hasNext ? drama.episodes[epIndex + 1] : null;
@@ -142,42 +146,34 @@ export function TheaterPlayer({
   );
 
   const goToEpisode = useCallback(
-    (idx: number) => {
+    (idx: number, automatic = false) => {
       if (idx < 0 || idx >= drama.episodes.length) return;
-      if (episode && idx === epIndex + 1) {
-        const curT = videoRef.current?.currentTime ?? latestProgressRef.current.cur;
-        const durT = videoRef.current?.duration || duration || latestProgressRef.current.dur;
-        reportEpisodeProgress(
-          episode.id,
-          { watched_sec: curT, duration_sec: durT, continued_next: true },
-          true
-        );
-      }
+      const target = drama.episodes[idx];
+      const manualNext = Boolean(!automatic && episode && !episode.is_compilation && !target.is_compilation
+        && target.episode_num === episode.episode_num + 1);
+      if (videoRef.current) metrics.update(videoRef.current);
+      metrics.flush(true, manualNext);
       setNextCountdown(null);
       setEpIndex(idx);
       setCurrentTime(0);
       setDuration(drama.episodes[idx].duration_sec || 0);
       onEpisodeUrlChange(drama.episodes[idx].id);
     },
-    [drama.episodes, duration, epIndex, episode, onEpisodeUrlChange]
+    [drama.episodes, episode, metrics, onEpisodeUrlChange]
   );
 
-  // 切换剧集时重置单集里程碑上报标记，并在离开当前集时用 sendBeacon 补报一次最终进度
+  // 页面关闭时补报，切集后只使用旧集自己的快照，不读取已换源的新播放器。
   useEffect(() => {
-    reportedMilestonesRef.current = new Set();
-    const activeEid = episode?.id || "";
-    latestProgressRef.current = { eid: activeEid, cur: 0, dur: episode?.duration_sec || 0 };
-    return () => {
-      const snap = latestProgressRef.current;
-      if (snap.eid && snap.cur >= 2 && snap.dur > 1) {
-        reportEpisodeProgress(
-          snap.eid,
-          { watched_sec: snap.cur, duration_sec: snap.dur },
-          true
-        );
-      }
+    const onPageHide = () => {
+      if (videoRef.current) metrics.update(videoRef.current);
+      metrics.flush(true);
     };
-  }, [episode?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      metrics.flush(true);
+    };
+  }, [metrics]);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -235,7 +231,7 @@ export function TheaterPlayer({
   useEffect(() => {
     if (nextCountdown === null) return;
     if (nextCountdown <= 0) {
-      if (hasNext) goToEpisode(epIndex + 1);
+      if (hasNext) goToEpisode(epIndex + 1, true);
       setNextCountdown(null);
       return;
     }
@@ -372,6 +368,7 @@ export function TheaterPlayer({
                 onClick={() => {
                   if (quality !== "auto") {
                     const v = videoRef.current;
+                    if (v) metrics.update(v);
                     pendingSeekRef.current = { time: v?.currentTime || currentTime, resumePlay: Boolean(v && !v.paused) };
                     setQuality("auto");
                   }
@@ -389,6 +386,7 @@ export function TheaterPlayer({
                 onClick={() => {
                   if (quality !== "hd") {
                     const v = videoRef.current;
+                    if (v) metrics.update(v);
                     pendingSeekRef.current = { time: v?.currentTime || currentTime, resumePlay: Boolean(v && !v.paused) };
                     setQuality("hd");
                   }
@@ -487,7 +485,7 @@ export function TheaterPlayer({
                 preload="metadata"
                 playsInline
                 onClick={togglePlay}
-                onPlay={() => {
+                onPlaying={() => {
                   setPlaying(true);
                   setBuffering(false);
                   setNextCountdown(null);
@@ -496,16 +494,12 @@ export function TheaterPlayer({
                     reportEpisodeView(episode.id);
                   }
                 }}
-                onPause={() => {
+                onPause={(e) => {
                   setPlaying(false);
-                  if (videoRef.current) {
-                    const curT = videoRef.current.currentTime;
-                    const durT = videoRef.current.duration || duration;
-                    persistProgress(curT, durT, true);
-                    if (episode && curT >= 2 && durT > 1) {
-                      reportEpisodeProgress(episode.id, { watched_sec: curT, duration_sec: durT });
-                    }
-                  }
+                  const v = e.currentTarget;
+                  persistProgress(v.currentTime, v.duration || duration, true);
+                  metrics.update(v);
+                  metrics.flush();
                 }}
                 onWaiting={() => setBuffering(true)}
                 onCanPlay={() => setBuffering(false)}
@@ -516,7 +510,7 @@ export function TheaterPlayer({
                   if (d > 0) {
                     setDuration(d);
                     persistProgress(v.currentTime, d, false);
-                    latestProgressRef.current = { eid: episode.id, cur: v.currentTime, dur: d };
+                    metrics.update(v);
                     const pct = (v.currentTime / d) * 100;
                     // 播到 65% 时静默预取下一集 HLS 清单 + 首片与封面图，实现连播 0ms 瞬切秒播
                     if (
@@ -559,43 +553,13 @@ export function TheaterPlayer({
                         // 预加载失败静默忽略，不影响当前播放
                       }
                     }
-                    // 3 秒黄金钩子留存与 30 秒剧情留存心跳（用于观众留存漏斗分析）
-                    for (const [secKey, secMark] of [
-                      [3003, 3],
-                      [3030, 30],
-                    ] as const) {
-                      if (v.currentTime >= secMark && !reportedMilestonesRef.current.has(secKey)) {
-                        reportedMilestonesRef.current.add(secKey);
-                        reportEpisodeProgress(episode.id, {
-                          watched_sec: v.currentTime,
-                          duration_sec: d,
-                          pct: Math.min(100, pct),
-                        });
-                      }
-                    }
-                    for (const mark of [25, 50, 75, 95]) {
-                      if (pct >= mark && !reportedMilestonesRef.current.has(mark)) {
-                        reportedMilestonesRef.current.add(mark);
-                        reportEpisodeProgress(episode.id, {
-                          watched_sec: v.currentTime,
-                          duration_sec: d,
-                          pct: Math.min(100, pct),
-                        });
-                      }
-                    }
                   }
                 }}
-                onEnded={() => {
+                onEnded={(e) => {
                   setPlaying(false);
                   persistProgress(duration, duration, true);
-                  if (episode && duration > 0) {
-                    reportedMilestonesRef.current.add(100);
-                    reportEpisodeProgress(episode.id, {
-                      watched_sec: duration,
-                      duration_sec: duration,
-                      pct: 100,
-                    });
-                  }
+                  metrics.update(e.currentTarget);
+                  metrics.flush();
                   if (autoNext && canAutoNext) {
                     setNextCountdown(3);
                   }

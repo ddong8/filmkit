@@ -118,7 +118,12 @@ class ProjectBatchAnimateReq(BaseModel):
     chain_frames: bool = False
 
 
-class BreakdownReq(BaseModel):
+class CreativeBrief(BaseModel):
+    audience: str = Field("", max_length=300)
+    comparables: list[str] = Field(default_factory=list, max_length=12)
+
+
+class BreakdownReq(CreativeBrief):
     story_text: str
     shots: int = 6
     use_writers_room: bool | None = None
@@ -126,7 +131,7 @@ class BreakdownReq(BaseModel):
     target_score: int | None = None
 
 
-class WritersRoomReq(BaseModel):
+class WritersRoomReq(CreativeBrief):
     story_text: str = ""
     title: str = ""
     num_scenes: int = 5
@@ -313,6 +318,7 @@ class SettingsPatchReq(BaseModel):
     tts_model: str | None = None
     upscale_enabled: bool | None = None
     require_script_approval_before_shoot: bool | None = None
+    review_story_risks_before_shoot: bool | None = None
     upscale_model: str | None = None
     upscale_segment_frames: int | None = None
     upscale_color_correction: str | None = None
@@ -386,6 +392,8 @@ class SettingsPatchReq(BaseModel):
     mandarin_strict_clone: bool | None = None
     shot_loudness_match: bool | None = None
     film_mastering: str | None = None
+    ai_label: bool | None = None
+    ai_label_text: str | None = None
     portrait_look: str | None = None
     room_tone: str | None = None
     room_tone_volume: float | None = None

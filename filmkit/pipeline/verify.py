@@ -8,6 +8,7 @@
   3. 结尾人声截断:片尾 0.25s 仍有人声级能量 → 声音被硬切(warning)
   4. 全黑画面占比:单段 >0.5s 黑场累计超 10% 判失败(2%~10% 给 warning)
   5. 画面连续定格:连续静止 >=2.0s 给 warning(抓取某镜采样崩坏)
+  6. AI 生成标识:右上角字形掩码抽帧校验,记录为开启却未检出判失败(《微短剧发展管理办法》)
 
 用法:
   出片自动跑(make_film.py 末尾);或单独查任意成片:
@@ -135,8 +136,12 @@ def _longest_freeze(video, ffmpeg, total_dur):
         longest = max(longest, total_dur - open_start)   # 静止到片尾
     return longest
 
-def verify(video, ffmpeg=None, ffprobe=None):
-    """返回 (ok, errors, warnings)。"""
+def verify(video, ffmpeg=None, ffprobe=None, *, require_ai_label=None, strict_ai_label=False):
+    """返回 (ok, errors, warnings)。
+
+    require_ai_label: True 必须检出右上角 AI 生成标识 | False 跳过 | None 按成片旁 .ai_label.json 决定
+    （记录为开启就必须检出；没有记录时 strict_ai_label=True 按必须处理，否则只给 warning）。
+    """
     ffmpeg = ffmpeg or vid.find_ffmpeg(None)
     ffprobe = ffprobe or vid.find_ffprobe(ffmpeg)
     errors, warnings = [], []
@@ -171,6 +176,17 @@ def verify(video, ffmpeg=None, ffprobe=None):
     elif black > 0.02:
         warnings.append(f"全黑画面占 {black * 100:.0f}%,确认是不是有意的转场/留白")
 
+    # 6. AI 生成标识：《微短剧发展管理办法》要求每集明显位置添加，按字形掩码抽帧校验右上角。
+    try:
+        lbl_err, lbl_warn, _lbl = vid.check_ai_label(
+            video, ffmpeg, ffprobe, require=require_ai_label, strict_without_sidecar=strict_ai_label,
+        )
+    except Exception as exc:  # 校验本身崩了不能当作通过
+        lbl_err = [f"AI 生成标识校验异常: {exc}"] if require_ai_label else []
+        lbl_warn = [] if require_ai_label else [f"AI 生成标识校验异常: {exc}"]
+    errors.extend(lbl_err)
+    warnings.extend(lbl_warn)
+
     # 5. 画面卡住:采样崩掉时时长编码音轨全对,只有看片才发现不动。
     freeze = _longest_freeze(video, ffmpeg, v_dur)
     if freeze >= FREEZE_MIN_SECONDS:
@@ -180,13 +196,13 @@ def verify(video, ffmpeg=None, ffprobe=None):
 
 
 def run_check(video, ffmpeg=None, ffprobe=None):
-    """打印结果,返回退出码(0 过 / 1 有 error)。"""
-    ok, errors, warnings = verify(video, ffmpeg, ffprobe)
+    """打印结果,返回退出码(0 过 / 1 有 error)。单查时没有标识记录的历史成片也必须检出 AI 生成标识。"""
+    ok, errors, warnings = verify(video, ffmpeg, ffprobe, strict_ai_label=True)
     print(f"=== 成片自检 {video} ===")
     for w in warnings:
         print(f"  [warn] {w}")
     if ok:
-        print("  通过:可播放、音轨完整、画面无大面积黑场" + ("(有 warning,见上)" if warnings else ""))
+        print("  通过:可播放、音轨完整、画面无大面积黑场、AI 生成标识在位" + ("(有 warning,见上)" if warnings else ""))
     for e in errors:
         print(f"  [FAIL] {e}")
     if not ok:

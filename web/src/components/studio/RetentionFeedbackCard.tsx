@@ -1,18 +1,15 @@
-import { useEffect, useState } from "react";
-import { Plus, Sparkles, TrendingUp } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import { Plus, RefreshCw, Sparkles, TrendingUp } from "lucide-react";
 import { UnauthorizedError } from "../../api/client";
-import {
-  studioApi,
-  type ExternalPlatformMetric,
-  type Project,
-  type RetentionFeedbackReport,
-} from "../../api/studio";
+import { studioApi, type Episode, type Project, type RetentionFeedbackReport } from "../../api/studio";
+import { ScreeningPanel } from "./ScreeningPanel";
 
 interface Props {
   onUnauthorized: () => void;
+  revision?: number;
 }
 
-const PLATFORM_LABELS: Record<string, string> = {
+const platformLabels: Record<string, string> = {
   weixin_channels: "视频号",
   douyin: "抖音",
   xiaohongshu: "小红书",
@@ -22,237 +19,251 @@ const PLATFORM_LABELS: Record<string, string> = {
   tiktok: "TikTok",
 };
 
-export function RetentionFeedbackCard({ onUnauthorized }: Props) {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedPid, setSelectedPid] = useState<string>("");
+const rateFields = [
+  ["hook_3s_rate", "3 秒留存"],
+  ["retention_30s_rate", "30 秒留存"],
+  ["completion_rate", "平台完播率"],
+] as const;
+const summaryFields = [
+  ["hook_3s_rate", "3 秒留存"],
+  ["retention_30s_rate", "30 秒留存"],
+  ["avg_completion_rate", "综合完播率"],
+] as const;
+
+const input = "mt-1.5 block min-h-10 w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-100 outline-none placeholder:text-slate-500 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/15";
+const action = "inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:border-cyan-500 disabled:opacity-50";
+const pct = (n: number | null | undefined) => n == null ? "—" : n.toFixed(1) + "%";
+
+function PlatformReport({
+  pid, onUnauthorized, revision,
+}: Props & { pid: string }) {
+  const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [report, setReport] = useState<RetentionFeedbackReport | null>(null);
-  const [extItems, setExtItems] = useState<ExternalPlatformMetric[]>([]);
-  const [agentSync, setAgentSync] = useState<{ agent_id?: string; synced_at?: number; saved_count?: number } | null>(null);
+  const [lastSync, setLastSync] = useState<number | null>(null);
+  const [reload, setReload] = useState(0);
   const [showAdd, setShowAdd] = useState(false);
-  const [platform, setPlatform] = useState("weixin_channels");
-  const [views, setViews] = useState("1000");
-  const [hook3s, setHook3s] = useState("58");
-  const [stay30s, setStay30s] = useState("36");
-  const [compRate, setCompRate] = useState("24");
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<string>("");
+  const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
 
   useEffect(() => {
-    studioApi
-      .listProjects()
-      .then((res) => {
-        const list = res.projects || [];
-        setProjects(list);
-        if (list.length > 0) setSelectedPid(list[0].id);
-      })
-      .catch((err) => {
-        if (err instanceof UnauthorizedError) onUnauthorized();
-      });
-  }, [onUnauthorized]);
-
-  useEffect(() => {
-    if (!selectedPid) return;
+    let active = true;
+    setLoading(true);
+    setError("");
     Promise.all([
-      studioApi.getRetentionFeedback(selectedPid, 90),
-      studioApi.listExternalMetrics(selectedPid, 90),
-    ])
-      .then(([fb, ex]) => {
-        setReport(fb);
-        setExtItems(ex.items || []);
-        setAgentSync(ex.agent_last_sync || null);
-      })
-      .catch((err) => {
-        if (err instanceof UnauthorizedError) onUnauthorized();
-      });
-  }, [selectedPid, onUnauthorized]);
+      studioApi.getRetentionFeedback(pid, 90),
+      studioApi.listExternalMetrics(pid, 90),
+      studioApi.listEpisodes(pid),
+    ]).then(([fb, external, eps]) => {
+      if (!active) return;
+      setReport(fb);
+      setEpisodes(eps.episodes);
+      setLastSync(external.agent_last_sync?.synced_at ?? null);
+    }).catch((err) => {
+      if (!active) return;
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setError("读取剧目数据失败，请刷新后重试。");
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [pid, revision, reload, onUnauthorized]);
 
-  async function handleSaveMetric() {
-    if (!selectedPid) return;
-    setSaving(true);
+  async function saveMetric(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving || loading || !report) return;
+    const form = new FormData(event.currentTarget);
+    const text = (name: string) => String(form.get(name) ?? "").trim();
+    const number = (name: string) => text(name) === "" ? undefined : Number(text(name));
+    setError("");
     setNotice("");
+    if (!Number.isSafeInteger(number("views")) || !text("views")) {
+      setError("请填写平台实际记录的播放次数。");
+      return;
+    }
+    setSaving(true);
     try {
-      const res = await studioApi.addExternalMetric(selectedPid, {
-        platform,
-        views: Math.max(0, Number(views) || 0),
-        hook_3s_rate: Math.max(0, Math.min(100, Number(hook3s) || 0)),
-        retention_30s_rate: Math.max(0, Math.min(100, Number(stay30s) || 0)),
-        completion_rate: Math.max(0, Math.min(100, Number(compRate) || 0)),
+      const saved = await studioApi.addExternalMetric(pid, {
+        platform: text("platform"),
+        episode_id: text("episode_id"),
+        version: text("version"),
+        window: text("window") || "cumulative",
+        views: Number(text("views")),
+        hook_3s_rate: number("hook_3s_rate"),
+        retention_30s_rate: number("retention_30s_rate"),
+        completion_rate: number("completion_rate"),
+        avg_watch_sec: number("avg_watch_sec"),
+        note: text("note"),
       });
-      setReport(res.feedback);
-      setExtItems((prev) => [...res.items, ...prev]);
+      setReport(saved.feedback);
+      setReload((n) => n + 1);
       setShowAdd(false);
-      setNotice("已录入外部平台战报并刷新编剧室反哺建议");
+      setNotice(saved.saved_count ? "战报已保存，当前剧目数据已更新。" : "这份战报已记录，未重复计入。");
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
-      setNotice(err instanceof Error ? err.message : "录入失败");
+      setError(err instanceof Error ? err.message : "保存失败，请检查填写内容。");
     } finally {
       setSaving(false);
     }
   }
 
-  if (projects.length === 0) return null;
-
   return (
-    <div className="min-w-0 space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+    <div className="min-w-0 space-y-3 border-t border-slate-800 pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Sparkles className="h-4 w-4 shrink-0 text-amber-400" />
-            观众留存数据反哺编剧室（融合自有站 + 视频号/抖音/B站战报）
-          </h3>
-          <p className="mt-0.5 text-[11px] text-slate-400">
-            按真实播放量加权融合多平台 3 秒留存与完播率，自动注入下一集编剧室钩子与节奏约束
-            {agentSync?.synced_at ? (
-              <span className="ml-2 rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                代理自动回采已同步（{agentSync.saved_count ?? 0} 条）
-              </span>
-            ) : null}
+          <h4 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <TrendingUp className="h-4 w-4 text-emerald-400" />近 90 天 · 本剧留存
+          </h4>
+          <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+            站内按访客与剧集去重，站外按平台有效播放量加权。综合数据仅用于发现线索，请分渠道比较版本。
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={selectedPid}
-            onChange={(e) => setSelectedPid(e.target.value)}
-            className="min-h-8 max-w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100"
-          >
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            onClick={() => setShowAdd((v) => !v)}
-            className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 hover:border-blue-500"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            录入外部平台战报
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => setReload((n) => n + 1)} className={action} disabled={loading || saving} aria-label="刷新本剧留存">
+            <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+          </button>
+          <button type="button" aria-expanded={showAdd} className={action} disabled={saving}
+            onClick={() => { setShowAdd(!showAdd); setNotice(""); }}>
+            <Plus className="h-3.5 w-3.5" />{showAdd ? "取消录入" : "录入外部平台战报"}
           </button>
         </div>
       </div>
 
       {showAdd && (
-        <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-slate-800 bg-slate-950 p-3 [&>*]:min-w-0 sm:grid-cols-6">
-          <div>
-            <label className="mb-1 block text-[11px] text-slate-400">平台</label>
-            <select
-              value={platform}
-              onChange={(e) => setPlatform(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-100"
-            >
-              {Object.entries(PLATFORM_LABELS).map(([k, lbl]) => (
-                <option key={k} value={k}>
-                  {lbl}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-slate-400">播放量</label>
-            <input
-              type="number"
-              min={0}
-              value={views}
-              onChange={(e) => setViews(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-100"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-slate-400">3秒留存 (%)</label>
-            <input
-              type="number"
-              min={0}
-              max={100}
-              value={hook3s}
-              onChange={(e) => setHook3s(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-100"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-slate-400">30秒留存 (%)</label>
-            <input
-              type="number"
-              min={0}
-              max={100}
-              value={stay30s}
-              onChange={(e) => setStay30s(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-100"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-slate-400">完播率 (%)</label>
-            <input
-              type="number"
-              min={0}
-              max={100}
-              value={compRate}
-              onChange={(e) => setCompRate(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-100"
-            />
-          </div>
-          <div className="flex items-end">
-            <button
-              type="button"
-              disabled={saving}
-              onClick={handleSaveMetric}
-              className="w-full rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-            >
+        <form onSubmit={saveMetric} className="min-w-0 rounded-xl border border-slate-700 bg-slate-950/60 p-3 text-xs text-slate-300 sm:p-4">
+          <p className="mb-3 leading-relaxed text-slate-400">
+            只填平台实际提供的指标。留空表示未提供，填 0 表示实测为零。相同平台、剧集与版本按最后录入的统计窗口汇总。
+          </p>
+          <fieldset disabled={loading || saving || !report} className="grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-4 [&>label]:min-w-0">
+            <label>平台
+              <select name="platform" className={input} required defaultValue="">
+                <option disabled value="">选择平台</option>
+                {Object.entries(platformLabels).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+            <label>剧集
+              <select name="episode_id" className={input}>
+                <option value="">全剧汇总</option>
+                {episodes.map((ep) => <option key={ep.id} value={ep.id}>{ep.title}</option>)}
+              </select>
+            </label>
+            <label>剪辑版本<input name="version" placeholder="版本名称" maxLength={64} className={input} /></label>
+            <label>统计窗口<input name="window" placeholder="默认累计" maxLength={64} className={input} /></label>
+            <label>播放次数<input name="views" type="number" inputMode="numeric" min={0} step={1} required className={input} /></label>
+            {rateFields.map(([id, name]) => (
+              <label key={id}>{name}（%）<input name={id} type="number" inputMode="decimal" min={0} max={100} step="0.01" className={input} /></label>
+            ))}
+            <label>平均观看（秒）<input name="avg_watch_sec" type="number" inputMode="decimal" min={0} step="any" className={input} /></label>
+            <label className="lg:col-span-3">来源备注<input name="note" maxLength={240} placeholder="作品编号或统计来源" className={input} /></label>
+            <button type="submit" disabled={loading || saving} className="col-span-2 min-h-10 rounded-lg bg-blue-600 px-4 font-medium text-white hover:bg-blue-500 disabled:opacity-50 lg:col-span-4 lg:justify-self-end">
               {saving ? "保存中…" : "保存并反哺"}
             </button>
-          </div>
-        </div>
+          </fieldset>
+        </form>
       )}
-
-      {notice && <div className="text-xs text-emerald-400">{notice}</div>}
-
+      {error && <p role="alert" className="break-words text-xs text-rose-300">{error}</p>}
+      {notice && <p role="status" className="text-xs text-emerald-300">{notice}</p>}
       {report && (
-        <div className="space-y-2.5">
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-              <div className="text-[11px] text-slate-400">融合 3 秒留存</div>
-              <div className="mt-1 text-sm font-semibold text-slate-100">
-                {report.metrics.hook_3s_rate.toFixed(1)}%
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-              <div className="text-[11px] text-slate-400">融合 30 秒留存</div>
-              <div className="mt-1 text-sm font-semibold text-slate-100">
-                {report.metrics.retention_30s_rate.toFixed(1)}%
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-              <div className="text-[11px] text-slate-400">融合完播率</div>
-              <div className="mt-1 text-sm font-semibold text-slate-100">
-                {report.metrics.avg_completion_rate.toFixed(1)}%
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-              <div className="text-[11px] text-slate-400">有效样本播放</div>
-              <div className="mt-1 text-sm font-semibold text-slate-100">
-                {report.sample_views.toLocaleString()} 次
-              </div>
-              {extItems.length > 0 && (
-                <div className="mt-0.5 text-[10px] text-cyan-400">
-                  含外部战报 {extItems.length} 条
+        <>
+          <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+            {summaryFields.map(([key, title]) => {
+              const count = report.metric_samples?.[key] ?? 0;
+              return (
+                <div key={key} className="min-w-0 rounded-xl border border-slate-800 bg-slate-950/80 p-3 tabular-nums">
+                  <div className="text-xs text-slate-400">{title}</div>
+                  <div className="my-1 text-lg font-semibold text-slate-100">{count ? pct(report.metrics[key]) : "—"}</div>
+                  <div className="break-words text-[11px] text-slate-400">
+                    {count ? count.toLocaleString() + " 个样本" : "暂无适用样本"}
+                    {count > 0 && report.metric_sufficient?.[key] === false && (
+                      <span className="ml-1 text-amber-300">仅供观察</span>
+                    )}
+                  </div>
                 </div>
-              )}
+              );
+            })}
+            <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-950/80 p-3 tabular-nums">
+              <div className="text-xs text-slate-400">播放记录</div>
+              <div className="my-1 break-words text-lg font-semibold text-slate-100">{report.sample_views.toLocaleString()}</div>
+              <div className="break-words text-[11px] text-slate-400">站外 {(report.external_views ?? 0).toLocaleString()} 次</div>
             </div>
           </div>
-
-          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950 p-3">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
-              <TrendingUp className="h-3.5 w-3.5 text-emerald-400" />
-              下一集编剧室自动注入建议
+          <div className="rounded-lg bg-slate-950/60 p-3 text-xs leading-relaxed text-slate-300">
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <span className={report.sample_sufficient ? "text-emerald-300" : "text-amber-300"}>
+                {report.sample_sufficient ? "下一集仅参考样本充足的指标" : "样本积累中 · 暂不影响下一集"}
+              </span>
+              {lastSync && <span className="text-[11px] text-slate-400">最近同步 {new Date(lastSync * 1000).toLocaleString("zh-CN")}</span>}
             </div>
-            {report.directives.map((d, i) => (
-              <div key={i} className="text-xs leading-relaxed text-slate-300">
-                {i + 1}) {d}
+            {report.directives.map((line, index) => <p key={index}>{line}</p>)}
+          </div>
+          {!!report.segments?.length && (
+            <details className="min-w-0 rounded-lg border border-slate-800 bg-slate-950/60 text-xs">
+              <summary className="cursor-pointer p-3 font-medium text-slate-200">按渠道和剪辑版本查看 · {report.segments.length} 组</summary>
+              <div className="max-h-96 divide-y divide-slate-800 overflow-y-auto px-3">
+                <p className="pb-3 text-[11px] leading-relaxed text-slate-400">
+                  按已上报的剧集和版本明细统计，不重复叠加对应的全剧汇总和未分版本总量。横线表示未提供。
+                </p>
+                {report.segments.map((row) => (
+                  <div key={JSON.stringify([row.platform, row.episode_id, row.version])} className="grid min-w-0 gap-2 py-3 sm:grid-cols-2">
+                    <div className="min-w-0 break-words text-slate-300">
+                      <span className="font-medium text-cyan-300">{platformLabels[row.platform] ?? row.platform}</span>
+                      {" · "}{row.episode_id ? episodes.find((ep) => ep.id === row.episode_id)?.title || "存档剧集" : "全剧汇总"}
+                      <div className="mt-1 text-[11px] text-slate-400">{row.version || "未标版本"} · {row.window === "cumulative" ? "累计" : row.window} · {row.views.toLocaleString()} 次播放</div>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {rateFields.map(([id, name]) => (
+                        <div key={id} className="min-w-0 text-[11px] text-slate-400">
+                          {name}<div className="mt-1 text-xs tabular-nums text-slate-100">{pct(row[id])}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </div>
+            </details>
+          )}
+        </>
       )}
     </div>
+  );
+}
+
+export function RetentionFeedbackCard({ onUnauthorized, revision }: Props) {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [selectedPid, setSelectedPid] = useState("");
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    let active = true;
+    studioApi.listProjects().then(({ projects: list }) => {
+      if (!active) return;
+      setError(false);
+      setProjects(list);
+      setSelectedPid((id) => list.some((p) => p.id === id) ? id : list[0]?.id ?? "");
+    }).catch((err) => {
+      if (!active) return;
+      if (err instanceof UnauthorizedError) return onUnauthorized();
+      setError(true);
+    });
+    return () => { active = false; };
+  }, [onUnauthorized, revision]);
+
+  if (error) return <p role="alert" className="text-xs text-rose-300">读取剧目列表失败，请刷新数据。</p>;
+  if (!selectedPid) return null;
+
+  return (
+    <section className="min-w-0 space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-3 sm:p-5">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+          <Sparkles className="h-4 w-4 shrink-0 text-amber-400" />观众留存数据反哺编剧室
+        </h3>
+        <select aria-label="选择复盘剧目" value={selectedPid} onChange={(e) => setSelectedPid(e.target.value)}
+          className="min-h-10 w-full min-w-0 max-w-full truncate rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs text-slate-100 focus:border-cyan-500 sm:w-72">
+          {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+      </div>
+      <ScreeningPanel key={selectedPid} pid={selectedPid} />
+      <PlatformReport key={"report-" + selectedPid} pid={selectedPid} onUnauthorized={onUnauthorized} revision={revision} />
+    </section>
   );
 }

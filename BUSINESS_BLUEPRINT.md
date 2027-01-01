@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 15（✅ 15 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 17（✅ 17 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L86 |
 | 2. 关键流程 | L88-L121 |
-| 3. 业务规则 | L123-L230 |
-| 4. 状态归属 | L232-L290 |
-| 自动核对 (Auto Check) | L293-L343 |
+| 3. 业务规则 | L123-L244 |
+| 4. 状态归属 | L246-L304 |
+| 自动核对 (Auto Check) | L307-L359 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -192,7 +192,7 @@
 - 代码: `filmkit/script_review.py#audit_script_deterministic`, `filmkit/script_review.py#audit_script_smart`, `filmkit/script_review.py#revise_script_with_feedback`, `filmkit/serve/studio_store.py#set_script_review_decision`, `filmkit/serve/studio_store.py#is_script_approved_fresh`, `filmkit/serve/routes_script_review.py#register_script_review_routes`, `filmkit/serve/routes_script_review.py#build_zero_gpu_animatic`, `filmkit/serve/routes_batch_ops.py#batch_generate_episode`, `filmkit/serve/routes_batch_ops.py#batch_animate_episode`, `filmkit/production_preflight.py#review_script`, `web/src/components/studio/ScriptReviewPanel.tsx`
 - 测试: `scripts/test_v370_script_review.py#test_deterministic_and_llm_script_audit_and_cli`, `scripts/test_v370_script_review.py#test_studio_script_review_lifecycle_gate_and_animatic_e2e`
 - 要求: `def audit_script_deterministic` @ `filmkit/script_review.py`; `def build_zero_gpu_animatic` @ `filmkit/serve/routes_script_review.py`; `"require_script_approval_before_shoot": False` @ `filmkit/serve/studio_store.py`; `def _enforce_script_approval_gate` @ `filmkit/serve/routes_batch_ops.py`
-- 说明: 1) 开拍前 0-GPU 阶段提供五维审稿（叙事结构与冲突、台词语速与口语自然度、角色/道具/场景/跨集昼夜伤势连戏、动作因果链、电影分镜语言），离线确定性引擎零延迟出分并可选叠加 LLM 深度语义审查；2) 支持逐镜人工批注、AI 一键修订（先 `dry_run` 看逐镜 Diff 再应用，自动留档快照可任意回滚）与纯 CPU FFmpeg 动态有声分镜预演（Animatic）；3) 剧本审定状态机为 `draft -> reviewing -> changes_requested -> approved` 并按内容哈希校验新鲜度：改剧情或改镜台词/画面描述/出场角色自动重置为 `draft`，单纯生图或生成视频候选绝不误撤销已通过的剧本审定；4) `require_script_approval_before_shoot` 可在设置中按需开启，开启后未审定通过的剧集调用 `batch-generate` / `batch-animate` 返回 HTTP 409 拦截，杜绝坏剧本浪费 GPU 算力。
+- 说明: 1) 开拍前 0-GPU 阶段提供五维审稿（叙事结构与冲突、台词语速与口语自然度、角色/道具/场景/跨集昼夜伤势连戏、动作因果链、电影分镜语言），离线确定性引擎零延迟出分并可选叠加 LLM 深度语义审查（v6.3 起增加第 6 维 `viral` 爆款情绪与题材合规，见 `R-VIRAL-SCRIPT-REVIEW`）；2) 支持逐镜人工批注、AI 一键修订（先 `dry_run` 看逐镜 Diff 再应用，自动留档快照可任意回滚）与纯 CPU FFmpeg 动态有声分镜预演（Animatic）；3) 剧本审定状态机为 `draft -> reviewing -> changes_requested -> approved` 并按内容哈希校验新鲜度：改剧情或改镜台词/画面描述/出场角色自动重置为 `draft`，单纯生图或生成视频候选绝不误撤销已通过的剧本审定；4) `require_script_approval_before_shoot` 可在设置中按需开启，开启后未审定通过的剧集调用 `batch-generate` / `batch-animate` 返回 HTTP 409 拦截，杜绝坏剧本浪费 GPU 算力。
 
 ### R-SINGLE-DIALOGUE-SUBTITLE 成片只保留一种对白字幕，默认不压制剧情解说贴片与大结局/完结字幕
 - 来源: 用户 2026-12-21「能不要加那些剧情解说的字幕吗，还有那些大结局等」「保持一种字幕就好」
@@ -222,12 +222,26 @@
 - 要求: `def audit_narrative_watchability` @ `filmkit/writers_room_audit.py`; `def clean_micro_acting_and_gadgets` @ `filmkit/cinematography.py`; `"two_shot": (` @ `filmkit/cinematography.py`; `shot_granularity: str = "multishot_scenes"` @ `filmkit/lorebook.py`; `def is_same_project_lora_prefix` @ `filmkit/pipeline/h3_lora_trainer.py`
 - 说明: 1) 从容节奏靠减少单场切镜数（15 秒整场只排 2~3 拍，或使用 `shot_granularity="focused_shots"` 导出 按台词时长与气口向上对齐 17k+5 帧的聚焦单镜/双人同框镜，每镜仅传 1~2 位实际入画角色参考照），严禁把完整句子砍成 <9.5 字听不懂前因后果的半截电报谜语，恢复 12~24 字筹码清晰、因果完整的自然人话；2) `audit_narrative_watchability` 检查 100% A->B->C->D 一人一句轮流报幕、电报谜语短词、末场天降零铺垫陌生大佬（如「陈董」）与非警匪剧的执法记录仪/对讲机违和道具，要求高潮安排主角连续 2~3 拍剥皮反杀、双人同框互动（`two_shot`）与无声破防反应。连续独白和缺少行动的反转也纳入复审，确保听者、物证交接、空间和反应有画面承接。用 continuity_id 标明同一场，尾帧只接连续动作，反应剪辑可在原声结束前先切画面；3) `clean_micro_acting_and_gadgets` 自动剥离 `Baseline:` / `Gaze shift:` / `Physiological reaction:` 等临床标签与易诱发保安对讲机幻觉的英文词，并压缩超长 `tone`；4) `is_same_project_lora_prefix` 在导出层与渲染层双保险隔离跨项目同名角色简称（如现代都市剧 `shen` 沈知意绝不误挂古装剧 `xqz_shen` LoRA）。
 
+### R-VIRAL-SCRIPT-REVIEW 剧本审定必须评估钩子、情绪曲线、反转、爽点、毒点与题材合规，向爆款 AI 短剧口径靠拢
+- 来源: 用户 2026-12-29 诊断《热搜撤不掉的十五分钟》第 1 集平淡却被旧审定 89 分放行（35 句台词几乎句句感叹号、术语播报、开场 3 秒无人物冲突、无打脸/身份反转/金句），要求剧本向爆款 AI 短剧靠拢，题材转向玄幻/志怪/异能/历史权谋
+- 代码: `filmkit/script_review.py#audit_viral_hooks`, `filmkit/script_review.py#classify_payoff`, `filmkit/script_review.py#shot_intensity`, `filmkit/script_review.py#count_jargon_terms`, `filmkit/script_review.py#weighted_overall_score`, `filmkit/script_review.py#audit_script_deterministic`, `filmkit/script_review.py#audit_script_smart`, `filmkit/script_review.py#revise_script_with_feedback`, `filmkit/writers_room.py#format_viral_dialogue_block`, `filmkit/writers_room.py#_build_dialogue_prompt`, `filmkit/writers_room.py#_build_humanizer_prompt`, `filmkit/writers_room.py#_build_architect_prompt`, `filmkit/writers_room.py#_build_critic_prompt`, `web/src/components/studio/ScriptReviewPanel.tsx`
+- 测试: `scripts/test_v63_viral_script_review.py#test_hotsearch_ep01_regression_drops_and_warns`, `scripts/test_v63_viral_script_review.py#test_good_xuanhuan_sample_passes_viral`, `scripts/test_v63_viral_script_review.py#test_opening_hook_and_goal_window`, `scripts/test_v63_viral_script_review.py#test_intensity_curve_flat_vs_varied`, `scripts/test_v63_viral_script_review.py#test_first_twist_timing`, `scripts/test_v63_viral_script_review.py#test_end_hook_variants`, `scripts/test_v63_viral_script_review.py#test_payoff_density_types_and_reaction_chain`, `scripts/test_v63_viral_script_review.py#test_poison_grudge_late_vs_early`, `scripts/test_v63_viral_script_review.py#test_exclaim_long_sentence_jargon_dialogue_ratio`, `scripts/test_v63_viral_script_review.py#test_compliance_keywords_and_genre`, `scripts/test_v63_viral_script_review.py#test_llm_rubric_merge_and_weighting`, `scripts/test_v63_viral_script_review.py#test_writers_room_viral_dialogue_block_and_prompts`
+- 要求: `def audit_viral_hooks` @ `filmkit/script_review.py`; `scores["viral"] = viral["score"]` @ `filmkit/script_review.py`; `"viral": 0.22` @ `filmkit/script_review.py`; `VIRAL_LLM_RUBRIC` @ `filmkit/script_review.py`; `def format_viral_dialogue_block` @ `filmkit/writers_room.py`; `{ key: "viral", label: "爆款情绪" }` @ `web/src/components/studio/ScriptReviewPanel.tsx`
+- 说明: 1) 剧本审定新增第 6 维 `viral`（爆款情绪，占综合分 22%，旧报告无该维度时沿用五维权重），确定性规则逐项计算：开场 3 秒是否有人物冲突或台词、前 3 秒新信息点（标准 ≥3）、钩子四型（冲突前置/悬念提问/强结果预告/反常识）、6 秒内是否亮出主角诉求、每 15 秒切片情绪强度 1-5 分及相邻持平次数（≥3 判节奏不合格）、首个反转是否在 30 秒内、结尾 5 秒钩子、五类爽点（逆袭打脸/身份反转/真相揭露/温情瞬间/视觉奇观，支持分镜 `payoff_type` 显式标注）每分钟密度（标准 3-4）、打脸围观者「嘲讽→震惊→恐惧/懊悔→崇拜」反应链、伪爽点、隔夜仇毒点、感叹号滥用（≥50% 句子带感叹号）、单句 >16 字、一句 ≥3 个术语或数字筹码的播报腔、对白占比（<40% 不合格）；2) 题材合规：主线涉及政治、军事、外交、国家安全、民族、宗教、司法、公安的关键词在 ≥2 镜或梗概出现时报一类审核风险 warn，零星出现给 info；仿冒真实历史/公众人物、魔改四大名著报 warn；同时输出题材判别（玄幻/志怪/异能/历史权谋/都市职场）；3) `audit_script_smart` 的 LLM 审稿加入同口径 rubric，返回的 `viral` 分与规则分 4:6 融合，`viral_detail`（钩子类型、情绪曲线、爽点拍、毒点、金句、合规分类）并入 `metrics.viral.llm`；4) 编剧室在架构、台词、去 AI 味打磨与评审四个阶段注入同口径约束：角色从自身欲望和立场对戏、不替叙述者报信息，「压→反压→爽→钩子」节拍，四层围观反应链，毒点禁止项，单句 ≤16 字、一句最多 1 个术语或数字筹码、感叹号只给爆点句；温情/生活类题材改用「铺垫→小阻碍→暖点/笑点→余韵钩子」且不硬塞打脸；离线一键修订会把一句多个感叹号收成句末一个；5) 回归样例：热搜第 1 集旧口径 89 分 pass，新口径 77 分 needs_revision（viral 33），出现开场钩子弱、感叹号滥用、术语堆叠、爽点密度偏低 4 条 warn。
+
 ### R-UNIFIED-V6-OPTIMAL-CORE 三轨内核统一、镜头级混合路由、海外译制与多副本分布式高可用闭环
 - 来源: 用户 2026-12-29 问「目前filmkit是最优的吗」并指示「全部做到最优」「全部优化到最优」「全部优化」
 - 代码: `filmkit/production_spec.py#export_episode_to_spec`, `filmkit/production_spec.py#normalize_spec_dict`, `filmkit/production_spec.py#spec_to_film_spec`, `filmkit/production.py#resolve_production_shot_engine`, `filmkit/production_routing.py#apply_spatial_guardrail_to_prompt`, `filmkit/publish/overseas_dub.py#synthesize_overseas_dub_video`, `filmkit/serve/engine_adapters/lipsync_cloud.py#run_cloud_lipsync`, `filmkit/serve/engine_adapters/hybrid_router.py#select_shot_engine`, `filmkit/serve/engine_adapters/hybrid_router.py#plan_episode_routes`, `filmkit/serve/engine_adapters/hybrid_router.py#plan_draft_to_hero_upgrade`, `filmkit/serve/engine_adapters/upscale.py#_try_run_h3_latent_upscale`, `filmkit/serve/analytics_feedback.py#compute_episode_production_metrics`, `filmkit/serve/analytics_feedback.py#build_retention_feedback_for_writers_room`, `filmkit/serve/qc_autoheal.py#run_episode_qc_autoheal`, `filmkit/serve/cluster_coord.py#ClusterCoordinator`, `filmkit/serve/cluster_coord.py#ClusterSSEHub`, `filmkit/serve/metrics.py#MetricsRegistry`, `filmkit/serve/storage_backend.py#MediaStorageBackend`, `filmkit/serve/batch_coordinator.py#BatchCoordinator`, `filmkit/serve/store_analytics.py#StudioAnalyticsMixin`, `filmkit/serve/routes_batch_ops.py#register_batch_ops_routes`, `filmkit/production_qc.py#judge_candidate`, `filmkit/production_preflight.py#preflight`, `filmkit/writers_room_audit.py#audit_writers_room_draft`, `filmkit/video_subtitles.py#write_ass`, `filmkit/video_audio.py#concat_audio`, `filmkit/serve/routes_optimization.py#register_optimization_routes`, `filmkit/serve/routes_publish.py#register_publish_routes`, `filmkit/serve/pg_compat.py#open_filmkit_db`, `filmkit/serve/pg_compat.py#translate_sqlite_to_pg`, `filmkit/serve/db_backend.py#tune_sqlite_connection`, `filmkit/serve/db_migrate.py#backup_sqlite_verified`, `filmkit/serve/db_migrate.py#migrate_sqlite_to_postgres`, `filmkit/serve/server.py#FilmServer`
 - 测试: `scripts/test_v600_optimal_architecture.py#test_unified_qc_catches_burned_subtitles_and_unplanned_cuts`, `scripts/test_v600_optimal_architecture.py#test_studio_upscale_supports_h3_latent_and_fallback`, `scripts/test_v600_optimal_architecture.py#test_hybrid_router_classification_policies_and_ltx25_dispatch`, `scripts/test_v600_optimal_architecture.py#test_data_driven_spec_roundtrip_and_cli_load`, `scripts/test_v600_optimal_architecture.py#test_overseas_dub_routes_and_srt_download`, `scripts/test_v600_optimal_architecture.py#test_retention_feedback_and_production_metrics_and_presets`, `scripts/test_v600_optimal_architecture.py#test_zero_downtime_readyz_drain_agent_persistence_and_db_migrate`, `scripts/test_v610_final_optimal.py#test_pg_compat_sql_translation_and_row_protocol`, `scripts/test_v610_final_optimal.py#test_production_loads_yaml_spec_and_routes_hybrid_engines`, `scripts/test_v610_final_optimal.py#test_overseas_dub_video_synthesis_with_lipsync_hook_and_api`, `scripts/test_v610_final_optimal.py#test_external_platform_metrics_blend_and_reroll_qc_failed_api`, `scripts/test_v620_distributed_and_frontier.py#test_cluster_coordinator_metrics_and_storage_abstraction`, `scripts/test_v620_distributed_and_frontier.py#test_per_shot_overseas_lipsync_and_cloud_adapter`, `scripts/test_v620_distributed_and_frontier.py#test_unified_routing_draft_to_hero_autoheal_metrics_and_agent_sync`, `scripts/test_v620_distributed_and_frontier.py#test_live_http_autoheal_and_media_storage_hot_paths`
 - 要求: `def plan_episode_routes` @ `filmkit/serve/engine_adapters/hybrid_router.py`; `def plan_draft_to_hero_upgrade` @ `filmkit/serve/engine_adapters/hybrid_router.py`; `def _try_run_h3_latent_upscale` @ `filmkit/serve/engine_adapters/upscale.py`; `def build_retention_feedback_for_writers_room` @ `filmkit/serve/analytics_feedback.py`; `burned_sub_failed` @ `filmkit/pipeline/vlm_qc.py`; `"/readyz"` @ `filmkit/serve/server.py`; `"/metrics"` @ `filmkit/serve/server.py`; `def migrate_sqlite_to_postgres` @ `filmkit/serve/db_migrate.py`; `def open_filmkit_db` @ `filmkit/serve/pg_compat.py`; `def synthesize_overseas_dub_video` @ `filmkit/publish/overseas_dub.py`; `def run_cloud_lipsync` @ `filmkit/serve/engine_adapters/lipsync_cloud.py`; `def run_episode_qc_autoheal` @ `filmkit/serve/qc_autoheal.py`; `class ClusterCoordinator` @ `filmkit/serve/cluster_coord.py`; `class MediaStorageBackend` @ `filmkit/serve/storage_backend.py`; `def resolve_production_shot_engine` @ `filmkit/production.py`
 - 说明: 1) 三轨统一与两段式前沿制作：`review_candidate` 统一拦截离线内烧 AI 假字幕与未规划中段跳切，Studio 超分打通 MiniMax-H3 3D Latent Upscaler，主力 `production.py` 原生加载 `filmkit.spec/v6` YAML 规格并统一委托 `hybrid_router` 单轨路由（支持 `draft_fast` 低成本草稿到 `quality_first` 旗舰精拍升级及多人 180° 空间轴线护栏）；2) 瑕疵全自动自愈与零人工战报飞轮：`qc_autoheal.py` 实现「受控重试 -> 统一质检复核 -> 仅更优自动上位」，分发代理新增 `/publish/agent/metrics-report` 自动回采外部平台战报并与自有站留存加权反哺编剧室；3) 逐镜精准出海译制与云端兜底：`overseas_dub.py` 仅对有对白区间切片对口型（空镜零损耗），支持本地 InfiniteTalk 与云端 Sync Labs / Kling LipSync 自动回落；4) 真多副本分布式协同、可观测性与灾备：`cluster_coord.py` 提供 PostgreSQL Advisory Lock 单活选主、跨节点 SSE LISTEN/NOTIFY 日志广播与分布式批次锁，`studio_store.py` 与 `compute.py` 消除双副本批量误杀与算力状态割裂，`/metrics` 暴露 Prometheus 指标，`storage_backend.py` 抽象本地热缓存与 S3/R2 镜像存储；5) 核心模块解耦（`store_analytics.py`、`batch_coordinator.py`、`production_routing.py`）与云端 CI 真浏览器 E2E 门禁。
+
+### R-SHORT-DRAMA-FEEDBACK 短剧量产按版本复核剧情、试映和留存，区分创作建议与真实观众表现
+- 来源: 用户 2026-12-29 要求优化短剧工作流，持续量产，避免雷同题材并先确认剧情再超分。
+- 代码: `filmkit/writers_room_selection.py#select_pitch`, `filmkit/production_preflight.py#ensure_script_reviewed`, `filmkit/cut_review.py#review_final_cut`, `filmkit/serve/screenings.py#render_openings`, `filmkit/serve/screenings.py#creation_context`, `filmkit/serve/audience_signal.py#latest_segments`, `web/src/components/studio/ScreeningPanel.tsx`
+- 测试: `scripts/test_creative_selection.py#test_supplied_market_examples_and_history_override_model_vote`, `scripts/test_final_cut_review.py#test_pre_shoot_approval_is_bound_to_reviewed_version`, `scripts/test_screening_trials.py#test_same_master_reorder_and_preview_do_not_create_plays`, `scripts/test_screening_trials.py#test_closed_trial_decision_and_writers_room`, `scripts/test_audience_signal.py#test_no_global_fallback_or_cross_project_records`
+- 要求: `def select_pitch` @ `filmkit/writers_room_selection.py`; `def review_final_cut` @ `filmkit/cut_review.py`; `def register_studio_screenings` @ `filmkit/serve/screenings.py`; `def ordered_sequels` @ `filmkit/serve/audience_signal.py`
+- 说明: 候选选题与已有剧情、提供的对标样本比对。开拍风险和成片实际时间轴分别审核。试映使用同一母版，预览不计入播放，结束后仅在样本足够、完播差异明确且续看未退步时给出复剪建议。数据仅反馈至对应项目，不能代替人工确认剧情或视作爆款承诺。
 
 ## 4. 状态归属
 
@@ -294,7 +308,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 15（✅ 15 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 17（✅ 17 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -327,7 +341,9 @@
 | `R-SCENE-MODE-NO-STIFF` | 制片默认用整场戏拍法，杜绝表情动作运镜呆板与拼凑感 | 36/36 | 11/11 | 23/23 | ✅ |
 | `R-WRITERS-ROOM-MULTI-STAGE` | 编剧采用 4 阶段多智能体编剧室与机械语态卡/跨集伏笔账本，禁止单次 Prompt 一锅炖与假循环打磨 | 18/18 | 7/7 | 19/19 | ✅ |
 | `R-WATCHABLE-NARRATIVE-NO-ROULETTE` | 叙事观赏性优先：台词信息完整不拆谜语，打破一人一句轮流报幕，严防跨剧 LoRA 串脸与违和道具 | 8/8 | 4/4 | 5/5 | ✅ |
+| `R-VIRAL-SCRIPT-REVIEW` | 剧本审定必须评估钩子、情绪曲线、反转、爽点、毒点与题材合规，向爆款 AI 短剧口径靠拢 | 14/14 | 12/12 | 6/6 | ✅ |
 | `R-UNIFIED-V6-OPTIMAL-CORE` | 三轨内核统一、镜头级混合路由、海外译制与多副本分布式高可用闭环 | 34/34 | 15/15 | 15/15 | ✅ |
+| `R-SHORT-DRAMA-FEEDBACK` | 短剧量产按版本复核剧情、试映和留存，区分创作建议与真实观众表现 | 7/7 | 5/5 | 4/4 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 7/7 | 2/2 | — | ✅ |
