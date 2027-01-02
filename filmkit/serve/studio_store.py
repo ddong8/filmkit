@@ -353,12 +353,15 @@ H3_SPEED_TIERS: dict[str, dict[str, Any]] = {
 
 
 def resolve_h3_speed_tier(settings: dict[str, Any]) -> tuple[int, bool, float]:
-    """根据 h3_speed_tier 解析生效的 (steps, teacache_enabled, teacache_thresh)；custom 时尊重手动字段。"""
+    """根据 h3_speed_tier 解析生效的 (steps, teacache_enabled, teacache_thresh)；纯净原生模式强制关闭 TeaCache 并默认 24 步。"""
+    if bool(settings.get("h3_pure_native", False)):
+        steps = max(12, min(30, int(settings.get("h3_steps") or 24)))
+        return steps, False, 0.10
     tier = str(settings.get("h3_speed_tier") or "custom").strip().lower()
     if tier in H3_SPEED_TIERS:
         p = H3_SPEED_TIERS[tier]
         return int(p["steps"]), bool(p["teacache"]), float(p["teacache_thresh"])
-    steps = max(12, min(30, int(settings.get("h3_steps") or 18)))
+    steps = max(12, min(30, int(settings.get("h3_steps") or 24)))
     tc = bool(settings.get("compute_h3_teacache", False))
     th = max(0.05, min(0.20, float(settings.get("compute_h3_teacache_thresh") or 0.10)))
     return steps, tc, th
@@ -426,10 +429,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute_colab_gpus": "G4,A100,H100",    # 按顺序申请（96GB/80GB 大显存优先，避免双路超分误落 22.5GB L4）
     "compute_colab_high_mem": True,
     "compute_colab_session": "filmkit",
-    "compute_models": "h3_bf16,h3_ref2va_bf16,seedvr2_fp16",  # 默认预装 H3 BF16 高精 + ref2va BF16 声纹锁 + Qwen3-VL INT8 + SeedVR2 7B FP16
+    "compute_models": "h3_ref2va_native_bf16,seedvr2_fp16",  # 默认仅装纯净官方 H3 Ref2VA BF16 四件套 + SeedVR2 7B FP16（零额外 LoRA）
     "compute_dual_worker": True,             # >=75GB 大显存 GPU 自动启双路 Worker（SeedVR2 2x 并行超分；INT8 下支持双路 H3，BF16 自动单路防 OOM）
-    "compute_h3_safe_sage_attention": True,  # 提速档 B：自动安装并启用 H3 SafeSageAttention FP8 CUDA 加速补丁（节点不存在时自动回退）
-    "compute_h3_teacache": False,            # 提速档 C（可选）：ComfyUI-TeaCache 无训练跳步缓存，保守阈值 0.10 可再提速 ~25%
+    "h3_pure_native": True,                  # v6.4.0 默认开启：官方 24 步 BF16 纯净原生直出（0 LoRA、0 稀疏注意力、0 特征缓存、0 运镜强改、0 合成音色）
+    "compute_h3_safe_sage_attention": False, # 实验提速档（需先关闭纯净原生）：H3 SafeSageAttention FP8 CUDA 补丁
+    "compute_h3_teacache": False,            # 实验提速档（需先关闭纯净原生）：ComfyUI-TeaCache 跳步缓存
     "compute_h3_teacache_thresh": 0.10,      # TeaCache 相对 L1 阈值（0.06~0.16，越低越保真）
     "compute_colab_auto_attach": True,       # Colab CLI 遇 503 时自动扫描并接管云端已活跃 GPU 实例（如浏览器手动开的 G4）
     "compute_ssh_host": "",                  # 常驻独立 GPU 服务器主机（AutoDL / RunPod / 内网 GPU，compute_provider=ssh_gpu 时生效）
@@ -451,7 +455,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voice_qc_min_sim": 0.62,                # 跨镜声纹最低相似度门槛（0.45~0.90，实测同人 >=0.65、异人 <=0.58）
     "h3_precision": "bf16",                  # bf16（高精无量化 40GB + Qwen3-VL INT8，80G/96G 推荐）| int8（21GB 轻量速出，24G 适用）
     "h3_resolution": "768p",                 # 768p（768x1344 官方原生高清画质，推荐）| 576p（576x1024 剧情速出）
-    "h3_steps": 18,                          # MiniMax-H3 默认采样步数（18步 BF16 + Spectrum 无损加速，兼顾速度与原生质感，12~30 可调）
+    "h3_steps": 24,                          # MiniMax-H3 官方原生采样步数（v6.4.0 实测 24 步 BF16 纯净直出质感最佳，12~30 可调）
     "h3_ref_image_size": "max",              # ref2va 角色参考图分辨率：max（2048px 短边保真锁脸，推荐）| match
     "face_lock_enabled": False,              # 真人生物特征逐帧锁脸（FaceFusion HyperSwap 256 + GPEN-BFR-512，真人微电影推荐开启）
     "face_lock_backend": "auto",             # auto（有远端 GPU 控制通道优先 CUDA 秒级锁脸，否则降级本机）| remote_gpu | local
@@ -468,7 +472,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "bgm_emotion_curve": False,              # 动态三幕/逐镜 BGM 情绪音量包络（默认关闭，避免背景乐随标签频繁忽大忽小）
     "bgm_vocal_pocket": True,                # BGM 人声 2.2kHz 频段雕刻让位 + 短乐无缝自动循环
     "scene_color_match": False,              # 同场景跨镜曝光与白平衡自动对齐（默认关闭，避免按远景第1镜把特写肤色拉灰）
-    "true_lcut_enabled": True,               # 说话镜切反应镜自动真 L-Cut（画面提前切入反应镜，原声尾句自然说完）
+    "true_lcut_enabled": False,              # 说话镜切反应镜自动真 L-Cut（默认关闭，保持纯净原生镜头切点与原声完整）
     "mandarin_strict_clone": True,           # 语音克隆强制纯普通话文本清洗与普通话指令（仅克隆音色，去方言口音）
     "shot_loudness_match": True,             # 多镜拼接前逐镜人声响度自动对齐（统一至 -16 LUFS，静音空镜不动）
     "film_mastering": "none",                # 整片电影母带封装：none（默认原生直出零色偏锐化）| auto | luminous_porcelain | luminous_portrait | natural_2383 | cinema_35mm | natural_doc | clean_digital
@@ -516,12 +520,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "h3_multi_angle_refs": True,                   # 存在 3/4 侧脸参考照时自动挂载防转头/OTS 变脸
     "h3_turbo_draft_takes": 0,                     # Turbo 8 步快抽草稿次数（0=默认 18 步全精度+Spectrum 直出无口型漂移，按需可设 2~4）
     "h3_upscale_engine": "seedvr2",                # 确认剧情后 1080P 超分后端：seedvr2（演播台实际默认）| h3_latent（H3原生3D潜空间超分）
-    "h3_sol_vae_enabled": True,                    # 自动优先启用高速蒸馏 Sol-H3-VAE 解码
-    "h3_sol_attn_enabled": False,                  # 可选启用 NVIDIA SolAttentionPatch Triton 稀疏注意力加速
+    "h3_realism_loras": False,                     # 实验项（默认关闭）：写实去油 + Motion_Repair_V2 LoRA
+    "h3_fl2va_turbo8_enabled": False,              # 实验项（默认关闭）：FL2VA Turbo 8步蒸馏 LoRA（严禁用于 Ref2VA）
+    "h3_sched_sol_attn_enabled": False,            # 实验项（默认关闭）：Scheduled SolAttention 稀疏注意力补丁
+    "h3_liteca_enabled": False,                    # 实验项（默认关闭）：LiteCa 特征缓存加速
+    "h3_spectrum_enabled": False,                  # 实验项（默认关闭）：Spectrum 特征预测加速
+    "h3_sol_vae_enabled": False,                   # 实验项（默认关闭）：高速蒸馏 Sol-H3-VAE 解码（默认使用官方原版 fp16 VAE）
+    "h3_sol_attn_enabled": False,                  # 实验项（默认关闭）：NVIDIA SolAttentionPatch Triton 稀疏注意力加速
     "h3_save_video_latent": True,                  # 生成时随片落盘 24 通道原始视频 Latent 供零损直超 1080P
-    "h3_auto_character_loras": True,               # 自动按出场角色装配 films/_loras 下已练好的 H3 角色 LoRA 与触发词
+    "h3_auto_character_loras": False,              # 实验项（默认关闭）：按出场角色自动装配 films/_loras 下已练好的 H3 角色 LoRA
     "cinema_audio_polish": False,                  # 演播台母带封装可选电影 ADR 对白精修（默认关闭，保留 H3 原生自然现场对白）
-    "neural_foley": True,                          # 演播台母带封装支持 ComfyUI MMAudio v2 / HunyuanVideo-Foley 帧级神经拟音
+    "neural_foley": False,                         # 演播台母带封装可选神经拟音（默认关闭，保留 H3 原生同步现场音）
     "writers_room_enabled": True,                  # 多智能体编剧室（3路提案 -> 结构师 -> IBSEN飙戏 -> DSR自由起稿 -> 双层对白 -> 去AI味精修 -> 6维裁判 -> 视听导演）
     "writers_room_pitch_count": 3,                 # Stage 1a 差异化提案头脑风暴路数（1~3，3=智斗/险逃/背刺择优）
     "writers_room_max_rounds": 2,                  # 编剧室审稿-改稿自动迭代最大轮次（1~4）
@@ -855,8 +864,16 @@ class StudioStore(StudioAnalyticsMixin):
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         allowed = set(DEFAULT_SETTINGS.keys())
+        eff_patch = dict(patch)
+        _opt_in_keys = (
+            "compute_h3_teacache", "compute_h3_safe_sage_attention", "h3_realism_loras",
+            "h3_fl2va_turbo8_enabled", "h3_sched_sol_attn_enabled", "h3_sol_attn_enabled",
+            "h3_liteca_enabled", "h3_spectrum_enabled", "h3_sol_vae_enabled",
+        )
+        if "h3_pure_native" not in eff_patch and any(bool(eff_patch.get(k)) for k in _opt_in_keys):
+            eff_patch["h3_pure_native"] = False
         with self._lock, self._conn:
-            for k, v in patch.items():
+            for k, v in eff_patch.items():
                 if k not in allowed:
                     continue
                 self._conn.execute(
@@ -3198,6 +3215,7 @@ class StudioStore(StudioAnalyticsMixin):
         eff_duck_bgm = False if is_mv_no_speech else bool(ep.get("duck_bgm", True))
 
         eff_h3_steps, eff_teacache, eff_teacache_th = resolve_h3_speed_tier(st)
+        eff_pure_native = bool(st.get("h3_pure_native", True))
         cfg: dict[str, Any] = {
             "title": f"{proj['slug']}_{ep['slug']}",
             "engine": engine,
@@ -3212,8 +3230,9 @@ class StudioStore(StudioAnalyticsMixin):
             "video_i2v_engine": str(st.get("video_i2v_engine") or "comfy_h3").strip(),
             "strip_speaker_prefix": is_clean_film or is_viral_skit,
             "auto_voice_anchor": bool(st.get("auto_voice_anchor", True)),
-            "h3_safe_sage_attention": bool(st.get("compute_h3_safe_sage_attention", True)),
-            "h3_teacache": eff_teacache,
+            "h3_pure_native": eff_pure_native,
+            "h3_safe_sage_attention": (False if eff_pure_native else bool(st.get("compute_h3_safe_sage_attention", False))),
+            "h3_teacache": (False if eff_pure_native else eff_teacache),
             "h3_teacache_thresh": eff_teacache_th,
             "vlm_qc_enabled": bool(st.get("vlm_qc_enabled", True)),
             "vlm_qc_model": str(st.get("vlm_qc_model") or "auto").strip(),

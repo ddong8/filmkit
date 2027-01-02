@@ -618,10 +618,11 @@ def test_v470_studio_full_parity_scene_voice_timbre_color_match_and_auto_lora() 
     from filmkit import video as vid
     from filmkit.serve.studio_store import DEFAULT_SETTINGS
 
-    # 10a) 演播台 DEFAULT_SETTINGS 全量对齐 CLI（Sol-VAE / SaveLatent / 自动角色 LoRA / 神经拟音默认开启；ADR 对白精修默认关闭保留原声）
-    for k in ("h3_sol_vae_enabled", "h3_save_video_latent", "h3_auto_character_loras", "neural_foley"):
-        assert DEFAULT_SETTINGS[k] is True, f"DEFAULT_SETTINGS[{k}] 应默认为 True"
-    assert DEFAULT_SETTINGS["cinema_audio_polish"] is False
+    # 10a) 演播台 DEFAULT_SETTINGS v6.4.0 对齐纯净原生默认（SaveLatent 保持开启，Sol-VAE/自动角色LoRA/神经拟音/ADR均默认关闭，按需开启）
+    assert DEFAULT_SETTINGS["h3_pure_native"] is True
+    assert DEFAULT_SETTINGS["h3_save_video_latent"] is True
+    for k in ("h3_sol_vae_enabled", "h3_auto_character_loras", "neural_foley", "cinema_audio_polish"):
+        assert DEFAULT_SETTINGS[k] is False, f"DEFAULT_SETTINGS[{k}] 应默认为 False（纯净原生按需开启）"
 
     # 10b) 多角色 LoRA 零手写自动挂载（仅挂载本地与远端均存在的 LoRA，自动识别项目缩写前缀 xqz 并防重复叠加）
     class _FakeClient:

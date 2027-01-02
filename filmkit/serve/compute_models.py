@@ -38,6 +38,13 @@ MODEL_BUNDLES: dict[str, list[tuple[str, ...]]] = {
         ("JOKER141/MiniMax-H3-General-Motion-Continuity-Repair", "Motion_Repair_V2.safetensors", "loras/Motion_Repair_V2.safetensors"),
         ("lightx2v/Minimax-h3-Turbo", "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors", "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors"),
     ],
+    # 纯净官方原生 MiniMax-H3 Ref2VA BF16 四件套（零 LoRA、零加速补丁，v6.4.0 实测画质与表演最佳基线）
+    "h3_ref2va_native_bf16": [
+        ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors"),
+        ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+    ],
     "h3_ref2va_bf16": [
         ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"),
         ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),

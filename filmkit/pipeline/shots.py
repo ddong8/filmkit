@@ -265,6 +265,12 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         if shot.get("context_windows") is not None:
             eff_cfg["context_windows"] = shot["context_windows"]
         graphs.require_h3_context_windows(client, length, eff_cfg.get("context_windows"))
+    if engine == "h3" and eff_cfg.get("h3_pure_native"):
+        for _opt_k in (
+            "h3_safe_sage_attention", "h3_teacache", "h3_sched_sol_attn",
+            "h3_sol_attn", "h3_liteca", "h3_spectrum", "h3_realism_loras",
+        ):
+            eff_cfg[_opt_k] = False
     if engine == "h3" and eff_cfg.get("h3_safe_sage_attention"):
         has_sage_node = bool(hasattr(client, "has_node") and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch"))
         if not has_sage_node:
@@ -273,10 +279,10 @@ def generate_shot(client, cfg, models, index, shot, length, dest, ref_names=None
         has_tc_node = bool(hasattr(client, "has_node") and client.has_node("TeaCache"))
         if not has_tc_node:
             eff_cfg["h3_teacache"] = False
-    if engine == "h3":
+    if engine == "h3" and not eff_cfg.get("h3_pure_native"):
         _rl_loras, _rl_trigs = graphs.resolve_h3_realism_loras(
             client,
-            enabled=bool(eff_cfg.get("h3_realism_loras", True) and shot.get("h3_realism_loras", True)),
+            enabled=bool(eff_cfg.get("h3_realism_loras", False) and shot.get("h3_realism_loras", True)),
             preset=str(eff_cfg.get("preset") or ""),
         )
         if _rl_loras:

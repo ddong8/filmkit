@@ -244,7 +244,8 @@ def test_v5113_remaining_negative_optimizations_eliminated() -> None:
     assert DEFAULT_SETTINGS["film_mastering"] == "none"
     assert DEFAULT_SETTINGS["upscale_matte_blend"] is False
     assert DEFAULT_SETTINGS["default_transition"] == "cut"
-    assert DEFAULT_SETTINGS["h3_steps"] == 18
+    assert DEFAULT_SETTINGS["h3_steps"] == 24
+    assert DEFAULT_SETTINGS["h3_pure_native"] is True
     assert DEFAULT_SETTINGS["h3_turbo_draft_takes"] == 0
     for tier in ("quality", "balanced", "fast"):
         assert H3_SPEED_TIERS[tier]["teacache"] is False

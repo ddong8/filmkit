@@ -350,6 +350,39 @@ export function SettingsComputeVideoSection({
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
             />
           </div>
+          <label className="flex items-start gap-2.5 rounded-lg border border-emerald-500/35 bg-emerald-950/25 p-3 text-xs leading-relaxed text-emerald-100 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={form.h3_pure_native ?? true}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  h3_pure_native: e.target.checked,
+                  ...(e.target.checked
+                    ? {
+                        h3_steps: form.h3_steps && form.h3_steps >= 20 ? form.h3_steps : 24,
+                        compute_h3_safe_sage_attention: false,
+                        compute_h3_teacache: false,
+                        h3_sol_vae_enabled: false,
+                        h3_sol_attn_enabled: false,
+                        h3_realism_loras: false,
+                        h3_fl2va_turbo8_enabled: false,
+                        h3_sched_sol_attn_enabled: false,
+                        h3_liteca_enabled: false,
+                        h3_spectrum_enabled: false,
+                      }
+                    : {}),
+                })
+              }
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-emerald-500/60 bg-slate-950 accent-emerald-500"
+            />
+            <span className="min-w-0">
+              <span className="font-medium text-emerald-200">纯净原生 MiniMax-H3 直出模式（推荐默认）</span>
+              <span className="mt-0.5 block text-[11px] text-emerald-200/80">
+                严格按官方 24 步 BF16 全精度直出，关闭一切 LoRA、稀疏注意力、特征缓存、强制运镜改写与合成 TTS 声纹锚点，最大化保留原生电影质感与真人演技声线；关闭此开关后下方实验提速项才会生效。
+              </span>
+            </span>
+          </label>
           <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
             <input
               type="checkbox"
@@ -357,16 +390,21 @@ export function SettingsComputeVideoSection({
               onChange={(e) => setForm({ ...form, compute_dual_worker: e.target.checked })}
               className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            <span className="min-w-0">提速档 A：大显存 GPU（&gt;=75GB，如 Colab G4 96GB / A100 80GB）自动启动双路 ComfyUI Worker（8188 + 8189），支持跨集双路并发 H3 与 2x 并行超分</span>
+            <span className="min-w-0">大显存 GPU（&gt;=75GB，如 Colab G4 96GB / A100 80GB）自动启动双路 ComfyUI Worker（8188 + 8189），支持 2x 并行 1080P 超分</span>
           </label>
-          <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-2">
+          <label
+            className={`flex items-start gap-2 text-xs leading-relaxed sm:col-span-2 ${
+              (form.h3_pure_native ?? true) ? "opacity-45 text-slate-400" : "text-slate-300"
+            }`}
+          >
             <input
               type="checkbox"
-              checked={form.compute_h3_safe_sage_attention ?? true}
+              disabled={form.h3_pure_native ?? true}
+              checked={form.compute_h3_safe_sage_attention ?? false}
               onChange={(e) => setForm({ ...form, compute_h3_safe_sage_attention: e.target.checked })}
               className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
             />
-            <span className="min-w-0">提速档 B：默认启用 H3 SafeSageAttention FP8 CUDA 加速补丁（80~96GB 卡自动走 SmartVRAM 防 OOM，未装节点时自动回退）</span>
+            <span className="min-w-0">实验加速：启用 H3 SafeSageAttention FP8 CUDA 补丁（默认关闭，需先关闭纯净原生直出）</span>
           </label>
           <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2 sm:grid-cols-3">
             <div>
@@ -381,27 +419,28 @@ export function SettingsComputeVideoSection({
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-slate-400">Turbo 8 步草稿快抽轮数</label>
+              <label className="mb-1 block text-[11px] text-slate-400">Turbo 8 步草稿快抽轮数（0=关闭）</label>
               <input
                 type="number"
                 min={0}
                 max={6}
-                value={form.h3_turbo_draft_takes ?? 4}
+                disabled={form.h3_pure_native ?? true}
+                value={form.h3_turbo_draft_takes ?? 0}
                 onChange={(e) =>
                   setForm({ ...form, h3_turbo_draft_takes: Math.max(0, Math.min(6, Number(e.target.value) || 0)) })
                 }
-                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-45"
               />
             </div>
             <div>
               <label className="mb-1 block text-[11px] text-slate-400">确认剧情后 1080P 超分后端</label>
               <select
-                value={form.h3_upscale_engine || "h3_latent"}
+                value={form.h3_upscale_engine || "seedvr2"}
                 onChange={(e) => setForm({ ...form, h3_upscale_engine: e.target.value })}
                 className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
               >
-                <option value="h3_latent">MiniMax-H3 原生 3D 潜空间超分（零编码损，推荐）</option>
-                <option value="seedvr2">SeedVR2 7B 视频超分</option>
+                <option value="seedvr2">SeedVR2 7B 视频超分（默认，高保真细节）</option>
+                <option value="h3_latent">MiniMax-H3 原生 3D 潜空间超分</option>
               </select>
             </div>
             <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300 sm:col-span-3">
@@ -411,16 +450,17 @@ export function SettingsComputeVideoSection({
                 onChange={(e) => setForm({ ...form, h3_scene_mode: e.target.checked })}
                 className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
               />
-              <span className="min-w-0">默认启用 H3 整场戏原生多镜头模式（10~15s 连续对戏 + 近轴正脸清晰眼神光，杜绝拼凑呆板感）</span>
+              <span className="min-w-0">默认启用 H3 整场戏原生多镜头模式（11~13s 连续多轮对戏，杜绝单句碎镜拼凑感）</span>
             </label>
-            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+            <label className={`flex items-start gap-2 text-xs leading-relaxed ${(form.h3_pure_native ?? true) ? "opacity-45 text-slate-400" : "text-slate-300"}`}>
               <input
                 type="checkbox"
-                checked={form.h3_sol_vae_enabled ?? true}
+                disabled={form.h3_pure_native ?? true}
+                checked={form.h3_sol_vae_enabled ?? false}
                 onChange={(e) => setForm({ ...form, h3_sol_vae_enabled: e.target.checked })}
                 className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
               />
-              <span className="min-w-0">高速蒸馏 Sol-H3-VAE 解码</span>
+              <span className="min-w-0">实验：蒸馏 Sol-H3-VAE 解码</span>
             </label>
             <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
               <input
@@ -431,14 +471,15 @@ export function SettingsComputeVideoSection({
               />
               <span className="min-w-0">随片落盘 24ch 原始 Latent</span>
             </label>
-            <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
+            <label className={`flex items-start gap-2 text-xs leading-relaxed ${(form.h3_pure_native ?? true) ? "opacity-45 text-slate-400" : "text-slate-300"}`}>
               <input
                 type="checkbox"
-                checked={form.h3_auto_character_loras ?? true}
+                disabled={form.h3_pure_native ?? true}
+                checked={form.h3_auto_character_loras ?? false}
                 onChange={(e) => setForm({ ...form, h3_auto_character_loras: e.target.checked })}
                 className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 accent-blue-600"
               />
-              <span className="min-w-0">自动装配已练角色 H3 LoRA</span>
+              <span className="min-w-0">实验：自动装配角色 H3 LoRA</span>
             </label>
             <label className="flex items-start gap-2 text-xs leading-relaxed text-slate-300">
               <input

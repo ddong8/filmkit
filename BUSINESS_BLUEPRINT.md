@@ -3,16 +3,16 @@
 <!-- memento:business-index:start (自动生成，勿手改) -->
 > 先读这一段定位；要细节时按下表行号只读对应章节。改了「代码位置」里的文件，先看对应条目还成不成立。
 
-- 汇总：规则 17（✅ 17 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 18（✅ 18 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 - 核对：全部通过（详见末尾「自动核对」）
 
 | 章节 | 行号 |
 | :--- | :--- |
 | 1. 业务对象与术语 | L20-L86 |
 | 2. 关键流程 | L88-L121 |
-| 3. 业务规则 | L123-L244 |
-| 4. 状态归属 | L246-L304 |
-| 自动核对 (Auto Check) | L307-L359 |
+| 3. 业务规则 | L123-L251 |
+| 4. 状态归属 | L253-L311 |
+| 自动核对 (Auto Check) | L314-L367 |
 <!-- memento:business-index:end -->
 > 业务蓝图：filmkit 应该做成什么样，每一条落在哪段代码、由哪个测试或检查保证。用来发现「用户定的规则和代码实现对不上」。
 > 代码结构见 [CODE_BLUEPRINT.md](CODE_BLUEPRINT.md)。条目字段格式由 `~/.memento/scripts/project_blueprint.mjs --business` 解析核对。
@@ -243,6 +243,13 @@
 - 要求: `def select_pitch` @ `filmkit/writers_room_selection.py`; `def review_final_cut` @ `filmkit/cut_review.py`; `def register_studio_screenings` @ `filmkit/serve/screenings.py`; `def ordered_sequels` @ `filmkit/serve/audience_signal.py`
 - 说明: 候选选题与已有剧情、提供的对标样本比对。开拍风险和成片实际时间轴分别审核。试映使用同一母版，预览不计入播放，结束后仅在样本足够、完播差异明确且续看未退步时给出复剪建议。数据仅反馈至对应项目，不能代替人工确认剧情或视作爆款承诺。
 
+### R-NATIVE-H3-PURE-DIRECT 默认采用官方原生 MiniMax-H3 24 步纯净直出，禁止跨模型 LoRA 错配、强改锁机位与合成 TTS 声纹锚点
+- 来源: 用户 2027-01-02 实看对比《第14把调音锤》v6.3.0 叠加优化版（f2119cf4fe）与纯净原生 H3 无优化对照版（d08f08cfad）后明确确认「确实比之前好很多」「清理重构 FilmKit」
+- 代码: `filmkit/graphs.py#is_h3_lora_compatible`, `filmkit/graphs.py#filter_compatible_h3_loras`, `filmkit/graphs.py#h3_reference_graph`, `filmkit/cinematography.py#resolve_camera_move_key`, `filmkit/cinematography.py#build_native_h3_scene_prompt`, `filmkit/pipeline/audio_sync.py#is_synthetic_tts_voice_anchor`, `filmkit/pipeline/audio_sync.py#extract_native_speaker_voices_from_clip`, `filmkit/production.py#_ensure_bgm`, `filmkit/serve/studio_store.py#DEFAULT_SETTINGS`, `filmkit/serve/engines.py#_animate_via_comfy_h3`, `filmkit/serve/compute_models.py`, `web/src/components/settings/SettingsComputeVideoSection.tsx`
+- 测试: `scripts/test_v64_native_h3_clean_refactor.py#test_cross_model_lora_guard_and_pure_native_zero_patches`, `scripts/test_v64_native_h3_clean_refactor.py#test_default_settings_and_native_bundle_clean`, `scripts/test_v64_native_h3_clean_refactor.py#test_camera_lock_respected_and_native_scene_prompt_clean`, `scripts/test_v64_native_h3_clean_refactor.py#test_synthetic_tts_anchor_blocked_and_native_voice_extraction`, `scripts/test_v64_native_h3_clean_refactor.py#test_musicgen_small_disabled_by_default_and_studio_compile_pure`
+- 要求: `def is_h3_lora_compatible` @ `filmkit/graphs.py`; `def filter_compatible_h3_loras` @ `filmkit/graphs.py`; `def build_native_h3_scene_prompt` @ `filmkit/cinematography.py`; `def is_synthetic_tts_voice_anchor` @ `filmkit/pipeline/audio_sync.py`; `def extract_native_speaker_voices_from_clip` @ `filmkit/pipeline/audio_sync.py`; `"h3_pure_native": True` @ `filmkit/serve/studio_store.py`; `"h3_steps": 24` @ `filmkit/serve/studio_store.py`; `musicgen_small_disabled_by_default` @ `filmkit/serve/compute_scripts.py`
+- 说明: 1) CLI、Studio 与制片脚本全线默认 `h3_pure_native=True` + 官方 24 步 BF16（0 LoRA、0 Sol/SafeSage 注意力补丁、0 LiteCa/Spectrum/TeaCache、0 蒸馏 Sol-VAE），仅用户显式关闭纯净原生开关后才可按需启用各项实验加速项；2) 图构建层 `filter_compatible_h3_loras` 硬拦截跨主干不兼容 LoRA（如 FL2V Turbo 8步严禁挂到 Ref2VA 主干触发 34 处层形状报错）；3) `resolve_camera_move_key`、`build_multishot_scene_prompt` 与 `build_h3_multimodal_prompt` 严格尊重导演显式静态锁机位，默认不再静默删改机位词或强塞抖镜推近，并提供纯净官方整场多镜头构词器 `build_native_h3_scene_prompt`；4) 默认拦截 edge-tts/CosyVoice/IndexTTS 等合成 TTS 音频作为 H3 声纹锚点（防播音腔），改为前场自然发声后由 `extract_native_speaker_voices_from_clip`（支持本机离线 Whisper CLI）切取真人感原生声纹复用；5) 默认禁用低质 `facebook/musicgen-small` 29 秒循环回落配乐，保留 H3 原生现场声场与真实拟音。
+
 ## 4. 状态归属
 
 ### S-STORY-SHOTS 剧情文本与分镜
@@ -308,7 +315,7 @@
 
 > 生成器随每次提交核对：代码位置还在不在、测试还在不在、禁止 / 要求的写法满不满足。✅ 通过 · ⚠️ 缺代码位置、测试或来源 · ❌ 位置失效或违反规则（CI 会拦下）。
 
-- 汇总：规则 17（✅ 17 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
+- 汇总：规则 18（✅ 18 · ⚠️ 0 · ❌ 0）· 流程 3 · 术语 12 · 状态 9
 
 | 编号 | 名称 | 代码位置 | 测试 | 检查 | 结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -344,6 +351,7 @@
 | `R-VIRAL-SCRIPT-REVIEW` | 剧本审定必须评估钩子、情绪曲线、反转、爽点、毒点与题材合规，向爆款 AI 短剧口径靠拢 | 14/14 | 12/12 | 6/6 | ✅ |
 | `R-UNIFIED-V6-OPTIMAL-CORE` | 三轨内核统一、镜头级混合路由、海外译制与多副本分布式高可用闭环 | 34/34 | 15/15 | 15/15 | ✅ |
 | `R-SHORT-DRAMA-FEEDBACK` | 短剧量产按版本复核剧情、试映和留存，区分创作建议与真实观众表现 | 7/7 | 5/5 | 4/4 | ✅ |
+| `R-NATIVE-H3-PURE-DIRECT` | 默认采用官方原生 MiniMax-H3 24 步纯净直出，禁止跨模型 LoRA 错配、强改锁机位与合成 TTS 声纹锚点 | 12/12 | 5/5 | 8/8 | ✅ |
 | `S-STORY-SHOTS` | 剧情文本与分镜 | 5/5 | — | — | ✅ |
 | `S-SHOT-ACTIVE` | 分镜当前选用素材 | 5/5 | 1/1 | — | ✅ |
 | `S-UPSCALE-SWITCH` | 是否超分 | 7/7 | 2/2 | — | ✅ |

@@ -54,7 +54,7 @@ STORY_CONFIRMED_MARK = ".story_confirmed.json"
 
 DEFAULT_H3_CFG = {
     "width": 768, "height": 1344, "fps": 24, "steps": 24, "sampler": "res_multistep", "scheduler": "simple",
-    "ref_image_size": "max",
+    "shift_video": 12.0, "shift_audio": 3.0, "ref_image_size": "max",
 }
 
 # MiniMax-H3 官方原生训练整段时长网格：17k + 5 帧，有声戏 k ∈ [7, 21] 对应 124~362 帧（5.17s ~ 15.08s @ 24fps）
@@ -70,6 +70,13 @@ H3_SCENE_MIN_FRAMES = 17 * H3_SCENE_MIN_K + 5
 H3_SILENT_INSERT_MIN_FRAMES = 17 * H3_SILENT_INSERT_MIN_K + 5
 H3_SCENE_MAX_FRAMES = 17 * H3_SCENE_MAX_K + 5
 H3_SCENE_LONG_MAX_FRAMES = 17 * H3_SCENE_LONG_MAX_K + 5
+
+
+def _is_synthetic_tts_voice_anchor(path: Path | str | None) -> bool:
+    """判断音色参考是否为合成 TTS 音频（默认禁止喂给 MiniMax-H3 防播音腔）。"""
+    from filmkit.pipeline.audio_sync import is_synthetic_tts_voice_anchor
+
+    return is_synthetic_tts_voice_anchor(path)
 
 
 def log(msg: str) -> None:
@@ -194,7 +201,8 @@ class FilmSpec:
     cinema_audio_polish: bool = False
     multi_angle_refs: bool = True
     auto_angle_refs: bool = False
-    h3_spectrum: str = "auto"
+    pure_native: bool = True
+    h3_spectrum: str = "off"
     save_video_latent: bool = True
     neural_foley: bool = False
     draft_latent_refine: bool = True
@@ -320,7 +328,12 @@ class FilmSpec:
             cinema_audio_polish=bool(g("CINEMA_AUDIO_POLISH", os.environ.get("FILMKIT_CINEMA_AUDIO_POLISH", "0") in ("1", "true", "on"))),
             multi_angle_refs=bool(g("MULTI_ANGLE_REFS", True)),
             auto_angle_refs=bool(g("AUTO_ANGLE_REFS", False)),
-            h3_spectrum=str(g("H3_SPECTRUM") or os.environ.get("FILMKIT_H3_SPECTRUM") or "auto").strip().lower(),
+            pure_native=(
+                str(os.environ.get("FILMKIT_H3_PURE_NATIVE")).strip().lower() not in ("0", "false", "off", "no")
+                if os.environ.get("FILMKIT_H3_PURE_NATIVE") is not None
+                else bool(g("PURE_NATIVE", True))
+            ),
+            h3_spectrum=str(g("H3_SPECTRUM") or os.environ.get("FILMKIT_H3_SPECTRUM") or "off").strip().lower(),
             save_video_latent=bool(g("SAVE_VIDEO_LATENT", True)),
             neural_foley=bool(g("NEURAL_FOLEY", False)),
             draft_latent_refine=bool(g("DRAFT_LATENT_REFINE", os.environ.get("FILMKIT_DRAFT_LATENT_REFINE", "1") not in ("0", "false", "off"))),
@@ -1486,8 +1499,9 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     ref2va = graphs.resolve_ref2va_model(client, wanted=wanted_ref2va) or graphs.resolve_ref2va_model(client)
     assert ref2va, "ComfyUI 上没有 ref2va 权重"
     models, _ = graphs.resolve_all(client, {"engine": "h3", "use_ref2va": True, "diffusion": ref2va, "encoder": "int8"}, with_upscale=False)
+    pure_native = bool(getattr(spec, "pure_native", True))
     sol_vae_name: str | None = None
-    if os.environ.get("FILMKIT_H3_SOL_VAE", "1").strip().lower() not in ("0", "false", "off", "none"):
+    if (not pure_native) and os.environ.get("FILMKIT_H3_SOL_VAE", "0").strip().lower() in ("1", "true", "on", "yes"):
         sol_vae_name = graphs.resolve_sol_vae(client)
         if sol_vae_name:
             log(f"[COMFY READY] 已就绪蒸馏 Sol-H3-VAE ({sol_vae_name})：仅草稿/Turbo 快速模式切换，高精 18/24 步保持原生全精度 video_vae ({models.get('video_vae')})")
@@ -1499,13 +1513,17 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
     except Exception:
         fl2va_models = None
     fast_turbo_env = os.environ.get("FILMKIT_FAST_TURBO", "0").strip().lower() in ("1", "true", "on")
-    want_turbo = bool(fast_turbo_env or spec.draft_takes > 0 or spec.turbo_lora or any(int(s.get("draft_takes") or 0) > 0 for s in spec.shots))
-    turbo_lora_name = graphs.resolve_lora_model(client, wanted=(spec.turbo_lora or "turbo_fusion")) if want_turbo else None
+    want_turbo = (not pure_native) and bool(fast_turbo_env or spec.draft_takes > 0 or spec.turbo_lora or any(int(s.get("draft_takes") or 0) > 0 for s in spec.shots))
+    turbo_lora_name = (
+        graphs.resolve_lora_model(client, wanted=(spec.turbo_lora or "turbo_fusion"), diffusion_name=str(models.get("diffusion") or ""))
+        if want_turbo else None
+    )
     want_ctrl = any(bool(s.get("control_video") or s.get("inpaint_mask")) for s in spec.shots)
     fun_control_patch = graphs.resolve_h3_fun_controlnet(client) if want_ctrl else None
     log(
         f"[COMFY READY] ref2va={models['diffusion']} enc={models['encoder']}"
         + (f" fl2va={fl2va_models['diffusion']}" if fl2va_models else "")
+        + (" pure_native=True" if pure_native else "")
         + (f" turbo_lora={turbo_lora_name}" if turbo_lora_name else "")
         + (f" fun_ctrl={fun_control_patch}" if fun_control_patch else "")
     )
@@ -1522,67 +1540,82 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
             uploaded[pk] = _upload(spec, client, pp, f"{spec.slug}_prop_{pk}{pp.suffix}")
     anchors_remote: dict[str, str] = {}
     anchors_local: dict[str, Path] = {}
+    allow_synth_anchor = os.environ.get("FILMKIT_ALLOW_SYNTHETIC_VOICE_ANCHOR", "0").strip().lower() in ("1", "true", "on", "yes")
     for spk, ap in spec.initial_anchors.items():
-        if Path(ap).is_file() and initial_anchor_ok(spec.anchor_dir, spk, Path(ap)):
-            anchors_remote[spk] = _upload(spec, client, Path(ap), f"{spec.slug}_anchor_{spk}{Path(ap).suffix}")
-            anchors_local[spk] = Path(ap)
+        ap_path = Path(ap)
+        if not allow_synth_anchor and _is_synthetic_tts_voice_anchor(ap_path):
+            log(f"[VOICE GUARD] 已跳过合成 TTS 音色锚点 {spk}={ap_path.name}（防止克隆播音腔，改由原生 H3 首场自然发声并自动切取声纹）")
+            continue
+        if ap_path.is_file() and initial_anchor_ok(spec.anchor_dir, spk, ap_path):
+            anchors_remote[spk] = _upload(spec, client, ap_path, f"{spec.slug}_anchor_{spk}{ap_path.suffix}")
+            anchors_local[spk] = ap_path
     # 自动声纹按镜号顺序从已通过的素材恢复，防止首镜引用自己的旧声音。
 
     w_gen, h_gen = spec.resolution_768p()
     cfg = {**DEFAULT_H3_CFG, "width": w_gen, "height": h_gen, **spec.h3_cfg}
     if os.environ.get("FILMKIT_H3_STEPS"):
         cfg["steps"] = max(4, min(40, int(os.environ["FILMKIT_H3_STEPS"])))
-    if spec.extra_loras:
-        cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(spec.extra_loras))
-    realism_loras, realism_triggers = graphs.resolve_h3_realism_loras(
-        client,
-        enabled=bool(cfg.get("h3_realism_loras", True)),
-        preset=str(getattr(spec, "preset", "") or ""),
-    )
-    if realism_loras:
-        log(
-            "[COMFY READY] 已自动挂载写实去油+动作连续性 LoRA: "
-            + ", ".join(f"{x['name']}@{float(x['strength']):.2f}" for x in realism_loras)
-            + (f" (trigger={','.join(realism_triggers)})" if realism_triggers else "")
-        )
-    sched_sol_env = str(os.environ.get("FILMKIT_H3_SCHED_SOL_ATTN", "1") or "1").strip().lower()
-    has_sched_sol = bool(sched_sol_env not in ("0", "false", "off", "none") and graphs.resolve_h3_sched_sol_attn(client))
-    sol_attn_mode = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "draft") or "draft").strip().lower()
-    has_sol_attn = graphs.resolve_sol_attn(client)
-    sol_attn_on_drafts = bool(has_sol_attn and sol_attn_mode not in ("0", "false", "off", "none"))
-    if has_sched_sol:
-        cfg["h3_sched_sol_attn"] = dict(graphs.H3_SCHED_SOL_ATTN_DEFAULTS)
-        cfg["h3_sol_attn"] = False
-        cfg["h3_safe_sage_attention"] = False
-        log("[COMFY READY] 已自动启用 v5.13.0 MiniMaxH3ScheduledSolAttentionPatch (SM120 int8_qk + exact_kv 锁脸口型保护)")
-    elif has_sol_attn and sol_attn_mode in ("1", "true", "on", "all"):
-        cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
-        cfg["h3_safe_sage_attention"] = False
-        log("[COMFY READY] 已全局启用 SolAttentionPatch (tau=1.0) Triton 稀疏注意力加速")
+    if pure_native:
+        cfg["h3_pure_native"] = True
+        for _opt_k in (
+            "h3_sched_sol_attn", "h3_sol_attn", "h3_safe_sage_attention",
+            "h3_liteca", "h3_spectrum", "h3_teacache", "h3_realism_loras", "h3_fl2va_turbo8",
+        ):
+            cfg[_opt_k] = False
+        realism_loras, realism_triggers = [], []
+        sol_attn_on_drafts = False
+        fl2va_turbo8_lora = None
+        log("[COMFY READY] v6.4.0 纯净原生 MiniMax-H3 24步全精度直出模式（0 LoRA、0 稀疏注意力、0 特征缓存、0 合成音色锚点）")
     else:
-        cfg["h3_safe_sage_attention"] = client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
-        if sol_attn_on_drafts:
-            log("[COMFY READY] 已启用分级 SolAttentionPatch (tau=1.0)：Turbo 8步草稿自动加速 ~2.46x，20步精修保留稠密精确注意")
-    if graphs.resolve_h3_tara(client):
-        cfg["h3_tara"] = True
-        log("[COMFY READY] 已检测到 TARA-H3（带参考视频镜将自动启用 RoPE 时序对齐动作迁移）")
-    liteca_env = str(os.environ.get("FILMKIT_H3_LITECA", "1") or "1").strip().lower()
-    want_liteca = liteca_env not in ("0", "false", "off", "none")
-    want_spectrum = spec.h3_spectrum not in ("off", "0", "false", "no", "none")
-    if want_liteca and graphs.resolve_h3_liteca(client):
-        cfg["h3_liteca"] = dict(graphs.H3_LITECA_DEFAULTS)
-        cfg["h3_spectrum"] = False
-        log("[COMFY READY] 已自动激活 v5.13.0 LiteCaFeatureCache (per_stream video:3/audio:1, end=0.75 无损缓存加速)")
-    elif want_spectrum and graphs.resolve_h3_spectrum(client):
-        cfg["h3_spectrum"] = True
-        log("[COMFY READY] 已自动激活 SpectrumApplyMiniMaxH3 无损加速（仅作用于 >=13 步全精度精拍，音频零漂移模式）")
-    fl2va_turbo8_lora = (
-        None
-        if os.environ.get("FILMKIT_H3_STEPS")
-        else graphs.resolve_h3_fl2va_turbo8_lora(client, enabled=bool(cfg.get("h3_fl2va_turbo8", True)))
-    )
-    if fl2va_turbo8_lora and fl2va_models:
-        log(f"[COMFY READY] 已自动激活 v5.14.0 FL2VA Turbo 8步 v1.2 加速 ({fl2va_turbo8_lora} + Scheduled SolAttention，单集 ~22min 且画质口型零损)")
+        if spec.extra_loras:
+            cfg["loras"] = _merge_lora_stack(list(cfg.get("loras") or []) + list(spec.extra_loras))
+        realism_loras, realism_triggers = graphs.resolve_h3_realism_loras(
+            client,
+            enabled=bool(cfg.get("h3_realism_loras", False)),
+            preset=str(getattr(spec, "preset", "") or ""),
+        )
+        if realism_loras:
+            log(
+                "[COMFY READY] 已按需挂载写实去油+动作连续性 LoRA: "
+                + ", ".join(f"{x['name']}@{float(x['strength']):.2f}" for x in realism_loras)
+                + (f" (trigger={','.join(realism_triggers)})" if realism_triggers else "")
+            )
+        sched_sol_env = str(os.environ.get("FILMKIT_H3_SCHED_SOL_ATTN", "0") or "0").strip().lower()
+        has_sched_sol = bool(sched_sol_env in ("1", "true", "on", "yes") and graphs.resolve_h3_sched_sol_attn(client))
+        sol_attn_mode = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "0") or "0").strip().lower()
+        has_sol_attn = graphs.resolve_sol_attn(client)
+        sol_attn_on_drafts = bool(has_sol_attn and sol_attn_mode not in ("0", "false", "off", "none"))
+        if has_sched_sol:
+            cfg["h3_sched_sol_attn"] = dict(graphs.H3_SCHED_SOL_ATTN_DEFAULTS)
+            cfg["h3_sol_attn"] = False
+            cfg["h3_safe_sage_attention"] = False
+            log("[COMFY READY] 已按需启用 MiniMaxH3ScheduledSolAttentionPatch")
+        elif has_sol_attn and sol_attn_mode in ("1", "true", "on", "all"):
+            cfg["h3_sol_attn"] = {"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False}
+            cfg["h3_safe_sage_attention"] = False
+            log("[COMFY READY] 已按需启用 SolAttentionPatch (tau=1.0)")
+        else:
+            cfg["h3_safe_sage_attention"] = bool(cfg.get("h3_safe_sage_attention", False) and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch"))
+        if graphs.resolve_h3_tara(client):
+            cfg["h3_tara"] = True
+            log("[COMFY READY] 已检测到 TARA-H3（带参考视频镜将自动启用 RoPE 时序对齐动作迁移）")
+        liteca_env = str(os.environ.get("FILMKIT_H3_LITECA", "0") or "0").strip().lower()
+        want_liteca = liteca_env in ("1", "true", "on", "yes")
+        want_spectrum = spec.h3_spectrum not in ("off", "0", "false", "no", "none")
+        if want_liteca and graphs.resolve_h3_liteca(client):
+            cfg["h3_liteca"] = dict(graphs.H3_LITECA_DEFAULTS)
+            cfg["h3_spectrum"] = False
+            log("[COMFY READY] 已按需启用 LiteCaFeatureCache")
+        elif want_spectrum and graphs.resolve_h3_spectrum(client):
+            cfg["h3_spectrum"] = True
+            log("[COMFY READY] 已按需启用 SpectrumApplyMiniMaxH3")
+        fl2va_turbo8_lora = (
+            None
+            if os.environ.get("FILMKIT_H3_STEPS")
+            else graphs.resolve_h3_fl2va_turbo8_lora(client, enabled=bool(cfg.get("h3_fl2va_turbo8", False)))
+        )
+        if fl2va_turbo8_lora and fl2va_models:
+            log(f"[COMFY READY] 已按需启用 FL2VA Turbo 8步 v1.2 加速 ({fl2va_turbo8_lora})")
     can_save_latent = bool(spec.save_video_latent and client.has_node("LTXVSeparateAVLatent") and client.has_node("SaveLatent"))
     previous_shot: dict[str, Any] = {}
     previous_raw: Path | None = None
@@ -2411,6 +2444,8 @@ def render(spec: FilmSpec, comfy_url: str | None = None, *, only: set[int] | Non
 # ---------------------------------------------------------------- 封装
 def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | None:
     fp = vid.find_ffprobe(ff)
+    if not (spec.bgm_prompt or "").strip() and not (spec.bgm_file.is_file() and spec.bgm_file.stat().st_size > 16_000):
+        return None
     meta_p = spec.bgm_file.with_suffix(spec.bgm_file.suffix + ".meta.json")
     want_sig = hashlib.sha1(f"{spec.bgm_prompt}|{int(total // 25)}".encode("utf-8")).hexdigest()[:12]
     existing_valid = False
@@ -2451,8 +2486,9 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
         except Exception as exc:
             _gm.check_and_trip_gemini_http_error(exc)
             log(f"[BGM] Lyria 生成失败: {exc}")
-    # 零 Gemini API 二级通道：若自有云端 GPU 控制端在线，自动调用开源 ACE-Step / MusicGen (/generate-bgm)
+    # 零 Gemini API 二级通道：若自有云端 GPU 控制端在线，仅调用 ACE-Step 高质量器乐模型（默认禁用低质 facebook/musicgen-small 29s 循环回落）
     if spec.bgm_prompt and spec.session_file and spec.session_file.is_file():
+        allow_mg = os.environ.get("FILMKIT_ALLOW_MUSICGEN_FALLBACK", "0").strip().lower() in ("1", "true", "on", "yes")
         try:
             sess_info = json.loads(spec.session_file.read_text(encoding="utf-8"))
             ctrl_url = str(sess_info.get("control_url") or "").strip()
@@ -2465,6 +2501,11 @@ def _ensure_bgm(spec: FilmSpec, api_key: str, ff: str, total: float) -> Path | N
                     spec.bgm_file,
                     duration_sec=max(45.0, float(total or 60.0) + 6.0),
                 )
+                eng = str(r_bgm.get("engine") or "").lower()
+                if "musicgen" in eng and not allow_mg:
+                    spec.bgm_file.unlink(missing_ok=True)
+                    log("[BGM] 已拦截低质 musicgen-small 回落配乐，保持原生环境声干净直出（如需强开可设 FILMKIT_ALLOW_MUSICGEN_FALLBACK=1）")
+                    return None
                 try:
                     meta_p.write_text(
                         json.dumps({"sig": want_sig, "source": str(r_bgm.get("engine") or "remote_gpu"), "total": round(total, 1)}),

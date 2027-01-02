@@ -474,7 +474,13 @@ export interface StudioSettings {
   h3_speed_tier?: "custom" | "quality" | "balanced" | "fast" | string;
   compute_models?: string;
   compute_dual_worker?: boolean;
+  h3_pure_native?: boolean;
   compute_h3_safe_sage_attention?: boolean;
+  h3_realism_loras?: boolean;
+  h3_fl2va_turbo8_enabled?: boolean;
+  h3_sched_sol_attn_enabled?: boolean;
+  h3_liteca_enabled?: boolean;
+  h3_spectrum_enabled?: boolean;
   compute_h3_teacache?: boolean;
   compute_h3_teacache_thresh?: number;
   compute_colab_auto_attach?: boolean;

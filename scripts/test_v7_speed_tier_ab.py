@@ -30,16 +30,18 @@ def _req(base: str, method: str, path: str, body=None):
 
 
 def test_defaults_enable_tier_a_and_tier_b():
-    assert DEFAULT_SETTINGS["h3_steps"] == 18
+    assert DEFAULT_SETTINGS["h3_steps"] == 24
+    assert DEFAULT_SETTINGS["h3_pure_native"] is True
     assert DEFAULT_SETTINGS["h3_precision"] == "bf16"
     assert DEFAULT_SETTINGS["h3_resolution"] == "768p"
-    assert DEFAULT_SETTINGS["compute_h3_safe_sage_attention"] is True
+    assert DEFAULT_SETTINGS["compute_h3_safe_sage_attention"] is False
     assert DEFAULT_SETTINGS["compute_dual_worker"] is True
     assert make_film.DEFAULTS["steps"] == 24
     assert make_film.DEFAULTS["diffusion"] == "pruned_bf16"
     assert make_film.DEFAULTS["encoder"] == "int8"
-    assert make_film.DEFAULTS["h3_safe_sage_attention"] is True
-    print("[PASS] Tier A + Tier B + BF16/768P defaults verified")
+    assert make_film.DEFAULTS["h3_pure_native"] is True
+    assert make_film.DEFAULTS["h3_safe_sage_attention"] is False
+    print("[PASS] Pure Native 24-step BF16/768P defaults verified")
 
 
 def test_engines_h3_uses_20_steps_safe_sage_and_comfy_host_override():

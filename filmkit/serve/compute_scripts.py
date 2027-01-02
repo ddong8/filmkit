@@ -1155,6 +1155,8 @@ def _run_remote_bgm_gen(body):
                 return {{"ok": True, "engine": "acestep", "model": "ACE-Step-v1-3.5B", "audio_b64": _b64.b64encode(out_mp3.read_bytes()).decode("ascii")}}
         except Exception:
             pass
+        if not bool(body.get("allow_musicgen_fallback", False)):
+            return {{"ok": False, "error": "musicgen_small_disabled_by_default"}}
         try:
             import torch
             import scipy.io.wavfile as wavfile

@@ -192,6 +192,7 @@ def test_server_fast_repack_lcut_bpm_sync_and_1080p_skip() -> None:
             srv.studio.add_shot_candidate(s1["shot"]["id"], path="assets/skit/s01.mp4", kind="clip", source="comfy_h3:bf16")
             srv.studio.add_shot_candidate(s2["shot"]["id"], path="assets/skit/s02.mp4", kind="clip", source="comfy_h3:bf16")
 
+            _req(base, "PUT", "/api/studio/settings", {"true_lcut_enabled": True})
             code, fr_skit = _req(base, "POST", f"/api/studio/episodes/{eid1}/fast-repack")
             assert code == 200 and fr_skit["ok"], f"viral_skit fast-repack failed: {code} {fr_skit}"
             assert fr_skit["karaoke_subs"] is True

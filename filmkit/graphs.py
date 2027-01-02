@@ -272,14 +272,61 @@ def resolve_ref2va_model(client, wanted="ref2va"):
         return None
 
 
-def resolve_lora_model(client, wanted="turbo_fusion"):
-    """探测服务端是否已安装指定 LoRA（默认匹配 LightX2V Turbo Fusion 8 步加速插件，未装返回 None）。"""
+H3_PURE_NATIVE_CFG: dict[str, object] = {
+    "width": 768,
+    "height": 1344,
+    "fps": 24,
+    "steps": 24,
+    "sampler": "res_multistep",
+    "scheduler": "simple",
+    "shift_video": 12.0,
+    "shift_audio": 3.0,
+    "ref_image_size": "max",
+    "h3_pure_native": True,
+}
+
+
+def is_h3_lora_compatible(lora_name: str, diffusion_name: str) -> bool:
+    """校验 H3 LoRA 与当前扩散主干（ref2va vs fl2va）的架构兼容性，硬拦截跨模型权重错配（如 FL2V Turbo 挂到 Ref2VA 触发 34 处 adaln_proj shape invalid）。"""
+    ln = str(lora_name or "").strip().lower()
+    dn = str(diffusion_name or "").strip().lower()
+    if not ln or not dn:
+        return True
+    is_ref_model = "ref2v" in dn or "ref2va" in dn
+    is_fl_model = "fl2v" in dn or "fl2va" in dn
+    if is_ref_model and ("fl2v" in ln or "fl2va" in ln) and ("r2v" not in ln and "ref2v" not in ln):
+        return False
+    if is_fl_model and ("ref2v" in ln or "ref2va" in ln) and ("fl2v" not in ln and "i2v" not in ln):
+        return False
+    return True
+
+
+def filter_compatible_h3_loras(lora_entries: list[tuple[str, float]], diffusion_name: str) -> list[tuple[str, float]]:
+    """过滤掉与当前 H3 扩散主干不兼容的 LoRA 并打印明确告警，杜绝静默降质与结构崩坏。"""
+    kept: list[tuple[str, float]] = []
+    for lname, lstr in lora_entries:
+        if is_h3_lora_compatible(lname, diffusion_name):
+            kept.append((lname, lstr))
+        else:
+            print(
+                f"[filmkit.graphs] 已硬拦截跨模型不兼容 LoRA '{lname}'（当前主干为 '{diffusion_name}'，防止 adaln_proj 形状错配破坏画面）",
+                flush=True,
+            )
+    return kept
+
+
+def resolve_lora_model(client, wanted="turbo_fusion", *, diffusion_name: str = ""):
+    """探测服务端是否已安装指定 LoRA（默认匹配 LightX2V Turbo Fusion 8 步加速插件，未装返回 None）；若传 diffusion_name 则严格过滤跨模型不兼容 LoRA。"""
     try:
         if not client.has_node("LoraLoaderModelOnly"):
             return None
         loras = client.combo_options("LoraLoaderModelOnly", "lora_name")
         if not loras:
             return None
+        if diffusion_name:
+            loras = [o for o in loras if is_h3_lora_compatible(str(o), diffusion_name)]
+            if not loras:
+                return None
         needle = str(wanted or "turbo_fusion").strip().lower()
         if wanted in loras:
             return wanted
@@ -656,6 +703,9 @@ def _chain_loras(graph: dict, model_out: list, loras: list | None, id_prefix: st
         elif isinstance(item, dict):
             name = str(item.get("name") or item.get("lora_name") or item.get("path") or "").strip()
             strength = float(item.get("strength", item.get("strength_model", 0.85)) or 0.85)
+        elif isinstance(item, (tuple, list)) and len(item) >= 1:
+            name = str(item[0] or "").strip()
+            strength = float(item[1]) if len(item) >= 2 and item[1] is not None else 0.85
         else:
             continue
         if not name:
@@ -738,8 +788,20 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
     if last_frame:
         graph["51"] = {"class_type": "LoadImage", "inputs": {"image": last_frame}}
         graph["5"]["inputs"]["last_frame"] = ["51", 0]
-    if loras or cfg.get("loras"):
-        model_out = _chain_loras(graph, model_out, loras or cfg.get("loras"), id_prefix="h3_lora")
+    pure_native = bool(cfg.get("h3_pure_native"))
+    raw_loras = loras or cfg.get("loras")
+    if raw_loras and not pure_native:
+        parsed_fl: list[tuple[str, float]] = []
+        for item in list(raw_loras):
+            if isinstance(item, str) and item.strip():
+                parsed_fl.append((item.strip(), 1.0))
+            elif isinstance(item, dict) and str(item.get("name") or "").strip():
+                parsed_fl.append((str(item["name"]).strip(), float(item.get("strength", 1.0))))
+            elif isinstance(item, (tuple, list)) and len(item) >= 1 and str(item[0] or "").strip():
+                parsed_fl.append((str(item[0]).strip(), float(item[1]) if len(item) >= 2 and item[1] is not None else 1.0))
+        compat_fl = filter_compatible_h3_loras(parsed_fl, str(models.get("diffusion") or ""))
+        if compat_fl:
+            model_out = _chain_loras(graph, model_out, compat_fl, id_prefix="h3_lora")
     cn_cfg = cfg.get("h3_controlnet") if isinstance(cfg.get("h3_controlnet"), dict) else None
     if cn_cfg and cn_cfg.get("model_patch") and cn_cfg.get("control_video"):
         # 可选接入 ComfyUI 0.50+ 原生 MiniMaxH3FunControlNetApply（Pose/Depth/Canny 动作迁移控制流）
@@ -768,7 +830,7 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
             },
         }
         model_out = ["52cn", 0]
-    if cfg.get("h3_sched_sol_attn"):
+    if not pure_native and cfg.get("h3_sched_sol_attn"):
         # v5.13.0：H3 专用分步调度 Sol-Attn（tau 1.3->0.8, int8_qk, exact_kv 保护参考脸/口型；与普通 SolAttentionPatch/SafeSage 互斥）
         ss_cfg = dict(H3_SCHED_SOL_ATTN_DEFAULTS)
         if isinstance(cfg.get("h3_sched_sol_attn"), dict):
@@ -778,7 +840,7 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
             "inputs": {"model": model_out, **ss_cfg},
         }
         model_out = ["15ssol", 0]
-    elif cfg.get("h3_sol_attn"):
+    elif not pure_native and cfg.get("h3_sol_attn"):
         # NVIDIA Sol-Attn Triton 稀疏注意力加速（与 SafeSageAttention 互斥防冲突，与 h3_reference_graph 完全对齐）
         sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
         graph["15sol"] = {
@@ -795,13 +857,13 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
             },
         }
         model_out = ["15sol", 0]
-    elif cfg.get("h3_safe_sage_attention"):
+    elif not pure_native and cfg.get("h3_safe_sage_attention"):
         graph["15b"] = {
             "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
             "inputs": {"model": model_out},
         }
         model_out = ["15b", 0]
-    if cfg.get("h3_teacache"):
+    if not pure_native and cfg.get("h3_teacache"):
         graph["15c"] = {
             "class_type": "TeaCache",
             "inputs": {
@@ -822,7 +884,7 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
                                   "shift_audio": float(cfg.get("shift_audio", 3.0))}}
         model_out = ["15", 0]
     eff_steps = int(cfg.get("steps", 24))
-    if cfg.get("h3_liteca") and eff_steps >= 13:
+    if not pure_native and cfg.get("h3_liteca") and eff_steps >= 13:
         # v5.13.0：WASasquatch/liteca-comfyui 分流低秩特征缓存（与 Spectrum 互斥；G4 实测锐度反超基线且音画零损）
         lc_cfg = dict(H3_LITECA_DEFAULTS)
         if isinstance(cfg.get("h3_liteca"), dict):
@@ -832,7 +894,7 @@ def h3_graph(cfg, models, prompt_text, seed, length, filename_prefix, first_fram
             "inputs": {"model": model_out, **lc_cfg},
         }
         model_out = ["15lc", 0]
-    elif cfg.get("h3_spectrum") and eff_steps >= 13:
+    elif not pure_native and cfg.get("h3_spectrum") and eff_steps >= 13:
         sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}
         graph["15s"] = {
             "class_type": "SpectrumApplyMiniMaxH3",
@@ -1030,19 +1092,23 @@ def h3_reference_graph(
         }
         cond_out = ["43", 0]
 
-    # 多 LoRA 串联（角色/影调 LoRA + Turbo 8 步加速 LoRA 可同时叠加）
+    pure_native = bool(cfg.get("h3_pure_native"))
+    # 多 LoRA 串联（纯净原生模式跳过一切 LoRA；非原生模式先过主干架构兼容性硬检查，杜绝 FL2V Turbo 污染 Ref2VA）
     lora_entries = []
-    for item in list(cfg.get("loras") or []):
-        if isinstance(item, str) and item.strip():
-            lora_entries.append((item.strip(), 1.0))
-        elif isinstance(item, dict) and str(item.get("name") or "").strip():
-            lora_entries.append((str(item["name"]).strip(), float(item.get("strength", 1.0))))
-        elif isinstance(item, (tuple, list)) and len(item) >= 1 and str(item[0] or "").strip():
-            lora_entries.append((str(item[0]).strip(), float(item[1]) if len(item) >= 2 and item[1] is not None else 1.0))
-    if cfg.get("lora"):
-        single_name = str(cfg["lora"]).strip()
-        if single_name and all(n != single_name for n, _ in lora_entries):
-            lora_entries.append((single_name, float(cfg.get("lora_strength", 1.0))))
+    if not pure_native:
+        for item in list(cfg.get("loras") or []):
+            if isinstance(item, str) and item.strip():
+                lora_entries.append((item.strip(), 1.0))
+            elif isinstance(item, dict) and str(item.get("name") or "").strip():
+                lora_entries.append((str(item["name"]).strip(), float(item.get("strength", 1.0))))
+            elif isinstance(item, (tuple, list)) and len(item) >= 1 and str(item[0] or "").strip():
+                lora_entries.append((str(item[0]).strip(), float(item[1]) if len(item) >= 2 and item[1] is not None else 1.0))
+        if cfg.get("lora"):
+            single_name = str(cfg["lora"]).strip()
+            if single_name and all(n != single_name for n, _ in lora_entries):
+                lora_entries.append((single_name, float(cfg.get("lora_strength", 1.0))))
+        active_diff = "" if (isinstance(hybrid_cfg, dict) and hybrid_cfg.get("base") and hybrid_cfg.get("overlay")) else str(graph["1"]["inputs"].get("unet_name") or models.get("diffusion") or "")
+        lora_entries = filter_compatible_h3_loras(lora_entries, active_diff)
     for li, (lname, lstr) in enumerate(lora_entries):
         nid = "15l" if (li == 0 and len(lora_entries) == 1) else f"15l_{li}"
         graph[nid] = {
@@ -1077,7 +1143,7 @@ def h3_reference_graph(
         graph["65"] = {"class_type": "MiniMaxH3FunControlNetApply", "inputs": fc_inputs}
         model_out = ["65", 0]
 
-    if cfg.get("h3_sched_sol_attn"):
+    if not pure_native and cfg.get("h3_sched_sol_attn"):
         # v5.13.0：H3 专用分步调度 Sol-Attn（G4 Blackwell SM120 实测 int8_qk + exact_kv 锁脸/口型/锐度全无损）
         ss_cfg = dict(H3_SCHED_SOL_ATTN_DEFAULTS)
         if isinstance(cfg.get("h3_sched_sol_attn"), dict):
@@ -1087,7 +1153,7 @@ def h3_reference_graph(
             "inputs": {"model": model_out, **ss_cfg},
         }
         model_out = ["16ssol", 0]
-    elif cfg.get("h3_sol_attn"):
+    elif not pure_native and cfg.get("h3_sol_attn"):
         # NVIDIA Sol-Attn Triton 稀疏注意力加速（与 SafeSageAttention 互斥防冲突；G4 96G 实测 tau=1.0 提速 2.46x 且 DYN/GNM/口型/ASR/声纹全保真）
         sol_cfg = cfg["h3_sol_attn"] if isinstance(cfg.get("h3_sol_attn"), dict) else {}
         graph["16sol"] = {
@@ -1104,7 +1170,7 @@ def h3_reference_graph(
             },
         }
         model_out = ["16sol", 0]
-    elif cfg.get("h3_safe_sage_attention"):
+    elif not pure_native and cfg.get("h3_safe_sage_attention"):
         graph["16b"] = {
             "class_type": "LiaowuMiniMaxH3SafeSageAttentionPatch",
             "inputs": {"model": model_out},
@@ -1125,7 +1191,7 @@ def h3_reference_graph(
             },
         }
         model_out = ["16t", 0]
-    if cfg.get("h3_teacache"):
+    if not pure_native and cfg.get("h3_teacache"):
         graph["16c"] = {
             "class_type": "TeaCache",
             "inputs": {
@@ -1148,7 +1214,7 @@ def h3_reference_graph(
                                   "shift_video": float(cfg.get("shift_video", 12.0)),
                                   "shift_audio": float(cfg.get("shift_audio", 3.0))}}
         model_out = ["16", 0]
-    if cfg.get("h3_liteca") and eff_steps >= 13:
+    if not pure_native and cfg.get("h3_liteca") and eff_steps >= 13:
         # v5.13.0：LiteCa per_stream 低秩特征缓存（与 Spectrum 互斥；G4 同镜同种 A/B 实测 159.7s、ArcFace 0.8114、锐度 66.57 全场最高）
         lc_cfg = dict(H3_LITECA_DEFAULTS)
         if isinstance(cfg.get("h3_liteca"), dict):
@@ -1158,7 +1224,7 @@ def h3_reference_graph(
             "inputs": {"model": model_out, **lc_cfg},
         }
         model_out = ["16lc", 0]
-    elif cfg.get("h3_spectrum") and eff_steps >= 13:
+    elif not pure_native and cfg.get("h3_spectrum") and eff_steps >= 13:
         # ComfyUI-Spectrum-MiniMax-H3 无损切比雪夫特征预测（置于 MiniMaxH3SigmaShift 之后，且仅实际执行步数 >=13 时挂载，杜绝低噪短步精修与 8 步 Turbo 糊画质）
         sp = cfg["h3_spectrum"] if isinstance(cfg.get("h3_spectrum"), dict) else {}
         graph["16s"] = {

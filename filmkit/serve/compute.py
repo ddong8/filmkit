@@ -1112,8 +1112,9 @@ class ColabComputeManager:
             (st_cfg.get("tts_engine") or "").strip() == "indextts"
         )
         dual_worker = bool(st_cfg.get("compute_dual_worker", True))
-        enable_h3_safe_sage = bool(st_cfg.get("compute_h3_safe_sage_attention", True))
-        enable_teacache = bool(st_cfg.get("compute_h3_teacache", False))
+        pure_native_gpu = bool(st_cfg.get("h3_pure_native", True))
+        enable_h3_safe_sage = False if pure_native_gpu else bool(st_cfg.get("compute_h3_safe_sage_attention", False))
+        enable_teacache = False if pure_native_gpu else bool(st_cfg.get("compute_h3_teacache", False))
         self._set_stage("booting", f"正在云端安装 ComfyUI 并拉取模型 ({', '.join(model_keys)})…")
         setup_out = cli.exec_code(
             name,
@@ -1217,8 +1218,9 @@ class ColabComputeManager:
             (st_cfg.get("tts_engine") or "").strip() == "indextts"
         )
         dual_worker = bool(st_cfg.get("compute_dual_worker", True))
-        enable_h3_safe_sage = bool(st_cfg.get("compute_h3_safe_sage_attention", True))
-        enable_teacache = bool(st_cfg.get("compute_h3_teacache", False))
+        pure_native_gpu = bool(st_cfg.get("h3_pure_native", True))
+        enable_h3_safe_sage = False if pure_native_gpu else bool(st_cfg.get("compute_h3_safe_sage_attention", False))
+        enable_teacache = False if pure_native_gpu else bool(st_cfg.get("compute_h3_teacache", False))
         tts_tag = " + IndexTTS-2 配音引擎" if with_indextts else ""
         self._set_stage(
             "booting",

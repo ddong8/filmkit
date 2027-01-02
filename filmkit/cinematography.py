@@ -1440,17 +1440,25 @@ def pick_motivated_move(
     return pick
 
 
-def resolve_camera_move_key(shot: dict[str, Any], *, no_face: bool | None = None, index: int = 0) -> str:
-    """单镜最终运镜键：显式运镜照用；锁机位只给无脸插入镜或显式 lock_camera 的镜头，其余按情绪挑有动机运镜。"""
+def resolve_camera_move_key(
+    shot: dict[str, Any],
+    *,
+    no_face: bool | None = None,
+    index: int = 0,
+    auto_motivate: bool = False,
+) -> str:
+    """单镜最终运镜键：严格尊重显式运镜（含 locked_static/static），不再静默覆盖锁机位；仅显式开启 auto_motivate 时才按情绪自动改写。"""
     nf = is_no_face_shot(shot) if no_face is None else bool(no_face)
     explicit = str(shot.get("camera_move") or shot.get("motion") or "").strip().lower()
     if nf:
         return explicit if explicit in CAMERA_MOVE_DIRECTIVES else "locked_static"
-    if explicit in CAMERA_MOVE_DIRECTIVES and explicit not in STATIC_DEFAULT_MOVES:
+    if explicit in CAMERA_MOVE_DIRECTIVES:
         return explicit
     if bool(shot.get("lock_camera")):
-        return explicit if explicit in STATIC_DEFAULT_MOVES else "locked_static"
-    return pick_motivated_move(shot, index=index)
+        return "locked_static"
+    if auto_motivate or bool(shot.get("auto_motivate_camera")):
+        return pick_motivated_move(shot, index=index)
+    return "locked_static"
 
 
 def motivate_camera_text(
@@ -2342,6 +2350,7 @@ def build_multishot_scene_prompt(
     style_base: str = "",
     portrait_look: str = "auto",
     preset: str = "",
+    motivate_camera: bool = False,
 ) -> str:
     """整场戏 MiniMax-H3 原生多镜头提示词（官方 [Shot N] + 时间点硬切 + (S1)/(S2) 说话人 + <Picture>/<Audio> 引用）。
 
@@ -2487,10 +2496,11 @@ def build_multishot_scene_prompt(
     if scene_no and scene_no % 4 != 1 and scene_emotion.strip().lower() not in ("climax", "twist", "reveal"):
         push_used = max(push_used, 1)
     prev_key = ""
+    allow_auto_motivate = bool(motivate_camera or shot.get("auto_motivate_camera"))
     for i, b in enumerate(beats):
         raw_cam = str(b.get("camera") or "").strip()
         raw_action = str(b.get("action") or "").strip()
-        if not scene_lock and not b.get("lock_camera") and not b.get("no_face"):
+        if allow_auto_motivate and not scene_lock and not b.get("lock_camera") and not b.get("no_face"):
             raw_cam, picked_key = motivate_camera_text(
                 raw_cam, _beat_policy_view(b, scene_view), scene_emotion=scene_emotion,
                 index=i, allow_push=push_used < 1, avoid=prev_key,
@@ -2650,6 +2660,63 @@ def generate_character_angle_ref(
     return None
 
 
+def build_native_h3_scene_prompt(
+    *,
+    ref_descriptions: list[tuple[str, str]],
+    beats: list[dict[str, Any]],
+    voice_speakers: list[tuple[str, str]] | None = None,
+    style_header: str = (
+        "Realistic Chinese contemporary drama film shot on 35mm cinema lens in natural daylight, "
+        "authentic human skin texture, natural conversational acting and room acoustics, no on-screen text or subtitles."
+    ),
+    soundscape: str = "Natural quiet room tone and authentic on-location foley.",
+    non_diegetic_music: str = "None.",
+) -> str:
+    """纯净官方 MiniMax-H3 Ref2VA 整场多镜头自然叙述提示词构造器（v6.4.0 实测最佳形态）。
+
+    核心原则：
+    1) 仅向本场真正开口说话的角色分配 <Audio N>，静默角色不挂载声纹防串音；
+    2) <Picture 1..N> 简洁清晰定义人物与场景，严禁塞入 ARRI 等相机品牌词（防道具印字）和临床微表情标签；
+    3) 让原生 H3 在 11~13 秒整场内自主完成镜头切换、走位衔接、微表情与原声表演，不做强制运镜改写。
+    """
+    _brand_re = re.compile(r"\bARRI\s+Alexa(?:\s+\d+)?\b|\bARRI\b|\br34l1sm\b", re.I)
+    lines: list[str] = []
+    if voice_speakers:
+        voice_parts = [
+            f"<Audio {idx}> is the natural Mandarin voice of {label.strip()}."
+            for idx, (_, label) in enumerate(voice_speakers, 1)
+            if label and label.strip()
+        ]
+        if voice_parts:
+            lines.append(" ".join(voice_parts))
+    pic_parts: list[str] = []
+    for idx, (_key, desc) in enumerate(ref_descriptions, 1):
+        clean_desc = _brand_re.sub("cinema camera", str(desc or "").strip()).strip().rstrip(".")
+        if clean_desc:
+            pic_parts.append(f"<Picture {idx}> is {clean_desc}.")
+    if pic_parts:
+        lines.append(" ".join(pic_parts))
+    clean_style = _brand_re.sub("35mm cinema", str(style_header or "").strip())
+    if clean_style:
+        lines.append("")
+        lines.append(clean_style)
+    for bi, beat in enumerate(beats):
+        staging = _brand_re.sub("cinema", str(beat.get("staging") or beat.get("action") or "").strip())
+        staging = clean_micro_acting_and_gadgets(staging, allow_tactical=True).strip()
+        line_txt = str(beat.get("line") or beat.get("dialogue") or "").strip()
+        lang = str(beat.get("lang") or "Chinese").strip() or "Chinese"
+        if bi > 0 and staging and not staging.lower().startswith(("the camera", "cut to", "camera cuts")):
+            staging = "The camera cuts smoothly: " + staging
+        if line_txt:
+            sep = " " if staging.endswith((":", "：")) else ": "
+            lines.append(f"{staging}{sep}<d>[{lang}] {line_txt} </d>" if staging else f"<d>[{lang}] {line_txt} </d>")
+        elif staging:
+            lines.append(staging.rstrip(".") + ".")
+    lines.append(f"overall_soundscape: {str(soundscape or 'Natural room tone.').strip()}")
+    lines.append(f"non_diegetic_music: {str(non_diegetic_music or 'None.').strip()}")
+    return "\n".join(lines).strip()
+
+
 def build_cinema_h3_prompt(
     shot: dict[str, Any],
     *,
@@ -2660,6 +2727,7 @@ def build_cinema_h3_prompt(
     action_physics: bool = False,
     portrait_look: str = "auto",
     preset: str = "",
+    motivate_camera: bool = False,
 ) -> str:
     """标准电影级 MiniMax-H3 多模态提示词构造器：
     - 自动注入 28mm/35mm/50mm OTS/85mm/100mm 电影景别、机位角度、运镜与正脸视线；
@@ -2670,7 +2738,9 @@ def build_cinema_h3_prompt(
     eff_look = str(shot.get("portrait_look") or portrait_look or "auto")
     eff_genre = str(shot.get("genre") or "")
     if is_scene_shot(shot):
-        return build_multishot_scene_prompt(shot, style_base=style_base, portrait_look=eff_look, preset=preset)
+        return build_multishot_scene_prompt(
+            shot, style_base=style_base, portrait_look=eff_look, preset=preset, motivate_camera=motivate_camera,
+        )
     cinema = compile_shot_cinematography(shot, preset=preset, genre=eff_genre)
     no_face = is_no_face_shot(shot)
     refs = (ref_desc or str(shot.get("ref_desc") or "")).strip()
@@ -2685,8 +2755,7 @@ def build_cinema_h3_prompt(
     if not no_face and action:
         action = re.sub(r"\bwithout\s+blinking\b", "with calm natural blinks", action, flags=re.I)
         action = re.sub(r"\bunblinking\b", "composed steady", action, flags=re.I)
-        if not shot.get("lock_camera"):
-            # 运镜已由 compile_shot_cinematography 按情绪选好，动作里的锁死机位禁令会与之打架
+        if (motivate_camera or shot.get("auto_motivate_camera")) and not shot.get("lock_camera"):
             action = strip_camera_lock_phrases(action)
     sound = str(shot.get("sound") or "Authentic realistic on-location ambient room tone and natural foley.").strip()
     eff_style = strip_human_skin_clauses(style_base) if no_face else style_base.strip()

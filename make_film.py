@@ -31,7 +31,8 @@ from filmkit.pipeline.render_cache import (
 DEFAULTS = {
     "engine": "h3",                                # h3 | ltx25
     "width": 1344, "height": 768, "length": 124, "fps": 24, "steps": 24,
-    "h3_safe_sage_attention": True,                # 提速档 B：节点存在时自动启用 SafeSageAttention，不存在自动回退
+    "h3_pure_native": True,                        # v6.4.0 默认纯净原生 24 步 BF16 直出（零 LoRA、零稀疏注意力/缓存补丁）
+    "h3_safe_sage_attention": False,               # 实验提速档（需显式开启且关闭 h3_pure_native）
     "sampler": "res_multistep", "scheduler": "simple",
     "diffusion": "pruned_bf16", "encoder": "int8",  # 高精 BF16 + Qwen3-VL INT8 优先，24G 卡自动回退 pruned_int8 + nvfp4
     # 默认先出原分辨率剧情版，确认剧情无误后再通过 --upscale 或配置 upscale: true 补跑 1080P 超分 (R-STORY-BEFORE-UPSCALE)

@@ -100,24 +100,28 @@ def test_lock_phrases_rewritten_except_no_face_and_explicit_lock() -> None:
     assert fixed[1]["camera"] == "Unbroken locked tripod 100mm macro on the pen; zero faces"
     assert fixed[2]["camera"] == "Strictly static locked tripod 85mm close-up of {lu}"
 
-    # CLI 制片入口（build_cinema_h3_prompt -> build_multishot_scene_prompt）同样改写
-    prompt = cine.build_cinema_h3_prompt(scene)
+    # CLI 制片入口默认尊重导演显式静态锁机位，仅在显式 motivate_camera=True 时改写有动机运镜
+    prompt_default = cine.build_cinema_h3_prompt(scene)
+    assert "Strictly static locked tripod 50mm" in prompt_default
+    prompt = cine.build_cinema_h3_prompt(scene, motivate_camera=True)
     assert "ZERO camera pan" not in prompt and "Strictly static locked tripod 50mm" not in prompt
     assert "Unbroken locked tripod 100mm macro" in prompt
     assert "Strictly static locked tripod 85mm close-up" in prompt
-    # 单镜：有脸默认不再回落锁机位，无脸插入镜仍锁机位
-    face_flat = cine.compile_shot_cinematography({"shot_scale": "medium", "speaker": "lin", "line": "走吧。"})
+    # 单镜：默认不再静默强制抖镜/推近，显式 camera_move / auto_motivate_camera 均精确生效
+    face_flat = cine.compile_shot_cinematography({"shot_scale": "medium", "speaker": "lin", "line": "走吧。", "auto_motivate_camera": True})
     assert "locked tripod" not in face_flat and "at slow speed" in face_flat
     insert_flat = cine.compile_shot_cinematography({"shot_scale": "extreme_closeup", "prompt": "pen on paper"})
     assert "static macro" in insert_flat or "static shot" in insert_flat
-    locked_flat = cine.compile_shot_cinematography({"shot_scale": "medium", "camera_move": "locked_static", "lock_camera": True, "speaker": "lin"})
+    locked_flat = cine.compile_shot_cinematography({"shot_scale": "medium", "camera_move": "locked_static", "speaker": "lin"})
     assert cine.CAMERA_MOVE_DIRECTIVES["locked_static"] in locked_flat
-    # 演播台单镜：有脸 locked_static 改成有动机运镜，无脸插入镜保留
-    studio_face = engines.build_h3_multimodal_prompt("Lin argues angrily across the desk", motion="locked_static", dialogue="林：凭什么？")
+    # 演播台单镜：默认尊重显式 locked_static，仅显式 auto_motivate_camera=True 时才按情绪改写
+    studio_static = engines.build_h3_multimodal_prompt("Lin argues angrily across the desk", motion="locked_static", dialogue="林：凭什么？")
+    assert "static shot on a locked tripod" in studio_static
+    studio_face = engines.build_h3_multimodal_prompt("Lin argues angrily across the desk", motion="locked_static", dialogue="林：凭什么？", auto_motivate_camera=True)
     assert cine.CAMERA_MOVE_DIRECTIVES["locked_static"][1:] not in studio_face and "shakes slightly" in studio_face
-    studio_insert = engines.build_h3_multimodal_prompt("Insert detail only. Pen on paper.", motion="locked_static")
+    studio_insert = engines.build_h3_multimodal_prompt("Insert detail only. Pen on paper.", motion="locked_static", auto_motivate_camera=True)
     assert "static shot on a locked tripod" in studio_insert
-    studio_locked = engines.build_h3_multimodal_prompt("Lin waits", motion="locked_static", lock_camera=True)
+    studio_locked = engines.build_h3_multimodal_prompt("Lin waits", motion="locked_static", lock_camera=True, auto_motivate_camera=True)
     assert "static shot on a locked tripod" in studio_locked
 
 

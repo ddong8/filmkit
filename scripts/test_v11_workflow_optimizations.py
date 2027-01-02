@@ -370,7 +370,7 @@ def test_studio_settings_schema_and_compile_passthrough() -> None:
             assert cfg["vlm_qc_enabled"] is True
             assert cfg["vlm_qc_min_score"] == 7.5
             assert cfg["vlm_qc_max_retries"] == 2
-            assert cfg["h3_safe_sage_attention"] is True
+            assert cfg["h3_safe_sage_attention"] is False
         finally:
             store.close()
     print("[PASS] StudioStore + SettingsPatchReq + compile_episode_config V11 passthrough verified")

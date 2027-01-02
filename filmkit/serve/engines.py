@@ -1201,6 +1201,7 @@ def build_h3_multimodal_prompt(
     has_voice_ref: bool = False,
     voice_ref_index: int = 1,
     lock_camera: bool = False,
+    auto_motivate_camera: bool = False,
 ) -> str:
     """按 MiniMax-H3 官方多模态 I2V / Ref2VA 规范生成高质量音画一体化 Prompt（含 <Picture 1>、<Audio 1> 声纹锁、说话人 ID、<d>[Chinese]</d> 与静默角色防串嘴约束）。"""
     raw_visual = (visual_prompt or "").strip()
@@ -1211,8 +1212,10 @@ def build_h3_multimodal_prompt(
         f"speaking strictly in standard Mainland Mandarin Chinese with accurate four tones and zero regional dialect or accent.\n\n"
         if has_voice_ref else ""
     )
-    # 若用户或脚本已手写完整官方三段式 H3 Prompt，完整保留，仅补齐首帧/声纹引用头
-    if "integrated_multimodal_description:" in raw_visual:
+    # 若用户或脚本已手写完整官方三段式或纯净原生 <Picture 1>+<d>/overall_soundscape H3 Prompt，完整原样保留，严禁二次改写
+    if "integrated_multimodal_description:" in raw_visual or (
+        "<Picture 1>" in raw_visual and ("<d>[" in raw_visual or "overall_soundscape:" in raw_visual)
+    ):
         out = raw_visual
         if has_voice_ref and audio_tag not in out:
             out = voice_header + out
@@ -1239,8 +1242,7 @@ def build_h3_multimodal_prompt(
     )
     cam_key = (motion or "").strip().lower()
     insert_only = "Insert detail only" in composed_visual
-    if cam_key in ("locked_static", "static") and not insert_only and not lock_camera:
-        # 有脸镜头不再默认锁机位：按情绪与景别挑有动机运镜（无脸插入镜与显式 lock_camera 保留锁机位）
+    if auto_motivate_camera and cam_key in ("locked_static", "static") and not insert_only and not lock_camera:
         from filmkit import cinematography as _cine
 
         cam_key = _cine.pick_motivated_move({
@@ -1524,8 +1526,27 @@ def _animate_via_comfy_h3(
     if use_ref2va:
         resolve_cfg["use_ref2va"] = True
         resolve_cfg["diffusion"] = ref2va_unet
+    if "h3_pure_native" in settings:
+        pure_native_h3 = bool(settings.get("h3_pure_native"))
+    else:
+        pure_native_h3 = not (
+            bool(extra_loras)
+            or any(
+                bool(settings.get(k))
+                for k in (
+                    "compute_h3_safe_sage_attention", "h3_sched_sol_attn_enabled", "h3_sol_attn_enabled",
+                    "h3_liteca_enabled", "h3_spectrum_enabled", "h3_realism_loras", "h3_fl2va_turbo8_enabled",
+                    "compute_h3_teacache", "h3_sol_vae_enabled",
+                )
+            )
+        )
+    if pure_native_h3 and has_voice_ref and voice_ref_path and not bool(settings.get("allow_synthetic_voice_anchor", False)):
+        from filmkit.pipeline.audio_sync import is_synthetic_tts_voice_anchor
+        if is_synthetic_tts_voice_anchor(voice_ref_path):
+            has_voice_ref = False
+            voice_ref_path = None
     models, _ = graphs.resolve_all(client, resolve_cfg, with_upscale=do_upscale)
-    if bool(settings.get("h3_sol_vae_enabled", True)) and os.environ.get("FILMKIT_H3_SOL_VAE", "1") not in ("0", "false", "off"):
+    if (not pure_native_h3) and bool(settings.get("h3_sol_vae_enabled", False)) and os.environ.get("FILMKIT_H3_SOL_VAE", "1") not in ("0", "false", "off"):
         sol_vae = graphs.resolve_sol_vae(client)
         if sol_vae:
             models["video_vae"] = sol_vae
@@ -1667,23 +1688,29 @@ def _animate_via_comfy_h3(
             h3_prompt = " ".join(ref_clauses) + "\n\n" + h3_prompt
     from filmkit.serve.studio_store import resolve_h3_speed_tier
     h3_steps, use_tc, tc_thresh = resolve_h3_speed_tier(settings)
-    sched_sol_env = str(os.environ.get("FILMKIT_H3_SCHED_SOL_ATTN", "1") or "1").strip().lower()
-    use_sched_sol = bool(
-        settings.get("h3_sched_sol_attn_enabled", True)
-        and sched_sol_env not in ("0", "false", "off", "none")
-        and graphs.resolve_h3_sched_sol_attn(client)
-    )
-    sol_env = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "draft") or "draft").strip().lower()
-    sol_explicit_on = bool(settings.get("h3_sol_attn_enabled") or sol_env in ("1", "true", "on", "all"))
-    sol_draft_auto = bool(sol_env not in ("0", "false", "off", "none") and int(h3_steps) <= 10)
-    use_sol_attn = bool((not use_sched_sol) and (sol_explicit_on or sol_draft_auto) and graphs.resolve_sol_attn(client))
-    liteca_env = str(os.environ.get("FILMKIT_H3_LITECA", "1") or "1").strip().lower()
-    use_liteca = bool(
-        settings.get("h3_liteca_enabled", True)
-        and liteca_env not in ("0", "false", "off", "none")
-        and h3_steps >= 13
-        and graphs.resolve_h3_liteca(client)
-    )
+    if pure_native_h3:
+        use_sched_sol = False
+        use_sol_attn = False
+        use_liteca = False
+        use_tc = False
+    else:
+        sched_sol_env = str(os.environ.get("FILMKIT_H3_SCHED_SOL_ATTN", "0") or "0").strip().lower()
+        use_sched_sol = bool(
+            (settings.get("h3_sched_sol_attn_enabled", False) or sched_sol_env in ("1", "true", "on", "yes"))
+            and sched_sol_env not in ("0", "false", "off", "none")
+            and graphs.resolve_h3_sched_sol_attn(client)
+        )
+        sol_env = str(os.environ.get("FILMKIT_H3_SOL_ATTN", "0") or "0").strip().lower()
+        sol_explicit_on = bool(settings.get("h3_sol_attn_enabled") or sol_env in ("1", "true", "on", "all"))
+        sol_draft_auto = bool(sol_env not in ("0", "false", "off", "none") and int(h3_steps) <= 10)
+        use_sol_attn = bool((not use_sched_sol) and (sol_explicit_on or sol_draft_auto) and graphs.resolve_sol_attn(client))
+        liteca_env = str(os.environ.get("FILMKIT_H3_LITECA", "0") or "0").strip().lower()
+        use_liteca = bool(
+            (settings.get("h3_liteca_enabled", False) or liteca_env in ("1", "true", "on", "yes"))
+            and liteca_env not in ("0", "false", "off", "none")
+            and h3_steps >= 13
+            and graphs.resolve_h3_liteca(client)
+        )
     cfg = {
         "width": dims[0],
         "height": dims[1],
@@ -1691,22 +1718,26 @@ def _animate_via_comfy_h3(
         "steps": h3_steps,
         "sampler": "res_multistep",
         "scheduler": "simple",
+        "shift_video": 12.0,
+        "shift_audio": 3.0,
         "ref_image_size": str(settings.get("h3_ref_image_size") or "max").strip() or "max",
+        "h3_pure_native": pure_native_h3,
         "h3_sched_sol_attn": (dict(graphs.H3_SCHED_SOL_ATTN_DEFAULTS) if use_sched_sol else False),
         "h3_sol_attn": ({"tau": 1.0, "thresh_type": "diag", "int8_qk": False, "int8_pv": False} if use_sol_attn else False),
-        "h3_safe_sage_attention": (False if (use_sched_sol or use_sol_attn) else bool(
-            settings.get("compute_h3_safe_sage_attention", True)
+        "h3_safe_sage_attention": (False if (pure_native_h3 or use_sched_sol or use_sol_attn) else bool(
+            settings.get("compute_h3_safe_sage_attention", False)
             and client.has_node("LiaowuMiniMaxH3SafeSageAttentionPatch")
         )),
         "h3_tara": bool(uploaded_ref_videos and graphs.resolve_h3_tara(client)),
         "h3_liteca": (dict(graphs.H3_LITECA_DEFAULTS) if use_liteca else False),
         "h3_spectrum": bool(
-            (not use_liteca)
-            and settings.get("h3_spectrum_enabled", True)
+            (not pure_native_h3)
+            and (not use_liteca)
+            and settings.get("h3_spectrum_enabled", False)
             and h3_steps >= 13
             and graphs.resolve_h3_spectrum(client)
         ),
-        "h3_teacache": bool(use_tc and client.has_node("TeaCache")),
+        "h3_teacache": bool((not pure_native_h3) and use_tc and client.has_node("TeaCache")),
         "h3_teacache_thresh": tc_thresh,
     }
     added_trigs: list[str] = []
@@ -1755,27 +1786,27 @@ def _animate_via_comfy_h3(
                     added_trigs.append(tg)
             if cur_loras:
                 cfg["loras"] = cur_loras
-    # v5.12.1：真人写实画风且云端已装去油/动作修复 LoRA 时自动挂载（与 CLI production.py/shots.py 逻辑保持 100% 一致）
-    _rl_loras, _rl_trigs = graphs.resolve_h3_realism_loras(
-        client,
-        enabled=bool(settings.get("h3_realism_loras", True)),
-        preset=preset,
-    )
-    if _rl_loras:
-        cfg, _ = graphs.apply_h3_realism_loras(cfg, "", loras=_rl_loras, triggers=None)
-        for _tg in _rl_trigs:
-            if _tg and _tg not in added_trigs:
-                added_trigs.append(_tg)
-    # v5.14.0：FL2VA 路径且云端已装 LightX2V Turbo 8 步 v1.2 时自动启用（与 CLI production.py 保持 100% 一致；ultra 精拍档/Ref2VA 不介入）
-    _tier_raw = str(settings.get("h3_speed_tier") or "").strip().lower()
-    if (
-        (not use_ref2va)
-        and _tier_raw != "ultra"
-        and bool(settings.get("h3_fl2va_turbo8_enabled", True))
-    ):
-        _fl2va_t8 = graphs.resolve_h3_fl2va_turbo8_lora(client)
-        if _fl2va_t8:
-            cfg = graphs.apply_h3_fl2va_turbo8(cfg, _fl2va_t8)
+    # 非纯净原生模式下才允许按需挂载写实/动作 LoRA 与 FL2VA Turbo 8步（默认均关闭，杜绝跨模型错配与画面塑料化）
+    if not pure_native_h3:
+        _rl_loras, _rl_trigs = graphs.resolve_h3_realism_loras(
+            client,
+            enabled=bool(settings.get("h3_realism_loras", False)),
+            preset=preset,
+        )
+        if _rl_loras:
+            cfg, _ = graphs.apply_h3_realism_loras(cfg, "", loras=_rl_loras, triggers=None)
+            for _tg in _rl_trigs:
+                if _tg and _tg not in added_trigs:
+                    added_trigs.append(_tg)
+        _tier_raw = str(settings.get("h3_speed_tier") or "").strip().lower()
+        if (
+            (not use_ref2va)
+            and _tier_raw != "ultra"
+            and bool(settings.get("h3_fl2va_turbo8_enabled", False))
+        ):
+            _fl2va_t8 = graphs.resolve_h3_fl2va_turbo8_lora(client)
+            if _fl2va_t8:
+                cfg = graphs.apply_h3_fl2va_turbo8(cfg, _fl2va_t8)
     want_latent_upscale = str(settings.get("h3_upscale_engine") or "seedvr2").strip().lower() == "h3_latent"
     can_save_latent = bool(
         settings.get("h3_save_video_latent", True)

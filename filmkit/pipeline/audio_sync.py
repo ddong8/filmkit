@@ -75,11 +75,21 @@ def local_asr_available() -> str | None:
     import importlib.util
 
     preferred = os.environ.get("FILMKIT_LOCAL_ASR_BACKEND", "").strip().lower()
-    order = [preferred] if preferred in ("mlx_whisper", "faster_whisper", "whisper", "funasr") else [
-        "mlx_whisper", "faster_whisper", "whisper", "funasr",
+    order = [preferred] if preferred in ("mlx_whisper", "faster_whisper", "whisper", "whisper_cli", "funasr") else [
+        "mlx_whisper", "faster_whisper", "whisper", "whisper_cli", "funasr",
     ]
+    import shutil as _shutil
     for mod in order:
         try:
+            if mod == "whisper_cli":
+                if not (explicit_on or preferred == "whisper_cli"):
+                    continue
+                cli_bin = _shutil.which("whisper") or (
+                    "/opt/homebrew/bin/whisper" if Path("/opt/homebrew/bin/whisper").is_file() else ""
+                )
+                if cli_bin:
+                    return mod
+                continue
             if importlib.util.find_spec(mod) is None:
                 continue
             if explicit_on:
@@ -163,6 +173,42 @@ def _run_local_asr_backend(backend: str, wav_path: Path, expected_line: str) -> 
         spoken = str(out.get("text") or "").strip() or "".join(x["text"] for x in segs)
         return {"spoken_text": spoken, "segments": segs, "language": str(out.get("language") or "zh")}
 
+    if backend == "whisper_cli":
+        import shutil as _shutil
+
+        cli_bin = _shutil.which("whisper") or (
+            "/opt/homebrew/bin/whisper" if Path("/opt/homebrew/bin/whisper").is_file() else ""
+        )
+        if not cli_bin:
+            raise RuntimeError("未找到本机 whisper CLI 可执行文件")
+        w_cache = Path.home() / ".cache" / "whisper"
+        model_name = os.environ.get("FILMKIT_LOCAL_ASR_MODEL", "").strip()
+        if not model_name and w_cache.is_dir():
+            for cand_m in ("small", "base", "medium", "turbo", "large-v3"):
+                if (w_cache / f"{cand_m}.pt").is_file():
+                    model_name = cand_m
+                    break
+        model_name = model_name or "small"
+        with tempfile.TemporaryDirectory(prefix="filmkit_wcli_") as td:
+            cmd = [
+                cli_bin, str(wav_path),
+                "--language", "zh",
+                "--model", model_name,
+                "--output_format", "json",
+                "--output_dir", td,
+            ]
+            if expected_line:
+                cmd.extend(["--initial_prompt", expected_line[:160]])
+            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=180)
+            jpath = Path(td) / f"{wav_path.stem}.json"
+            data = json.loads(jpath.read_text(encoding="utf-8")) if jpath.is_file() else {}
+        segs = [
+            {"start": round(float(x.get("start") or 0.0), 3), "end": round(float(x.get("end") or 0.0), 3), "text": str(x.get("text") or "").strip()}
+            for x in (data.get("segments") or []) if isinstance(x, dict) and str(x.get("text") or "").strip()
+        ]
+        spoken = str(data.get("text") or "").strip() or "".join(x["text"] for x in segs)
+        return {"spoken_text": spoken, "segments": segs, "language": str(data.get("language") or "zh")}
+
     if backend == "funasr":
         from funasr import AutoModel  # type: ignore[import-not-found]
 
@@ -180,6 +226,159 @@ def _run_local_asr_backend(backend: str, wav_path: Path, expected_line: str) -> 
         return {"spoken_text": spoken, "segments": [], "language": (lang_m.group(1) if lang_m else "zh")}
 
     raise RuntimeError(f"不支持的本地 ASR 后端: {backend}")
+
+
+_SYNTH_TTS_ANCHOR_RE = re.compile(
+    r"(?:edge[_-]?tts|edgetts|xiaoxiao|yunxi|yunjian|yunyang|xiaoyi|cosyvoice|indextts|synth[_-]?voice|tts[_-]?anchor)",
+    re.I,
+)
+
+
+def is_synthetic_tts_voice_anchor(path: Path | str | None, meta: dict[str, Any] | None = None) -> bool:
+    """判断音频是否为合成 TTS 音色（如 edge-tts/CosyVoice/IndexTTS）。
+
+    v6.4.0 实测结论：将合成 TTS 作为 MiniMax-H3 ref_audio 会强行克隆出播音腔/客服腔；
+    H3 默认应仅接受真人原声或从 H3 首场自然演艺原片中切出的原生声纹。
+    """
+    if isinstance(meta, dict):
+        src = str(meta.get("source") or meta.get("engine") or "").strip().lower()
+        if src in ("native_h3", "human", "real_voice", "recorded"):
+            return False
+        if any(k in src for k in ("edge_tts", "edgetts", "tts", "cosyvoice", "indextts", "synthetic")):
+            return True
+    if not path:
+        return False
+    p = Path(path)
+    if _SYNTH_TTS_ANCHOR_RE.search(p.name):
+        return True
+    for sidecar in (p.with_suffix(p.suffix + ".meta.json"), p.with_suffix(".meta.json")):
+        if sidecar.is_file():
+            try:
+                sc = json.loads(sidecar.read_text(encoding="utf-8"))
+                if isinstance(sc, dict):
+                    src = str(sc.get("source") or sc.get("engine") or "").strip().lower()
+                    if src in ("native_h3", "human", "real_voice", "recorded"):
+                        return False
+                    if any(k in src for k in ("edge_tts", "edgetts", "tts", "cosyvoice", "indextts", "synthetic")):
+                        return True
+            except Exception:
+                pass
+    return False
+
+
+def extract_native_speaker_voices_from_clip(
+    ffmpeg: str,
+    clip_path: Path | str,
+    speaker_turns: list[tuple[str, str]],
+    out_dir: Path | str,
+    *,
+    whisper_segments: list[dict[str, Any]] | None = None,
+    min_clip_sec: float = 1.6,
+    max_clip_sec: float = 6.5,
+) -> dict[str, Path]:
+    """从原生 H3 多镜头成片中按说话顺序自动切取纯净单人 24kHz 单声道 WAV 声纹锚点（零 edge-tts）。
+
+    speaker_turns: [(speaker_key, expected_line_text), ...] 按开口先后排序。
+    优先使用 Whisper 精确分句时间戳；离线无 Whisper 时自动回落至 220-3200Hz 人声包络区间。
+    """
+    src = Path(clip_path)
+    dst_root = Path(out_dir)
+    if not src.is_file() or not speaker_turns:
+        return {}
+    dst_root.mkdir(parents=True, exist_ok=True)
+    segs = list(whisper_segments or [])
+    if not segs:
+        _asr_be = local_asr_available()
+        if not _asr_be:
+            import shutil as _shutil
+            _wcli = _shutil.which("whisper") or (
+                "/opt/homebrew/bin/whisper" if Path("/opt/homebrew/bin/whisper").is_file() else ""
+            )
+            _wcache = Path.home() / ".cache" / "whisper"
+            if _wcli and _wcache.is_dir() and any(_wcache.glob("*.pt")):
+                _asr_be = "whisper_cli"
+        if _asr_be:
+            try:
+                asr = local_asr_audit_clip(ffmpeg, src, " ".join(ln for _, ln in speaker_turns), backend=_asr_be)
+                segs = list(asr.get("segments") or [])
+            except Exception:
+                segs = []
+
+    windows: list[tuple[float, float]] = []
+    if segs and len(segs) >= len(speaker_turns):
+        # 按每位说话人的台词字数把 Whisper 连续语音段归并切分，避免跨角色串音
+        weights = [max(1, len(_strip_punct(ln))) for _, ln in speaker_turns]
+        total_w = float(sum(weights))
+        seg_idx = 0
+        cum_w = 0.0
+        for ti, w in enumerate(weights):
+            cum_w += w
+            target_end_idx = len(segs) if ti == len(weights) - 1 else max(
+                seg_idx + 1, min(len(segs) - (len(weights) - 1 - ti), round(len(segs) * (cum_w / total_w)))
+            )
+            grp = segs[seg_idx:target_end_idx]
+            seg_idx = target_end_idx
+            if grp:
+                windows.append((float(grp[0]["start"]), float(grp[-1]["end"])))
+    elif segs:
+        span_start = float(segs[0]["start"])
+        span_end = float(segs[-1]["end"])
+        weights = [max(1, len(_strip_punct(ln))) for _, ln in speaker_turns]
+        total_w = float(sum(weights))
+        cur = span_start
+        for w in weights:
+            piece = max(0.8, (span_end - span_start) * (w / total_w))
+            windows.append((cur, min(span_end, cur + piece)))
+            cur += piece
+    else:
+        intervals = detect_vocal_intervals(ffmpeg, src)
+        if intervals and len(intervals) >= len(speaker_turns):
+            windows = [(float(a), float(b)) for a, b in intervals[:len(speaker_turns)]]
+        elif intervals:
+            span_start = float(intervals[0][0])
+            span_end = float(intervals[-1][1])
+            weights = [max(1, len(_strip_punct(ln))) for _, ln in speaker_turns]
+            total_w = float(sum(weights))
+            cur = span_start
+            for w in weights:
+                piece = max(0.8, (span_end - span_start) * (w / total_w))
+                windows.append((cur, min(span_end, cur + piece)))
+                cur += piece
+
+    extracted: dict[str, Path] = {}
+    for (spk, _ln), (st, en) in zip(speaker_turns, windows):
+        key = str(spk or "").strip()
+        if not key or key in extracted:
+            continue
+        dur = en - st
+        if dur < min_clip_sec:
+            continue
+        if dur > max_clip_sec:
+            en = st + max_clip_sec
+        out_wav = dst_root / f"{key}_native.wav"
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-v", "error",
+                "-ss", f"{max(0.0, st):.2f}", "-to", f"{en:.2f}",
+                "-i", str(src),
+                "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le",
+                str(out_wav),
+            ],
+            check=True,
+            timeout=30,
+        )
+        if out_wav.is_file() and out_wav.stat().st_size > 16_000:
+            meta_p = out_wav.with_suffix(".wav.meta.json")
+            meta_p.write_text(
+                json.dumps(
+                    {"source": "native_h3", "speaker": key, "clip": src.name, "start": round(st, 2), "end": round(en, 2)},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            extracted[key] = out_wav
+    return extracted
 
 
 def local_asr_audit_clip(

@@ -335,7 +335,7 @@ def test_h3_bf16_high_precision_and_768p_native():
         assert g["1"]["inputs"]["unet_name"] == "minimax_h3_fl2va_pruned_bf16.safetensors"
         assert g["2"]["inputs"]["clip_name"] == "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
         assert g["5"]["inputs"]["width"] == 768 and g["5"]["inputs"]["height"] == 1344
-        assert g["8"]["inputs"]["steps"] == 18
+        assert g["8"]["inputs"]["steps"] == 24
 
         # 4) 验证单张 96GB G4 / 80GB A100 跑 BF16 时自动单路防 OOM，切回 INT8 自动双路
         srv = FilmServer(root, port=0, auth_password="")
